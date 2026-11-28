@@ -21,12 +21,17 @@ sentiment.db / etf_national_team.db / public_fund.db 的备份机制 + 事故恢
    - 覆盖 sentiment.db + etf_national_team.db + **public_fund.db**（2026-10-25 补入；2.9GB 大库走「SQLite 在线 backup 快照 → 4MiB 分块流式 gzip → 64MiB 分片流式上传」，不整库进内存；源文件 size+mtime 未变时跳过上传，台账 `data/.r2_db_backup_state.json`）
    - 三层保留：日 `backup/` 14 天 + 周 `weekly/` 28 天 + 月 `monthly/` 365 天（日备份 2026-10-03 由 30 天缩减至 14 天，方案见 docs/ops/r2-backup-bucket-capacity-20261002.md）；public_fund 因单份约 0.79GB（790,650,717 B，2026-10-25 实测），单独缩短为 7/28/180 天
    - `_prune_r2_backup` 分层清理（代码为主；R2 lifecycle 是否在位未实测——GetBucketLifecycleConfiguration 403，需 CF 控制台/更高权限 token 确认）
-3. **恢复演练**（`backup_db.sh` L95-101 调 `verify_backup.sh`）：
+   - **断点续传（2026-11-28 起）**：multipart 上传每完成一片即把 `upload_id` + 已传分片 ETag 落盘 `data/.r2_multipart_resume.json`（按 `{bucket}/{key}` + 源文件 path/size/mtime 标识，7 天过期）；下轮先 ListParts 与服务端对账，只补缺片，不重传已完成片。网络类错误（SSL/EOF/超时/5xx）按现有 5 次有界退避重试，失败返回分类 `network`；数据类（4xx 非 429/403 等）返回 `data`；未分类记 `unknown`。失败时保留 upload_id 与分片台账，成功/放弃后才清理。
+   - **小库（sentiment / etf_national_team / stock_daily）空间估算（2026-11-28 起）**：临时空间只需「快照 raw + 64MiB」，gz 在内存压缩（不再落磁盘 gz 副本，无需 `raw*2`）；空间不足时若无来源指纹要求（`source=None`）且库 ≤512MiB，走 `Connection.serialize()` 全内存快照；有来源证明要求时抛 `InsufficientTempSpace`，记「远端上传降级（本地热备已完成）」，**不把本地热备成功拖成 rc=1**。降级明细写进 `upload-db` receipt 的 `degraded` 字段，供告警正文合并。
+3. **恢复演练**（`backup_db.sh` 调 `verify_backup.sh`）：
    - 从 R2 下载最新 → `PRAGMA integrity_check` → 关键表 `COUNT(*)` 与本地对比
    - 全程只读 `mode=ro`，不动真实 `data/*.db`
-   - 失败发 severe 邮件告警 + 写 `data/alerts/latest.md`
+   - 失败由 backup_db 传 `VERIFY_NOTIFY_SUPPRESS=1` 抑制自告警，结果并入本轮统一告警（单独跑 verify 时仍自行告警，行为不变）
    - 拉回范围：**sentiment / etf_national_team / stock_daily** 每日拉回（`stock_daily` 2026-10-29 21:00 首备，首备日之前无 key 记 SKIP、过了首备日仍无 key 记 FAIL 告警）；**public_fund 周频**（默认仅周日跑，`VERIFY_PUBLIC_FUND=auto|1|0` 门控），因单份 0.79GB gz / 解压 2.76GiB，`download-db` 整对象进内存会在云上 OOM，改走 `docs/scripts/restore_r2_db_backup.py` 6 线程 32MiB Range GET 流式拉回 → gunzip → `integrity_check` → 关键表行数比对（口径见 docs/ops/backup-drill-20261028.md；2026-10-25 首备份实测见 docs/ops/pfdb-r2-backup-20261025.md）
-4. **失败告警**（`backup_db.sh` L109-119）：本地热备失败（退出码非 0）时 `notify.py --severe` 发邮件
+4. **失败告警（2026-11-28 起合并）**：每轮**最多一条**，把本地热备 / R2 上传（含降级）/ 恢复演练三路结果合并进同一正文；本地热备成功 + 远端失败只报「降级」一条，不说成三库全失败；三路全成功 = 零告警。
+   - 首轮失败 `--tier warning`（进聚合，不立即 critical）；**连续 2 轮**失败才 `--severe`（升级轮用独立 dedup-key，防首轮去重窗吞掉升级）
+   - dedup keys：`backup_chain_failure`（warning）/ `backup_chain_failure_severe`（升级），窗 21600s；连败台账 `data/logs/.backup_alert_streak.json`，任一成功轮清零；决策脚本 `scripts/lib/backup_alert_state.py`
+   - 四元组登记见 `docs/ops/alert-checker-registry-20261015.md` §2.1 #22/#23
 
 **最近一次可用备份** = 当日 21:00 起的 R2 `backup/<name>_YYYYMMDD.db.gz`（常态约 23-25 分钟完成上传+演练 ⇒ 约 21:25 前后；2026-10-25 首备实测约 70 分钟。「演练」= `verify_backup.sh` 每日拉回 sentiment / etf_national_team / stock_daily 三个小库，public_fund 大库仅周日跑一次流式拉回演练；public_fund 源库自上次备份未变时整条上传跳过）。
 
@@ -109,7 +114,7 @@ sqlite3 <下载的.db> "PRAGMA integrity_check;"   # 期望输出 ok
 bash scripts/verify_backup.sh
 ```
 
-`verify_backup.sh` 流程：从 R2 下载最新 → `PRAGMA integrity_check` → 关键表 `COUNT(*)` 与本地 `data/*.db` 对比 → 失败发 severe 邮件告警。全程只读 mode=ro，不动真实 `data/*.db`。
+`verify_backup.sh` 流程：从 R2 下载最新 → `PRAGMA integrity_check` → 关键表 `COUNT(*)` 与本地 `data/*.db` 对比 → 失败告警（单独跑时 severe；被 `backup_db.sh` 调用时 `VERIFY_NOTIFY_SUPPRESS=1`，结果并入备份链统一告警）。全程只读 mode=ro，不动真实 `data/*.db`。
 
 ---
 
@@ -159,7 +164,7 @@ sudo systemctl start trade-update-all.timer trade-intraday-snapshot.timer \
 - **恢复后必须验证**：`sqlite3 integrity_check` + 关键表 `COUNT(*)` 对比昨日（`score_daily / signal_daily / daily_metric` 等）。
 - **恢复时禁推 git**：DB 已 untracked（docs/archive/CLAUDE-history.md，原 §10 切分支保护 DB），不要 `git add data/*.db` 否则切分支污染重现 2026-07-14 事故。
 - **WAL/SHM 文件**：若存在 `sentiment.db-wal` / `sentiment.db-shm`，恢复主 db 后应一并删除（步骤 4 已含），旧 WAL 会与新 db 冲突。
-- **告警链路**：恢复后 `scripts/verify_backup.sh` 会自跑恢复演练（备份时联动），失败发 severe 邮件 + `data/alerts/latest.md`，留意。
+- **告警链路**：恢复后 `scripts/verify_backup.sh` 会自跑恢复演练（备份时联动）；单独跑失败发 severe 邮件 + `data/alerts/latest.md`，备份链内则并入每晚最多一条的统一告警（首轮 warning、连续 2 轮 severe）。
 - **线上数据不受影响**：前端只读 `static-site/data/*.json` 静态产物（.claude/skills/role-implementer §1，原 §9 单版前端铁律），DB 恢复不影响线上展示，只需保证下一轮 `update_all` 能正常写入。
 - **日志排查**：`data/logs/backup_db_*.log` 看每日备份结果，`data/logs/verify_backup_*.log` 看演练结果。
 

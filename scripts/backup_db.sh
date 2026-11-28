@@ -162,19 +162,8 @@ if [ -f "$REPO/scripts/upload_r2.py" ]; then
   echo "-> 推 R2 异地备份 ..." | tee -a "$LOG"
   env R2_DB_BACKUP_REQUIRE_PUBLIC_FUND="$REQUIRE_PUBLIC_FUND_SOURCE" R2_DB_BACKUP_RUN_ID="$BACKUP_RUN_ID" R2_DB_BACKUP_PROOF="$BACKUP_SOURCE_PROOF" R2_UPLOAD_LOCK_DOMAIN=backup_db R2_UPLOAD_LOCK_TIMEOUT=9000 "$PY" "$REPO/scripts/upload_r2.py" upload-db >> "$LOG" 2>&1 || R2_RC=$?
   if [ "$R2_RC" -ne 0 ]; then
-    echo "⚠ R2 上传失败(不影响本地备份) rc=$R2_RC" | tee -a "$LOG"
-    if [ -f "$REPO/scripts/notify.py" ]; then
-      NOW_STR=$(date '+%Y-%m-%d %H:%M:%S')
-      DRY_FLAG=""
-      [ "${BACKUP_NOTIFY_DRY_RUN:-0}" = "1" ] && DRY_FLAG="--dry-run"
-      BODY="R2 异地备份上传失败(upload_r2.py upload-db 退出码=${R2_RC})。<br>时间：$NOW_STR<br>日志：$LOG<br>本地备份仍完成(RC=$RC)，但异地备份缺失，请排查（R2 凭据/网络/限流）。"
-      echo "-> 发送 R2 上传失败告警邮件 ..." | tee -a "$LOG"
-      "$PY" "$REPO/scripts/notify.py" "[告警] backup_db R2上传失败 rc=$R2_RC $(date '+%m-%d %H:%M')" "$BODY" --severe \
-        --from-prefix "[告警]" \
-        --alert-issue "backup_db.sh R2 上传失败(rc=$R2_RC)" \
-        --alert-log "$LOG" \
-        $DRY_FLAG 2>&1 | tee -a "$LOG" || true
-    fi
+    # 2026-11-28: 不再单独发 severe; 与 verify/local 合并成一条(见文件末尾统一告警)。
+    echo "⚠ R2 上传失败/降级(不影响本地备份) rc=$R2_RC (合并到本轮统一告警)" | tee -a "$LOG"
   fi
 else
   echo "⚠ $REPO/scripts/upload_r2.py 不存在，跳过 R2 异地备份" | tee -a "$LOG"
@@ -203,10 +192,13 @@ fi
 # 失败软处理不改 RC（verify 内部自己 notify.py --severe 告警）。
 # VERIFY_BACKUP_SKIP=1 可跳过（调试/抢时间时）。2026-07-14 曾丢收盘快照，
 # verify 确保 R2 备份真能恢复，消除"备份不可用"隐患。
+VERIFY_RC=0
 if [ "${VERIFY_BACKUP_SKIP:-0}" != "1" ] && [ -f "$REPO/scripts/verify_backup.sh" ]; then
   echo "-> R2 备份恢复演练(verify_backup.sh) ..." | tee -a "$LOG"
-  VERIFY_RC=0
+  # 2026-11-28: verify 的告警统一由本脚本合并发送(receipt.complete=false 不再各发一条);
+  # 单独跑 verify 时该变量缺省=0, 保持原有独立告警行为不变。
   env VERIFY_BACKUP_RUN_ID="$BACKUP_RUN_ID" VERIFY_BACKUP_SOURCE_PROOF="$BACKUP_SOURCE_PROOF" \
+    VERIFY_NOTIFY_SUPPRESS=1 \
     bash "$REPO/scripts/verify_backup.sh" >> "$LOG" 2>&1 || VERIFY_RC=$?
   echo "备份结果 local_rc=$RC upload_rc=$R2_RC verify_rc=$VERIFY_RC run=$BACKUP_RUN_ID" | tee -a "$LOG"
 else
@@ -215,21 +207,78 @@ fi
 
 echo "=== backup_db.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=$RC ===" | tee -a "$LOG"
 
-# 失败邮件告警(P0-3):本地 SQLite 热备失败(退出码非0)时 notify.py 发 severe 邮件
-# + 写 data/alerts/latest.md(供下轮 Claude 开工优先排查)。复用 on_skip_notify.sh 模式。
-# 环境变量 BACKUP_NOTIFY_DRY_RUN=1 时 --dry-run(验证用,不真发邮件)。
-# 注意:R2 上传失败不计入 RC(上方软处理),此处只告警本地备份失败。
-if [ "$RC" -ne 0 ] && [ -f "$REPO/scripts/notify.py" ]; then
+# ---- 备份链统一告警(2026-11-28 P0,合并同因多条)----
+# 每轮最多一条: 本地热备失败 / R2 上传失败(含降级) / verify 恢复演练失败 合并成一条;
+# 全部成功 = 零告警; 连续 2 轮失败才升级 severe(状态台账 data/logs/.backup_alert_streak.json)。
+# 「本地热备成功 + 远端上传失败」= 降级一条, 不再说成「三库全失败」。
+# 四元组(登记 docs/ops/alert-checker-registry-20261015.md #22/#23):
+#   默认 tier=warning(首轮) / 连续2轮=critical; dedup window=21600s; 聚合域=backup; 首报必达。
+# 环境变量 BACKUP_NOTIFY_DRY_RUN=1 时 --dry-run(验证用,不真发邮件, L48)。
+DEGRADED_LIST=""
+if [ -f "$BACKUP_SOURCE_PROOF" ]; then
+  DEGRADED_LIST=$(BACKUP_PROOF="$BACKUP_SOURCE_PROOF" "$PY" - <<'PYEOF' 2>/dev/null || true
+import json, os
+try:
+    d = json.load(open(os.environ["BACKUP_PROOF"]))
+except Exception:
+    raise SystemExit(0)
+items = d.get("degraded") or []
+print(",".join(f"{x.get('name', '?')}:{x.get('kind', 'unknown')}"
+               for x in items if isinstance(x, dict)))
+PYEOF
+)
+fi
+BACKUP_DECISION=""
+if [ -f "$REPO/scripts/lib/backup_alert_state.py" ]; then
+  BACKUP_DECISION=$("$PY" "$REPO/scripts/lib/backup_alert_state.py" \
+    --state "$LOGDIR/.backup_alert_streak.json" \
+    --local-rc "$RC" --upload-rc "$R2_RC" --verify-rc "$VERIFY_RC" \
+    --degraded "$DEGRADED_LIST" 2>>"$LOG") || BACKUP_DECISION=""
+fi
+eval "$BACKUP_DECISION"
+# 状态机缺失/异常时不得静默: 任一环节失败退化为 severe 直报(E31: 「没报错」不等于真没问题;
+# 与正常路径共用同一 dedup key/window, 不会刷屏)。
+if [ -z "$BACKUP_DECISION" ] \
+   && { [ "$RC" -ne 0 ] || [ "${R2_RC:-0}" -ne 0 ] || [ "${VERIFY_RC:-0}" -ne 0 ]; }; then
+  echo "⚠ 告警状态机不可用(backup_alert_state.py 缺失/异常), 退化为 severe 直报" | tee -a "$LOG"
+  BACKUP_NOTIFY=1
+  BACKUP_SEVERITY=severe
+  BACKUP_STREAK=1
+  BACKUP_REASONS="alert_state_unavailable"
+fi
+if [ "${BACKUP_NOTIFY:-0}" = "1" ] && [ -f "$REPO/scripts/notify.py" ]; then
   NOW_STR=$(date '+%Y-%m-%d %H:%M:%S')
   DRY_FLAG=""
   [ "${BACKUP_NOTIFY_DRY_RUN:-0}" = "1" ] && DRY_FLAG="--dry-run"
-  BODY="SQLite 热备失败，退出码=${RC}。<br>时间：$NOW_STR<br>失败 DB：${FAILED_DBS}<br>日志：$LOG<br>本地备份目录：$BACKUP_DIR<br>请尽快排查（磁盘满 / DB 锁 / 文件损坏）。"
-  echo "-> 发送备份失败告警邮件 ..." | tee -a "$LOG"
-  "$PY" "$REPO/scripts/notify.py" "[告警] backup_db rc=$RC 失败DB=${FAILED_DBS} $(date '+%m-%d %H:%M')" "$BODY" --severe \
+  SEV_FLAG="--tier warning"
+  DEDUP_KEY="backup_chain_failure"
+  if [ "${BACKUP_SEVERITY:-warning}" = "severe" ]; then
+    SEV_FLAG="--severe"
+    # 升级轮用独立 key, 防上一轮 warning 的去重窗把升级吞掉。
+    DEDUP_KEY="backup_chain_failure_severe"
+  fi
+  LOCAL_STATE="本地热备已完成(RC=0)"
+  [ "$RC" -ne 0 ] && LOCAL_STATE="本地热备失败(RC=$RC, 失败DB=${FAILED_DBS:-未知})"
+  REMOTE_STATE="R2 上传 OK"
+  [ "$R2_RC" -ne 0 ] && REMOTE_STATE="R2 上传失败/降级(rc=$R2_RC)"
+  VERIFY_STATE="恢复演练 OK"
+  [ "${VERIFY_RC:-0}" -ne 0 ] && VERIFY_STATE="恢复演练未通过(rc=$VERIFY_RC, 含本轮 receipt 完整性)"
+  VERIFY_LOG=$(ls -t "$LOGDIR"/verify_backup_*.log 2>/dev/null | head -1)
+  BODY="备份链本轮异常（连续第 ${BACKUP_STREAK:-1} 轮，${BACKUP_SEVERITY:-warning}）。<br>时间：$NOW_STR<br>${LOCAL_STATE}<br>${REMOTE_STATE}<br>${VERIFY_STATE}"
+  [ -n "${DEGRADED_LIST:-}" ] && BODY="$BODY<br>降级明细：${DEGRADED_LIST}（本地热备已成功，仅远端缺失）"
+  BODY="$BODY<br>原因：${BACKUP_REASONS:-unknown}<br>日志：$LOG"
+  [ -n "${VERIFY_LOG:-}" ] && BODY="$BODY<br>演练日志：$VERIFY_LOG"
+  BODY="$BODY<br>请排查：R2 凭据/网络/限流、磁盘空间、DB 锁/损坏；连续 2 轮失败才升级为严重告警。"
+  echo "-> 发送备份链统一告警(连续第 ${BACKUP_STREAK:-1} 轮, ${BACKUP_SEVERITY:-warning}) ..." | tee -a "$LOG"
+  "$PY" "$REPO/scripts/notify.py" \
+    "[告警] 备份链异常 连续${BACKUP_STREAK:-1}轮 $(date '+%m-%d %H:%M')" "$BODY" $SEV_FLAG \
     --from-prefix "[告警]" \
-    --alert-issue "backup_db.sh 备份失败(rc=$RC,失败DB=${FAILED_DBS})" \
+    --alert-issue "backup_db.sh 备份链异常(local_rc=$RC,upload_rc=$R2_RC,verify_rc=${VERIFY_RC:-0},连续${BACKUP_STREAK:-1}轮)" \
+    --dedup-key "$DEDUP_KEY" --dedup-window 21600 \
     --alert-log "$LOG" \
     $DRY_FLAG 2>&1 | tee -a "$LOG" || true
+else
+  echo "备份链本轮无告警(全部成功或已去重 suppress); 连续失败计数=${BACKUP_STREAK:-0}" | tee -a "$LOG"
 fi
 
 exit "$RC"

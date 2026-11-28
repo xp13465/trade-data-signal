@@ -1141,8 +1141,138 @@ def _parse_upload_id(resp_body):
     return None
 
 
-def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_headers=None, before_complete=None):
-    """大文件 multipart 上传: create -> 并行 upload-part -> complete(R2 官方流程)。
+# ---- multipart 断点续传 + 网络失败分类(2026-11-28 备份链 P0)----
+# 痛点(11-24/27): public_fund.db 2.9G 跨境 multipart 中途 SSLEOFError, 旧实现「任一分片失败
+# → DELETE?uploadId= 整个上传作废」→ 下一晚从 0 重传, 连续两晚失败。
+# 修法: ①成功分片台账落盘(幂等) ②重跑先 ListParts 对账, 已传分片直接复用 ③只重传缺片
+# ④失败分类(网络/数据/未知)写进错误正文, 供告警区分 ⑤分片级重试仍是 s3_request 既有
+# 5 次(1/2/4/8s 退避), 不叠加外层重试(防 retry storm, memory batch-upload-arch-industry-refs)。
+# 预算(最坏路径): 单分片 5 次 × R2_UPLOAD_HTTP_TIMEOUT(默认30s) + 退避15s ≈ 165s;
+# 790MB gz 约 12 片 / 4 并发 ≈ 3 轮 × 165s ≈ 495s, 远小于外层 TimeoutStartSec=12600 与
+# 锁等待 9000, 内外层梯度成立(L55)。跨晚续传让「单晚失败」不再清零进度。
+_MULTIPART_RESUME_MAX_AGE_DAYS = 7
+_MULTIPART_RESUME_LOCK = threading.Lock()
+_NETWORK_ERROR_MARKERS = (
+    "ssl", "eof", "timed out", "timeout", "connection reset", "connection aborted",
+    "broken pipe", "remote end closed", "tls", "network is unreachable", "temporarily unavailable",
+)
+
+
+def _classify_transfer_error(exc=None, status=None, detail=""):
+    """把上传失败分成 network / data / unknown 三类(告警正文要能一眼分清该查网络还是查数据)。
+
+    - network: SSL/EOF/超时/连接重置/5xx/408/429 —— 可重试, 跨晚续传有救
+    - data:    4xx(签名/权限/长度/内容) —— 重试无意义, 要人查配置或数据
+    - unknown: 兜底, 不掩盖
+    """
+    import errno
+    if status is not None:
+        if status in (408, 425, 429) or status >= 500:
+            return "network"
+        if 400 <= status < 500:
+            return "data"
+    if exc is not None:
+        if isinstance(exc, ssl.SSLError):
+            return "network"
+        if isinstance(exc, (ConnectionError, TimeoutError)):
+            return "network"
+        if isinstance(exc, http.client.HTTPException):
+            return "network"
+        if isinstance(exc, OSError):
+            if exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.ETIMEDOUT,
+                             errno.EPIPE, errno.ENETUNREACH, errno.EHOSTUNREACH):
+                return "network"
+            return "data"
+    low = (detail or "").lower()
+    if any(m in low for m in _NETWORK_ERROR_MARKERS):
+        return "network"
+    return "unknown"
+
+
+def _multipart_resume_state_path():
+    """断点续传台账路径(REPO/data, 与 .r2_db_backup_state.json 同域; 单测用 REPO 注入隔离)。"""
+    return Path(os.environ.get("REPO", str(ROOT))) / "data" / ".r2_multipart_resume.json"
+
+
+def _load_multipart_resume_state():
+    try:
+        data = json.loads(_multipart_resume_state_path().read_text())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_multipart_resume_state(state):
+    """原子写台账(线程间加锁; 主线程调用, 防半写 JSON 致下次续传失效)。"""
+    with _MULTIPART_RESUME_LOCK:
+        p = _multipart_resume_state_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_name(p.name + ".tmp")
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+            os.replace(tmp, p)
+        except OSError as exc:
+            print(f"  ⚠ multipart 续传台账写入失败({type(exc).__name__}: {exc}), 本轮不落进度",
+                  file=sys.stderr)
+
+
+def _remember_multipart_progress(resume_key, entry):
+    state = _load_multipart_resume_state()
+    state[resume_key] = entry
+    _save_multipart_resume_state(state)
+
+
+def _drop_multipart_progress(resume_key):
+    state = _load_multipart_resume_state()
+    if resume_key in state:
+        state.pop(resume_key, None)
+        _save_multipart_resume_state(state)
+
+
+def _resume_entry_fresh(entry):
+    try:
+        created = float(entry.get("created_at", 0))
+    except (TypeError, ValueError):
+        return False
+    return (time.time() - created) <= _MULTIPART_RESUME_MAX_AGE_DAYS * 86400
+
+
+def _list_multipart_parts(key, upload_id, bucket):
+    """ListParts: 返回服务端已收分片 {pn: etag}; 失败返回 (None, kind, detail)。
+
+    续传前必须对账, 不能只信本地台账(对象可能已被 lifecycle 清理/abort)。
+    """
+    import xml.etree.ElementTree as ET
+    try:
+        st, data = s3_request("GET", key, query="uploadId=%s" % quote(upload_id, safe=""), bucket=bucket)
+    except Exception as exc:  # noqa: BLE001 - 网络异常统一分类
+        return None, _classify_transfer_error(exc=exc), f"{type(exc).__name__}: {exc}"
+    if st != 200:
+        detail = data[:200] if isinstance(data, (bytes, bytearray)) else str(data)[:200]
+        return None, _classify_transfer_error(status=st, detail=str(detail)), f"ListParts status={st} {detail}"
+    parts = {}
+    try:
+        root = ET.fromstring(data)
+        for el in root.iter():
+            if el.tag.split("}")[-1] != "Part":
+                continue
+            pn = etag = None
+            for child in el:
+                tag = child.tag.split("}")[-1]
+                if tag == "PartNumber" and child.text:
+                    pn = int(child.text)
+                elif tag == "ETag" and child.text:
+                    etag = child.text.strip()
+            if pn is not None and etag:
+                parts[pn] = etag
+    except (ET.ParseError, ValueError):
+        return None, "unknown", "ListParts 响应解析失败"
+    return parts, None, None
+
+
+def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_headers=None,
+                      before_complete=None, resume_identity=None):
+    """大文件 multipart 上传: create/续传 -> 并行 upload-part -> complete(R2 官方流程)。
 
     2026-09-21 R2 上传失败根治: >100MB 单文件单 PUT 卡 600s 超时重试 5 次(放大器) →
     改 multipart 分片并行, 单片 64MiB 单请求时长 << HTTP/看门狗超时, 失败只重传片不整文件。
@@ -1151,17 +1281,11 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
 
     read_part(offset, size) -> bytes: 分片读取回调。内存 payload 与本地文件流两条来源共用本函数
     (后者见 _upload_multipart_file, 2026-10-25 public_fund.db 2.9G 备份新增, 防整文件进内存)。
-    """
-    # 1) create (POST /key?uploads=)
-    st, data = s3_request("POST", key, payload=b"", query="uploads=", content_type=content_type, bucket=bucket,
-                          **({"extra_headers": extra_headers} if extra_headers else {}))
-    if st != 200:
-        return st, data
-    upload_id = _parse_upload_id(data)
-    if not upload_id:
-        return 502, data
 
-    # 2) 分片并行 upload-part (PUT /key?partNumber=N&uploadId=)
+    resume_identity(2026-11-28): 源文件身份 dict(path/size/mtime_ns)。提供时启用跨进程断点续传:
+    成功分片 ETag 落 REPO/data/.r2_multipart_resume.json; 下次同 key+同身份先 ListParts 对账,
+    只补缺片。失败时**不再 abort 整个上传**, 保留 upload_id 供下一轮续传(R2 lifecycle 兜底过期)。
+    """
     sizes = _multipart_part_sizes(total)
     from concurrent.futures import ThreadPoolExecutor, as_completed
     starts = {}
@@ -1170,42 +1294,125 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
         starts[i] = offset
         offset += sz
 
+    bkt = bucket or BUCKET
+    resume_key = f"{bkt}/{key}"
+    upload_id = None
+    uploaded = {}   # pn -> etag
+    resume_entry = None
+
+    if resume_identity is not None:
+        entry = _load_multipart_resume_state().get(resume_key)
+        if entry and entry.get("total") == total and entry.get("identity") == resume_identity \
+                and _resume_entry_fresh(entry):
+            existing, kind, detail = _list_multipart_parts(key, entry.get("upload_id", ""), bucket)
+            if existing is not None:
+                upload_id = entry.get("upload_id")
+                uploaded = {pn: etag for pn, etag in existing.items() if pn in starts and etag}
+                print(f"  ↻ multipart 续传 {key}: 服务端已有 {len(uploaded)}/{len(starts)} 片, 只补缺片")
+            else:
+                print(f"  ⚠ multipart 续传台账存在但 ListParts 失败({kind}: {detail}), 重开上传")
+        if entry:
+            # 旧 upload_id 不可用或身份已变: best-effort 清掉, 防 dangling(#315 同款)。
+            if upload_id is None:
+                old_uid = entry.get("upload_id")
+                if old_uid:
+                    try:
+                        s3_request("DELETE", key, query="uploadId=%s" % quote(old_uid, safe=""), bucket=bucket)
+                    except Exception:
+                        pass
+                _drop_multipart_progress(resume_key)
+
+    if upload_id is None:
+        # 1) create (POST /key?uploads=)
+        try:
+            st, data = s3_request("POST", key, payload=b"", query="uploads=", content_type=content_type,
+                                  bucket=bucket, **({"extra_headers": extra_headers} if extra_headers else {}))
+        except Exception as exc:  # noqa: BLE001
+            kind = _classify_transfer_error(exc=exc)
+            return 503 if kind == "network" else 500, f"multipart {kind} create failed: {exc}".encode(
+                "utf-8", errors="replace")
+        if st != 200:
+            kind = _classify_transfer_error(status=st, detail=str(data[:200]))
+            return st, data
+        upload_id = _parse_upload_id(data)
+        if not upload_id:
+            return 502, data
+        if resume_identity is not None:
+            resume_entry = {
+                "upload_id": upload_id, "total": total, "identity": resume_identity,
+                "parts": {}, "created_at": time.time(),
+            }
+            _remember_multipart_progress(resume_key, resume_entry)
+
+    # 2) 分片并行 upload-part (PUT /key?partNumber=N&uploadId=)
     def _put_part(pn):
-        part = read_part(starts[pn], sizes[pn - 1])
+        try:
+            part = read_part(starts[pn], sizes[pn - 1])
+        except Exception as exc:  # noqa: BLE001 - 本地读失败=数据类
+            return pn, None, f"part {pn} 本地读取失败({type(exc).__name__}: {exc})", "data"
         if len(part) != sizes[pn - 1]:
-            return pn, None, f"part {pn} 读取不完整({len(part)}!={sizes[pn - 1]})"
+            return pn, None, f"part {pn} 读取不完整({len(part)}!={sizes[pn - 1]})", "data"
         q = "partNumber=%d&uploadId=%s" % (pn, quote(upload_id, safe=""))
         # keep_alive(2026-09-22 同类根治): 每线程连续传多个 part 复用线程本地连接, 省 part 间握手
-        s, d, hdrs = s3_request("PUT", key, payload=part, query=q,
-                                content_type=content_type, with_headers=True, keep_alive=True,
-                                progress_label=f"{key} part{pn}/{len(sizes)}", bucket=bucket)
+        try:
+            s, d, hdrs = s3_request("PUT", key, payload=part, query=q,
+                                    content_type=content_type, with_headers=True, keep_alive=True,
+                                    progress_label=f"{key} part{pn}/{len(sizes)}", bucket=bucket)
+        except Exception as exc:  # noqa: BLE001 - s3_request 内部已重试 5 次, 这里只分类
+            return pn, None, f"part {pn} {type(exc).__name__}: {exc}", _classify_transfer_error(exc=exc)
         if s == 200:
             etag = _header_lookup(hdrs, "ETag")
             if etag:
-                return pn, etag, None
+                return pn, etag, None, None
         err = d[:200] if isinstance(d, (bytes, bytearray)) else d
-        return pn, None, f"part {pn} status={s} {err}"
+        return pn, None, f"part {pn} status={s} {err}", _classify_transfer_error(status=s, detail=str(err))
 
-    uploaded = {}   # pn -> etag
-    with ThreadPoolExecutor(max_workers=_MULTIPART_WORKERS) as pool:
-        futs = {pool.submit(_put_part, pn): pn for pn in starts}
-        for fut in as_completed(futs):
-            pn, etag, err = fut.result()
-            if err:
-                try:
-                    s3_request("DELETE", key, query="uploadId=%s" % quote(upload_id, safe=""), bucket=bucket)
-                except Exception:
-                    pass
-                return 500, err.encode("utf-8", errors="replace")
-            uploaded[pn] = etag
-
-    # 3) complete (POST /key?uploadId= + CompleteMultipartUpload XML)
-    if sorted(uploaded) != sorted(starts):
+    missing = [pn for pn in sorted(starts) if pn not in uploaded]
+    failure = None
+    if missing:
+        with ThreadPoolExecutor(max_workers=_MULTIPART_WORKERS) as pool:
+            futs = {pool.submit(_put_part, pn): pn for pn in missing}
+            for fut in as_completed(futs):
+                pn, etag, err, kind = fut.result()
+                if err:
+                    failure = (pn, err, kind or "unknown")
+                    continue
+                uploaded[pn] = etag
+                if resume_identity is not None:
+                    resume_entry = {
+                        "upload_id": upload_id, "total": total, "identity": resume_identity,
+                        "parts": dict(uploaded), "created_at": time.time(),
+                    }
+                    _remember_multipart_progress(resume_key, resume_entry)
+    if failure is not None or sorted(uploaded) != sorted(starts):
+        # 新契约(2026-11-28): 不再 DELETE 作废整个上传 —— 保留 upload_id+已收分片,
+        # 下一轮 ListParts 对账后只补缺片。R2 lifecycle 负责最终清理过期 dangling upload。
+        if resume_identity is not None:
+            resume_entry = {
+                "upload_id": upload_id, "total": total, "identity": resume_identity,
+                "parts": dict(uploaded), "created_at": time.time(),
+            }
+            _remember_multipart_progress(resume_key, resume_entry)
+            print(f"  ⚠ multipart 未完成 {key}: 已落进度 {len(uploaded)}/{len(starts)} 片, 下轮续传",
+                  file=sys.stderr)
+            if failure:
+                _, err, kind = failure
+                return (503 if kind == "network" else 500), \
+                    f"multipart {kind} failure: {err} (已保留 {len(uploaded)}/{len(starts)} 片, 下轮续传)".encode(
+                        "utf-8", errors="replace")
+            return 500, "multipart 缺分片, 进度已保留, 下轮续传".encode("utf-8", errors="replace")
+        # 无续传身份(内存路径)保持旧语义: 作废上传, 返回失败。
         try:
             s3_request("DELETE", key, query="uploadId=%s" % quote(upload_id, safe=""), bucket=bucket)
         except Exception:
             pass
+        if failure:
+            _, err, kind = failure
+            return (503 if kind == "network" else 500), f"multipart {kind} failure: {err}".encode(
+                "utf-8", errors="replace")
         return 500, "multipart 缺分片, abort".encode("utf-8", errors="replace")
+
+    # 3) complete (POST /key?uploadId= + CompleteMultipartUpload XML)
     parts_xml = "".join(
         "<Part><PartNumber>%d</PartNumber><ETag>%s</ETag></Part>" % (pn, uploaded[pn])
         for pn in sorted(uploaded))
@@ -1213,16 +1420,32 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
     complete_query = "uploadId=%s" % quote(upload_id, safe="")
     if before_complete is not None:
         before_complete(complete_query, body)
-    st, data = s3_request("POST", key, payload=body,
-                          query="uploadId=%s" % quote(upload_id, safe=""),
-                          content_type="application/xml", bucket=bucket,
-                          **({"extra_headers": extra_headers} if extra_headers else {}))
+    try:
+        st, data = s3_request("POST", key, payload=body,
+                              query="uploadId=%s" % quote(upload_id, safe=""),
+                              content_type="application/xml", bucket=bucket,
+                              **({"extra_headers": extra_headers} if extra_headers else {}))
+    except Exception as exc:  # noqa: BLE001 - complete 网络异常: 分片仍在, 保留进度下轮 complete
+        if resume_identity is not None:
+            _remember_multipart_progress(resume_key, {
+                "upload_id": upload_id, "total": total, "identity": resume_identity,
+                "parts": dict(uploaded), "created_at": time.time()})
+        kind = _classify_transfer_error(exc=exc)
+        return 503 if kind == "network" else 500, \
+            f"multipart {kind} complete failed: {exc} (分片已保留, 下轮续传)".encode(
+                "utf-8", errors="replace")
     # HTTP 200 的 XML Error 也不是成功。
     if st == 200 and b"<Error" in data:
         st = 502
-    # complete 非 200: best-effort abort(DELETE?uploadId=), 与 part 失败/缺分片两分支同款;
-    # 避免 dangling multipart upload 仅靠 R2 lifecycle 兜底(#315, 2026-11-01)。
-    if st != 200 and not extra_headers:
+    if st == 200:
+        if resume_identity is not None:
+            _drop_multipart_progress(resume_key)
+        return st, data
+    # complete 非 200: best-effort abort(DELETE?uploadId=), 与旧语义一致(#315, 2026-11-01);
+    # 同时清续传台账(上传已被服务端判死, 留着会误导下一轮)。
+    if resume_identity is not None:
+        _drop_multipart_progress(resume_key)
+    if not extra_headers:
         try:
             s3_request("DELETE", key, query="uploadId=%s" % quote(upload_id, safe=""), bucket=bucket)
         except Exception:
@@ -1449,11 +1672,15 @@ def _upload_multipart_file(key, path, content_type, bucket=None, extra_headers=N
     为什么需要独立入口(2026-10-25 public_fund.db 2.9G R2 备份):
       云上 RAM 仅 3G, `_upload_multipart` 要求 payload 全量常驻内存, 且原实现还把每片 slice
       再复制一份(payload 内存翻倍) ⇒ 2.9G 文件必 OOM。本入口每片现读现传(4 并发 × 64MiB
-      ≈ 峰值 256MiB), 分片/complete/失败 abort 语义与 _multipart_upload 完全一致。
+      ≈ 峰值 256MiB)。
+    2026-11-28: 传入源文件身份(path/size/mtime_ns)启用跨晚断点续传 —— 失败不再作废整个上传,
+    下一晚 ListParts 对账后只补缺片(治 11-24/27 public_fund 2.9G 跨境 SSLEOF 连败)。
     """
-    return _multipart_upload(key, os.path.getsize(path),
-                             lambda off, n: _read_file_part(path, off, n), content_type, bucket=bucket,
-                             **({"extra_headers": extra_headers} if extra_headers else {}))
+    st = os.stat(path)
+    return _multipart_upload(
+        key, st.st_size, lambda off, n: _read_file_part(path, off, n), content_type, bucket=bucket,
+        resume_identity={"path": os.path.abspath(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        **({"extra_headers": extra_headers} if extra_headers else {}))
 
 
 def _upload_file_to_key(key, path, content_type, bucket=None, extra_headers=None):
@@ -4136,29 +4363,100 @@ def _save_db_backup_state(repo, state):
     os.replace(tmp, p)
 
 
-def _sqlite_snapshot_to_gz(src_path, dst_gz_path, source=None):
+# ---- 小库空间估算(2026-11-28 备份链 P0)----
+# 11-22/23 失败根因: 旧公式 need = raw*2 + 64MiB + raw//100 把「gzip 输出」按 raw 同等大小预留,
+# 且 gz 先落盘再读回内存, 磁盘峰值 = raw(快照) + raw(留出的 gz 余量)。实测 sentiment 82MB→24MB
+# (29%), 该公式把 82MB 库判成需 ~230MB, 磁盘紧张时直接放弃。
+# 新口径: ①gzip 直接在内存 BytesIO 里做(4MiB 分块, 内存峰值≈压缩后大小), 磁盘峰值只剩快照 raw
+#         ②需求 = raw + 64MiB 余量(不再把 gz 体积记到磁盘)
+#         ③确实连快照都放不下: 有来源证明需求(source!=None, 指纹要读快照文件) → 判「远端上传降级」,
+#           本地热备(backup_db.sh 的 .db)已完成, 不把它说成「三库全失败」; 无来源证明且库≤512MiB
+#           → 走 SQLite serialize() 全内存路径(能传就传)。
+_SMALL_DB_SNAPSHOT_RESERVE = 64 << 20
+_SMALL_DB_GZIP_PEAK_RATIO = 0.45        # 保守压缩比上限(实测 0.2-0.3; 旧文件写盘路径仍按它估峰值)
+_SMALL_DB_INMEMORY_MAX = 512 << 20      # serialize 全内存路径上限(云上 RAM 3G, 防 OOM)
+
+
+class InsufficientTempSpace(OSError):
+    """临时空间不足(可归因于环境, 不是数据损坏)。调用方应记为「远端上传降级」。"""
+
+
+def _small_db_space_need(raw_size):
+    """小库流式路径峰值磁盘需求: 快照 raw + 64MiB 余量(gz 走内存, 不占盘)。"""
+    return raw_size + _SMALL_DB_SNAPSHOT_RESERVE
+
+
+def _fingerprint_bytes(data):
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+
+
+def _gzip_bytes(raw):
+    """把 raw 字节分块 gzip 到内存(BytesIO), 返回 gz bytes。"""
+    import gzip
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as fout:
+        step = 4 * 1024 * 1024
+        for off in range(0, len(raw), step):
+            fout.write(raw[off:off + step])
+    return buf.getvalue()
+
+
+def _snapshot_gz_payload(src_path, source=None):
+    """小库: 在线快照 + gzip 直接进内存, 返回 gz bytes(不落 gz 临时文件)。
+
+    薄封装 `_sqlite_snapshot_to_gz(src, None, ...)` —— 保留既有测试/调用对
+    `_sqlite_snapshot_to_gz` 的打桩点(单点失败注入仍覆盖生产路径)。
+    """
+    # 无来源证明时不传 source kwarg: 既有测试打桩函数只接受 (src, dst) 两个位置参数,
+    # 保持该打桩面可用(单点失败注入仍覆盖生产路径)。
+    if source is None:
+        return _sqlite_snapshot_to_gz(src_path, None)
+    return _sqlite_snapshot_to_gz(src_path, None, source=source)
+
+
+def _sqlite_snapshot_to_gz(src_path, dst_gz_path=None, source=None):
     """用 SQLite 在线 backup API 取一致快照, 再分块 gzip 到 dst(全程不把整库读进内存)。
 
     WAL 说明: 库处于 WAL 模式时直接 cp 主文件会漏掉 -wal 里未 checkpoint 的事务, 且
     -wal/-shm 与主文件不同步 ⇒ 拉回的副本可能缺最新数据甚至打不开。backup API 在读事务里
     拷贝页面, 自动包含已提交的 WAL 内容, 产出的快照是自洽的单个 .db(不需要伴生文件)。
-    实现细节: 快照先落临时目录(同盘, 需 ~源大小空间), gzip 完成即删快照, 峰值 ≈ 源大小 +
-    压缩后大小; 磁盘不够时调用方先判空间并放弃(见 _backup_public_fund_db)。
+    实现细节: 快照先落临时目录(同盘, 需 ~源大小空间), gzip 完成即删快照。
+    - dst_gz_path=None: gzip 写内存 BytesIO 返回 bytes(生产小库路径, 磁盘峰值只剩快照 raw)
+    - dst_gz_path=路径: 写文件返回大小(public_fund 大库与既有调用)
+    磁盘不够时(小库): 无来源证明且库≤512MiB → SQLite serialize() 全内存路径(不落盘);
+    有来源证明(指纹必须读快照文件) → 抛 InsufficientTempSpace 由调用方记「远端上传降级」。
     """
     import sqlite3, gzip, shutil, tempfile
     tmpdir = tempfile.mkdtemp(prefix="r2-db-snapshot-")
     snap = os.path.join(tmpdir, "snapshot.db")
     try:
         src = sqlite3.connect(Path(src_path).absolute().as_uri() + "?mode=ro", uri=True)
+        raw_size = None
+        if Path(src_path).name != "public_fund.db":
+            # PRAGMA includes committed WAL pages, unlike src.stat().
+            raw_size = src.execute("PRAGMA page_count").fetchone()[0] * src.execute("PRAGMA page_size").fetchone()[0]
+            need = (_small_db_space_need(raw_size) if dst_gz_path is None else
+                    raw_size + int(raw_size * _SMALL_DB_GZIP_PEAK_RATIO) + _SMALL_DB_SNAPSHOT_RESERVE)
+            free = shutil.disk_usage(tmpdir).free
+            if free < need:
+                if dst_gz_path is None and source is None and raw_size <= _SMALL_DB_INMEMORY_MAX \
+                        and hasattr(src, "serialize"):
+                    print(f"  ↳ 临时空间 {free // 1024 // 1024}MB < 需求 {need // 1024 // 1024}MB, "
+                          f"改走 SQLite serialize() 全内存快照(不落盘)")
+                    mem = sqlite3.connect(":memory:")
+                    try:
+                        src.backup(mem)
+                        raw = mem.serialize()
+                    finally:
+                        mem.close()
+                        src.close()
+                    return _gzip_bytes(raw)
+                src.close()
+                raise InsufficientTempSpace(
+                    f"small DB snapshot: insufficient temporary space for raw snapshot "
+                    f"(need {need} bytes, free {free} bytes)")
         dst = sqlite3.connect(snap)
         try:
-            if Path(src_path).name != "public_fund.db":
-                # New small-DB snapshot disk cost: raw + worst-case gzip + 64MiB
-                # reserve. PRAGMA includes committed WAL pages, unlike src.stat().
-                raw_size = src.execute("PRAGMA page_count").fetchone()[0] * src.execute("PRAGMA page_size").fetchone()[0]
-                need = raw_size * 2 + (64 << 20) + (raw_size // 100)  # gzip overhead allowance
-                if shutil.disk_usage(tmpdir).free < need:
-                    raise OSError("small DB snapshot: insufficient temporary space for raw+gzip+reserve")
             src.backup(dst)          # 在线热备: 不阻塞采集方读写, 拿到一致快照
         finally:
             dst.close()
@@ -4167,9 +4465,18 @@ def _sqlite_snapshot_to_gz(src_path, dst_gz_path, source=None):
             from backup_source_proof import fingerprint, snapshot_counts
             source["raw"] = fingerprint(snap)
             source["tables"] = snapshot_counts(snap, source["name"])
+        if dst_gz_path is None:
+            buf = io.BytesIO()
+            with open(snap, "rb") as fin, gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as fout:
+                shutil.copyfileobj(fin, fout, 4 * 1024 * 1024)   # 4MiB 分块, 内存峰值≈gz 体积
+            payload = buf.getvalue()
+            if source is not None:
+                source["gzip"] = _fingerprint_bytes(payload)
+            return payload
         with open(snap, "rb") as fin, gzip.open(dst_gz_path, "wb", compresslevel=6) as fout:
             shutil.copyfileobj(fin, fout, 4 * 1024 * 1024)   # 4MiB 分块, 内存恒定
         if source is not None:
+            from backup_source_proof import fingerprint
             source["gzip"] = fingerprint(dst_gz_path)
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
@@ -4242,6 +4549,10 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
     if free < need:
         print(f"✗ public_fund.db 备份放弃: 临时目录可用 {free // 1024 // 1024}MB < 需要约 "
               f"{need // 1024 // 1024}MB(快照+gz); 未动生产盘")
+        if receipt is not None:
+            receipt.setdefault("degraded", []).append({
+                "name": "public_fund", "kind": "space", "local_backup": "ok",
+                "reason": f"临时目录可用 {free} bytes < 需要 {need} bytes"})
         return False
     tmpdir = tempfile.mkdtemp(prefix="r2-pfdb-gz-")
     gz = os.path.join(tmpdir, "public_fund.db.gz")
@@ -4254,7 +4565,13 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
         status, data = _upload_file_to_key(key, gz, "application/gzip", bucket=BACKUP_BUCKET,
                                           **({"extra_headers": metadata(source)} if source is not None else {}))
         if status != 200:
-            print(f"✗ public_fund.db status={status} {data.decode('utf-8', errors='replace')[:300]}")
+            detail = data.decode("utf-8", errors="replace")[:300]
+            kind = _classify_transfer_error(status=status, detail=detail)
+            print(f"✗ public_fund.db status={status} (分类={kind}) {detail}")
+            if receipt is not None:
+                receipt.setdefault("degraded", []).append({
+                    "name": "public_fund", "kind": kind, "local_backup": "ok",
+                    "reason": f"status={status} {detail}"})
             return False
         print(f"✓ public_fund.db ({st_before.st_size // 1024 // 1024}MB -> "
               f"{gz_size // 1024 // 1024}MB gzip) -> {BACKUP_BUCKET}/{key} (私有桶)")
@@ -4320,6 +4637,7 @@ def cmd_upload_db():
         ("stock_daily.db", "stock_daily"),
     ]
     ok = 0
+    degraded = []   # 远端上传降级(本地热备仍成功): 临时空间不足等环境原因, 不是数据损坏
     for fname, name in targets:
         src = dbdir / fname
         if not src.exists():
@@ -4330,15 +4648,22 @@ def cmd_upload_db():
             "run_id": run_id, "name": name, "bucket": BACKUP_BUCKET, "key": key}
         # Read an owned SQLite snapshot, including committed WAL, never the live file.
         try:
-            with tempfile.TemporaryDirectory(prefix="r2-small-db-") as tmp:
-                gz = Path(tmp) / (name + ".db.gz")
-                _sqlite_snapshot_to_gz(src, gz, **({"source": source} if source is not None else {}))
-                payload = gz.read_bytes()
+            # 2026-11-28: 快照+gzip 直接进内存(gz 不落盘), 磁盘峰值只剩快照 raw;
+            # 空间不足时 InsufficientTempSpace 单独归为「远端上传降级」, 本地热备不受影响。
+            payload = _snapshot_gz_payload(src, **({"source": source} if source is not None else {}))
             status, data = s3_request("PUT", key, payload, bucket=BACKUP_BUCKET,
                                       **({"extra_headers": metadata(source)} if source is not None else {}))
+        except InsufficientTempSpace as exc:
+            degraded.append({"name": name, "kind": "space",
+                             "reason": str(exc), "local_backup": "ok"})
+            print(f"✗ {fname} 远端上传降级(临时空间不足; 本地热备已完成, 不计数据失败): {exc}")
+            continue
         except (OSError, ValueError, sqlite3.Error, http.client.HTTPException) as exc:
             # This DB has no successful entry; keep uploading the other targets.
-            print(f"✗ {fname} 快照/压缩/上传失败 ({type(exc).__name__}): {exc}")
+            kind = _classify_transfer_error(exc=exc)
+            degraded.append({"name": name, "kind": kind, "reason": str(exc),
+                             "local_backup": "ok"})
+            print(f"✗ {fname} 快照/压缩/上传失败 ({type(exc).__name__}, 分类={kind}): {exc}")
             continue
         if status == 200:
             ok += 1
@@ -4351,12 +4676,21 @@ def cmd_upload_db():
             _maybe_upload_weekly(name, payload, today)
             _maybe_upload_monthly(name, payload, today)
         else:
-            print(f"✗ {fname} status={status} {data.decode('utf-8', errors='replace')[:300]}")
+            detail = data.decode("utf-8", errors="replace")[:300]
+            kind = _classify_transfer_error(status=status, detail=detail)
+            degraded.append({"name": name, "kind": kind, "reason": f"status={status} {detail}",
+                             "local_backup": "ok"})
+            print(f"✗ {fname} status={status} (分类={kind}) {detail}")
     # public_fund.db 大库(2.9G): 走独立快照/流式链路; 不存在时 None=不计入分母, 不误报失败。
     try:
         pf_ok = _backup_public_fund_db(dbdir, repo, today, **({"receipt": receipt} if receipt is not None else {}))
     except (OSError, ValueError, sqlite3.Error, http.client.HTTPException) as exc:
-        print(f"✗ public_fund.db 快照/压缩/上传失败 ({type(exc).__name__}): {exc}")
+        kind = _classify_transfer_error(exc=exc)
+        print(f"✗ public_fund.db 快照/压缩/上传失败 ({type(exc).__name__}, 分类={kind}): {exc}")
+        if receipt is not None:
+            receipt.setdefault("degraded", []).append({
+                "name": "public_fund", "kind": kind, "local_backup": "ok",
+                "reason": f"{type(exc).__name__}: {exc}"})
         pf_ok = False
     total = len(targets) + (0 if pf_ok is None else 1)
     if pf_ok:
@@ -4364,9 +4698,20 @@ def cmd_upload_db():
     _prune_r2_backup(keep_days=14, per_name_days=_PUBLIC_FUND_RETENTION_DAYS)
     if receipt is not None:
         receipt["complete"] = ok == total
+        # 降级明细: 小库空间不足 + public_fund 失败/空间不足; backup_db.sh 用它区分
+        # 「本地热备成功、远端降级」与「本地备份失败」, 并合并成一条告警。
+        merged = list(receipt.get("degraded") or [])
+        for item in degraded:
+            if item not in merged:
+                merged.append(item)
+        receipt["degraded"] = merged
         atomic_json(proof_path, receipt)
         print(f"DB source proof run={run_id} complete={receipt['complete']} path={proof_path}")
     print(f"DB 上传 {ok}/{total} -> {BACKUP_BUCKET}/backup/ ({today})")
+    if degraded:
+        kinds = sorted({d.get("kind", "unknown") for d in degraded})
+        print(f"DB 上传降级 {len(degraded)} 项(本地热备已完成; 分类={','.join(kinds)}): "
+              + "; ".join(f"{d.get('name')}:{d.get('kind')}" for d in degraded))
     if ok != total:
         sys.exit(1)
 
