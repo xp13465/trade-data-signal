@@ -166,11 +166,13 @@
   function detailsButton(record) {
     const wrap = node('div'); append(wrap, button(nameOf(record), () => showRecord(record), 'link-button'), node('span', 'record-id mono', record.id)); return wrap;
   }
-  function table(headers, rows, emptyLabel = '当前范围内没有记录') {
+  function table(headers, rows, emptyLabel = '当前范围内没有记录', numericCols = []) {
     if (!rows.length) return empty(emptyLabel, state.query || state.status !== 'all' ? '可尝试清除搜索或筛选。' : '没有记录不等于没有故障，请核对覆盖范围。');
-    const t = node('table'); const head = node('thead'); const tr = node('tr'); headers.forEach(h => tr.append(node('th', '', h))); head.append(tr); t.append(head);
+    const numeric = new Set(numericCols);
+    const t = node('table'); const head = node('thead'); const tr = node('tr');
+    headers.forEach((h, i) => tr.append(node('th', numeric.has(i) ? 'num-cell' : '', h))); head.append(tr); t.append(head);
     const body = node('tbody');
-    for (const cells of rows) { const row = node('tr'); cells.forEach((cell, i) => { const td = node('td', i === 0 ? 'title-cell' : ''); td.append(cell instanceof Node ? cell : node('span', '', text(cell))); row.append(td); }); body.append(row); }
+    for (const cells of rows) { const row = node('tr'); cells.forEach((cell, i) => { const td = node('td', [i === 0 ? 'title-cell' : '', numeric.has(i) ? 'num-cell' : ''].filter(Boolean).join(' ')); td.append(cell instanceof Node ? cell : node('span', '', text(cell))); row.append(td); }); body.append(row); }
     t.append(body); return append(node('div', 'table-wrap'), t);
   }
   function pairs(values) {
@@ -763,38 +765,41 @@
 
     const positions = list(d.positions);
     const positionRows = positions.map(p => {
-      const name = append(node('div'), node('span', 'mono', p.etf_code || 'unknown'), node('span', 'small muted', p.etf_name || ''));
+      const name = append(node('div', 'inline-pair'), node('span', 'mono', p.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', p.etf_name || ''));
       const price = p.latest_price !== null && p.latest_price !== undefined
-        ? append(node('div'), node('span', '', money(p.latest_price)), node('span', 'small muted', p.latest_date || ''))
+        ? append(node('div', 'inline-pair'), node('span', '', money(p.latest_price)), node('span', 'num-sep', '·'), node('span', 'small muted', p.latest_date || ''))
         : node('span', 'muted', '价格未取到');
       const profit = p.profit === null || p.profit === undefined
         ? node('span', 'muted', '待最新价')
-        : append(node('div'), node('span', p.profit < 0 ? 'error-text' : 'success-text', signed(p.profit)), node('span', 'small muted', pct(p.profit_pct)));
+        : append(node('div', 'num-pair'),
+          node('span', (p.profit < 0 ? 'error-text ' : 'success-text ') + 'num-amount', signed(p.profit) + ' 元'),
+          node('span', 'num-sep', '·'),
+          node('span', 'num-pct', pct(p.profit_pct)));
       return [name, p.buy_date || 'unknown', money(p.buy_price), money(p.shares), price, money(p.market_value), profit, p.sell_due_date || 'unknown'];
     });
-    $('simtrade-positions').replaceChildren(table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日'], positionRows, '当前没有未平仓持仓'));
+    $('simtrade-positions').replaceChildren(table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6]));
 
     const tradeRows = list(d.trades).map(t => {
-      const name = append(node('div'), node('span', 'mono', t.etf_code || 'unknown'), node('span', 'small muted', t.etf_name || ''));
+      const name = append(node('div', 'inline-pair'), node('span', 'mono', t.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', t.etf_name || ''));
       const statusCell = t.status === 'confirmed' ? badge('ok', '已确认') : badge('warning', '临时待复核');
       const slip = t.slippage_est === null || t.slippage_est === undefined ? '—' : money(t.slippage_est) + '（按费率档估算）';
       return [t.fill_date || 'unknown', t.side === 'buy' ? '买入' : '卖出', name, money(t.price), money(t.shares), money(t.fee), slip, statusCell];
     });
-    $('simtrade-trades').replaceChildren(table(['成交日', '方向', '标的', '价格', '份额', '费用', '滑点估算', '状态'], tradeRows, '账本运行中，暂无记录'));
+    $('simtrade-trades').replaceChildren(table(['成交日', '方向', '标的', '价格', '份额', '费用', '滑点估算', '状态'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6]));
 
     const summaryHost = $('simtrade-summary');
     summaryHost.replaceChildren();
     const summary = object(d.summary) ? d.summary : null;
     if (!summary) summaryHost.append(empty('账本运行中，暂无记录', '累计指标尚未生成'));
     else {
-      const grid = node('div', 'overview-grid');
+      const grid = node('div', 'overview-grid simtrade-summary-grid');
       [['calc', '回测等价口径（calc）', '回测费率与分数份额，用于和回测锚点对账'],
        ['real', '真实可执行口径（real）', '真实费率与 100 份整手，实际可执行盈亏']].forEach(([key, title, foot]) => {
         const s = object(summary[key]) ? summary[key] : null;
         const panel = node('section', 'panel');
         append(panel, node('h2', '', title), node('p', 'small muted', foot + '；只计已平仓，未平仓估值标记不计入。'));
         if (s) {
-          const m = node('div', 'metrics');
+          const m = node('div', 'metrics auto');
           append(m, metric('已平仓笔数', text(s.n), '信号总数 ' + text(s.n_total_signals)),
             metric('总盈亏', signed(s.total_profit), '元', Number(s.total_profit) < 0 ? 'bad' : ''),
             metric('胜率', pct(s.win_rate), '盈利笔数占比'),
@@ -828,7 +833,7 @@
     if (!backfill.available) {
       backfillHost.replaceChildren(empty('未配置回填对照', backfill.reason || '设置 --backfill-db 后显示 K=1 页面卡口径累计指标。'));
     } else {
-      const grid = node('div', 'overview-grid');
+      const grid = node('div', 'overview-grid simtrade-summary-grid');
       [['calc', '回填 · 回测等价口径'], ['real', '回填 · 真实口径']].forEach(([key, title]) => {
         const s = object(backfill[key]) ? backfill[key] : {};
         const panel = node('section', 'panel');
