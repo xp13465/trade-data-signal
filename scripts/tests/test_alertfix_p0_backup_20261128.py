@@ -86,30 +86,53 @@ class FakeMultipartServer:
 
     def __init__(self):
         self.calls = []
-        self.uploads = {}      # uid -> {"key":..., "bucket":..., "parts": {pn: bytes}}
+        self.uploads = {}      # uid -> {"key":..., "bucket":..., "parts": {pn: bytes}, "meta": {...}}
         self.objects = {}      # (bucket, key) -> bytes
+        self.meta = {}         # (bucket, key) -> {x-amz-meta-*: value}
         self.fail_parts = set()
+        self.head_bad = set()  # (bucket, key): HEAD 故意不回元数据(模拟落地元数据对不上本夜 proof)
         self.list_error = None  # ("status", 503) 或 ("exc", <exception>)
         self.next_uid = 0
         self.lock = threading.Lock()
+
+    @staticmethod
+    def _meta_headers(extra_headers):
+        return {k.lower(): v for k, v in (extra_headers or {}).items()
+                if k.lower().startswith("x-amz-meta-")}
 
     def __call__(self, method, key, payload=b"", query="", bucket=None, content_type=None,
                  with_headers=False, keep_alive=False, extra_headers=None, progress_label=None):
         self.calls.append({"method": method, "key": key, "query": query, "bucket": bucket,
                            "extra_headers": extra_headers})
-        copy_src = (extra_headers or {}).get("x-amz-copy-source")
+        low = {k.lower(): v for k, v in (extra_headers or {}).items()}
+        copy_src = low.get("x-amz-copy-source")
         if method == "PUT" and copy_src:
             bkt, _, src_key = copy_src.lstrip("/").partition("/")
             data = self.objects.get((bkt, src_key))
             if data is None:
                 return 404, b"<Error><Code>NoSuchKey</Code></Error>"
             self.objects[(bucket, key)] = data
+            # S3 CopyObject 语义: 默认 COPY(带源元数据), metadata-directive=REPLACE 时用本请求
+            # 的 x-amz-meta-* 覆盖。旧替身只拷字节 ⇒ 掩盖了「续传命中带旧夜元数据」的 B2。
+            if low.get("x-amz-metadata-directive") == "REPLACE":
+                self.meta[(bucket, key)] = self._meta_headers(extra_headers)
+            else:
+                self.meta[(bucket, key)] = dict(self.meta.get((bkt, src_key), {}))
             return 200, b'<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>'
+        if method == "HEAD":
+            data = self.objects.get((bucket, key))
+            if data is None:
+                return (404, b"", {}) if with_headers else (404, b"")
+            headers = {"Content-Length": str(len(data)), "ETag": '"head"'}
+            if (bucket, key) not in self.head_bad:
+                headers.update(self.meta.get((bucket, key), {}))
+            return (200, b"", headers) if with_headers else (200, b"")
         if method == "POST" and query == "uploads=":
             with self.lock:
                 self.next_uid += 1
                 uid = f"uid-{self.next_uid}"
-                self.uploads[uid] = {"key": key, "bucket": bucket, "parts": {}}
+                self.uploads[uid] = {"key": key, "bucket": bucket, "parts": {},
+                                     "meta": self._meta_headers(extra_headers)}
             return 200, (f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId>"
                          f"</InitiateMultipartUploadResult>").encode()
         if method == "GET" and "uploadId=" in query:
@@ -143,6 +166,9 @@ class FakeMultipartServer:
                 return 404, b"<Error><Code>NoSuchUpload</Code></Error>"
             self.objects[(up["bucket"], key)] = b"".join(
                 up["parts"][pn] for pn in sorted(up["parts"]))
+            # multipart 用户元数据只在 Create 时定: 续传复用旧 upload_id ⇒ 这里落地的是旧夜
+            # 元数据(生产事实), 正是日 key 必须 REPLACE 的理由。
+            self.meta[(up["bucket"], key)] = dict(up.get("meta") or {})
             return 200, b"<CompleteMultipartUploadResult/>"
         if method == "DELETE":
             uid = query.split("uploadId=")[1].split("&")[0] if "uploadId=" in query else ""
@@ -150,6 +176,7 @@ class FakeMultipartServer:
             return 204, b""
         if method == "PUT":
             self.objects[(bucket, key)] = payload
+            self.meta[(bucket, key)] = self._meta_headers(extra_headers)
             return 200, b""
         raise AssertionError(f"未预期请求 {method} {key} {query}")
 
@@ -167,6 +194,13 @@ class FakeMultipartServer:
     def copies(self):
         return [c for c in self.calls if c["method"] == "PUT"
                 and (c["extra_headers"] or {}).get("x-amz-copy-source")]
+
+    def head_headers(self, key, bucket=None):
+        headers = {}
+        if (bucket, key) in self.objects:
+            headers["Content-Length"] = str(len(self.objects[(bucket, key)]))
+        headers.update(self.meta.get((bucket, key), {}))
+        return headers
 
 
 def test_multipart_resume_after_ssleof(tmp_path, monkeypatch):
@@ -369,6 +403,166 @@ def test_public_fund_cross_night_resume_new_tmpdir_and_rotating_key(tmp_path, mo
     assert gzip.decompress(obj)[:16] == b"SQLite format 3\x00"
     # 源库确实没被改动(身份稳定是续传命中的前提)
     assert db.exists() and db.stat().st_size > 0
+
+
+# ══════════════════ 1b. B2 返修: gz 确定性 + 日 key 元数据自洽 ══════════════════
+def _make_pf_db(path: Path, rows=140):
+    """public_fund.db 形态: 5 张 proof 表齐全 + 随机不可压缩内容(gz 必多分片)。"""
+    con = sqlite3.connect(path)
+    for table in bsp.TABLES["public_fund"]:
+        con.execute(f'CREATE TABLE "{table}" (id INTEGER PRIMARY KEY, v TEXT)')
+    con.executemany("INSERT INTO fund_daily_nav (v) VALUES (?)",
+                    [(os.urandom(64).hex(),) for _ in range(rows)])
+    for table in bsp.TABLES["public_fund"]:
+        if table != "fund_daily_nav":
+            con.execute(f'INSERT INTO "{table}" (v) VALUES (?)', (os.urandom(32).hex(),))
+    con.commit()
+    con.close()
+    return path
+
+
+def _receipt(run_id):
+    return {"schema": 1, "run_id": run_id, "complete": False, "objects": {}}
+
+
+def _pfdb_env(tmp_path, monkeypatch, server):
+    monkeypatch.setenv("REPO", str(tmp_path))
+    monkeypatch.setenv("R2_DB_BACKUP_REQUIRE_PUBLIC_FUND", "1")
+    monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4096)
+    monkeypatch.setattr(ur, "_MULTIPART_THRESHOLD", 1)
+    monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None)
+    monkeypatch.setattr(ur, "_maybe_upload_monthly_file", lambda *a, **k: None)
+    monkeypatch.setattr(ur, "s3_request", server)
+
+
+def _assert_day_key_proof_and_restore(tmp_path, server, receipt, run_id, key):
+    """日 key 元数据 == 本夜 metadata(entry)、gzip sha == 本夜 source["gzip"];
+    再走真实 restore_bound 来源证明链(HEAD 元数据 + 下载指纹 + 解压表计数)端到端复验。"""
+    entry = receipt["objects"]["public_fund"]
+    assert entry["key"] == key
+    headers = server.head_headers(key, ur.BACKUP_BUCKET)
+    for k, v in bsp.metadata(entry).items():
+        assert headers.get(k) == v, (k, headers)
+    assert int(headers["Content-Length"]) == entry["gzip"]["size"]
+    obj = server.objects[(ur.BACKUP_BUCKET, key)]
+    assert hashlib.sha256(obj).hexdigest() == entry["gzip"]["sha256"]
+    receipt["complete"] = True
+    proof = tmp_path / "pf-proof.json"
+    bsp.atomic_json(proof, receipt)
+
+    def download(k, gz, total, **kw):
+        gz.write_bytes(server.objects[(ur.BACKUP_BUCKET, k)])
+
+    restored = bsp.restore_bound(ur, str(proof), run_id, "public_fund",
+                                 tmp_path / "restore", download)
+    assert bsp.verified_entry(restored, str(proof), run_id, "public_fund",
+                              ur.BACKUP_BUCKET) == entry
+
+
+def test_gzip_generation_deterministic_across_seconds(tmp_path, monkeypatch):
+    """B2-1: gzip 头 MTIME 固定 0 —— 同一 raw 跨秒生成逐字节相同(内存 + 落文件两条路径)。
+
+    判别力: 旧实现头 MTIME=当前秒, 本用例把 time.time 拨快 5.5s 后字节必不同 ⇒ 红。
+    """
+    import time as _time
+    raw = os.urandom(200_000)
+    monkeypatch.setattr(_time, "time", lambda: 1_000.0)
+    a = ur._gzip_bytes(raw)
+    monkeypatch.setattr(_time, "time", lambda: 1_005.5)
+    b = ur._gzip_bytes(raw)
+    assert a == b
+
+    db = _make_random_db(tmp_path / "small.db")
+    monkeypatch.setattr(_time, "time", lambda: 1_000.0)
+    gz1 = tmp_path / "one.gz"
+    ur._sqlite_snapshot_to_gz(db, gz1)
+    monkeypatch.setattr(_time, "time", lambda: 1_005.5)
+    gz2 = tmp_path / "two.gz"
+    ur._sqlite_snapshot_to_gz(db, gz2)
+    assert gz1.read_bytes() == gz2.read_bytes()
+
+
+def test_cross_night_resume_with_receipt_keeps_day_key_proof(tmp_path, monkeypatch):
+    """B2-2/B2-3: 带 receipt 的跨夜续传 —— 第 2 晚只补缺片, 日 key 元数据 == 本夜
+    metadata(entry)、gzip sha == 本夜指纹, 并通过真实 restore_bound 来源证明链。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_pf_db(data / "public_fund.db")
+    server = FakeMultipartServer()
+    _pfdb_env(tmp_path, monkeypatch, server)
+
+    # 第 1 晚(11-28): 第 2 片 SSLEOF, 失败轮 receipt 无成功条目
+    server.fail_parts = {2}
+    r1 = _receipt("run-a")
+    assert ur._backup_public_fund_db(data, tmp_path, "20261128", receipt=r1) is False
+    assert r1["objects"] == {} and server.copies() == []
+
+    # 第 2 晚(11-29): 源库未变 → 稳定身份续传, 只补第 2 片
+    server.fail_parts = set()
+    server.calls.clear()
+    r2 = _receipt("run-b")
+    assert ur._backup_public_fund_db(data, tmp_path, "20261129", receipt=r2) is True
+    puts = server.part_puts()
+    assert [pn for _, pn in puts] == [2], puts
+    assert all(k == ur._PFDB_STAGING_KEY for k, _ in puts)
+    copies = server.copies()
+    assert len(copies) == 1, copies
+    assert copies[0]["extra_headers"]["x-amz-metadata-directive"] == "REPLACE", copies
+    _assert_day_key_proof_and_restore(tmp_path, server, r2, "run-b",
+                                      "backup/public_fund_20261129.db.gz")
+
+
+def test_same_night_manual_rerun_resume_keeps_day_key_proof(tmp_path, monkeypatch):
+    """B2-3 边界(二审差集「同夜失败后手动重跑」): 同日重跑 + 新 run_id → 续传命中,
+    日 key 元数据/字节必须绑定新 run 的 receipt(不能停在失败那轮的旧元数据)。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_pf_db(data / "public_fund.db")
+    server = FakeMultipartServer()
+    _pfdb_env(tmp_path, monkeypatch, server)
+
+    server.fail_parts = {2}
+    assert ur._backup_public_fund_db(data, tmp_path, "20261129", receipt=_receipt("run-a")) is False
+    server.fail_parts = set()
+    server.calls.clear()
+    r2 = _receipt("run-b")
+    assert ur._backup_public_fund_db(data, tmp_path, "20261129", receipt=r2) is True
+    assert [pn for _, pn in server.part_puts()] == [2]
+    _assert_day_key_proof_and_restore(tmp_path, server, r2, "run-b",
+                                      "backup/public_fund_20261129.db.gz")
+
+
+def test_day_key_proof_mismatch_treated_as_upload_failure(tmp_path, monkeypatch):
+    """B2-2 回退/失败边界: 复制后或直传后 HEAD 元数据对不上本夜 proof ⇒ 绝不静默成功,
+    按上传失败走降级(receipt 记 degraded、不写 objects、状态不前进, 下一轮会重传)。"""
+    data = tmp_path / "data"
+    data.mkdir()
+    _make_pf_db(data / "public_fund.db")
+    server = FakeMultipartServer()
+    _pfdb_env(tmp_path, monkeypatch, server)
+    day = "backup/public_fund_20261129.db.gz"
+    server.head_bad.add((ur.BACKUP_BUCKET, day))   # 服务端落地元数据与本夜 proof 不一致
+
+    r = _receipt("run-c")
+    assert ur._backup_public_fund_db(data, tmp_path, "20261129", receipt=r) is False
+    assert r["objects"] == {}
+    assert r["degraded"][0]["name"] == "public_fund", r
+    assert len(server.copies()) == 1, server.copies()   # 先走复制
+    assert any(c["method"] == "PUT" and c["key"] == day and "partNumber=" in c["query"]
+               for c in server.calls), server.calls    # 复核失败后回退直传(分片写日 key)
+    assert not (data / ".r2_db_backup_state.json").exists() or \
+        "public_fund.db" not in json.loads((data / ".r2_db_backup_state.json").read_text())
+
+
+def test_dns_and_enetdown_classified_as_network():
+    """S1: 跨境 DNS 抖动(socket.gaierror)与网卡 down(ENETDOWN)属可重试 network, 不是 data。"""
+    import errno as _errno
+    import socket
+    assert ur._classify_transfer_error(
+        exc=socket.gaierror(-2, "Name or service not known")) == "network"
+    down = OSError("network down")
+    down.errno = _errno.ENETDOWN
+    assert ur._classify_transfer_error(exc=down) == "network"
 
 
 # ══════════════════ 2. 小库空间/流式 ══════════════════

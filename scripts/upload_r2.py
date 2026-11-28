@@ -1165,7 +1165,7 @@ def _classify_transfer_error(exc=None, status=None, detail=""):
     - data:    4xx(签名/权限/长度/内容) —— 重试无意义, 要人查配置或数据
     - unknown: 兜底, 不掩盖
     """
-    import errno
+    import errno, socket
     if status is not None:
         if status in (408, 425, 429) or status >= 500:
             return "network"
@@ -1176,11 +1176,15 @@ def _classify_transfer_error(exc=None, status=None, detail=""):
             return "network"
         if isinstance(exc, (ConnectionError, TimeoutError)):
             return "network"
+        # DNS 解析失败(跨境链路抖动常见, EAI_NONAME/-2 等 errno 不在下方 errno 列表里)
+        # 归 network=可重试; 归 data 会让告警正文把网络抖动写成本地数据问题。(S1, 2026-11-29)
+        if isinstance(exc, socket.gaierror):
+            return "network"
         if isinstance(exc, http.client.HTTPException):
             return "network"
         if isinstance(exc, OSError):
             if exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.ETIMEDOUT,
-                             errno.EPIPE, errno.ENETUNREACH, errno.EHOSTUNREACH):
+                             errno.EPIPE, errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH):
                 return "network"
             return "data"
     low = (detail or "").lower()
@@ -1284,7 +1288,9 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
 
     resume_identity(2026-11-28): 上传内容身份 dict。提供时启用跨进程断点续传: 成功分片 ETag
     落 REPO/data/.r2_multipart_resume.json; 下次同 key+同身份先 ListParts 对账, 只补缺片。
-    失败时**不再 abort 整个上传**, 保留 upload_id 供下一轮续传(R2 lifecycle 兜底过期)。
+    失败时**不再 abort 整个上传**, 保留 upload_id 供下一轮续传(过期 dangling upload 依赖
+    R2 桶级 lifecycle 清理; 该配置**本机无法核验**(GetBucketLifecycleConfiguration 403),
+    属上线关主控确认项, 不能写成已确认事实)。
     resume_chain(2026-11-29 返修 BLOCK-1): 台账键改用**稳定链名**(如
     `backup_db/public_fund.db.gz`)而不是会按日轮换的目标 key。multipart upload_id 绑定在
     「创建时的 key」上(换 key 后 ListParts 必 404), 所以按日轮换的 key 必须走「稳定 staging
@@ -1409,7 +1415,8 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                     _remember_multipart_progress(resume_key, resume_entry)
     if failure is not None or sorted(uploaded) != sorted(starts):
         # 新契约(2026-11-28): 不再 DELETE 作废整个上传 —— 保留 upload_id+已收分片,
-        # 下一轮 ListParts 对账后只补缺片。R2 lifecycle 负责最终清理过期 dangling upload。
+        # 下一轮 ListParts 对账后只补缺片。过期 dangling upload 依赖 R2 桶级 lifecycle
+        # (含 AbortIncompleteMultipartUpload)清理; 该配置未核验, 属上线关主控确认项。
         if resume_identity is not None:
             resume_entry = {
                 "upload_id": upload_id, "total": total, "identity": resume_identity,
@@ -4434,10 +4441,15 @@ def _fingerprint_bytes(data):
 
 
 def _gzip_bytes(raw):
-    """把 raw 字节分块 gzip 到内存(BytesIO), 返回 gz bytes。"""
+    """把 raw 字节分块 gzip 到内存(BytesIO), 返回 gz bytes。
+
+    确定性(B2 返修,2026-11-29): gzip 头 MTIME 固定 0, 不取当前秒。public_fund 跨晚续传时
+    服务端对象 = 旧夜已传分片 + 本夜补片; 只有「源库未变 ⇒ gz 逐字节相同」, 拼出的对象
+    sha256 才与本夜 receipt 的 source["gzip"] 指纹一致(否则来源证明必报 fingerprint mismatch)。
+    """
     import gzip
     buf = io.BytesIO()
-    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as fout:
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6, mtime=0) as fout:
         step = 4 * 1024 * 1024
         for off in range(0, len(raw), step):
             fout.write(raw[off:off + step])
@@ -4469,8 +4481,16 @@ def _sqlite_snapshot_to_gz(src_path, dst_gz_path=None, source=None):
     磁盘不够时(小库, dst_gz_path=None): 库≤512MiB → SQLite serialize() 全内存路径(不落盘);
     **有无来源证明都走**(2026-11-29 返修 MUST-2: 生产 backup_db 恒有 source proof, 旧条件
     `source is None` 使兜底永远打不到; 有证明时 raw/tables/gzip 指纹从内存直接算, 不读快照文件)。
-    内存峰值: serialize 瞬间 mem 库页 + raw bytes ≈ 2×raw, 随后 gzip ≈ raw+gz; 512MiB 上限下
-    最坏 ~1.0-1.3GiB(单库串行, 云上 3G 内)。库超过上限才抛 InsufficientTempSpace 记「远端上传降级」。
+    内存峰值(2026-11-29 返修 S4 按最坏路径复算, 假设: 单库串行、`sqlite3.Connection.serialize()`
+    返回一份完整 DB 字节、BytesIO 扩容期新旧缓冲并存、getvalue() 再拷一份):
+      ① serialize 阶段: 内存库页(≈raw) + serialize() 输出 bytes(raw) ≈ **2×raw**;
+      ② mem 连接关闭后 gzip 阶段: raw + BytesIO 缓冲(最坏 ≈2×gz) + getvalue() 拷贝(gz)
+         ≈ **raw + 3×gz**(buffer 与返回的 payload 在函数返回前同时存活)。
+      合并最坏 = max(2×raw, raw+3×gz)。**不可压缩数据 gz≈raw ⇒ 约 4×raw**, 512MiB 上限下
+      ≈ 2.0GiB(云上 3G 仅这次单库上传时占用, 与 4 并发分片读(≈256MiB)不同时发生);
+      可压缩库(实测 DB 类 gz≈0.27×raw)≈1.8×raw ≈0.9GiB。当前三小库实际体积远低于 512MiB 上限;
+      若未来逼近上限, 应先调小 `_SMALL_DB_INMEMORY_MAX`(reviewer S4 建议)。
+      库超过上限才抛 InsufficientTempSpace 记「远端上传降级」。
     """
     import sqlite3, gzip, shutil, tempfile
     tmpdir = tempfile.mkdtemp(prefix="r2-db-snapshot-")
@@ -4523,13 +4543,18 @@ def _sqlite_snapshot_to_gz(src_path, dst_gz_path=None, source=None):
             source["tables"] = snapshot_counts(snap, source["name"])
         if dst_gz_path is None:
             buf = io.BytesIO()
-            with open(snap, "rb") as fin, gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6) as fout:
+            with open(snap, "rb") as fin, gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=6,
+                                                        mtime=0) as fout:
                 shutil.copyfileobj(fin, fout, 4 * 1024 * 1024)   # 4MiB 分块, 内存峰值≈gz 体积
             payload = buf.getvalue()
             if source is not None:
                 source["gzip"] = _fingerprint_bytes(payload)
             return payload
-        with open(snap, "rb") as fin, gzip.open(dst_gz_path, "wb", compresslevel=6) as fout:
+        # 确定性(B2 返修): 写文件路径同样固定 gzip 头 MTIME=0 —— public_fund 的 gz 每次备份
+        # 重新生成, 续传拼装对象要与本夜指纹一致, 源库未变就必须逐字节相同。用 fileobj 而非
+        # gzip.open(path) 是为了不把文件名写进 gzip 头(与 _gzip_bytes 输出格式一致)。
+        with open(snap, "rb") as fin, open(dst_gz_path, "wb") as fraw, \
+                gzip.GzipFile(filename="", fileobj=fraw, mode="wb", compresslevel=6, mtime=0) as fout:
             shutil.copyfileobj(fin, fout, 4 * 1024 * 1024)   # 4MiB 分块, 内存恒定
         if source is not None:
             from backup_source_proof import fingerprint
@@ -4553,6 +4578,59 @@ def _gzip_uncompressed_fingerprint(path):
             h.update(part)
             size += len(part)
     return h.hexdigest(), size
+
+
+def _verify_day_key_proof(key, source, bucket=None):
+    """复制/直传后显式 HEAD 复核日 key 的 proof 元数据 + 长度(B2 返修, 2026-11-29)。
+
+    multipart 用户元数据只在 CreateMultipartUpload 时定; 跨晚续传复用旧 upload_id 时不再
+    Create, staging 对象元数据停在旧夜。日 key 若按默认 COPY 语义复制, 就会带旧夜
+    run_id/digest ⇒ 来源证明 `restore_bound.head()` 逐项比 metadata(entry) 必 mismatch。
+    复制/直传都显式带本夜 metadata(source), 再用本函数核「真的落地了」; 不过按上传失败处理。
+    """
+    from backup_source_proof import metadata
+    if bucket is None:      # 默认值在调用时解析, 避免 import 时绑定(测试会 monkeypatch 模块级 BACKUP_BUCKET)
+        bucket = BACKUP_BUCKET
+    try:
+        status, _body, headers = s3_request("HEAD", key, bucket=bucket, with_headers=True)
+    except Exception as exc:  # noqa: BLE001 - 复核请求异常按复核失败处理, 走降级/重试语义
+        return False, f"{type(exc).__name__}: {exc}"
+    low = {k.lower(): str(v) for k, v in (headers or {}).items()}
+    if status != 200:
+        return False, f"HEAD status={status}"
+    expected = metadata(source)
+    mismatch = [f"{k}={low.get(k)!r}!={v!r}" for k, v in expected.items() if low.get(k) != v]
+    if mismatch:
+        return False, "metadata mismatch: " + ", ".join(mismatch)
+    gz_size = (source.get("gzip") or {}).get("size")
+    clen = low.get("content-length")
+    if gz_size is not None and (clen is None or int(clen) != int(gz_size)):
+        return False, f"content-length={clen} != gzip size={gz_size}"
+    return True, ""
+
+
+def _copy_staging_to_day_key(key, source):
+    """staging -> 日 key 同桶服务端复制(REPLACE 本夜 proof 元数据)+ 复制后 HEAD 复核。
+
+    返回 (ok, err)。source=None(无来源证明的调用)时保持旧 COPY 语义、不做元数据复核;
+    任何复核不过返回 (False, 原因), 由调用方走回退直传/降级语义, 不静默。
+    """
+    from backup_source_proof import metadata
+    copy_headers = {"x-amz-copy-source": f"/{BACKUP_BUCKET}/{quote(_PFDB_STAGING_KEY, safe='/')}"}
+    if source is not None:
+        copy_headers["x-amz-metadata-directive"] = "REPLACE"
+        copy_headers.update(metadata(source))
+    try:
+        c_status, c_data = s3_request(
+            "PUT", key, bucket=BACKUP_BUCKET, content_type="application/gzip",
+            extra_headers=copy_headers)
+        ok = (c_status == 200 and b"<CopyObjectResult" in c_data and b"<Error>" not in c_data)
+        err = "" if ok else f"status={c_status} {c_data.decode('utf-8', errors='replace')[:200]}"
+    except Exception as exc:  # noqa: BLE001 — 复制失败回退直传, 备份不可丢
+        return False, f"{type(exc).__name__}: {exc}"
+    if ok and source is not None:
+        ok, err = _verify_day_key_proof(key, source, bucket=BACKUP_BUCKET)
+    return ok, err
 
 
 def _backup_public_fund_db(dbdir, repo, today, receipt=None):
@@ -4630,6 +4708,9 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
         #      复制失败回退直传本地 gz(备份不丢)。
         # 注意: staging 对象跨晚复用同一 key 覆盖写; 它只占一份 790MB 且不在任何清理前缀下
         # (backup_db/ 不参与 _prune_r2_backup 的分层清理)。
+        # 续传命中的正确性依赖两条(2026-11-29 B2 返修): ①gzip 确定性(MTIME=0) ⇒ 源库未变则
+        # 本夜 gz 与旧夜已传分片逐字节一致, 拼装对象 sha == 本夜 source["gzip"] 指纹;
+        # ②日 key 复制 REPLACE 本夜元数据 + 复制后 HEAD 复核 ⇒ 来源证明 metadata 自洽。
         identity = {"chain": "public_fund", "size": st_before.st_size,
                     "mtime_ns": st_before.st_mtime_ns}
         status, data = _upload_file_to_key(
@@ -4637,25 +4718,25 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
             resume_identity=identity, resume_chain=_PFDB_STAGING_KEY,
             **({"extra_headers": metadata(source)} if source is not None else {}))
         if status == 200:
-            # 同桶服务端复制 staging -> 当日日备份 key(元数据按 COPY 语义随对象带过去)。
-            try:
-                c_status, c_data = s3_request(
-                    "PUT", key, bucket=BACKUP_BUCKET, content_type="application/gzip",
-                    extra_headers={"x-amz-copy-source": f"/{BACKUP_BUCKET}/{quote(_PFDB_STAGING_KEY, safe='/')}"})
-                copy_ok = (c_status == 200 and b"<CopyObjectResult" in c_data and b"<Error>" not in c_data)
-                copy_err = "" if copy_ok else f"status={c_status} {c_data.decode('utf-8', errors='replace')[:200]}"
-            except Exception as exc:  # noqa: BLE001 — 复制失败回退直传, 备份不可丢
-                copy_ok = False
-                copy_err = f"{type(exc).__name__}: {exc}"
+            # 同桶服务端复制 staging -> 当日日备份 key(B2 返修: REPLACE 本夜元数据 + HEAD 复核;
+            # 续传命中时 staging 元数据停在旧夜, 不 REPLACE 来源证明必 mismatch)。
+            copy_ok, copy_err = _copy_staging_to_day_key(key, source)
             if copy_ok:
                 print(f"  ✓ 日备份副本(同桶服务端复制) -> {BACKUP_BUCKET}/{key}")
             else:
-                print(f"  ⚠ 日备份服务端复制失败({copy_err}), 回退直传到 {key}")
+                print(f"  ⚠ 日备份服务端复制/复核失败({copy_err}), 回退直传到 {key}")
                 # 回退直传必须带同一份 source 元数据: 来源证明校验 HEAD 的 run/source 字段,
                 # 丢了会被 verify 判 unknown/not_verified(2026-11-29 返修回归实证)。
                 status, data = _upload_file_to_key(
                     key, gz, "application/gzip", bucket=BACKUP_BUCKET, resume_identity=None,
                     **({"extra_headers": metadata(source)} if source is not None else {}))
+                if status == 200 and source is not None:
+                    ok_meta, why = _verify_day_key_proof(key, source, bucket=BACKUP_BUCKET)
+                    if not ok_meta:
+                        print(f"✗ 日备份直传后 proof 元数据复核失败({why}), 按上传失败处理")
+                        status = 502
+                        data = f"day key proof metadata verify failed: {why}".encode(
+                            "utf-8", errors="replace")
         if status != 200:
             detail = data.decode("utf-8", errors="replace")[:300]
             kind = _classify_transfer_error(status=status, detail=detail)

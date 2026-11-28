@@ -30,16 +30,25 @@ def s3_request(method, key, payload=b"", bucket=None, with_headers=False, extra_
     meta = Path(str(obj) + ".headers.json")
     if method == "PUT" and (extra_headers or {}).get("x-amz-copy-source"):
         # S3 CopyObject 语义(2026-11-29 返修复刻): public_fund 先传稳定 staging key,
-        # 再同桶复制到当日日备份 key。拷字节 + 元数据(默认 COPY 语义), 返回 CopyObjectResult。
-        src = extra_headers["x-amz-copy-source"].lstrip("/").split("/", 1)
+        # 再同桶复制到当日日备份 key。拷字节; 元数据默认 COPY(取源对象),
+        # metadata-directive=REPLACE 时用本请求的 x-amz-meta-*(S5: 与 FakeMultipartServer 统一)。
+        low = {k.lower(): v for k, v in (extra_headers or {}).items()}
+        src = low["x-amz-copy-source"].lstrip("/").split("/", 1)
         assert src[0] == BACKUP_BUCKET
         src_obj = root / src[1]
         if not src_obj.exists():
             result = 404, b"<Error>NoSuchKey</Error>", {}
         else:
+            data = src_obj.read_bytes()
             obj.parent.mkdir(parents=True, exist_ok=True)
-            obj.write_bytes(src_obj.read_bytes())
-            meta.write_text(Path(str(src_obj) + ".headers.json").read_text())
+            obj.write_bytes(data)
+            if low.get("x-amz-metadata-directive") == "REPLACE":
+                headers = {k: v for k, v in low.items() if k.startswith("x-amz-meta-")}
+                headers.update({"Content-Length": str(len(data)),
+                                "ETag": hashlib.sha256(data).hexdigest()})
+            else:
+                headers = json.loads(Path(str(src_obj) + ".headers.json").read_text())
+            meta.write_text(json.dumps(headers))
             result = 200, b"<CopyObjectResult/>", {}
     elif method == "PUT":
         obj.parent.mkdir(parents=True, exist_ok=True)
@@ -626,6 +635,9 @@ def test_real_http_response_truncation_is_isolated_in_both_upload_channels(case,
     with pytest.raises(SystemExit) as error:
         upload(case)
     assert error.value.code == 1
+    # S2(2026-11-29): 单分片走 s3_request 有界重试 5 次, 精确次数是「重试有界」的守卫,
+    # 不是可放宽的细节; 末次仍 IncompleteRead 才抛出。
+    assert len(attempts) == 5, attempts
     assert exhausted and exhausted[-1] is http.client.IncompleteRead
     assert all(method == "PUT" and f"/{bad_prefix}" in uri for method, uri in attempts)
     receipt = json.loads(Path(os.environ["R2_DB_BACKUP_PROOF"]).read_text())
