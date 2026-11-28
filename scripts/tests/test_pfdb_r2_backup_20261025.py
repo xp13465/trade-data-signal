@@ -53,6 +53,12 @@ class FakeS3:
                            "progress_label": progress_label})
         if method == "POST" and query == "uploads=":
             return 200, b"<InitiateMultipartUploadResult><UploadId>uid-1</UploadId></InitiateMultipartUploadResult>"
+        if method == "PUT" and (extra_headers or {}).get("x-amz-copy-source"):
+            # 2026-11-29: public_fund 改为 staging key 分片续传 + 同桶 CopyObject 到日 key。
+            # 替身实现拷贝语义, 否则会被当成复制失败走回退直传, 计数与实际请求形状不符。
+            src = extra_headers["x-amz-copy-source"].lstrip("/").split("/", 1)[1]
+            self.objects[key] = self.objects.get(src, b"")
+            return 200, b"<CopyObjectResult/>"
         if method == "PUT":
             if self.fail_put:
                 return 500, b"boom"

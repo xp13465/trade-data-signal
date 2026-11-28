@@ -132,6 +132,12 @@ fund_nav 26,458 + accum_nav 1,718 + etf 1,718 + trade_sim_data 504 + data 312 + 
   - 注:历史迁移文档(docs/deploy/migration-inventory-20260912.md / systemd-units-20260912.md)中「14 天」为 2026-09-12 迁移前的历史值,不作现行口径。
 - **可逆性**:改参数即可加回 30 天;已删对象不可恢复,但 DB 每天有新备份,损失=更早历史日备份(超过 14 天的日份仍可由 weekly/monthly 层级覆盖部分)。
 
+## ⑪ 补记:public_fund 跨晚续传 staging 常驻(2026-11-29,S3)
+
+- **新增常驻对象**:`backup_db/public_fund.db.gz`(稳定 staging key)跨晚复用同一 key 覆盖写,恒占 **1 份 public_fund gz ≈ 790,650,717 B ≈ 754 MiB**(生产实测 gz 大小,与 `backup/` 日备份同量级)。它不在任何清理前缀下(`_prune_r2_backup` 只清 `backup/ weekly/ monthly/`,代码实读),属**长期常驻**,非临时对象。
+- **容量影响**:桶存量 14.3 GiB 基础上 +754 MiB(≈+5.1%);按 $0.015/GB-month 增量 ≈ **$0.011/月**(可忽略);免费 10 GB-month 早已被既有存量超过,非本次新增因素。
+- **本条只记容量事实**;桶级 lifecycle / `AbortIncompleteMultipartUpload` **未核验**(`GetBucketLifecycleConfiguration` 403 AccessDenied,同 ⑨.1),属**上线关主控确认项**,不作肯定句。
+
 ## 参考
 
 - CF R2 官方定价(2026-10-01 版):https://developers.cloudflare.com/r2/pricing/(llms 版 /r2/llms-full.txt)

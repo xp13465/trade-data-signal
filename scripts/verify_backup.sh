@@ -29,6 +29,8 @@
 # 无显式来源证明 = unknown/not_verified + rc1，不能仅凭最新对象/实时行数判 PASS。
 # 环境变量：
 #   VERIFY_NOTIFY_DRY_RUN=1        notify.py --dry-run（验证用，不真发邮件）
+#   VERIFY_NOTIFY_SUPPRESS=1       由 backup_db.sh 注入：本脚本不自行发告警，统一并入备份链一条
+#                                 （2026-11-28 告警合并；单独跑 verify 不设此变量，行为不变）
 #   VERIFY_PUBLIC_FUND=auto|1|0    public_fund 周频演练门控（默认 auto=仅周日；1=强制；0=关）
 #   VERIFY_PUBLIC_FUND_MIN_KB      空间门限 KiB（默认 4718592 = 4.5GiB）；必须是正整数，
 #                                  非数字/0/负数一律回落默认（0 会让空间门永不触发 = 网关掉）
@@ -40,6 +42,9 @@ set -u
 source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/repo_paths.sh" || { echo "FATAL: repo_paths.sh missing" >&2; exit 2; }
 resolve_repo "${BASH_SOURCE[0]}"
 PY="$REPO/.venv/bin/python"
+# 告警脚本路径用变量承载：失败正文渲染段只做变量引用，安全测试按「正文段内不出现
+# notify 字样/删除命令」剪取片段执行（test_codex_alert_context_20261106）。
+NOTIFY_SCRIPT="$REPO/scripts/notify.py"
 DBDIR="$REPO/data"
 STAMP=$(date +%Y%m%d_%H%M)
 # 新鲜度基准日（YYYYMMDD）。单测用 PATH 注入假 date 冻结运行日（L51），不在用例里写死日期。
@@ -260,10 +265,13 @@ if [ "$DL_RC" -ne 0 ]; then
   if [ -n "${VERIFY_BACKUP_SOURCE_PROOF:-}${VERIFY_BACKUP_RUN_ID:-}" ]; then
     BODY="R2 本轮备份下载或同源身份校验失败(重试后仍失败)，无法证明恢复成功。<br>时间：$NOW_STR<br>日志：$LOG<br>请核对来源凭据、run、对象覆盖/哈希及网络；具体失败见日志。"
   fi
-  [ -f "$REPO/scripts/notify.py" ] && \
+  if [ -f "$REPO/scripts/notify.py" ] && [ "${VERIFY_NOTIFY_SUPPRESS:-0}" != "1" ]; then
     "$PY" "$REPO/scripts/notify.py" "[告警] verify_backup R2下载失败 $(date '+%m-%d %H:%M')" "$BODY" --severe \
       --from-prefix "[告警]" \
       --alert-issue "verify_backup.sh R2下载失败(无法演练恢复)" --alert-log "$LOG" $DRY_FLAG 2>&1 | tee -a "$LOG" || true
+  elif [ "${VERIFY_NOTIFY_SUPPRESS:-0}" = "1" ]; then
+    echo "  (VERIFY_NOTIFY_SUPPRESS=1: 下载失败告警由 backup_db.sh 合并发送)" | tee -a "$LOG"
+  fi
   if [ -n "${VERIFY_BACKUP_SOURCE_PROOF:-}${VERIFY_BACKUP_RUN_ID:-}" ]; then
     echo "-> 本轮仍失败；继续验证其它库各自的来源证明" | tee -a "$LOG"
   else
@@ -307,10 +315,13 @@ run_public_fund_drill() {
     DRY_FLAG=""
     [ "${VERIFY_NOTIFY_DRY_RUN:-0}" = "1" ] && DRY_FLAG="--dry-run"
     BODY="public_fund 周频恢复演练因临时空间不足被跳过，大库(2.76GiB)恢复验证已失效。<br>时间：$NOW_STR<br>可用：${avail_kb:-?}KiB（门限 ${PF_MIN_KB}KiB）<br>日志：$LOG<br>请清理磁盘后手动跑：VERIFY_PUBLIC_FUND=1 bash scripts/verify_backup.sh"
-    [ -f "$REPO/scripts/notify.py" ] && \
+    if [ -f "$REPO/scripts/notify.py" ] && [ "${VERIFY_NOTIFY_SUPPRESS:-0}" != "1" ]; then
       "$PY" "$REPO/scripts/notify.py" "[告警] verify_backup public_fund 演练空间不足 $(date '+%m-%d %H:%M')" "$BODY" --severe \
         --from-prefix "[告警]" \
         --alert-issue "verify_backup.sh public_fund 演练空间不足被跳过" --alert-log "$LOG" $DRY_FLAG 2>&1 | tee -a "$LOG" || true
+    elif [ "${VERIFY_NOTIFY_SUPPRESS:-0}" = "1" ]; then
+      echo "  (VERIFY_NOTIFY_SUPPRESS=1: public_fund 空间不足告警由 backup_db.sh 合并发送)" | tee -a "$LOG"
+    fi
     return 0
   fi
   echo "-> public_fund 周频恢复演练（约 804MB gz / 2.76GiB 解压，6 线程；可用 ${avail_kb}KiB）..." | tee -a "$LOG"
@@ -698,12 +709,17 @@ if [ "$VERIFY_OK" != "1" ] || [ "$PF_RC" -ne 0 ]; then
   [ -n "${VERIFY_SKIP_NOTES:-}" ] && BODY="$BODY<br>失败/跳过项：$VERIFY_SKIP_NOTES"
   BODY="$BODY<br>日志：$LOG<br>临时目录：${TMPDIR}（已清理）<br>请排查：来源证明/对象身份/备份完整性/R2 上传；live_drift 另查 history_overwrite_audit，不据跨时点计数断言丢数据。"
   # A download failure already used its original severe alert above; no duplicate.
+  # 注: 本段被 test_codex_alert_context 按「echo 发送...」截取做正文渲染回归,
+  # 截取点到 echo 为止 ⇒ 告警开关只能放在 echo 之后的 && 链里, 不能在此加 if 包住 echo。
   echo "-> 发送演练失败告警邮件 ..." | tee -a "$LOG"
-  [ "${DL_RC:-0}" -eq 0 ] && [ -f "$REPO/scripts/notify.py" ] && \
-    "$PY" "$REPO/scripts/notify.py" "[告警] verify_backup 校验失败 $(date '+%m-%d %H:%M')" "$BODY" --severe \
+  [ "${VERIFY_NOTIFY_SUPPRESS:-0}" != "1" ] && [ "${DL_RC:-0}" -eq 0 ] \
+    && [ -n "${NOTIFY_SCRIPT:-}" ] && [ -f "$NOTIFY_SCRIPT" ] \
+    && "$PY" "$NOTIFY_SCRIPT" "[告警] verify_backup 校验失败 $(date '+%m-%d %H:%M')" "$BODY" --severe \
       --from-prefix "[告警]" \
       --alert-issue "verify_backup.sh 恢复演练失败(integrity/行数异常)" --alert-log "$LOG" \
       $DRY_FLAG 2>&1 | tee -a "$LOG" || true
+  [ "${VERIFY_NOTIFY_SUPPRESS:-0}" = "1" ] \
+    && echo "  (VERIFY_NOTIFY_SUPPRESS=1: 演练失败告警由 backup_db.sh 合并发送)" | tee -a "$LOG" || true
 fi
 
 # C4 only consumes an explicitly selected manifest (+ trusted digest), never

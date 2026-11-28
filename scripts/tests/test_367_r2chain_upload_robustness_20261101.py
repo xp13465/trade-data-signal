@@ -125,7 +125,9 @@ def test_312_head_missing_no_skip(monkeypatch, tmp_path):
     # _backup_public_fund_db 后续会走快照+gz, 我们只断「没在跳过分支 return True」
     # 通过 mock _sqlite_snapshot_to_gz + _upload_file_to_key 避免真实压缩/上传
     monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz", lambda src, gz: 50, raising=False)
-    monkeypatch.setattr(ur, "_upload_file_to_key", lambda key, gz, ct, bucket=None: (200, b""), raising=False)
+    # 2026-11-29: public_fund 上传改走稳定 staging key, 调用多带 resume_identity/resume_chain
+    monkeypatch.setattr(ur, "_upload_file_to_key",
+                        lambda key, gz, ct, bucket=None, **kw: (200, b""), raising=False)
     monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(ur, "_maybe_upload_monthly_file", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(ur, "_save_db_backup_state", lambda repo, st: None, raising=False)
@@ -154,7 +156,9 @@ def test_312_head_size_mismatch_no_skip(monkeypatch, tmp_path):
     monkeypatch.setattr(ur, "BACKUP_BUCKET", "bk", raising=False)
     monkeypatch.setattr(ur, "_load_db_backup_state", lambda repo: __import__("json").loads(state_file.read_text()), raising=False)
     monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz", lambda src, gz: 50, raising=False)
-    monkeypatch.setattr(ur, "_upload_file_to_key", lambda key, gz, ct, bucket=None: (200, b""), raising=False)
+    # 2026-11-29: public_fund 上传改走稳定 staging key, 调用多带 resume_identity/resume_chain
+    monkeypatch.setattr(ur, "_upload_file_to_key",
+                        lambda key, gz, ct, bucket=None, **kw: (200, b""), raising=False)
     monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(ur, "_maybe_upload_monthly_file", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(ur, "_save_db_backup_state", lambda repo, st: None, raising=False)

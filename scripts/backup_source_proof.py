@@ -53,14 +53,23 @@ def atomic_json(path, record):
         Path(tmp).unlink(missing_ok=True)
 
 
+def snapshot_counts_conn(con, name):
+    """按已打开的连接(文件或 `:memory:`)算库完整性 + 各表行数。
+
+    2026-11-29 抽出 `snapshot_counts_conn`: 空间不足改走 `Connection.serialize()` 全内存快照时
+    (upload_r2._sqlite_snapshot_to_gz), 没有快照文件可读, 指纹/行数只能从内存连接直接算。
+    """
+    if con.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise ValueError(f"{name}: snapshot integrity failed")
+    existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    return {t: con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] if t in existing else None
+            for t in TABLES[name]}
+
+
 def snapshot_counts(path, name):
     con = sqlite3.connect(Path(path).absolute().as_uri() + "?mode=ro&immutable=1", uri=True)
     try:
-        if con.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            raise ValueError(f"{name}: snapshot integrity failed")
-        existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        return {t: con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] if t in existing else None
-                for t in TABLES[name]}
+        return snapshot_counts_conn(con, name)
     finally:
         con.close()
 
