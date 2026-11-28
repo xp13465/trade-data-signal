@@ -9,7 +9,7 @@ backup_db.sh 读本模块输出后调用 notify.py(唯一外发点),verify 由 b
 
 状态文件(默认 REPO/data/logs/.backup_alert_streak.json):
   {"consecutive_failures": N, "last_run": "...", "last_reasons": [...]}
-成功一轮清零;失败一轮 +1。原子写(先临时文件再 replace),防半写。
+成功一轮清零;失败**每夜** +1(同自然日多轮只计 1, 见 evaluate)。原子写(先临时文件再 replace),防半写。
 """
 from __future__ import annotations
 
@@ -56,14 +56,20 @@ def evaluate(state_path, local_rc=0, upload_rc=0, verify_rc=0, now=None, degrade
     - 全部 rc==0 且无降级 ⇒ notify=False, streak 清零
     - 任一失败 ⇒ notify=True; streak+1; streak>=2 才 severe(首轮 warning)
     - degraded(本地热备成功、远端降级) 也算失败一轮,但 severity 同样按连败升级
+    - 计数按**自然日(夜)**去重(2026-11-29 返修 S1): 同夜因故障手动重跑 backup_db 多次只算
+      1 轮, 与任务书「连续 2 **晚**」口径一致; 跨日才 +1。`last_run` 日期即判据。
     """
     now = now or datetime.datetime.now()
     local_rc, upload_rc, verify_rc = int(local_rc), int(upload_rc), int(verify_rc)
     degraded = list(degraded or [])
     failed = local_rc != 0 or upload_rc != 0 or verify_rc != 0 or bool(degraded)
     state = _load(state_path)
+    today = now.strftime("%Y-%m-%d")
+    prev_streak = int(state.get("consecutive_failures", 0) or 0)
+    same_night = str(state.get("last_run", ""))[:10] == today
     if failed:
-        streak = int(state.get("consecutive_failures", 0)) + 1
+        # 同夜且已有未清零的失败计数 ⇒ 不再 +1(同一夜多轮只计 1)。
+        streak = prev_streak if (same_night and prev_streak > 0) else prev_streak + 1
     else:
         streak = 0
     reasons = []

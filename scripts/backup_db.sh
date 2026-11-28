@@ -210,6 +210,7 @@ echo "=== backup_db.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=$RC ===" | 
 # ---- 备份链统一告警(2026-11-28 P0,合并同因多条)----
 # 每轮最多一条: 本地热备失败 / R2 上传失败(含降级) / verify 恢复演练失败 合并成一条;
 # 全部成功 = 零告警; 连续 2 轮失败才升级 severe(状态台账 data/logs/.backup_alert_streak.json)。
+# 连败计数按**自然日**去重(2026-11-29 返修 S1): 同一夜手动重跑多次只算 1 轮, 跨夜才 +1。
 # 「本地热备成功 + 远端上传失败」= 降级一条, 不再说成「三库全失败」。
 # 四元组(登记 docs/ops/alert-checker-registry-20261015.md #22/#23):
 #   默认 tier=warning(首轮) / 连续2轮=critical; dedup window=21600s; 聚合域=backup; 首报必达。

@@ -66,7 +66,7 @@
 | 19 | `update_all.sh` | `trade-update-all.timer` 17:50 | critical(`--severe`) | 1800 | `collect` | 首报必达 | 聚合域待对齐 |
 | 20 | `s06_snapshot.sh` | `trade-s06-snapshot.timer` 20:35 | critical(`--severe`) | 3600 | `snapshot` | 首报必达 | — |
 | 21 | `intraday_snapshot.sh` | `trade-intraday-snapshot.timer`(交易日盘中 09:25 起) | critical(`--severe`) | 1800 | `r2` | 首报必达 | — |
-| 22 | `backup_db.sh`(备份链统一告警,2026-11-28 P0) | `trade-backup-db.timer` 21:00 | warning(首轮)/ critical(`--severe`,连续 2 轮失败) | 21600 | `backup` | 首报必达 | —(四元组全声明:dedup-key `backup_chain_failure`(首轮 warning)/ `backup_chain_failure_severe`(升级轮独立键,防首轮去重窗吞升级);每轮**最多一条**合并告警,本地热备/R2 上传(含降级)/恢复演练三路结果合并在同一正文;本地热备成功+远端失败=降级一条,不判「三库全失败」;全部成功=零告警;连败台账 `data/logs/.backup_alert_streak.json`,成功清零) |
+| 22 | `backup_db.sh`(备份链统一告警,2026-11-28 P0) | `trade-backup-db.timer` 21:00 | warning(首轮)/ critical(`--severe`,连续 2 轮失败) | 21600 | `backup` | 首报经 warning 批(≤30min)送达;连续第 2 轮起即时 critical | —(四元组全声明:dedup-key `backup_chain_failure`(首轮 warning)/ `backup_chain_failure_severe`(升级轮独立键,防首轮去重窗吞升级);每轮**最多一条**合并告警,本地热备/R2 上传(含降级)/恢复演练三路结果合并在同一正文;本地热备成功+远端失败=降级一条,不判「三库全失败」;全部成功=零告警;连败台账 `data/logs/.backup_alert_streak.json`,成功清零,计数按自然日去重(2026-11-29 返修 S1:同夜多轮只计 1 轮)) |
 | 23 | `verify_backup.sh` | schedule_monitor / 备份链 | **链内抑制**(由 #22 统一发) / 单独跑 critical(`--severe`,原行为) | **链内:** 跟随 #22 的 21600 + 合并键; **单独跑:** 未声明(保留原行为) | `backup` | 首报必达 | 链内由 backup_db 传 `VERIFY_NOTIFY_SUPPRESS=1` 抑制自告警(正文已并入 #22 的「恢复演练未通过」一项);单独跑(无该 env)行为不变 ⇒ dedup 未声明的剩余面仅限单独跑路径 |
 | 24 | `on_skip_notify.sh` | update_all 锁跳过 | critical(`--severe`) | **未声明** | `collect` | 首报必达 | **dedup window / 聚合域未声明** |
 | 25 | `turnover_backfill_skip_notify.sh` | turnover 锁跳过 | critical(`--severe`) | **未声明** | `collect` | 首报必达 | **dedup window / 聚合域未声明** |

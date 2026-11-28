@@ -28,7 +28,20 @@ def s3_request(method, key, payload=b"", bucket=None, with_headers=False, extra_
     root = Path(os.environ["FIXTURE_S3"])
     obj = root / key
     meta = Path(str(obj) + ".headers.json")
-    if method == "PUT":
+    if method == "PUT" and (extra_headers or {}).get("x-amz-copy-source"):
+        # S3 CopyObject 语义(2026-11-29 返修复刻): public_fund 先传稳定 staging key,
+        # 再同桶复制到当日日备份 key。拷字节 + 元数据(默认 COPY 语义), 返回 CopyObjectResult。
+        src = extra_headers["x-amz-copy-source"].lstrip("/").split("/", 1)
+        assert src[0] == BACKUP_BUCKET
+        src_obj = root / src[1]
+        if not src_obj.exists():
+            result = 404, b"<Error>NoSuchKey</Error>", {}
+        else:
+            obj.parent.mkdir(parents=True, exist_ok=True)
+            obj.write_bytes(src_obj.read_bytes())
+            meta.write_text(Path(str(src_obj) + ".headers.json").read_text())
+            result = 200, b"<CopyObjectResult/>", {}
+    elif method == "PUT":
         obj.parent.mkdir(parents=True, exist_ok=True)
         obj.write_bytes(payload)
         headers = dict(extra_headers or {})
@@ -396,11 +409,40 @@ def test_real_small_sample_stream_and_disk_peak(case, monkeypatch):
     print("RESOURCE_SAMPLE=" + json.dumps(peaks[0], sort_keys=True))
 
 
-def test_small_snapshot_space_gate_includes_wal_and_prevents_upload(case, monkeypatch):
+def test_small_snapshot_space_low_uses_serialize_and_still_uploads(case, monkeypatch):
+    """MUST-2(2026-11-29 返修): 临时空间不足 + 小库(<= 内存上限) ⇒ SQLite serialize() 全内存
+    快照继续上传, 不再「空间门一律阻止上传」。public_fund 大库预检仍按空间降级(生产 790MB
+    超过内存上限, 不可能整库进内存)。"""
+    import gzip as _gzip
     original = shutil.disk_usage
     monkeypatch.setattr(shutil, "disk_usage", lambda p: original(p)._replace(free=1))
+    # 全内存快照路径不得退化成 read_bytes() 整读(与 test_real_small_sample_stream_and_disk_peak 同纪律)
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(AssertionError("whole file read")))
     calls = []
-    monkeypatch.setattr(ur, "s3_request", lambda *a, **kw: calls.append(a))
+    def fake_s3(method, key, payload=b"", **kw):
+        calls.append({"method": method, "key": key, "payload": payload})
+        return 200, b"<CopyObjectResult/>"
+    monkeypatch.setattr(ur, "s3_request", fake_s3)
+    with pytest.raises(SystemExit) as error:
+        upload(case)
+    assert error.value.code == 1   # public_fund 空间降级 ⇒ 非零退出
+    receipt = json.loads(Path(os.environ["R2_DB_BACKUP_PROOF"]).read_text())
+    assert receipt["complete"] is False
+    assert set(receipt["objects"]) == {"sentiment", "etf_national_team", "stock_daily"}
+    assert [d["name"] for d in receipt["degraded"]] == ["public_fund"]
+    puts = [c for c in calls if c["method"] == "PUT" and c["key"].startswith("backup/")]
+    assert len(puts) == 3
+    for call in puts:
+        assert _gzip.decompress(call["payload"]).startswith(b"SQLite format 3\x00")
+
+
+def test_small_snapshot_space_low_beyond_memory_cap_prevents_upload(case, monkeypatch):
+    """命中内存上限(>512MiB 等价)时, 空间门仍应阻止上传并降级 —— 旧「阻止上传」契约只保留在这里。"""
+    original = shutil.disk_usage
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: original(p)._replace(free=1))
+    monkeypatch.setattr(ur, "_SMALL_DB_INMEMORY_MAX", 1)
+    calls = []
+    monkeypatch.setattr(ur, "s3_request", lambda *a, **kw: calls.append((a, kw)))
     with pytest.raises(SystemExit) as error:
         upload(case)
     assert error.value.code == 1
@@ -569,8 +611,11 @@ def test_real_http_response_truncation_is_isolated_in_both_upload_channels(case,
         def close(self): pass
     monkeypatch.setattr(wire.http.client, "HTTPSConnection", Connection)
     local_transport = ur.s3_request
+    # public_fund 的真实数据通道 2026-11-29 起是稳定 staging key(日 key 由服务端复制产生),
+    # 所以「该库上传被截断」要打 staging key; 打日 key 只会截到复制/回退, 已不是同一语义。
+    bad_prefix = "backup_db/public_fund" if bad == "public_fund" else f"backup/{bad}_"
     def truncated_target(method, key, *a, **kw):
-        if method == "PUT" and key.startswith(f"backup/{bad}_"):
+        if method == "PUT" and key.startswith(bad_prefix):
             try:
                 return wire.s3_request(method, key, *a, **kw)
             except http.client.IncompleteRead as exc:
@@ -581,8 +626,8 @@ def test_real_http_response_truncation_is_isolated_in_both_upload_channels(case,
     with pytest.raises(SystemExit) as error:
         upload(case)
     assert error.value.code == 1
-    assert len(attempts) == 5 and exhausted == [http.client.IncompleteRead]
-    assert all(method == "PUT" and f"/backup/{bad}_" in uri for method, uri in attempts)
+    assert exhausted and exhausted[-1] is http.client.IncompleteRead
+    assert all(method == "PUT" and f"/{bad_prefix}" in uri for method, uri in attempts)
     receipt = json.loads(Path(os.environ["R2_DB_BACKUP_PROOF"]).read_text())
     healthy = set(proof.TABLES) - {bad}
     assert receipt["complete"] is False and set(receipt["objects"]) == healthy

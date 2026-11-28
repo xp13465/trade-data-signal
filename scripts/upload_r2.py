@@ -1271,7 +1271,7 @@ def _list_multipart_parts(key, upload_id, bucket):
 
 
 def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_headers=None,
-                      before_complete=None, resume_identity=None):
+                      before_complete=None, resume_identity=None, resume_chain=None):
     """大文件 multipart 上传: create/续传 -> 并行 upload-part -> complete(R2 官方流程)。
 
     2026-09-21 R2 上传失败根治: >100MB 单文件单 PUT 卡 600s 超时重试 5 次(放大器) →
@@ -1282,9 +1282,14 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
     read_part(offset, size) -> bytes: 分片读取回调。内存 payload 与本地文件流两条来源共用本函数
     (后者见 _upload_multipart_file, 2026-10-25 public_fund.db 2.9G 备份新增, 防整文件进内存)。
 
-    resume_identity(2026-11-28): 源文件身份 dict(path/size/mtime_ns)。提供时启用跨进程断点续传:
-    成功分片 ETag 落 REPO/data/.r2_multipart_resume.json; 下次同 key+同身份先 ListParts 对账,
-    只补缺片。失败时**不再 abort 整个上传**, 保留 upload_id 供下一轮续传(R2 lifecycle 兜底过期)。
+    resume_identity(2026-11-28): 上传内容身份 dict。提供时启用跨进程断点续传: 成功分片 ETag
+    落 REPO/data/.r2_multipart_resume.json; 下次同 key+同身份先 ListParts 对账, 只补缺片。
+    失败时**不再 abort 整个上传**, 保留 upload_id 供下一轮续传(R2 lifecycle 兜底过期)。
+    resume_chain(2026-11-29 返修 BLOCK-1): 台账键改用**稳定链名**(如
+    `backup_db/public_fund.db.gz`)而不是会按日轮换的目标 key。multipart upload_id 绑定在
+    「创建时的 key」上(换 key 后 ListParts 必 404), 所以按日轮换的 key 必须走「稳定 staging
+    key 上传 + 完成时服务端复制到当天目标 key」(见 _backup_public_fund_db); 身份也必须是
+    稳定逻辑标识(源库 size/mtime_ns 或内容指纹), **不能取每晚新建的临时 gz 路径**。
     """
     sizes = _multipart_part_sizes(total)
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1295,7 +1300,9 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
         offset += sz
 
     bkt = bucket or BUCKET
-    resume_key = f"{bkt}/{key}"
+    # BLOCK-1(2026-11-29): resume_chain 提供时台账按稳定链名归档(不含日期), 否则回退旧语义
+    # 「{bucket}/{key}」(供 claude-backup 等每天新 key、无跨晚收益的调用方保持行为不变)。
+    resume_key = f"{bkt}/{resume_chain}" if resume_chain else f"{bkt}/{key}"
     upload_id = None
     uploaded = {}   # pn -> etag
     resume_entry = None
@@ -1309,8 +1316,24 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                 upload_id = entry.get("upload_id")
                 uploaded = {pn: etag for pn, etag in existing.items() if pn in starts and etag}
                 print(f"  ↻ multipart 续传 {key}: 服务端已有 {len(uploaded)}/{len(starts)} 片, 只补缺片")
+            elif kind == "network":
+                # MUST-1(2026-11-29): ListParts 是**瞬时网络失败**(SSL/EOF/超时/5xx/408/429)时,
+                # 不能当「上传不存在」去 DELETE —— 那恰好会在网络抖动时销毁已传分片, 与续传初衷
+                # 相反。保留 upload_id + 台账, 本轮直接失败(503), 下轮网络恢复再续传。
+                print(f"  ⚠ multipart 续传 ListParts 瞬时网络失败({detail}), 保留 {entry.get('upload_id')} "
+                      f"与台账, 本轮不传, 下轮续传", file=sys.stderr)
+                return 503, (f"multipart network failure: ListParts {detail} "
+                             f"(保留进度, 下轮续传)").encode("utf-8", errors="replace")
             else:
-                print(f"  ⚠ multipart 续传台账存在但 ListParts 失败({kind}: {detail}), 重开上传")
+                # MUST-1 收口: 只有**服务端明确回 404/NoSuchUpload**(upload 真不存在)才重开;
+                # data(403 等)/unknown(响应解析失败)都不是「确认不存在」, 同样保留进度, 防误删。
+                confirmed_absent = ("status=404" in (detail or "")) or ("NoSuchUpload" in (detail or ""))
+                if not confirmed_absent:
+                    print(f"  ⚠ multipart 续传 ListParts 非确认不存在({kind}: {detail}), "
+                          f"保留 {entry.get('upload_id')} 与台账, 本轮不传, 下轮再试", file=sys.stderr)
+                    return 503, (f"multipart ListParts not-confirmed-absent: {detail} "
+                                 f"(保留进度, 下轮再试)").encode("utf-8", errors="replace")
+                print(f"  ⚠ multipart 续传台账存在但 ListParts 确认不可续({kind}: {detail}), 重开上传")
         if entry:
             # 旧 upload_id 不可用或身份已变: best-effort 清掉, 防 dangling(#315 同款)。
             if upload_id is None:
@@ -1666,27 +1689,43 @@ def _read_file_part(path, offset, size):
         return f.read(size)
 
 
-def _upload_multipart_file(key, path, content_type, bucket=None, extra_headers=None):
+_AUTO_RESUME_IDENTITY = object()   # 未显式给身份时的哨兵: 回退「文件 path/size/mtime_ns」旧语义
+
+
+def _upload_multipart_file(key, path, content_type, bucket=None, extra_headers=None,
+                           resume_identity=_AUTO_RESUME_IDENTITY, resume_chain=None):
     """大文件 multipart 上传(本地文件流式入口, 不把整文件读进内存)。
 
     为什么需要独立入口(2026-10-25 public_fund.db 2.9G R2 备份):
       云上 RAM 仅 3G, `_upload_multipart` 要求 payload 全量常驻内存, 且原实现还把每片 slice
       再复制一份(payload 内存翻倍) ⇒ 2.9G 文件必 OOM。本入口每片现读现传(4 并发 × 64MiB
       ≈ 峰值 256MiB)。
-    2026-11-28: 传入源文件身份(path/size/mtime_ns)启用跨晚断点续传 —— 失败不再作废整个上传,
-    下一晚 ListParts 对账后只补缺片(治 11-24/27 public_fund 2.9G 跨境 SSLEOF 连败)。
+    2026-11-28: 传入源文件身份启用跨晚断点续传 —— 失败不再作废整个上传, 下一晚 ListParts
+    对账后只补缺片(治 11-24/27 public_fund 2.9G 跨境 SSLEOF 连败)。
+    2026-11-29 返修 BLOCK-1: 默认身份仍是上传文件自身 path/size/mtime_ns(适合「文件本身跨晚
+    稳定」的调用方); 对 public_fund 这类**每晚重建临时 gz**的调用方, 必须由调用方显式传入
+    **稳定逻辑身份**(源库 size/mtime_ns)+ resume_chain(稳定链名), 否则身份每晚都变 ⇒ 续传
+    永不命中。传 resume_identity=None 表示显式关闭续传(不落台账)。
     """
     st = os.stat(path)
+    if resume_identity is _AUTO_RESUME_IDENTITY:
+        resume_identity = {"path": os.path.abspath(path), "size": st.st_size,
+                           "mtime_ns": st.st_mtime_ns}
     return _multipart_upload(
         key, st.st_size, lambda off, n: _read_file_part(path, off, n), content_type, bucket=bucket,
-        resume_identity={"path": os.path.abspath(path), "size": st.st_size, "mtime_ns": st.st_mtime_ns},
+        resume_identity=resume_identity, resume_chain=resume_chain,
         **({"extra_headers": extra_headers} if extra_headers else {}))
 
 
-def _upload_file_to_key(key, path, content_type, bucket=None, extra_headers=None):
-    """把一个本地文件上传到 R2 指定 key: >=100MB 走流式 multipart, 否则整文件单 PUT。"""
+def _upload_file_to_key(key, path, content_type, bucket=None, extra_headers=None,
+                        resume_identity=_AUTO_RESUME_IDENTITY, resume_chain=None):
+    """把一个本地文件上传到 R2 指定 key: >=100MB 走流式 multipart, 否则整文件单 PUT。
+
+    resume_identity/resume_chain 只作用于 multipart 分支(见 _upload_multipart_file)。
+    """
     if os.path.getsize(path) >= _MULTIPART_THRESHOLD:
         return _upload_multipart_file(key, path, content_type, bucket=bucket,
+                                      resume_identity=resume_identity, resume_chain=resume_chain,
                                       **({"extra_headers": extra_headers} if extra_headers else {}))
     with open(path, "rb") as f:
         return s3_request("PUT", key, f.read(), content_type=content_type, bucket=bucket,
@@ -4343,7 +4382,10 @@ _PUBLIC_FUND_RETENTION_DAYS = {
     "backup/": {"public_fund": 7},
     "weekly/": {"public_fund": 28},
     "monthly/": {"public_fund": 180},
+    # backup_db/ 是 public_fund 大库的**稳定 multipart staging 前缀**(不按日期轮换),
+    # 不参与分层清理(每次上传成功后由当日日备份复制覆盖, 失败则留给下一晚续传)。
 }
+_PFDB_STAGING_KEY = "backup_db/public_fund.db.gz"
 
 
 def _load_db_backup_state(repo):
@@ -4369,9 +4411,10 @@ def _save_db_backup_state(repo, state):
 # (29%), 该公式把 82MB 库判成需 ~230MB, 磁盘紧张时直接放弃。
 # 新口径: ①gzip 直接在内存 BytesIO 里做(4MiB 分块, 内存峰值≈压缩后大小), 磁盘峰值只剩快照 raw
 #         ②需求 = raw + 64MiB 余量(不再把 gz 体积记到磁盘)
-#         ③确实连快照都放不下: 有来源证明需求(source!=None, 指纹要读快照文件) → 判「远端上传降级」,
-#           本地热备(backup_db.sh 的 .db)已完成, 不把它说成「三库全失败」; 无来源证明且库≤512MiB
-#           → 走 SQLite serialize() 全内存路径(能传就传)。
+#         ③确实连快照都放不下: 库≤512MiB → 走 SQLite serialize() 全内存路径(不落盘, 能传就传;
+#           **有无来源证明都走**——有证明时 raw/tables/gzip 指纹全部从内存算, 见 MUST-2 返修)。
+#           只有库超过内存上限才判「远端上传降级」, 本地热备(backup_db.sh 的 .db)已完成,
+#           不把它说成「三库全失败」。
 _SMALL_DB_SNAPSHOT_RESERVE = 64 << 20
 _SMALL_DB_GZIP_PEAK_RATIO = 0.45        # 保守压缩比上限(实测 0.2-0.3; 旧文件写盘路径仍按它估峰值)
 _SMALL_DB_INMEMORY_MAX = 512 << 20      # serialize 全内存路径上限(云上 RAM 3G, 防 OOM)
@@ -4423,8 +4466,11 @@ def _sqlite_snapshot_to_gz(src_path, dst_gz_path=None, source=None):
     实现细节: 快照先落临时目录(同盘, 需 ~源大小空间), gzip 完成即删快照。
     - dst_gz_path=None: gzip 写内存 BytesIO 返回 bytes(生产小库路径, 磁盘峰值只剩快照 raw)
     - dst_gz_path=路径: 写文件返回大小(public_fund 大库与既有调用)
-    磁盘不够时(小库): 无来源证明且库≤512MiB → SQLite serialize() 全内存路径(不落盘);
-    有来源证明(指纹必须读快照文件) → 抛 InsufficientTempSpace 由调用方记「远端上传降级」。
+    磁盘不够时(小库, dst_gz_path=None): 库≤512MiB → SQLite serialize() 全内存路径(不落盘);
+    **有无来源证明都走**(2026-11-29 返修 MUST-2: 生产 backup_db 恒有 source proof, 旧条件
+    `source is None` 使兜底永远打不到; 有证明时 raw/tables/gzip 指纹从内存直接算, 不读快照文件)。
+    内存峰值: serialize 瞬间 mem 库页 + raw bytes ≈ 2×raw, 随后 gzip ≈ raw+gz; 512MiB 上限下
+    最坏 ~1.0-1.3GiB(单库串行, 云上 3G 内)。库超过上限才抛 InsufficientTempSpace 记「远端上传降级」。
     """
     import sqlite3, gzip, shutil, tempfile
     tmpdir = tempfile.mkdtemp(prefix="r2-db-snapshot-")
@@ -4439,7 +4485,10 @@ def _sqlite_snapshot_to_gz(src_path, dst_gz_path=None, source=None):
                     raw_size + int(raw_size * _SMALL_DB_GZIP_PEAK_RATIO) + _SMALL_DB_SNAPSHOT_RESERVE)
             free = shutil.disk_usage(tmpdir).free
             if free < need:
-                if dst_gz_path is None and source is None and raw_size <= _SMALL_DB_INMEMORY_MAX \
+                # MUST-2(2026-11-29): 生产 cmd_upload_db 在有 receipt 时**恒有 source proof**
+                # (backup_db.sh 恒设 R2_DB_BACKUP_PROOF/RUN_ID) ⇒ 旧条件 `source is None` 永假,
+                # 兜底是死代码。改为有无证明都走 serialize; 有证明时指纹全部从内存算。
+                if dst_gz_path is None and raw_size <= _SMALL_DB_INMEMORY_MAX \
                         and hasattr(src, "serialize"):
                     print(f"  ↳ 临时空间 {free // 1024 // 1024}MB < 需求 {need // 1024 // 1024}MB, "
                           f"改走 SQLite serialize() 全内存快照(不落盘)")
@@ -4447,10 +4496,17 @@ def _sqlite_snapshot_to_gz(src_path, dst_gz_path=None, source=None):
                     try:
                         src.backup(mem)
                         raw = mem.serialize()
+                        if source is not None:
+                            from backup_source_proof import snapshot_counts_conn
+                            source["raw"] = _fingerprint_bytes(raw)
+                            source["tables"] = snapshot_counts_conn(mem, source["name"])
                     finally:
                         mem.close()
                         src.close()
-                    return _gzip_bytes(raw)
+                    payload = _gzip_bytes(raw)
+                    if source is not None:
+                        source["gzip"] = _fingerprint_bytes(payload)
+                    return payload
                 src.close()
                 raise InsufficientTempSpace(
                     f"small DB snapshot: insufficient temporary space for raw snapshot "
@@ -4506,6 +4562,10 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
     「未变更跳过」判据 = 源文件 size+mtime_ns 与上次成功备份台账一致: 数据没变就不重复传
     0.79GB(2026-10-25 实测 gz = 790,650,717 B; 重跑/非交易日省带宽); 源文件一变(采集写入)
     就照常传, 覆盖当日 key 拿最新内容。
+
+    断点续传(2026-11-29 返修 BLOCK-1): 分片上传落在稳定 staging key `backup_db/public_fund.db.gz`,
+    身份 = 源库 size+mtime_ns; 完成后服务端复制到当日 `backup/public_fund_<today>.db.gz`。
+    这样「日 key 轮换」不再打断续传; 源库真变了(身份变)才作废旧 upload_id 重开。
     """
     import shutil, tempfile
     src = dbdir / "public_fund.db"
@@ -4562,8 +4622,40 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
             "run_id": receipt["run_id"], "name": "public_fund", "bucket": BACKUP_BUCKET, "key": key}
         gz_size = _sqlite_snapshot_to_gz(src, gz, **({"source": source} if source is not None else {}))
         from backup_source_proof import metadata
-        status, data = _upload_file_to_key(key, gz, "application/gzip", bucket=BACKUP_BUCKET,
-                                          **({"extra_headers": metadata(source)} if source is not None else {}))
+        # BLOCK-1(2026-11-29 返修): key 每天变(backup/public_fund_<today>.db.gz)而 multipart
+        # upload_id 绑定创建时的 key ⇒ 直接按日期 key 传永远续不上。改为:
+        #   ① 分片上传到**稳定 staging key** `backup_db/public_fund.db.gz`(跨晚同一 key/同一
+        #      upload_id 可续传), 身份用**源库 size+mtime_ns**(内容变了才重开), 台账按链名归档;
+        #   ② 完成后同桶服务端复制到当日日备份 key(restore/verify/周月副本仍读日 key 不变),
+        #      复制失败回退直传本地 gz(备份不丢)。
+        # 注意: staging 对象跨晚复用同一 key 覆盖写; 它只占一份 790MB 且不在任何清理前缀下
+        # (backup_db/ 不参与 _prune_r2_backup 的分层清理)。
+        identity = {"chain": "public_fund", "size": st_before.st_size,
+                    "mtime_ns": st_before.st_mtime_ns}
+        status, data = _upload_file_to_key(
+            _PFDB_STAGING_KEY, gz, "application/gzip", bucket=BACKUP_BUCKET,
+            resume_identity=identity, resume_chain=_PFDB_STAGING_KEY,
+            **({"extra_headers": metadata(source)} if source is not None else {}))
+        if status == 200:
+            # 同桶服务端复制 staging -> 当日日备份 key(元数据按 COPY 语义随对象带过去)。
+            try:
+                c_status, c_data = s3_request(
+                    "PUT", key, bucket=BACKUP_BUCKET, content_type="application/gzip",
+                    extra_headers={"x-amz-copy-source": f"/{BACKUP_BUCKET}/{quote(_PFDB_STAGING_KEY, safe='/')}"})
+                copy_ok = (c_status == 200 and b"<CopyObjectResult" in c_data and b"<Error>" not in c_data)
+                copy_err = "" if copy_ok else f"status={c_status} {c_data.decode('utf-8', errors='replace')[:200]}"
+            except Exception as exc:  # noqa: BLE001 — 复制失败回退直传, 备份不可丢
+                copy_ok = False
+                copy_err = f"{type(exc).__name__}: {exc}"
+            if copy_ok:
+                print(f"  ✓ 日备份副本(同桶服务端复制) -> {BACKUP_BUCKET}/{key}")
+            else:
+                print(f"  ⚠ 日备份服务端复制失败({copy_err}), 回退直传到 {key}")
+                # 回退直传必须带同一份 source 元数据: 来源证明校验 HEAD 的 run/source 字段,
+                # 丢了会被 verify 判 unknown/not_verified(2026-11-29 返修回归实证)。
+                status, data = _upload_file_to_key(
+                    key, gz, "application/gzip", bucket=BACKUP_BUCKET, resume_identity=None,
+                    **({"extra_headers": metadata(source)} if source is not None else {}))
         if status != 200:
             detail = data.decode("utf-8", errors="replace")[:300]
             kind = _classify_transfer_error(status=status, detail=detail)

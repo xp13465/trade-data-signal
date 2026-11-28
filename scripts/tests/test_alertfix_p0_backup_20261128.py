@@ -15,7 +15,9 @@
 """
 from __future__ import annotations
 
+import datetime
 import gzip
+import hashlib
 import json
 import os
 import shutil
@@ -34,6 +36,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "scripts" / "lib"))
 import upload_r2 as ur  # noqa: E402
 import backup_alert_state as bas  # noqa: E402
+import backup_source_proof as bsp  # noqa: E402
 
 
 # ══════════════════ 1. multipart 断点续传 ══════════════════
@@ -71,6 +74,99 @@ class FakeMultipart:
 def _part_puts(fake):
     return [int(c["query"].split("partNumber=")[1].split("&")[0])
             for c in fake.calls if c["method"] == "PUT" and "partNumber=" in c["query"]]
+
+
+class FakeMultipartServer:
+    """真实形态的 multipart 服务端替身(零网络): upload_id 绑定创建时的 key(同 R2/S3)。
+
+    2026-11-29 返修 BLOCK-1: 旧 FakeMultipart 只按 partNumber 记分片、无视 key, 掩盖了
+    「日轮换 key 让隔夜 ListParts 必然 404」这一生产事实。本替身跨两次调用保留服务端状态,
+    并对 ListParts/upload-part 校验 key 与 upload_id 的绑定; 另可模拟瞬时 ListParts 失败。
+    """
+
+    def __init__(self):
+        self.calls = []
+        self.uploads = {}      # uid -> {"key":..., "bucket":..., "parts": {pn: bytes}}
+        self.objects = {}      # (bucket, key) -> bytes
+        self.fail_parts = set()
+        self.list_error = None  # ("status", 503) 或 ("exc", <exception>)
+        self.next_uid = 0
+        self.lock = threading.Lock()
+
+    def __call__(self, method, key, payload=b"", query="", bucket=None, content_type=None,
+                 with_headers=False, keep_alive=False, extra_headers=None, progress_label=None):
+        self.calls.append({"method": method, "key": key, "query": query, "bucket": bucket,
+                           "extra_headers": extra_headers})
+        copy_src = (extra_headers or {}).get("x-amz-copy-source")
+        if method == "PUT" and copy_src:
+            bkt, _, src_key = copy_src.lstrip("/").partition("/")
+            data = self.objects.get((bkt, src_key))
+            if data is None:
+                return 404, b"<Error><Code>NoSuchKey</Code></Error>"
+            self.objects[(bucket, key)] = data
+            return 200, b'<CopyObjectResult><ETag>"copy"</ETag></CopyObjectResult>'
+        if method == "POST" and query == "uploads=":
+            with self.lock:
+                self.next_uid += 1
+                uid = f"uid-{self.next_uid}"
+                self.uploads[uid] = {"key": key, "bucket": bucket, "parts": {}}
+            return 200, (f"<InitiateMultipartUploadResult><UploadId>{uid}</UploadId>"
+                         f"</InitiateMultipartUploadResult>").encode()
+        if method == "GET" and "uploadId=" in query:
+            uid = query.split("uploadId=")[1].split("&")[0]
+            if self.list_error:
+                kind, val = self.list_error
+                if kind == "exc":
+                    raise val
+                return val, b"<Error><Code>ServiceUnavailable</Code></Error>"
+            up = self.uploads.get(uid)
+            if up is None or up["key"] != key or up["bucket"] != bucket:
+                return 404, b"<Error><Code>NoSuchUpload</Code></Error>"
+            body = "".join(f'<Part><PartNumber>{pn}</PartNumber><ETag>"e{pn}"</ETag></Part>'
+                           for pn in sorted(up["parts"]))
+            return 200, f"<ListPartsResult>{body}</ListPartsResult>".encode()
+        if method == "PUT" and "partNumber=" in query:
+            pn = int(query.split("partNumber=")[1].split("&")[0])
+            uid = query.split("uploadId=")[1].split("&")[0]
+            up = self.uploads.get(uid)
+            if up is None or up["key"] != key:
+                return 404, b"<Error><Code>NoSuchUpload</Code></Error>"
+            if pn in self.fail_parts:
+                raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+            with self.lock:
+                up["parts"][pn] = payload
+            return 200, b"", {"ETag": f'"e{pn}"'}
+        if method == "POST" and "uploadId=" in query:
+            uid = query.split("uploadId=")[1].split("&")[0]
+            up = self.uploads.pop(uid, None)
+            if up is None or up["key"] != key:
+                return 404, b"<Error><Code>NoSuchUpload</Code></Error>"
+            self.objects[(up["bucket"], key)] = b"".join(
+                up["parts"][pn] for pn in sorted(up["parts"]))
+            return 200, b"<CompleteMultipartUploadResult/>"
+        if method == "DELETE":
+            uid = query.split("uploadId=")[1].split("&")[0] if "uploadId=" in query else ""
+            self.uploads.pop(uid, None)
+            return 204, b""
+        if method == "PUT":
+            self.objects[(bucket, key)] = payload
+            return 200, b""
+        raise AssertionError(f"未预期请求 {method} {key} {query}")
+
+    def part_puts(self):
+        out = []
+        for c in self.calls:
+            if c["method"] == "PUT" and "partNumber=" in c["query"]:
+                pn = int(c["query"].split("partNumber=")[1].split("&")[0])
+                out.append((c["key"], pn))
+        return out
+
+    def deletes(self):
+        return [c for c in self.calls if c["method"] == "DELETE"]
+
+    def copies(self):
+        return [c for c in self.calls if c["method"] == "PUT"
+                and (c["extra_headers"] or {}).get("x-amz-copy-source")]
 
 
 def test_multipart_resume_after_ssleof(tmp_path, monkeypatch):
@@ -113,11 +209,173 @@ def test_multipart_network_failure_classified():
     assert ur._classify_transfer_error(detail="part 2 读取不完整") == "unknown"
 
 
-# ══════════════════ 2. 小库空间/流式 ══════════════════
-def _make_db(path: Path, rows=50):
+def _stable_upload(tmp_path, monkeypatch, server, identity, key="backup_db/public_fund.db.gz",
+                   chain="backup_db/public_fund.db.gz"):
+    monkeypatch.setenv("REPO", str(tmp_path))
+    src = b"abcdefghijkl"
+    return ur._multipart_upload(key, len(src), lambda off, n: src[off:off + n],
+                                "application/gzip", bucket="bk",
+                                resume_identity=identity, resume_chain=chain)
+
+
+def _ledger(tmp_path):
+    p = tmp_path / "data" / ".r2_multipart_resume.json"
+    return json.loads(p.read_text()) if p.exists() else {}
+
+
+def test_listparts_network_failure_keeps_progress_no_delete(tmp_path, monkeypatch):
+    """MUST-1(2026-11-29): ListParts 瞬时网络失败不得 DELETE 旧上传/清台账 —— 保留进度下轮续传。"""
+    monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4)
+    ident = {"chain": "public_fund", "size": 12, "mtime_ns": 1}
+    server = FakeMultipartServer()
+    monkeypatch.setattr(ur, "s3_request", server)
+
+    # 第 1 夜: 第 2 片 SSLEOF → 进度落盘(1/3 在)
+    server.fail_parts = {2}
+    st, _ = _stable_upload(tmp_path, monkeypatch, server, ident)
+    assert st in (500, 503)
+    entry = _ledger(tmp_path)["bk/backup_db/public_fund.db.gz"]
+    uid = entry["upload_id"]
+    assert sorted(int(p) for p in entry["parts"]) == [1, 3]
+
+    # 第 2 夜: ListParts 网络 503 → 不 DELETE、台账保留、返回 503
+    server.calls.clear()
+    server.fail_parts = set()
+    server.list_error = ("status", 503)
+    st2, data2 = _stable_upload(tmp_path, monkeypatch, server, ident)
+    assert st2 == 503 and b"network" in data2, (st2, data2)
+    assert server.deletes() == [], server.deletes()
+    after = _ledger(tmp_path)
+    assert "bk/backup_db/public_fund.db.gz" in after
+    assert after["bk/backup_db/public_fund.db.gz"]["upload_id"] == uid
+    assert sorted(int(p) for p in after["bk/backup_db/public_fund.db.gz"]["parts"]) == [1, 3]
+    assert server.part_puts() == [], "ListParts 失败时不应盲目重传分片"
+
+    # 第 3 夜: 网络恢复(list_error 也是异常形态) → 续传只补第 2 片
+    server.list_error = ("exc", ssl.SSLEOFError(8, "EOF"))
+    st3, _ = _stable_upload(tmp_path, monkeypatch, server, ident)
+    assert st3 == 503 and server.deletes() == []     # 异常形态同样保留
+    server.list_error = None
+    server.calls.clear()
+    st4, _ = _stable_upload(tmp_path, monkeypatch, server, ident)
+    assert st4 == 200
+    assert [pn for _, pn in server.part_puts()] == [2], server.part_puts()
+    assert "bk/backup_db/public_fund.db.gz" not in _ledger(tmp_path)   # 成功清零
+
+
+def test_listparts_data_error_not_confirmed_absent_keeps_progress(tmp_path, monkeypatch):
+    """MUST-1 收口: ListParts 403(非确认不存在)不得 DELETE 进度; 仅 404/NoSuchUpload 才重开。"""
+    monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4)
+    ident = {"chain": "public_fund", "size": 12, "mtime_ns": 1}
+    server = FakeMultipartServer()
+    monkeypatch.setattr(ur, "s3_request", server)
+
+    server.fail_parts = {2}
+    _stable_upload(tmp_path, monkeypatch, server, ident)
+    entry = _ledger(tmp_path)["bk/backup_db/public_fund.db.gz"]
+    uid = entry["upload_id"]
+
+    server.calls.clear()
+    server.fail_parts = set()
+    server.list_error = ("status", 403)   # 权限/签名类: 不是「上传确认不存在」
+    st2, data2 = _stable_upload(tmp_path, monkeypatch, server, ident)
+    assert st2 == 503 and b"not-confirmed-absent" in data2, (st2, data2)
+    assert server.deletes() == [] and server.part_puts() == []
+    assert _ledger(tmp_path)["bk/backup_db/public_fund.db.gz"]["upload_id"] == uid
+
+    server.calls.clear()
+    server.list_error = ("status", 404)   # 确认不存在 → 允许 DELETE 后重开
+    st3, _ = _stable_upload(tmp_path, monkeypatch, server, ident)
+    assert st3 == 200
+    assert len(server.deletes()) == 1, server.deletes()
+    assert sorted(pn for _, pn in server.part_puts()) == [1, 2, 3], server.part_puts()
+
+
+def test_identity_change_deletes_and_restarts(tmp_path, monkeypatch):
+    """源库真变了(身份变) ⇒ 确认不续传: DELETE 旧 upload 并从 0 重传(语义保留)。"""
+    monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4)
+    server = FakeMultipartServer()
+    monkeypatch.setattr(ur, "s3_request", server)
+    server.fail_parts = {2}
+    _stable_upload(tmp_path, monkeypatch, server, {"chain": "c", "size": 12, "mtime_ns": 1})
+
+    server.calls.clear()
+    server.fail_parts = set()
+    st, _ = _stable_upload(tmp_path, monkeypatch, server, {"chain": "c", "size": 12, "mtime_ns": 2})
+    assert st == 200
+    assert len(server.deletes()) == 1, server.deletes()
+    assert [pn for _, pn in server.part_puts()] == [1, 2, 3], server.part_puts()
+
+
+def _make_random_db(path: Path, rows=100):
+    """不可压缩内容(随机 hex)的小库: 让 gzip 后仍有多分片, 供 multipart 续传用例。"""
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)")
-    con.executemany("INSERT INTO t (v) VALUES (?)", [(f"v{i}",) for i in range(rows)])
+    con.executemany("INSERT INTO t (v) VALUES (?)",
+                    [(os.urandom(64).hex(),) for _ in range(rows)])
+    con.commit()
+    con.close()
+    return path
+
+
+def test_public_fund_cross_night_resume_new_tmpdir_and_rotating_key(tmp_path, monkeypatch):
+    """BLOCK-1(2026-11-29 返修): 走生产路径(_backup_public_fund_db)+ 新 tmpdir + 换日期 key,
+    第二晚仍按稳定 staging 链名/源库身份命中续传, 只补缺片, 完成后复制到当日日 key。
+
+    判别力: FakeMultipartServer 对 upload_id 做 key 绑定校验(同 R2); 若上传仍按日轮换 key,
+    第二晚 ListParts 必 404 → 全量重传, 本用例会红。
+    """
+    repo = tmp_path
+    data = repo / "data"
+    data.mkdir()
+    db = _make_random_db(data / "public_fund.db", rows=120)
+    monkeypatch.setenv("REPO", str(repo))
+    monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4096)
+    monkeypatch.setattr(ur, "_MULTIPART_THRESHOLD", 1)      # 小 gz 也强制走 multipart
+    monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None)
+    monkeypatch.setattr(ur, "_maybe_upload_monthly_file", lambda *a, **k: None)
+    server = FakeMultipartServer()
+    monkeypatch.setattr(ur, "s3_request", server)
+    chain_key = f"{ur.BACKUP_BUCKET}/{ur._PFDB_STAGING_KEY}"
+
+    # ── 第 1 夜(11-28): 第 2 片 SSLEOF ─────────────────────────────────────
+    server.fail_parts = {2}
+    ok1 = ur._backup_public_fund_db(data, repo, "20261128")
+    assert ok1 is False
+    first_puts = server.part_puts()
+    assert first_puts and all(k == ur._PFDB_STAGING_KEY for k, _ in first_puts), first_puts
+    entry = _ledger(tmp_path)[chain_key]
+    assert entry["upload_id"]
+    succeeded = {int(pn) for pn in entry["parts"]}
+    assert 2 not in succeeded                              # 第 2 片确实失败未落台账
+    assert first_puts and max(pn for _, pn in first_puts) >= 3   # 确有多片(否则断言无意义)
+    assert server.copies() == []                            # 未完成不复制到日 key
+
+    # ── 第 2 夜(11-29): 新日期 + 新临时目录(生产每晚 mkdtemp), 源库未变 ────
+    server.fail_parts = set()
+    server.calls.clear()
+    ok2 = ur._backup_public_fund_db(data, repo, "20261129")
+    assert ok2 is True
+    puts2 = server.part_puts()
+    assert puts2 and all(k == ur._PFDB_STAGING_KEY for k, _ in puts2), puts2
+    assert [pn for _, pn in puts2] == [2], puts2           # 只补第 2 片, 1/3+ 不重传
+    assert chain_key not in _ledger(tmp_path)              # 成功后台账清零
+
+    # 完成后服务端复制到当日日备份 key, 内容是完整可解压的 SQLite gz
+    copies = server.copies()
+    assert len(copies) == 1 and copies[0]["key"] == "backup/public_fund_20261129.db.gz", copies
+    assert ur._PFDB_STAGING_KEY in copies[0]["extra_headers"]["x-amz-copy-source"]
+    obj = server.objects[(ur.BACKUP_BUCKET, "backup/public_fund_20261129.db.gz")]
+    assert gzip.decompress(obj)[:16] == b"SQLite format 3\x00"
+    # 源库确实没被改动(身份稳定是续传命中的前提)
+    assert db.exists() and db.stat().st_size > 0
+
+
+# ══════════════════ 2. 小库空间/流式 ══════════════════
+def _make_db(path: Path, rows=50, table="t"):
+    con = sqlite3.connect(path)
+    con.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, v TEXT)")
+    con.executemany(f"INSERT INTO {table} (v) VALUES (?)", [(f"v{i}",) for i in range(rows)])
     con.commit()
     con.close()
     return path
@@ -141,13 +399,69 @@ def test_small_db_space_low_without_proof_uses_serialize(tmp_path, monkeypatch):
     assert gzip.decompress(payload)[:16] == b"SQLite format 3\x00"
 
 
-def test_small_db_space_low_with_proof_raises_degraded(tmp_path, monkeypatch):
-    db = _make_db(tmp_path / "sentiment.db")
+def test_small_db_space_low_with_proof_uses_serialize_with_fingerprints(tmp_path, monkeypatch):
+    """MUST-2(2026-11-29): 空间不足 + **有来源证明**也要走 serialize 全内存路径(旧条件
+    `source is None` 让生产恒有证明的场景永远打不到), raw/tables/gzip 指纹从内存算。"""
+    db = _make_db(tmp_path / "sentiment.db", rows=50, table="score_daily")
     monkeypatch.setattr(shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10**12, 0, 1))
     source = {"run_id": "r", "name": "sentiment", "bucket": "b",
               "key": "backup/sentiment_20260101.db.gz"}
-    with pytest.raises(ur.InsufficientTempSpace, match="insufficient temporary space"):
-        ur._snapshot_gz_payload(db, source=source)
+    payload = ur._snapshot_gz_payload(db, source=source)
+    raw = gzip.decompress(payload)
+    assert raw[:16] == b"SQLite format 3\x00"
+    # 指纹全部来自内存(不读快照文件)
+    assert source["raw"] == {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw)}
+    assert source["gzip"] == {"sha256": hashlib.sha256(payload).hexdigest(), "size": len(payload)}
+    assert source["tables"]["score_daily"] == 50
+    assert set(source["tables"]) == set(bsp.TABLES["sentiment"])
+
+
+def test_small_db_space_low_beyond_memory_cap_degrades(tmp_path, monkeypatch):
+    """真正内存都装不下(raw > 512MiB 上限)才降级; 有/无证明都一样抛 InsufficientTempSpace。"""
+    db = _make_db(tmp_path / "sentiment.db")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10**12, 0, 1))
+    monkeypatch.setattr(ur, "_SMALL_DB_INMEMORY_MAX", 1)
+    for source in (None, {"run_id": "r", "name": "sentiment", "bucket": "b",
+                          "key": "backup/sentiment_20260101.db.gz"}):
+        with pytest.raises(ur.InsufficientTempSpace, match="insufficient temporary space"):
+            ur._snapshot_gz_payload(db, source=source)
+
+
+def test_cmd_upload_db_space_low_with_proof_serializes_and_uploads(tmp_path, monkeypatch):
+    """MUST-2 端到端: 生产恒有 proof + 空间不足 ⇒ 小库仍能 serialize 全内存上传(能传就传),
+    只有 public_fund(超 512MiB 大库/独立链路)记空间降级。"""
+    repo = tmp_path
+    data = repo / "data"
+    data.mkdir()
+    for name in ("sentiment", "etf_national_team", "stock_daily"):
+        _make_db(data / f"{name}.db")
+    _make_db(data / "public_fund.db")
+    proof = data / "logs" / "proof.json"
+    proof.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("REPO", str(repo))
+    monkeypatch.setenv("R2_DB_BACKUP_PROOF", str(proof))
+    monkeypatch.setenv("R2_DB_BACKUP_RUN_ID", "run-x")
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10**12, 0, 1))
+    calls = []
+
+    def fake_s3(method, key, payload=b"", **kw):
+        calls.append((method, key, payload))
+        return 200, b""
+
+    monkeypatch.setattr(ur, "s3_request", fake_s3)
+    monkeypatch.setattr(ur, "_maybe_upload_weekly", lambda *a, **k: None)
+    monkeypatch.setattr(ur, "_maybe_upload_monthly", lambda *a, **k: None)
+    monkeypatch.setattr(ur, "_prune_r2_backup", lambda *a, **k: None)
+    with pytest.raises(SystemExit) as error:
+        ur.cmd_upload_db()
+    assert error.value.code == 1                        # public_fund 降级 ⇒ 未全成
+    receipt = json.loads(proof.read_text())
+    assert set(receipt["objects"]) == {"sentiment", "etf_national_team", "stock_daily"}
+    assert {d["name"] for d in receipt["degraded"]} == {"public_fund"}
+    puts = [c for c in calls if c[0] == "PUT"]
+    assert len(puts) == 3
+    for _, key, payload in puts:
+        assert gzip.decompress(payload)[:16] == b"SQLite format 3\x00", key
 
 
 def test_cmd_upload_db_space_degraded_not_data_failure(tmp_path, monkeypatch):
@@ -162,6 +476,9 @@ def test_cmd_upload_db_space_degraded_not_data_failure(tmp_path, monkeypatch):
     monkeypatch.setenv("R2_DB_BACKUP_PROOF", str(proof))
     monkeypatch.setenv("R2_DB_BACKUP_RUN_ID", "run-x")
     monkeypatch.setattr(shutil, "disk_usage", lambda p: shutil._ntuple_diskusage(10**12, 0, 1))
+    # 把内存上限压到 1B ⇒ serialize 也装不下, 才回到「全部降级」分支(空间降级的真实边界是
+    # 「库 > 内存上限」, 不再是旧代码的「有证明就降级」)。
+    monkeypatch.setattr(ur, "_SMALL_DB_INMEMORY_MAX", 1)
     calls = []
     monkeypatch.setattr(ur, "s3_request", lambda *a, **k: calls.append(a) or (200, b""))
     monkeypatch.setattr(ur, "_maybe_upload_weekly", lambda *a, **k: None)
@@ -183,18 +500,35 @@ def test_cmd_upload_db_space_degraded_not_data_failure(tmp_path, monkeypatch):
 # ══════════════════ 3. 告警合并状态机 ══════════════════
 def test_backup_alert_merge_and_escalation(tmp_path):
     state = tmp_path / "streak.json"
-    d1 = bas.evaluate(state, local_rc=0, upload_rc=1, verify_rc=1)
+    day1 = datetime.datetime(2026, 11, 28, 21, 0)
+    day2 = datetime.datetime(2026, 11, 29, 21, 0)
+    day3 = datetime.datetime(2026, 11, 30, 21, 0)
+    d1 = bas.evaluate(state, local_rc=0, upload_rc=1, verify_rc=1, now=day1)
     assert d1["notify"] is True and d1["severity"] == "warning" and d1["streak"] == 1
     assert d1["local_ok"] is True
-    d2 = bas.evaluate(state, local_rc=0, upload_rc=1, verify_rc=1)
+    d2 = bas.evaluate(state, local_rc=0, upload_rc=1, verify_rc=1, now=day2)
     assert d2["severity"] == "severe" and d2["streak"] == 2
-    d3 = bas.evaluate(state, local_rc=0, upload_rc=0, verify_rc=0)
+    d3 = bas.evaluate(state, local_rc=0, upload_rc=0, verify_rc=0, now=day2)
     assert d3["notify"] is False and d3["streak"] == 0
     assert json.loads(state.read_text())["consecutive_failures"] == 0
     # 纯降级(本地成功/远端空间不足)也算失败一轮, 但仍是 warning
-    d4 = bas.evaluate(state, 0, 1, 0, degraded=[{"name": "sentiment", "kind": "space"}])
+    d4 = bas.evaluate(state, 0, 1, 0, degraded=[{"name": "sentiment", "kind": "space"}], now=day3)
     assert d4["notify"] is True and d4["severity"] == "warning"
     assert "degraded:sentiment:space" in d4["reasons"]
+
+
+def test_backup_alert_streak_counts_nights_not_rounds(tmp_path):
+    """S1(2026-11-29): 同一夜因故障手动重跑多次只计 1 轮, 跨夜才 +1(任务书「连续 2 晚」口径)。"""
+    state = tmp_path / "streak.json"
+    night1 = datetime.datetime(2026, 11, 29, 21, 0)
+    again = datetime.datetime(2026, 11, 29, 22, 40)      # 同夜重跑
+    night2 = datetime.datetime(2026, 11, 30, 21, 0)
+    a = bas.evaluate(state, upload_rc=1, now=night1)
+    b = bas.evaluate(state, upload_rc=1, now=again)
+    assert a["streak"] == 1 and a["severity"] == "warning"
+    assert b["streak"] == 1 and b["severity"] == "warning", b   # 同夜不升级
+    c = bas.evaluate(state, upload_rc=1, now=night2)
+    assert c["streak"] == 2 and c["severity"] == "severe", c
 
 
 # ══════════════════ 4. backup_db.sh 端到端(一条告警) ══════════════════
@@ -215,8 +549,17 @@ def _setup_backup_repo(tmp_path: Path):
     shutil.copyfile(ROOT / "scripts" / "lib" / "repo_paths.sh", scripts / "lib" / "repo_paths.sh")
     shutil.copyfile(ROOT / "scripts" / "lib" / "backup_alert_state.py",
                     scripts / "lib" / "backup_alert_state.py")
+    # S6(2026-11-29): stub 在失败轮写一份含 degraded 的 receipt proof, 让 backup_db.sh
+    # 的 degraded 解析 + 正文「降级明细」行有端到端覆盖(旧 stub 只 exit rc, 这条路径测不到)。
     (scripts / "upload_r2.py").write_text(
-        "import os, sys\nsys.exit(int(os.environ.get('STUB_UPLOAD_RC', '1')))\n")
+        "import json, os, sys\n"
+        "rc = int(os.environ.get('STUB_UPLOAD_RC', '1'))\n"
+        "p = os.environ.get('R2_DB_BACKUP_PROOF')\n"
+        "if rc != 0 and p:\n"
+        "    open(p, 'w').write(json.dumps({'schema': 1,\n"
+        "        'run_id': os.environ.get('R2_DB_BACKUP_RUN_ID'), 'complete': False, 'objects': {},\n"
+        "        'degraded': [{'name': 'sentiment', 'kind': 'space', 'local_backup': 'ok'}]}))\n"
+        "sys.exit(rc)\n")
     _write_exec(scripts / "verify_backup.sh", """#!/bin/bash
 printf '%s' "${VERIFY_NOTIFY_SUPPRESS:-0}" > "$STUB_SUPPRESS_FILE"
 exit "${STUB_VERIFY_RC:-1}"
@@ -249,6 +592,19 @@ def _notifications(tmp_path: Path):
     return [json.loads(line) for line in p.read_text().splitlines() if line.strip()] if p.exists() else []
 
 
+def _shift_streak_last_run_back_one_night(repo: Path) -> None:
+    """S1 测试辅助: 把连败台账 last_run 回拨一夜, 模拟「次夜再跑」。
+
+    backup_db.sh 端到端跑没有可注入的时钟(生产不给测试留后门), 而 S1 口径是「同夜多轮只计 1 轮」,
+    同一真实日内连跑两次不会升级。回拨台账日期即可复现「次日再失败」, 不改生产代码。
+    """
+    p = repo / "data" / "logs" / ".backup_alert_streak.json"
+    state = json.loads(p.read_text())
+    ts = datetime.datetime.strptime(state["last_run"], "%Y-%m-%dT%H:%M:%S")
+    state["last_run"] = (ts - datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%S")
+    p.write_text(json.dumps(state))
+
+
 def test_backup_db_single_merged_alert_then_escalates(tmp_path):
     repo, _ = _setup_backup_repo(tmp_path)
     r1 = _run_backup(repo, tmp_path, "1", "1")
@@ -262,9 +618,14 @@ def test_backup_db_single_merged_alert_then_escalates(tmp_path):
     assert "本地热备已完成(RC=0)" in body
     assert "R2 上传失败/降级(rc=1)" in body
     assert "恢复演练未通过(rc=1" in body
+    # S6: receipt.degraded 解析 → 正文降级明细行(端到端)
+    assert "降级明细：sentiment:space" in body, body
     assert "--dedup-key" in argv and "backup_chain_failure" in argv
     assert (tmp_path / "suppress.txt").read_text() == "1"   # verify 自告警被抑制
 
+    # S1 之后连败按「自然日/夜」计数: 同一真实日内的第二次端到端跑不升级。把台账 last_run
+    # 回拨一夜, 模拟「次夜再失败」, 才能验证升级路径(不改生产代码加测试时钟)。
+    _shift_streak_last_run_back_one_night(repo)
     r2 = _run_backup(repo, tmp_path, "1", "1")
     assert r2.returncode == 0
     notes = _notifications(tmp_path)
