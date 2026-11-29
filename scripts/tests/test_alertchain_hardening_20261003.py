@@ -124,7 +124,9 @@ def _setup_wrapper_tmp(repo_tmp: Path) -> Path:
     (bin_dir / "python").symlink_to(sys.executable)
     scripts_dir = repo_tmp / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
-    for f in ("brief_push.py", "util_atomic.py", "notify.py", "alert_denoise_rules.py"):
+    # #384 批4: notify.py 现依赖同目录 pick_repo.py(两根唯一权威入口), 替身 layout 必须同带。
+    for f in ("brief_push.py", "util_atomic.py", "notify.py", "alert_denoise_rules.py",
+              "pick_repo.py"):
         src = SCRIPTS / f
         assert src.exists(), f"{src} 必须存在"
         (scripts_dir / f).write_bytes(src.read_bytes())

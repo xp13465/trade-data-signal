@@ -99,7 +99,8 @@ def case(tmp_path, monkeypatch):
     (repo / "docs/scripts").mkdir(parents=True)
     (repo / ".venv/bin").mkdir(parents=True)
     (repo / ".venv/bin/python").symlink_to(sys.executable)
-    for file in ["backup_source_proof.py", "verify_backup.sh", "lib/repo_paths.sh"]:
+    # #384 批4: backup_source_proof.py 依赖同目录 pick_repo.py, 替身 layout 必须同带。
+    for file in ["backup_source_proof.py", "pick_repo.py", "verify_backup.sh", "lib/repo_paths.sh"]:
         shutil.copyfile(ROOT / "scripts" / file, repo / "scripts" / file)
     shutil.copyfile(ROOT / "docs/scripts/restore_r2_db_backup.py", repo / "docs/scripts/restore_r2_db_backup.py")
     (repo / "scripts/upload_r2.py").write_text(TRANSPORT)
@@ -113,7 +114,8 @@ def case(tmp_path, monkeypatch):
     }.items():
         (bin_dir / name).write_text(body)
         (bin_dir / name).chmod(0o755)
-    env = {"REPO": str(repo), "GIT_REPO": str(repo), "FIXTURE_S3": str(tmp_path / "s3"),
+    env = {"REPO": str(repo), "GIT_REPO": str(repo), "MAIN_REPO": str(repo),
+           "FIXTURE_S3": str(tmp_path / "s3"),
            "FIXTURE_NOTIFY": str(tmp_path / "notify"), "VERIFY_NOTIFY_DRY_RUN": "1",
            "R2_DB_BACKUP_PROOF": str(repo / "data/logs/run-source.json"),
            "R2_DB_BACKUP_RUN_ID": "fixture-run-a", "VERIFY_PUBLIC_FUND": "1",
@@ -160,7 +162,8 @@ def test_real_upload_restore_and_live_minus_116(case):
 
 def test_real_restore_emits_source_bound_ops_indices(case, monkeypatch):
     repo, _ = case
-    for file in ('ops_business_evidence.py','delivery_evidence.py','ops_monitor.py'):
+    # #384 批4: 这些证据脚本依赖同目录 pick_repo.py, 替身 layout 必须同带。
+    for file in ('ops_business_evidence.py','delivery_evidence.py','ops_monitor.py','pick_repo.py'):
         shutil.copyfile(ROOT/'scripts'/file,repo/'scripts'/file)
     monkeypatch.setenv('OPS_DELIVERY_EVIDENCE_ENABLED','1')
     monkeypatch.setenv('INVOCATION_ID','a'*32)

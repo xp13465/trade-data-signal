@@ -79,6 +79,8 @@ def client(tmp_path, monkeypatch):
         monkeypatch.setenv(name, 'https://fake.invalid' if name.endswith('ENDPOINT') else 'fake')
     monkeypatch.setenv('REPO', str(tmp_path))
     monkeypatch.setenv('GIT_REPO', str(tmp_path))
+    # #384 批4: 单仓夹具钉 MAIN_REPO, 防 pick_repo 守卫按真实布局误判双仓。
+    monkeypatch.setenv('MAIN_REPO', str(tmp_path))
     monkeypatch.setenv('ALLOW_FULL_UPLOAD', '1')
     monkeypatch.setenv('R2_UPLOAD_LOCK', str(tmp_path / 'upload.lock'))
     monkeypatch.syspath_prepend(str(SOURCE.parent))

@@ -59,6 +59,8 @@ def setup_runtime(sandbox):
     env.update(LOG=str(repo.parent / "deploy.log"), DEPLOY_FAIL_ALERT_THRESHOLD="2",
                GIT_PUSH_TIMEOUT="19", GIT_FETCH_TIMEOUT="17")
     shutil.copyfile(ROOT / "scripts/deploy_fail_tracker.py", repo / "scripts/deploy_fail_tracker.py")
+    # #384 批4: deploy_fail_tracker 依赖同目录 pick_repo.py, 替身 layout 必须同带。
+    shutil.copyfile(ROOT / "scripts/pick_repo.py", repo / "scripts/pick_repo.py")
     (repo / "scripts/notify.py").write_text(
         'import json, os, sys\nfrom pathlib import Path\n'
         'with Path(os.environ["TRACE"]).open("a") as f: print("notify " + json.dumps(sys.argv[1:]), file=f)\n'

@@ -35,6 +35,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "verify_backup.sh"
 REAL_UPLOAD_R2 = REPO_ROOT / "scripts" / "upload_r2.py"
+REAL_PICK_REPO = REPO_ROOT / "scripts" / "pick_repo.py"
 REAL_LOCK_PATHS = REPO_ROOT / "scripts" / "r2_lock_paths.py"
 REAL_SAFE_WRITE = REPO_ROOT / "scripts" / "r2_safe_write.py"
 REAL_EXPORT_PROOF = REPO_ROOT / "scripts" / "r2_export_proof.py"
@@ -110,6 +111,8 @@ def _run_list_block(tmp_path: Path, pages, *, name: str = "stock_daily",
     repo = tmp_path / "repo"
     scripts = repo / "scripts"
     scripts.mkdir(parents=True, exist_ok=True)
+    # #384 批4: upload_r2.py 依赖同目录 pick_repo.py(两根唯一权威入口), 替身 layout 必须同带。
+    shutil.copy(REAL_PICK_REPO, scripts / "pick_repo.py")
     shutil.copy(REAL_LOCK_PATHS, scripts / "r2_lock_paths.py")
     shutil.copy(REAL_SAFE_WRITE, scripts / "r2_safe_write.py")
     shutil.copy(REAL_EXPORT_PROOF, scripts / "r2_export_proof.py")

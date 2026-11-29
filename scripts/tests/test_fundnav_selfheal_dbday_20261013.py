@@ -96,6 +96,8 @@ def sandbox(tmp_path, monkeypatch):
     (root / "static-site" / "data").mkdir(parents=True)
     monkeypatch.setenv("REPO", str(root))
     monkeypatch.setenv("GIT_REPO", str(root))
+    # #384 批4: 单仓沙箱一并钉 MAIN_REPO, 否则 pick_repo 按真实布局派生到 worktree, 守卫误判双仓。
+    monkeypatch.setenv("MAIN_REPO", str(root))
     return root
 
 
@@ -233,6 +235,7 @@ def _selfheal_env(sandbox: Path, **extra):
     env = {
         "REPO": str(sandbox),
         "GIT_REPO": str(sandbox),
+        "MAIN_REPO": str(sandbox),                # #384 批4: 单仓沙箱三件套
         "WITH_LOCK_NOTIFY_DRY_RUN": "1",          # §18 L48: 任何告警路径必须打桩
         "FUNDNAV_SELFHEAL_ASYNC_UPLOAD": "0",     # 零 R2 触达
         "FUNDNAV_SELFHEAL_LOCK": str(sandbox / "selfheal.lock"),
@@ -386,12 +389,12 @@ def test_C6_probe_cli_contract(sandbox):
     _stale_fixture(sandbox)
     r = _run([sys.executable, str(ROOT / "scripts" / "check_data_integrity.py"),
               "--fundnav-stale-probe", "--data-dir", str(sandbox / "static-site" / "data")],
-             env={"REPO": str(sandbox), "GIT_REPO": str(sandbox)})
+             env={"REPO": str(sandbox), "GIT_REPO": str(sandbox), "MAIN_REPO": str(sandbox)})
     assert r.returncode == 3, f"stdout={r.stdout}\nstderr={r.stderr}"
     assert "[fundnav-stale-probe] rc=3" in r.stdout
 
     _fresh_fixture(sandbox)
     r = _run([sys.executable, str(ROOT / "scripts" / "check_data_integrity.py"),
               "--fundnav-stale-probe", "--data-dir", str(sandbox / "static-site" / "data")],
-             env={"REPO": str(sandbox), "GIT_REPO": str(sandbox)})
+             env={"REPO": str(sandbox), "GIT_REPO": str(sandbox), "MAIN_REPO": str(sandbox)})
     assert r.returncode == 0, f"stdout={r.stdout}\nstderr={r.stderr}"

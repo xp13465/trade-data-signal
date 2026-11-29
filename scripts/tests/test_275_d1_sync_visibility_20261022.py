@@ -266,7 +266,7 @@ def _run_sync(repo: Path, npx_mode: str, tmp_path: Path):
     _fake_npx(bin_dir, npx_mode)
     env = dict(os.environ)
     env.update({
-        "REPO": str(repo), "GIT_REPO": str(repo),
+        "REPO": str(repo), "GIT_REPO": str(repo), "MAIN_REPO": str(repo),
         "PATH": f"{bin_dir}:{env.get('PATH', '')}",
         "CLOUDFLARE_API_TOKEN": "SECRET-TOKEN-XYZ",
     })

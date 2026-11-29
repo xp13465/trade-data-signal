@@ -59,6 +59,8 @@ def case(tmp_path, monkeypatch):
             con.execute("INSERT INTO fund_daily_nav VALUES (?, '20261104', 1, 1)", (code,))
     monkeypatch.setenv("REPO", str(tmp_path))
     monkeypatch.setenv("GIT_REPO", str(tmp_path))
+    # #384 批4: 单仓夹具钉 MAIN_REPO, 防 pick_repo 守卫按真实布局误判双仓。
+    monkeypatch.setenv("MAIN_REPO", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(m, "_db_candidates", lambda name: [db])
     monkeypatch.setattr(m, "run_all_checks", lambda d, r: [m.check_fund_nav(d)])
@@ -174,7 +176,7 @@ else: print('EGRESS_BLOCKED',file=sys.stderr);sys.exit(97)
 '''
     for name in ("dirname", "date", "sleep", "mktemp", "tail", "rm", "curl", "sendmail", "ssh"):
         p = bindir / name; p.write_text(body); p.chmod(0o700)
-    env = dict(PATH=str(bindir), REPO=str(root), GIT_REPO=str(root))
+    env = dict(PATH=str(bindir), REPO=str(root), GIT_REPO=str(root), MAIN_REPO=str(root))
     # 正控必须先于业务壳：三个外发桩均实际拒绝。
     control = root / "egress-controls.sh"
     control.write_text("\n".join(str(bindir / name) for name in ("curl", "sendmail", "ssh")) + "\n")
@@ -198,7 +200,8 @@ def test_copied_selfheal_revalidates_original_object(case, mode, expected):
     root = case["root"]
     scripts = root / "scripts"
     (scripts / "lib").mkdir(parents=True)
-    for name in ("fund_nav_selfheal.sh", "check_data_integrity.py"):
+    # #384 批4: check_data_integrity.py 依赖同目录 pick_repo.py, 替身 layout 必须同带。
+    for name in ("fund_nav_selfheal.sh", "check_data_integrity.py", "pick_repo.py"):
         shutil.copyfile(SCRIPTS / name, scripts / name)
     (scripts / "lib/repo_paths.sh").write_text('resolve_repo() { [ "$REPO" = "$GIT_REPO" ] || exit 96; }\n')
     py = root / ".venv/bin/python"; py.parent.mkdir(parents=True)
@@ -219,6 +222,7 @@ if p.name=='with_lock.py':
 assert p.name=='check_data_integrity.py'
 random.sample=lambda a,n:(list(a)[:n] if os.environ.get('LEGACY_DRAW')=='1' else list(a)[-n:]) if n else []
 random.choice=lambda a:a[0]
+sys.path.insert(0,str(p.parent))  # #384 批4: importlib 加载不走脚本目录, 需手动补 sys.path 才能 import 同目录 pick_repo
 spec=importlib.util.spec_from_file_location('copied_check',p);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)
 m._db_candidates=lambda name:[root/'data/public_fund.db']
 sys.argv=sys.argv[1:];sys.exit(m.main())

@@ -21,7 +21,8 @@ ROOT=Path(__file__).resolve().parents[2]
 def test_actual_shell_to_proof_reader(tmp_path, mode):
     repo=tmp_path/'runtime';scripts=repo/'scripts';scripts.mkdir(parents=True)
     (scripts/'lib').mkdir(); (repo/'data').mkdir(); (repo/'static-site/data').mkdir(parents=True)
-    for name in ('turnover_backfill.sh','ops_business_evidence.py','delivery_evidence.py','r2_export_proof.py','ops_monitor.py','lib/repo_paths.sh'):
+    # #384 批4: r2_export_proof.py 现依赖同目录 pick_repo.py, 替身 layout 必须同带。
+    for name in ('turnover_backfill.sh','ops_business_evidence.py','delivery_evidence.py','r2_export_proof.py','ops_monitor.py','lib/repo_paths.sh','pick_repo.py'):
         shutil.copyfile(ROOT/'scripts'/name,scripts/name)
     # Assert outgoing commands are fixtures before executing any business shell.
     (scripts/'pipeline.sh').write_text('#!/bin/sh\n# OFFLINE_STUB\nexit 0\n')
@@ -86,7 +87,7 @@ socket.socket.connect=forbidden
     (bindir/'pgrep').write_text('#!/bin/sh\nexit 1\n')
     for p in bindir.iterdir():p.chmod(0o755)
     env={k:v for k,v in os.environ.items() if not k.startswith(('R2_','OPS_','VERIFY_'))}
-    env.update(REPO=str(repo),GIT_REPO=str(repo),PY=sys.executable,PYTHONPATH=str(repo)+os.pathsep+str(scripts),
+    env.update(REPO=str(repo),GIT_REPO=str(repo),MAIN_REPO=str(repo),PY=sys.executable,PYTHONPATH=str(repo)+os.pathsep+str(scripts),
                PATH=str(bindir)+os.pathsep+env['PATH'],TURNOVER_BACKFILL_LOCKED='1',OPS_DELIVERY_EVIDENCE_ENABLED='1',
                INVOCATION_ID='a'*32,FIXTURE_MODE=mode)
     if mode=='metadata_failure':

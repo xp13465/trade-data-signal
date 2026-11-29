@@ -743,6 +743,9 @@ def _setup_backup_repo(tmp_path: Path):
     shutil.copyfile(ROOT / "scripts" / "lib" / "repo_paths.sh", scripts / "lib" / "repo_paths.sh")
     shutil.copyfile(ROOT / "scripts" / "lib" / "backup_alert_state.py",
                     scripts / "lib" / "backup_alert_state.py")
+    # #384 批4: backup_alert_state.py 依赖 scripts/pick_repo.py(插 scripts/ 入 sys.path 后 import),
+    # 替身 layout 必须同带, 否则 ModuleNotFoundError 让降级/通知链整链失败。
+    shutil.copyfile(ROOT / "scripts" / "pick_repo.py", scripts / "pick_repo.py")
     # S6(2026-11-29): stub 在失败轮写一份含 degraded 的 receipt proof, 让 backup_db.sh
     # 的 degraded 解析 + 正文「降级明细」行有端到端覆盖(旧 stub 只 exit rc, 这条路径测不到)。
     (scripts / "upload_r2.py").write_text(

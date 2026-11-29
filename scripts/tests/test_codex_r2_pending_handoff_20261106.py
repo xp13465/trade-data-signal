@@ -111,7 +111,8 @@ class PendingHandoffTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='r2-pending-portable-')
         self.p = Path(self.temp.name).resolve(); self.s = self.p/'source'
-        for rel in ['scripts/upload_r2.py','scripts/r2_upload_async.sh','scripts/r2_upload_skip_notify.sh','scripts/r2_pending_context.py','scripts/r2_export_proof.py','scripts/r2_safe_write.py','scripts/delivery_evidence.py','scripts/r2_lock_paths.py','scripts/util_atomic.py','scripts/with_lock.py','scripts/lib/repo_paths.sh','scripts/lib/upload_watchdog.sh','static-site/export.py']:
+        # #384 批4: upload_r2/r2_export_proof 现依赖同目录 pick_repo.py, 替身 layout 必须同带。
+        for rel in ['scripts/upload_r2.py','scripts/pick_repo.py','scripts/r2_upload_async.sh','scripts/r2_upload_skip_notify.sh','scripts/r2_pending_context.py','scripts/r2_export_proof.py','scripts/r2_safe_write.py','scripts/delivery_evidence.py','scripts/r2_lock_paths.py','scripts/util_atomic.py','scripts/with_lock.py','scripts/lib/repo_paths.sh','scripts/lib/upload_watchdog.sh','static-site/export.py']:
             dst=self.s/rel;dst.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/rel,dst)
             if dst.suffix == '.sh': dst.chmod(0o755)
         # Relocate only the lockfile literal, so tests exercise the actual outer exec/timeout safely.
@@ -122,7 +123,7 @@ class PendingHandoffTest(unittest.TestCase):
         self.py=self.s/'.venv/bin/python';self.py.write_text('#!/bin/bash\nexec '+shlex_quote(sys.executable)+' '+shlex_quote(str(self.p/'adapter.py'))+' "$@"\n');self.py.chmod(0o755)
         sleep=self.p/'bin/sleep';sleep.write_text('#!/bin/bash\nexec /bin/sleep 0.02\n');sleep.chmod(0o755)
         (self.s/'.env').write_text('R2_BUCKET=fixture\nR2_S3_ENDPOINT=https://invalid.example\nR2_S3_ACCESS_KEY_ID=dummy\nR2_S3_SECRET_ACCESS_KEY=dummy\n')
-        self.env=dict(os.environ,REPO=str(self.s),GIT_REPO=str(self.s),TEST_ROOT=str(self.p),TMPDIR=str(self.p/'tmp'),PATH=str(self.p/'bin')+':/usr/bin:/bin',R2_UPLOAD_ASYNC_PENDING=str(self.p/'pending'),R2_UPLOAD_LOCK=str(self.p/'global.lock'),R2_UPLOAD_SMALL_LOCK=str(self.p/'small.lock'),ALLOW_FULL_UPLOAD='1',R2_UPLOAD_LOCK_TIMEOUT='1',ASYNC_LOCK_WAIT_SEC='1',R2_UPLOAD_STALL_SECS='60000')
+        self.env=dict(os.environ,REPO=str(self.s),GIT_REPO=str(self.s),MAIN_REPO=str(self.s),TEST_ROOT=str(self.p),TMPDIR=str(self.p/'tmp'),PATH=str(self.p/'bin')+':/usr/bin:/bin',R2_UPLOAD_ASYNC_PENDING=str(self.p/'pending'),R2_UPLOAD_LOCK=str(self.p/'global.lock'),R2_UPLOAD_SMALL_LOCK=str(self.p/'small.lock'),ALLOW_FULL_UPLOAD='1',R2_UPLOAD_LOCK_TIMEOUT='1',ASYNC_LOCK_WAIT_SEC='1',R2_UPLOAD_STALL_SECS='60000')
         for k in ['R2_EXPORT_PROOF_PATH','R2_EXPORT_RUN_ID','R2_UPLOAD_ASYNC_LOCKED','R2_EXPORT_PENDING_BATCH','R2_EXPORT_CONTEXT_RESULT_PATH']:self.env.pop(k,None)
         self.children=[];self.logs=[]
     def tearDown(self):

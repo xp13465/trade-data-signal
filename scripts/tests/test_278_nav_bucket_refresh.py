@@ -165,6 +165,9 @@ def sandbox(tmp_path, monkeypatch):
     (root / "static-site" / "data").mkdir(parents=True)
     monkeypatch.setenv("REPO", str(root))
     monkeypatch.setenv("GIT_REPO", str(root))
+    # #384 批4: 单仓沙箱必须同时钉 MAIN_REPO, 否则 pick_repo 会按真实布局派生到 worktree,
+    # 被写源树守卫误判成「REPO=GIT_REPO=代码仓而独立部署树仍在」。
+    monkeypatch.setenv("MAIN_REPO", str(root))
     return root
 
 
