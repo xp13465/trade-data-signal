@@ -20,6 +20,7 @@
 零网络、全 tmp_path;**autouse fixture 打桩 `_alert_guard_blocked`(L48,绝不真发告警)**。
 """
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -246,29 +247,86 @@ def test_missing_db_lists_data_root_and_refuses_empty(tmp_path, monkeypatch):
 
 # ── 两 PYTHONPATH(数据树 / 代码仓)导入一致性 ─────────────────────────────────
 
-def _run_resolve(pythonpath: Path, env_repo: Path) -> Path:
+def _stage_code_tree(root: Path) -> Path:
+    """把真实 code 树的最小副本落到 tmp(CODE_ROOT 取决于文件物理位置,不能用 symlink)。"""
+    code = root / "code" / "trade"
+    (code / "app").mkdir(parents=True)
+    (code / "scripts").mkdir()
+    shutil.copy2(REPO / "app" / "__init__.py", code / "app" / "__init__.py")
+    shutil.copy2(REPO / "app" / "db.py", code / "app" / "db.py")
+    shutil.copy2(REPO / "scripts" / "pick_repo.py", code / "scripts" / "pick_repo.py")
+    return code
+
+
+def _run_resolve(pythonpath: Path, env_extra: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    """零 env REPO 起子进程解析(必须靠布局推导,而不是 env 命中)。"""
     env = {k: v for k, v in os.environ.items()
-           if k not in ("PYTHONPATH", "TRADE_SENTIMENT_DB", "GIT_REPO", "MAIN_REPO")}
+           if k not in ("PYTHONPATH", "TRADE_SENTIMENT_DB", "REPO", "GIT_REPO", "MAIN_REPO")}
     env["PYTHONPATH"] = str(pythonpath)
-    env["REPO"] = str(env_repo)
-    proc = subprocess.run(
+    env.update(env_extra or {})
+    return subprocess.run(
         [sys.executable, "-c", "from app.db import resolve_db_path;print(resolve_db_path())"],
         cwd=str(pythonpath), env=env, capture_output=True, text=True, timeout=60,
     )
-    assert proc.returncode == 0, proc.stderr
-    return Path(proc.stdout.strip())
 
 
 def test_two_pythonpaths_resolve_identically(tmp_path):
-    """证据用例 2(沙箱版): 经数据树(D)与经代码仓(C)导入, 解析结果必须相同。"""
-    data = tmp_path / "data-tree"
+    """证据用例 2(强化版, P2-2): 经数据树(D)与经代码仓(C)导入必须同解。
+
+    判别力:代码仓 C 里另放一个「陈旧镜像」库;旧版 app.db 经 C 导入会选中 C/data/sentiment.db
+    (旧代码上本用例必红),新版一律委托 data_root() → 兄弟 trade-data(D) ⇒ 两侧均 D。
+    """
+    code = _stage_code_tree(tmp_path)
+    data = code.parent / "trade-data"          # 兄弟布局(候选 B, 与 mac/云上同形)
     (data / "data").mkdir(parents=True)
     want = _make_db(data / "data" / "sentiment.db")
-    d_tree = tmp_path / "d-import"
-    d_tree.mkdir()
-    (d_tree / "app").symlink_to(REPO / "app")
-    (d_tree / "scripts").symlink_to(REPO / "scripts")
+    stale = _make_db(code / "data" / "sentiment.db")   # 代码仓陈旧镜像, 不得被选中
+    (data / "app").symlink_to(code / "app")            # 真实数据树布局: app/scripts 软链回代码仓
+    (data / "scripts").symlink_to(code / "scripts")
 
-    via_code = _run_resolve(REPO, data)
-    via_data = _run_resolve(d_tree, data)
-    assert via_code == via_data == want
+    via_code = _run_resolve(code)
+    via_data = _run_resolve(data)
+    assert via_code.returncode == 0, via_code.stderr
+    assert via_data.returncode == 0, via_data.stderr
+    assert Path(via_code.stdout.strip()) == Path(via_data.stdout.strip()) == want
+    assert Path(via_code.stdout.strip()) != stale, "不得回退读代码仓陈旧库"
+
+    # 非兄弟命名(候选 A)布局:新版两条导入路径必须给「同一个答案」——同 rc + 同一报错。
+    # 旧版经数据树会静默选中 altdata、经代码仓则另一条结果(本断言在旧代码上必红)。
+    root2 = tmp_path / "alt-root"        # 独立布局: 无兄弟 trade-data, 排除候选 B 掩蔽
+    code2 = _stage_code_tree(root2)
+    alt = code2.parent / "altdata"
+    (alt / "data").mkdir(parents=True)
+    _make_db(alt / "data" / "sentiment.db")
+    (alt / "app").symlink_to(code2 / "app")
+    (alt / "scripts").symlink_to(code2 / "scripts")
+    alt_via_code = _run_resolve(code2)
+    alt_via_data = _run_resolve(alt)
+    assert alt_via_code.returncode == alt_via_data.returncode != 0, (
+        "非兄弟布局两条导入路径必须同解(新版 = 同一条响亮失败)"
+    )
+    assert alt_via_code.stderr == alt_via_data.stderr
+
+
+def test_non_sibling_data_tree_needs_explicit_repo_env(tmp_path):
+    """P2-1 声明用例: 数据树非兄弟命名(候选 A 经 symlink)时 app.db 不可达, 须显式 env REPO。
+
+    原因: app.db 用 resolve 后的 `_CODE_ROOT` 定位 scripts, pick_repo.INVOKED_ROOT 恒 = 代码根,
+    候选 A(symlink 布局)不会触发。现网无活影响: 云上 D=trade-data、mac D=trade-data, 均与
+    C 兄弟 ⇒ 候选 B 命中; 只有「改名/异地挂载/临时副本」这类布局才需显式 REPO(设计 §2.2 批2
+    审查 P2-1 已登记)。本用例把该边界行为写死, 防将来误以为候选 A 仍可用。
+    """
+    code = _stage_code_tree(tmp_path)
+    data = code.parent / "altdata"               # 刻意不叫 trade-data: 候选 B 不成立
+    (data / "data").mkdir(parents=True)
+    want = _make_db(data / "data" / "sentiment.db")
+    (data / "app").symlink_to(code / "app")
+    (data / "scripts").symlink_to(code / "scripts")
+
+    no_env = _run_resolve(data)
+    assert no_env.returncode != 0, "非兄弟布局无 env 时新版应响亮失败(不静默读代码根)"
+    assert "找不到 sentiment.db" in no_env.stderr
+
+    with_env = _run_resolve(data, {"REPO": str(data)})
+    assert with_env.returncode == 0, with_env.stderr
+    assert Path(with_env.stdout.strip()) == want, "显式 env REPO 必须恢复候选 A 语义"

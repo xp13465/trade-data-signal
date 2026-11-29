@@ -6,13 +6,16 @@
 # 不跑全量 export/deploy: 只动 simtrade.json 一个 key, 不碰其他产物, 不推 main。
 #
 # 云上由 trade-simtrade-export.timer 调用(22:55, 在 settle 22:50 之后)。
-# 手动重跑:
-#   REPO=/home/ubuntu/code/trade-data CODE=/home/ubuntu/code/trade-data-signal \
-#     bash scripts/simtrade_export_publish.sh
+# 手动重跑(无需 env;REPO/GIT_REPO 由 lib 按 $0 双布局推导,env 显式给出时优先):
+#   bash scripts/simtrade_export_publish.sh
 set -u
 
-REPO=${REPO:-/home/ubuntu/code/trade-data}
-CODE=${CODE:-/home/ubuntu/code/trade-data-signal}
+# #384 批3(2026-11-29):不再写死 /home 默认。REPO/GIT_REPO 由共享 lib 单点解析
+# (env 优先 → $0 双布局推导 → fail-loud),云上与 mac 都能自愈;见 scripts/lib/repo_paths.sh。
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/repo_paths.sh" \
+  || { echo "FATAL: scripts/lib/repo_paths.sh missing" >&2; exit 2; }
+resolve_repo "${BASH_SOURCE[0]}"
+CODE="$GIT_REPO"
 PY=${PY:-/usr/bin/python3}
 DATA="$REPO/static-site/data"
 LOG="$REPO/data/logs/simtrade_export.log"

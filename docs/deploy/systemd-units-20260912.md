@@ -83,7 +83,19 @@ PURGE_SECRET 值(本机全部 plist 一致):见 `/home/ubuntu/code/trade-data/.e
 | PATH | /opt/homebrew/bin:... | /usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin |
 | PURGE_SECRET | 见 §1.6 | 同左 |
 
-阶段4b 统一(2026-09-13;2026-10-16 新增 unit 同规):全部 42 service 均注入 `REPO`/`GIT_REPO`/`MAIN_REPO`(REPO=MAIN_REPO=/home/ubuntu/code/trade-data 数据目录,GIT_REPO=/home/ubuntu/code/trade-data-signal 代码仓,与 pick_repo.py 双仓判定一致,防 /Users 语义翻转)。个别任务保留特殊 env:ab-direction-anchor 额外有 `TRADE_DIR`(→ /home/ubuntu/code/trade-data-signal 代码仓)。
+阶段4b 统一(2026-09-13;2026-10-16 新增 unit 同规):绝大多数 service 注入 `REPO`/`GIT_REPO`/`MAIN_REPO`(REPO=MAIN_REPO=/home/ubuntu/code/trade-data 数据目录,GIT_REPO=/home/ubuntu/code/trade-data-signal 代码仓,与 pick_repo.py 双仓判定一致,防 /Users 语义翻转)。个别任务保留特殊 env:ab-direction-anchor 额外有 `TRADE_DIR`(→ /home/ubuntu/code/trade-data-signal 代码仓)。
+
+**#384 批3 补齐与别名登记(2026-11-29)**:原先 5 个 unit 缺 env(`trade-fof-nav-collect`/`trade-fof-nav-backfill`/`trade-ops-monitor`/`trade-simtrade-export`/`trade-sim-trade@`),现按设计 `docs/ops/repo-unify-design-20261127.md` §2.3 处置:
+- 4 个补齐 canonical 两行 `Environment=REPO=` + `Environment=GIT_REPO=`(`trade-sim-trade@` 冻结为已知例外,见下);
+- 旧别名统一登记映射到「代码根(GIT_REPO)」,**先登记、后改名**(逐步改为 canonical `GIT_REPO`,不一把梭):
+
+| 别名 env | 语义 | 映射到 | 现状 |
+|---|---|---|---|
+| `OPS_CODE_ROOT` | 代码根 | `GIT_REPO` | 仍保留(`trade-ops-monitor.service` 的 ExecStart 直接引用);已补 canonical 两行 |
+| `CODE` | 代码根 | `GIT_REPO` | 仍保留(`trade-simtrade-export.service` 兼容旧手动 SOP);脚本已改用 `GIT_REPO` |
+| `TRADE_DIR` | 代码根 | `GIT_REPO` | 仍保留(`trade-ab-direction-anchor.service`);已另有 canonical 两行 |
+
+- **已知例外(冻结,不改成 env)**:`trade-sim-trade@.service` —— 云上单点模板、ExecStart 全绝对路径、改仓名才会断,改成 env 收益低/风险高(设计 §3 冻结面)。由 `scripts/check_unit_repo_env.py` 例外表逐条登记,**条目只减不增**。
 
 ## 2. 41 个周期任务完整对照表 + unit 内容
 
@@ -1783,6 +1795,7 @@ Type=oneshot
 User=ubuntu
 WorkingDirectory=/home/ubuntu/code/trade-data
 Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=OPS_DELIVERY_EVIDENCE_ENABLED=1
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/run_fof_nav_collect.sh
 TimeoutStartSec=600
@@ -1821,6 +1834,7 @@ Type=oneshot
 User=ubuntu
 WorkingDirectory=/home/ubuntu/code/trade-data
 Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=OPS_DELIVERY_EVIDENCE_ENABLED=1
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/run_fof_nav_backfill.sh
 TimeoutStartSec=900
@@ -1869,6 +1883,8 @@ Type=oneshot
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=OPS_CODE_ROOT=/home/ubuntu/code/trade-data-signal
 Environment=OPS_CONFIG=/etc/trade-ops-monitor/collector.json
 Environment=PYTHONDONTWRITEBYTECODE=1
@@ -1948,7 +1964,9 @@ WorkingDirectory=/home/ubuntu/code/trade-data-signal
 Environment=TZ=Asia/Shanghai
 Environment=PYTHONUNBUFFERED=1
 Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=CODE=/home/ubuntu/code/trade-data-signal
+# 只导出 simtrade.json 一个文件并走 upload-data-files(data/ 前缀), 不跑全量 export/deploy, 不推 main。
 ExecStart=/bin/bash /home/ubuntu/code/trade-data-signal/scripts/simtrade_export_publish.sh
 TimeoutStartSec=300
 Nice=10

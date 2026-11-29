@@ -55,6 +55,7 @@
 |---|---|
 | scripts/check-dual-src/check_dual_src_sync.py | 双树代码同步核对,临时/手动跑,未挂链 |
 | scripts/check_data_integrity.py | 数据完整性抽查,手动跑,未挂链 |
+| scripts/check_unit_repo_env.py | #384 批3 新增的 systemd unit env 只读审计(#384 批3 / 设计 `docs/ops/repo-unify-design-20261127.md` §2.3):检查 trade-*.service 是否成对带 REPO+GIT_REPO(或脚本自身 source `scripts/lib/repo_paths.sh` 推导)、别名 OPS_CODE_ROOT/CODE/TRADE_DIR 是否已有 canonical 映射、例外表 `trade-sim-trade@.service` 是否只减不增。**批3 只要求可手跑 + 云上改后核验(默认 `/etc/systemd/system`),未挂 CI/merge/云上 timer**;若后续纳入巡检(如接 `cloud_unit_patrol.sh` 第四段)必须移入上表闸门并补失效/误伤/接手三栏 |
 | scripts/check_doc_staleness.py | 文档陈旧度抽查,手动跑,未挂链 |
 | scripts/check_ds_resilience.py | 数据源韧性排查,手动跑,未挂链 |
 | scripts/check_failed_units.py | 失败单元可见性(#196 机制),未挂链(生产实跑实证见 #203) |

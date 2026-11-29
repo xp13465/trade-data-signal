@@ -8,6 +8,8 @@ Type=oneshot
 User=ubuntu
 Group=ubuntu
 WorkingDirectory=/
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=OPS_CODE_ROOT=/home/ubuntu/code/trade-data-signal
 Environment=OPS_CONFIG=/etc/trade-ops-monitor/collector.json
 Environment=PYTHONDONTWRITEBYTECODE=1

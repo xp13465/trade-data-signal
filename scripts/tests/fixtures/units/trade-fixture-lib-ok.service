@@ -1,0 +1,8 @@
+[Unit]
+Description=Fixture: 无 env 但脚本自带 lib 推导证明(R1 好样本)
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash scripts/tests/fixtures/units/scripts/run_with_lib.sh
