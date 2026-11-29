@@ -230,7 +230,9 @@ data/sim_trade.db(append-only 账本)
 - **发布脚本** `scripts/simtrade_export_publish.sh`:导出后只上传 `simtrade.json` 一个文件,
   **不跑全量 export/deploy、不推 main**。
 - **定时** `docs/ops/systemd/trade-simtrade-export.{service,timer}`:交易日 22:55(settle 22:50 之后),
-  `Persistent=false`。手动补跑:`REPO=/home/ubuntu/code/trade-data CODE=/home/ubuntu/code/trade-data-signal bash scripts/simtrade_export_publish.sh`。
+  `Persistent=false`。手动补跑:`bash scripts/simtrade_export_publish.sh`(脚本经
+  `scripts/lib/repo_paths.sh` 按布局自动解析两根, 无需手写 REPO/GIT_REPO; 云上手跑请在代码仓
+  目录执行)。
 - **前端** `static-site/admin/ops.html` 导航新增 `data-tab="simtrade"`;`ops.js` 的 `loadSimTrade()`
   取 `/data/simtrade.json`(404 按「账本运行中,暂无记录」处理,不进全局错误条)。
   四个区块:当前持仓 / 成交流水 / 累计指标双口径 / 每日运行状态;回填对照未配置时显示原因。
