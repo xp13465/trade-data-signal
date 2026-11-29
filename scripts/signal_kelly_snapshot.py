@@ -23,12 +23,26 @@
       ⚠️ 防前视 (§5.1⑥): 窗口/阈值只用 t 之前(含 t-1)的数据计算, 绝不用全期分位/未来数据反推。
     - 突变的绝对下限: 窗口均值 < ABS_FLOOR_MEAN(500元, 小模式如 E 百元量级)时,
       单日 |Δ| > ABS_FLOOR_DELTA(200元) 仍算 pp_jump(防小模式逃逸)。
+    - 价格补全重算降级(P3, 2026-11-29 告警风暴 RCA §1.2):
+      快照行记录 data_max_date = 当次回测可用 etf_daily 价格数据截止日(与
+      signal_kelly_backtest._etf_daily_today_ready 同标准: 当日 close 非空且 etf_name<>etf_code
+      的真实行覆盖率 >= 95%, 未就绪则回退上一就绪交易日, 盘中占位价不算到齐)。
+      突变检测分三态(判别真故障维度不丢):
+      ① 同一 max_signal_date 且 data_max_date 未变 ⇒ 正常突变检测 → critical(真突变);
+      ② 同一 max_signal_date 但 data_max_date 变了 ⇒ 价格补全后的重算 → 降级 WARN(warning
+         聚合批, 非 critical), 正文给出「n/m 不变 + 多模式 Δ 同值 = 同批交易重新定价」判据;
+      ③ max_signal_date 前进(新信号批次, 交易集合变更) ⇒ 不做同口径日间比较, 跳过突变检测
+         (新信号带来的累计收益自然抬升不是异常)。
+      旧行(本字段上线前快照)无 data_max_date ⇒ 无法区分, 保持原判定(critical)并打日志。
     - 发布日(快照 version 变化)豁免突变告警; 停滞档不设趋势门(缺失即告警)。
-    - 告警走 scripts/notify.py send()(邮件+飞书同 body, §23.10), dedup-key+24h 防抖。
+    - 告警走 scripts/notify.py(邮件+飞书同 body, §23.10): critical 走 send(severe=True);
+      价格补全重算 WARN 走 send_tiered(tier=warning) 入 30min 聚合批。dedup-key+24h 防抖。
 
 输入依赖:
     - static-site/data/signal_kelly_backtest.json (回测统计, export.py 生成)
     - static-site/data/signal_kelly_trades.json   (交易记录, 同批生成)
+    - <REPO 同级>/trade-data/data/etf_national_team.db 的 etf_daily(价格数据截止日; env
+      ETF_NATIONAL_DB 可显式指定 DB 路径, 缺失时 data_max_date 记空并退回旧判定)
 输出:
     - static-site/data/signal_kelly_snapshots/YYYYMMDD.json (全量快照)
     - static-site/data/signal_kelly_snapshots/index.json     (迷你演进序列)
@@ -58,6 +72,7 @@
 import argparse
 import json
 import os
+import sqlite3
 import statistics
 import sys
 from datetime import datetime
@@ -93,6 +108,11 @@ STAGNATION_LAG_ALERT_TD = 3       # 停滞档: max_signal_date 落后 ≥3 个�
                                   #   延迟(2026-09-12 周六误报: 9-11 周五有 buy 但 9-14 周一才成交,
                                   #   max_signal_date 停 9-9, 自然日 lag=2 被误报)
 DEDUP_WINDOW = 86400              # dedup 防抖窗口(24h)
+# 价格数据截止日(data_max_date)口径 —— 与 signal_kelly_backtest._etf_daily_today_ready 同标准
+PRICE_READY_COVERAGE = 0.95       # 当日真实 close(close 非空 且 etf_name<>etf_code)行覆盖率门槛
+PRICE_LOOKBACK_DAYS = 5           # 当日未就绪时, 最多向前回退几个日档找上一就绪交易日
+REPRICE_SAME_DELTA_EPS = 0.01     # 多模式 Δ 视为「同值」的容差(元), 同批交易重定价判据
+ETF_DB_ENV = "ETF_NATIONAL_DB"    # 显式指定 etf_national_team.db 路径(测试/运维逃生门)
 MUTATION_RATIO = 0.30             # 防污染: 单日 total_return 相对上一快照日突变比 >30% 视为污染
                                   #   (sig_main all 全史累计收益每日正常波动 <1%, 30% 必为数据污染;
                                   #    2026-09-10 P0: 9/8 accum_nav 残留致 G/H/I 虚高 ~82%)
@@ -108,6 +128,87 @@ def _resolve_ro_frame(path_str: str) -> Path:
     if not path.is_absolute():
         path = DEFAULT_DATA_DIR / path
     return path
+
+
+def get_etf_db_path() -> Path | None:
+    """etf_national_team.db 路径: env 显式 > 同级 trade-data 主库 > 本仓 data/(镜像)。
+
+    与 signal_kelly_backtest._get_etf_db_path 同族(主库优先, 回退镜像), 另加 env 逃生门
+    便于测试/运维显式指定。找不到返回 None(调用方记 data_max_date 为空并退回旧判定)。
+    """
+    env_path = os.environ.get(ETF_DB_ENV)
+    if env_path:
+        return Path(env_path)
+    for candidate in (
+        ROOT.parent / "trade-data" / "data" / "etf_national_team.db",
+        ROOT / "data" / "etf_national_team.db",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def get_price_data_max_date(db_path: Path | None = None,
+                            min_coverage: float = PRICE_READY_COVERAGE) -> tuple[str, str, float, str]:
+    """价格数据截止日 data_max_date: etf_daily 最新「真实 close 就绪」日。
+
+    与 signal_kelly_backtest._etf_daily_today_ready 同标准(§5.1⑥ 防占位/防前视):
+    某日真实行 = close IS NOT NULL AND etf_name <> etf_code; 真实行覆盖率 >= min_coverage
+    才算该日价格到齐。当日未就绪(盘中占位行/覆盖率不足)时向前回退上一就绪交易日,
+    绝不把占位价当「数据已到齐」(RCA §1.2 风险提示)。
+
+    Returns:
+        (data_max_date, raw_max_date, coverage, note)
+        data_max_date = 回测实际可用价格截止日(YYYYMMDD, 无则 "")
+        raw_max_date  = etf_daily MAX(date) 原始最新日
+        coverage      = data_max_date 该日真实 close 覆盖率
+        note          = 异常/回退说明(空串=正常)
+    """
+    db_path = Path(db_path) if db_path is not None else get_etf_db_path()
+    if db_path is None or not db_path.exists():
+        return "", "", 0.0, f"etf DB 不存在({db_path})"
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=30.0)
+        try:
+            row = conn.execute("SELECT MAX(date) FROM etf_daily").fetchone()
+            raw_max = str(row[0] or "") if row else ""
+            if not raw_max:
+                return "", "", 0.0, "etf_daily 无数据"
+            cursor = raw_max
+            last_cov = 0.0
+            raw_cov = 0.0  # 原始最新日(raw_max)的真实 close 覆盖率, 供 note 写「未就绪日」证据
+            for _ in range(max(PRICE_LOOKBACK_DAYS, 1)):
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM etf_daily WHERE date=?", (cursor,)
+                ).fetchone()[0]
+                if total:
+                    closed = conn.execute(
+                        "SELECT COUNT(*) FROM etf_daily WHERE date=? AND close IS NOT NULL "
+                        "AND etf_name <> etf_code", (cursor,)
+                    ).fetchone()[0]
+                    last_cov = closed / total
+                    if cursor == raw_max:
+                        raw_cov = last_cov
+                    if last_cov >= min_coverage:
+                        note = ""
+                        if cursor != raw_max:
+                            note = (f"raw max={raw_max} 未就绪(该日真实 close 覆盖 "
+                                    f"{raw_cov:.1%} < {min_coverage:.0%}), "
+                                    f"回退上一就绪交易日 {cursor}")
+                        return cursor, raw_max, last_cov, note
+                nxt = conn.execute(
+                    "SELECT MAX(date) FROM etf_daily WHERE date < ?", (cursor,)
+                ).fetchone()
+                nxt_date = str(nxt[0] or "") if nxt else ""
+                if not nxt_date:
+                    break
+                cursor = nxt_date
+            return cursor, raw_max, last_cov, (
+                f"近 {PRICE_LOOKBACK_DAYS} 个日档均无真实 close 就绪日(最近覆盖 {last_cov:.1%})")
+        finally:
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        return "", "", 0.0, f"读取 etf_daily 失败: {exc}"
 
 
 def load_backtest(data_dir: Path) -> dict:
@@ -216,11 +317,17 @@ def build_snapshot(data_dir: Path) -> dict:
     quadrants = bt.get("quadrants", {})
     max_signal_date, recent10 = scan_trades(trades)
     write_posrating_file(data_dir, bt, trades)
+    data_max_date, raw_max_date, cov, note = get_price_data_max_date()
+    if note:
+        log(f"价格数据截止日: data_max_date={data_max_date or '未知'} "
+            f"(raw={raw_max_date or '?'}, 覆盖={cov:.1%}) {note}")
     snapshot = {
         "date": datetime.now().strftime("%Y%m%d"),
         "generated_at": bt.get("generated_at"),
         "version": SNAPSHOT_VERSION,
         "max_signal_date": max_signal_date or "",
+        "data_max_date": data_max_date,
+        "data_raw_max_date": raw_max_date,
         "quadrants": extract_quadrant_subset(quadrants),
         "recent_trades": {
             "fields": [f for f in trades.get("fields", [])],
@@ -290,6 +397,7 @@ def append_to_index(index: dict, snapshot: dict) -> None:
        (重建 index 时 9/8 G/H/I 自动拦截成 null, 演进曲线无尖峰; A-F/J 正常值保留)。
     """
     day_row = {"d": snapshot["date"], "m": snapshot["max_signal_date"],
+               "p": snapshot.get("data_max_date") or None,
                "v": snapshot["version"], "modes": {}}
     for mode, mdata in _sig_main_all(snapshot).items():
         tr = mdata.get("total_return")
@@ -356,6 +464,28 @@ def _send_notify(subject: str, body: str, severe: bool, dry_run: bool,
             notify.update_dedup(dedup_key)
 
 
+def _send_warning(subject: str, body: str, dry_run: bool,
+                  dedup_key: str | None = None) -> None:
+    """WARN 档(价格补全重算等形态降级): 走 notify 三级路由 warning 批, 非 critical。
+
+    与 _send_notify 同款 dedup-key+24h 防抖(避免 02:00/16:35/21:00 多次跑重复入批);
+    warning 批由 schedule_monitor 的 flush_warning_batch 定期聚合发出, 仍是「可见告警」
+    (形态降级不是静音, 新 key 首报进批)。dry-run 不写 buffer / 不动 dedup。
+    """
+    import notify
+    if dedup_key and not dry_run and notify.check_dedup(dedup_key, DEDUP_WINDOW):
+        log(f"[dedup] suppress {dedup_key}(24h 内已告警)")
+        return
+    if dry_run:
+        log(f"[dry-run] 将发 WARN(warning 批): {subject}")
+        return
+    res = notify.send_tiered(subject, body, tier="warning", dry_run=False)
+    ok = bool(res.get("deferred")) or any(
+        res.get(ch) for ch in ("email", "telegram", "feishu"))
+    if dedup_key and ok:
+        notify.update_dedup(dedup_key)
+
+
 def detect_posrating_stale(data_dir: Path, index: dict) -> list[dict]:
     """latest_posrating.json 停更检测(#54 方案B: 首页 K 档评级动态源)。
 
@@ -409,8 +539,49 @@ def detect_stagnation(index: dict, today_str: str) -> list[dict]:
     return []
 
 
+def _reprice_same_delta_evidence(latest: dict, prev1: dict) -> dict:
+    """「同批交易重定价」判据: 同日多模式单日 Δ 是否完全同值(RCA §1.2 证据形态)。
+
+    价格补全重算时, 同一组交易被重新估值 → 多个模式的 total_return 抬升额完全同值
+    (11-28 误报样本 A/B/C/D/E/K 均 +61.58)。真市场风格切换下各模式持仓不同, Δ 不会整组同值。
+    仅作 WARN 正文的辅助判据(不改变是否告警), 供人工快速判别。
+    """
+    deltas = {}
+    for mode, md in latest.get("modes", {}).items():
+        if not isinstance(md, dict):
+            continue
+        tr = md.get("tr")
+        n = md.get("n") or 0
+        if tr is None or n < MIN_N:
+            continue
+        pm = prev1.get("modes", {}).get(mode)
+        if isinstance(pm, dict) and isinstance(pm.get("tr"), (int, float)):
+            deltas[mode] = round(tr - pm["tr"], 2)
+    groups: list[list[str]] = []
+    for mode, delta in sorted(deltas.items(), key=lambda kv: (-kv[1], kv[0])):
+        for group in groups:
+            if abs(deltas[group[0]] - delta) <= REPRICE_SAME_DELTA_EPS:
+                group.append(mode)
+                break
+        else:
+            groups.append([mode])
+    same_groups = [g for g in groups if len(g) >= 2]
+    return {
+        "delta_by_mode": deltas,
+        "same_delta_groups": same_groups,
+        "same_delta": bool(same_groups),
+    }
+
+
 def detect_mutation(index: dict) -> list[dict]:
-    """突变档: 今日 vs 滚动窗口(近 60 日, 含昨天不含今天)。"""
+    """突变档: 今日 vs 滚动窗口(近 60 日, 含昨天不含今天)。
+
+    P3 三态分类(2026-11-29 RCA §1.2, 见模块 docstring):
+    - 同一 max_signal_date 且 data_max_date 未变 → 正常突变(返回的 alert 不带 degraded);
+    - 同一 max_signal_date 但 data_max_date 变了 → 价格补全后重算 → alert 带 degraded=True;
+    - max_signal_date 前进(新信号批次) → 不比较, 直接返回 []。
+    旧行无 data_max_date(p)字段 → 无法区分, 保持原判定并打日志。
+    """
     days = index.get("days", [])
     if len(days) < 2:
         return []
@@ -420,6 +591,25 @@ def detect_mutation(index: dict) -> list[dict]:
         return []
     prev1 = prevs[-1]
     prev2 = prevs[-2] if len(prevs) >= 2 else None
+    latest_m = str(latest.get("m") or "")
+    prev_m = str(prev1.get("m") or "")
+    latest_p = latest.get("p") or None
+    prev_p = prev1.get("p") or None
+    degraded = False
+    if latest_m and prev_m and latest_m != prev_m:
+        # ③ 新信号批次: 交易集合已变, 累计收益抬升不是异常(新信号/口径变化不误伤)
+        log(f"max_signal_date 前进 {prev_m}→{latest_m}(新信号批次, 交易集合变更), "
+            f"跳过突变检测(非同一批交易的日间比较)")
+        return []
+    if latest_m and prev_m and latest_m == prev_m:
+        if latest_p and prev_p and latest_p != prev_p:
+            degraded = True
+            log(f"[WARN] 价格数据补全后重算: max_signal_date={latest_m} 未变, "
+                f"data_max_date {prev_p}→{latest_p}, 突变判定降级为 WARN(非 critical)")
+        elif bool(latest_p) != bool(prev_p):
+            log(f"data_max_date 字段缺失一侧(今日={latest_p or '无'}, 昨日={prev_p or '无'}), "
+                f"无法区分价格补全重算, 保持原判定(critical)")
+    reprice_evidence = _reprice_same_delta_evidence(latest, prev1) if degraded else None
     today_modes = latest.get("modes", {})
     alerts = []
     for mode, mdata in today_modes.items():
@@ -461,14 +651,18 @@ def detect_mutation(index: dict) -> list[dict]:
         # 仍会让"std 大但相对波动正常"(G 今日 5.8σ=4.2% 属正常)误报, 故删除;
         # 只保留两条纯相对口径组合: std 偏离+相对日波幅 双确认 / 相对日波幅+连续两日同向
         if (std_jump and pp_jump) or (pp_jump and dir_confirmed):
-            alerts.append({
+            alert = {
                 "type": "mutation", "mode": mode, "n": today_n,
                 "today_tr": round(today_tr, 2), "mean": round(mean, 2),
                 "std": round(std, 2) if std else 0,
                 "day_delta": round(day_delta, 2),
                 "detail": f"[{mode}] 今日 total_return={today_tr:.2f}, "
                           f"窗口均值={mean:.2f}, std={std:.2f}, 单日Δ={day_delta:+.2f}",
-            })
+            }
+            if degraded:
+                alert["degraded"] = True
+                alert["reprice_evidence"] = reprice_evidence
+            alerts.append(alert)
     return alerts
 
 
@@ -485,17 +679,20 @@ def run_check(data_dir: Path, dry_run: bool) -> int:
     # 发布日豁免: 今日 version != 昨日 version
     prev_ver = index.get("days", [])[-2].get("v") if len(index.get("days", [])) >= 2 else ""
     latest_ver = index.get("days", [])[-1].get("v") if index.get("days", []) else ""
+    mutation_detected: list[dict] = []
     if prev_ver and latest_ver and prev_ver != latest_ver:
         log("发布日(version 变化), 豁免突变告警")
     else:
-        alerts += detect_mutation(index)
-    if not alerts:
+        mutation_detected = detect_mutation(index)
+    # P3 三态: degraded=价格补全重算(走 warning 批), 其余=真突变 critical
+    mutation_alerts = [a for a in mutation_detected if not a.get("degraded")]
+    reprice_alerts = [a for a in mutation_detected if a.get("degraded")]
+    if not alerts and not mutation_detected:
         log(f"告警检测通过: 最新快照天={days[-1].get('d')} "
             f"max_signal_date={days[-1].get('m')}")
         return 0
     # 多条同 type=mutation 合并为 1 条发送(#109 根因2: G/H/I 各自独立 dedup key
     # 各打各的=一次 3 条轰炸; 合并后标题前缀 mode 列表, detail 逐 mode 列出)
-    mutation_alerts = [a for a in alerts if a["type"] == "mutation"]
     other_alerts = [a for a in alerts if a["type"] != "mutation"]
     for a in other_alerts:
         subject = "[告警] 信号凯利回测停滞" if a["type"] in ("stagnation", "posrating_stale") else "[告警] 信号凯利回测指标突变"
@@ -531,7 +728,8 @@ def run_check(data_dir: Path, dry_run: bool) -> int:
         body_lines = [subject, "判定档位: mutation"]
         for a in mutation_alerts:
             body_lines.append(a.get("detail", ""))
-        body_lines.append(f"数据截止日: {days[-1].get('d')} 快照 / max_signal_date={days[-1].get('m')}")
+        body_lines.append(f"数据截止日: {days[-1].get('d')} 快照 / max_signal_date={days[-1].get('m')}"
+                          f" / 价格数据截止日 data_max_date={days[-1].get('p') or '未知'}")
         n_str = ", ".join(f"{a.get('mode')}={a.get('n')}" for a in mutation_alerts)
         body_lines.append(f"样本数 {n_str} (门 ≥{MIN_N})")
         body_lines.append("影响面提示: 回测 total_return 突变可能源于价格库数据缺口"
@@ -551,6 +749,48 @@ def run_check(data_dir: Path, dry_run: bool) -> int:
         else:
             _send_notify(subject, body, severe=True,
                          dry_run=dry_run, dedup_key=dedup_key)
+    if reprice_alerts:
+        # P3(2026-11-29 RCA §1.2): 同一 max_signal_date + 价格数据补全导致的重算 = WARN 降级。
+        # 不是静音: 走 warning 聚合批(30min 内多条合并发出), 正文保留判据 + 建议, 供人工复核;
+        # 真突变(同口径、data_max_date 未变)仍走上方 critical 通道。
+        modes = "/".join(sorted(a.get("mode", "?") for a in reprice_alerts))
+        subject = f"[告警] 信号凯利回测指标重算(WARN·价格补全): {modes}"
+        latest_row = days[-1]
+        prev_row = days[-2] if len(days) >= 2 else {}
+        body_lines = [
+            subject,
+            "判定档位: mutation_reprice(WARN, 非 critical —— 形态降级不是静音)",
+            f"max_signal_date 未变({latest_row.get('m')}), 非新信号批次; "
+            f"价格数据截止日 data_max_date {prev_row.get('p') or '未知'} → "
+            f"{latest_row.get('p') or '未知'}(价格补全后重算)",
+        ]
+        for a in reprice_alerts:
+            body_lines.append(a.get("detail", ""))
+        n_str = ", ".join(f"{a.get('mode')}={a.get('n')}" for a in reprice_alerts)
+        body_lines.append(f"样本数 {n_str} (门 ≥{MIN_N})")
+        ev = reprice_alerts[0].get("reprice_evidence") or {}
+        same_groups = ev.get("same_delta_groups") or []
+        if same_groups:
+            delta = ev.get("delta_by_mode", {}).get(same_groups[0][0])
+            body_lines.append(
+                f"判别依据(可证伪): 同一 max_signal_date + 样本 n 不变 + "
+                f"多模式 Δ 同值({'/'.join(same_groups[0])} 均 {delta:+.2f} 元) = "
+                f"同一批交易被重新定价(价格补全), 不是市场风格切换; "
+                f"若 m/n 同时变化或多模式 Δ 不同, 应按真突变人工复查。")
+        else:
+            body_lines.append(
+                "判别依据: 同一 max_signal_date 但 data_max_date 变化 = 价格补全重算; "
+                "本次各模式 Δ 未整组同值, 请人工复核是否同批交易重定价。")
+        body_lines.append("影响面提示: 回测 total_return 变化源于价格库补齐(非信号/口径变化); "
+                          "建议查 check_data_integrity 价格滞后告警; "
+                          "若 Δ 量级异常(远超历史日波)请人工复核最近成交明细。")
+        body_lines.append(f"数据截止日: {latest_row.get('d')} 快照 / "
+                          f"max_signal_date={latest_row.get('m')}")
+        body = "\n".join(body_lines)
+        dedup_key = f"sigkelly_snapshot_mutation_reprice_{today_str}"
+        log(f"[WARN] 价格补全后重算(非 critical): modes=[{modes}] "
+            f"data_max_date={prev_row.get('p')}→{latest_row.get('p')}")
+        _send_warning(subject, body, dry_run=dry_run, dedup_key=dedup_key)
     return 1
 
 

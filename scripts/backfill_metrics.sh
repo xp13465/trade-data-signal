@@ -54,6 +54,11 @@ fi
 #    index.json, 检测 max_signal_date 停滞(≥2 交易日) + total_return 突变(相对口径: 单日|Δ|>
 #    窗口均值×5% + dir_confirmed 同向确认, 多 mode 合并单条, 详见 signal_kelly_snapshot.py docstring),
 #    走 notify.py 邮件+飞书同 body(dedup 24h)。
+#    [2026-11-29 P3 价格补全重算降级] 突变检测三态: ①同 max_signal_date + data_max_date(etf_daily
+#    最新真实 close 就绪日)未变 ⇒ critical 真突变; ②同 max_signal_date + data_max_date 变了
+#    (价格补全后同一批交易被重新定价, 非市场风格切换) ⇒ 降级 warning 聚合批(正文带「样本 n 不变 +
+#    多模式 Δ 同值」可证伪判据, 非静音), 走 send_tiered(tier="warning"); ③max_signal_date 前进
+#    (新信号批次) ⇒ 跳过日间比较。data_max_date 与回测 _etf_daily_today_ready 同标准(占位价不算到齐)。
 #    数据目录必须显式 --data-dir "$REPO/static-site/data"(与 export.py 写侧一致; snapshot.py
 #    resolve 回 trade/scripts 时默认 data-dir 落 trade 侧旧目录, 与 export 写侧不一致, 故显式传参)。
 #    [2026-09-09 #84 C4] sigkelly 停滞检查已从 backfill 退出码剥离: snapshot.py 检测到停滞/突变
@@ -66,7 +71,7 @@ snap_rc=${PIPESTATUS[0]}
 if [ "$snap_rc" -eq 0 ]; then
     echo "  signal_kelly_snapshot --check 通过(无告警)" | tee -a "$LOG"
 elif [ "$snap_rc" -eq 1 ]; then
-    echo "⚠ signal_kelly_snapshot --check 检测到告警(停滞/突变, 正常路径), 已由 snapshot 独立告警通道发出(邮件+飞书 dedup24h), 不阻塞 backfill(#84 C4)" | tee -a "$LOG"
+    echo "⚠ signal_kelly_snapshot --check 检测到告警(停滞/突变 critical/价格补全重算 warning, 正常路径), 已由 snapshot 独立告警通道发出(critical 即时邮件+飞书 / warning 入聚合批, dedup24h), 不阻塞 backfill(#84 C4)" | tee -a "$LOG"
 else
     echo "⚠ signal_kelly_snapshot --check 脚本异常(退出码 $snap_rc, 非预期), 不阻塞 backfill(独立告警通道 #84 C4)" | tee -a "$LOG"
 fi
