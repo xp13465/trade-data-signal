@@ -29,8 +29,8 @@ akshare 等多源 fallback 兜底,间歇封禁后 backfill-evening 槽位补回�
 退出码:0=无真失败(全成功或仅凌晨槽数据源缺口);1=存在至少一个真失败
        (含非凌晨槽多源皆败)。
 
-输入依赖:REPO 环境变量指向主库目录(由 backfill_metrics.sh 设定,默认
-/Users/linhuichen/code/trade-data);cwd 须在 REPO(app.* import 依赖)。
+输入依赖:REPO 环境变量指向主库目录(由 backfill_metrics.sh 设定;未设时委托
+pick_repo.data_root() 按布局推导数据根,不再写死机器路径);cwd 须在 REPO(app.* import 依赖)。
 BACKFILL_SLOT 环境变量(backfill_metrics.sh L25 export,`date +%H%M`)用于槽位判定:
 02:00 凌晨槽、16:35/21:00 兜底槽。凌晨槽判定(2026-10-01 #132)不再依赖 env 串前缀
 (「0200」),改为 BACKFILL_SLOT 存在 + 实际时点 < 05:00 的宽限窗口——mac 休眠唤醒延迟致
@@ -46,7 +46,10 @@ import sys
 
 # REPO 环境变量优先(backfill_metrics.sh 已 export), 与 signal_kelly_snapshot.py 同模式:
 # 独立脚本 sys.path[0]=脚本目录(REPO/scripts), 不含 REPO 主目录, 需显式注入才能 import app.*。
-_REPO = os.environ.get("REPO", "/Users/linhuichen/code/trade-data")
+# 未设 REPO 时委托 pick_repo.data_root()(#384 批4): 按布局推导数据根, 禁止写死机器路径。
+from pick_repo import data_root as _data_root  # noqa: E402
+
+_REPO = os.environ.get("REPO") or str(_data_root())
 if _REPO not in sys.path:
     sys.path.insert(0, _REPO)
 

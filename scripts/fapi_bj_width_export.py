@@ -25,7 +25,8 @@ CLI:
   python scripts/fapi_bj_width_export.py --no-upload  # 只导出不上传(本地自测/排查)
 
 依赖:
-  REPO env(默认 /Users/linhuichen/code/trade-data)决定读主库 DB 与写 static-site/data 的位置。
+  REPO env(未设时委托 pick_repo.data_root() 按布局推导数据根,#384 批4)决定读主库 DB 与
+  写 static-site/data 的位置。
 """
 from __future__ import annotations
 
@@ -50,7 +51,9 @@ except Exception:  # noqa: BLE001
     def subprocess_output_tail(_exc, limit=2000):  # noqa: D401
         return ""
 
-REPO = Path(os.environ.get("REPO", "/Users/linhuichen/code/trade-data"))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
+REPO = Path(os.environ.get("REPO") or data_root())  # 数据根(#384 批4): 禁止写死机器路径
 PY = REPO / ".venv" / "bin" / "python"
 
 # ── 复用 static-site/export.py(与 deploy.sh 同源查询逻辑)───────────────────────

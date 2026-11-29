@@ -126,9 +126,10 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-# 2026-10-28 #321: 用 absolute() 而非 resolve() —— scripts/ 是 trade-data -> trade 的
-# symlink, resolve() 会穿透到真实仓库根(云上/开发树不一致), 致默认台账路径落到另一棵树,
-# 表现为「台账不存在 ⇒ pass=null」。absolute() 保留调用侧路径形状, 与 $REPO 约定一致。
+# 2026-10-28 #321: 默认台账路径必须落在**调用侧数据树**, 不能穿透 symlink 落代码树。
+# #384 批4 判定: 保留 absolute() 字面路径 —— data_root() 会 resolve() 掉 <x>/scripts symlink 名
+# (linkrepo/scripts -> realrepo/scripts 时返回 realrepo), 与 #321 机检硬约束冲突。本文件
+# 不是候选列表型 REPO 解析, 不满足 data_root() 语义; 待批5 统一「调用侧字面根」helper 后再收编。
 ROOT = Path(__file__).absolute().parent.parent
 LEDGER_REL = Path("data") / "alerts" / "alert_ledger.jsonl"
 

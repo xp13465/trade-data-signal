@@ -51,6 +51,8 @@ import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
 try:  # 线上 R2 fetch 的 CA 证书: 优先 certifi; 裸系统 python 无 certifi 时回退 unverified
     import certifi as _certifi
 except ImportError:  # pragma: no cover
@@ -966,20 +968,14 @@ def check_etf_since_return(data_dir: Path) -> CheckResult:
 
 
 def _db_candidates(db_name: str) -> list[Path]:
-    """候选主库路径: env REPO/GIT_REPO 优先(单仓/双仓), 回退 macOS 本机 trade-data/trade。
+    """候选主库路径: 单一数据根 pick_repo.data_root()(#384 批4 收敛重复候选列表)。
 
-    云上单仓(REPO=GIT_REPO)下 env 注入同一仓, 主库即 $REPO/data/<db_name>;
-    本机双仓无 env 时回退 trade-data/trade 镜像, 行为不变。
+    原实现自建「env REPO/GIT_REPO + mac 硬编码 trade-data/trade」候选, 把代码仓
+    (陈旧镜像)也当数据候选;现统一委托 data_root(): env REPO(读侧守卫) → 布局派生。
+    云上单仓(REPO=GIT_REPO)与 mac 双仓行为均不变;无 env 时按布局确定性推导, 不猜日期。
     """
-    out: list[Path] = []
-    for root in (os.environ.get("REPO", ""), os.environ.get("GIT_REPO", ""),
-                 "/Users/linhuichen/code/trade-data", "/Users/linhuichen/code/trade"):
-        if not root:
-            continue
-        p = Path(root) / "data" / db_name
-        if p not in out:
-            out.append(p)
-    return out
+    p = data_root() / "data" / db_name
+    return [p]
 
 
 def _find_sentiment_db() -> Path | None:

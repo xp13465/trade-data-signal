@@ -133,8 +133,9 @@ if _SCRIPT_DIR not in sys.path:
 from app.collector.nav_placeholder_defense import CANDIDATE_WHERE, is_placeholder_row, trading_gap_between  # noqa: E402
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 from notify_sent import notify_sent  # noqa: E402  (#241 同族: notify 真发出判据唯一实现, 不看 rc)
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
-DEFAULT_REPO = Path(os.environ.get("REPO", "/Users/linhuichen/code/trade-data"))
+DEFAULT_REPO = Path(os.environ.get("REPO") or data_root())  # 未设 REPO 时按布局派生数据根, 禁止写死机器路径
 REPO = DEFAULT_REPO  # --repo 可覆盖(见 main)
 
 # ── 阈值常量(来源注释: 全部有实测/出处依据) ──

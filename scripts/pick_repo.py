@@ -189,13 +189,20 @@ def _is_single_repo() -> bool:
     此时写 git 仓即写源树, 无需守卫误写拦截。
 
     单仓判定必须排除「独立源树 trade-data 仍存在」的情况(2026-09-12 F1):
-    macOS 双仓下 REPO=GIT_REPO=trade 若 trade-data 仍在, 仍是误写 git 仓, 不算单仓。"""
+    macOS 双仓下 REPO=GIT_REPO=trade 若 trade-data 仍在, 仍是误写 git 仓, 不算单仓。
+
+    2026-11-29(#384 批4 收编): MAIN_REPO 以**调用时** env 为准, 无 env 才回落模块常量。
+    模块常量在 import 时求值 —— 测试/子进程 import 后再改 MAIN_REPO env 时,
+    用冻结值会把「REPO=GIT_REPO=MAIN_REPO=tmp(单仓夹具)」误判成双仓而触发守卫;
+    生产 env 静态不变, 行为与改前一致。
+    """
+    main_repo = Path(os.environ.get("MAIN_REPO", "").strip() or str(MAIN_REPO)).resolve()
     repo = os.environ.get("REPO", "").strip()
     git = os.environ.get("GIT_REPO", "").strip()
     if (repo and git and Path(repo).resolve() == Path(git).resolve()
-            and (MAIN_REPO.resolve() == Path(git).resolve() or not MAIN_REPO.exists())):
+            and (main_repo == Path(git).resolve() or not main_repo.exists())):
         return True
-    return MAIN_REPO.resolve() == pick_git_repo().resolve()
+    return main_repo == pick_git_repo().resolve()
 
 
 def guard_deploy_source_tree(repo: Path | str) -> Path:

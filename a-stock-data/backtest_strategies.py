@@ -14,13 +14,20 @@
 """
 import os
 import sqlite3
+import sys
 import time
+from pathlib import Path
 import numpy as np
 import pandas as pd
 
 # REPO 基座:与 scripts/update_lab.sh 同一套环境变量约定(云上 systemd 设 REPO=/home/ubuntu/code/trade-data)。
-# REPO 未设时回退本机代码仓路径,保持本机直接跑(python backtest_strategies.py)行为与历史一致。
-REPO = os.environ.get('REPO', '/Users/linhuichen/code/trade')
+# #384 批4: REPO 未设时委托代码仓 scripts/pick_repo.data_root()(按布局派生数据根),
+# 不再写死机器路径。本文件位于 a-stock-data/(与 scripts/ 同属代码仓 C),故把 C/scripts 注入 sys.path
+# 以 import pick_repo;data_root() 经 env REPO → 布局派生落在数据树 D(trade-data)。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+from pick_repo import data_root as _data_root  # noqa: E402
+
+REPO = os.environ.get('REPO') or str(_data_root())
 
 STOCK_DB = os.path.join(REPO, 'data', 'stock_daily.db')
 SENT_DB = os.path.join(REPO, 'data', 'sentiment.db')

@@ -44,20 +44,12 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).absolute().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from ops_legacy_events import observe, dispatch, observe_failure, close_observe_failure  # noqa: E402
-# 数据仓候选: env 注入(REPO/GIT_REPO/MAIN_REPO, 与 pick_repo.candidate_repos 同类语义)优先,
-# 云上单仓(REPO=GIT_REPO=MAIN_REPO=/home/ubuntu/code/trade-data-signal)env 排最前;
-# env 缺失回退 macOS 本机 trade-data(向后兼容, 行为不变)。云上若仍用本机硬编码会读不到
-# static-site/data → 每轮 rc=2 且新鲜度兜底告警失守(2026-09-13 迁移残留修)。
-DEFAULT_REPO_CANDIDATES = [
-    Path(c) for c in (
-        os.environ.get("REPO", ""),
-        os.environ.get("GIT_REPO", ""),
-        os.environ.get("MAIN_REPO", ""),
-        "/Users/linhuichen/code/trade-data",
-    ) if c
-]
-DEFAULT_REPO = next((p for p in DEFAULT_REPO_CANDIDATES if (p / "static-site" / "data").exists()),
-                    DEFAULT_REPO_CANDIDATES[0])
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+# 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
+# #384 批4: 重复候选列表收敛为单源 data_root()(不再自建 env + mac 硬编码候选,
+# 防把代码仓陈旧镜像当数据候选)。env REPO 读侧守卫 → 布局派生, 行为边界见 pick_repo §1.4。
+DEFAULT_REPO_CANDIDATES = [data_root()]
+DEFAULT_REPO = DEFAULT_REPO_CANDIDATES[0]
 
 
 def load_daily_dates(snap_path: Path) -> tuple[list[str], dict]:
