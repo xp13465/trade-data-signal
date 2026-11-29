@@ -46,18 +46,14 @@ import sys
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_REPO = SCRIPT_DIR.parent
-_DEFAULT_DATA_CANDIDATES = [
-    Path(c) for c in (
-        os.environ.get("REPO", ""),
-        os.environ.get("GIT_REPO", ""),
-        os.environ.get("MAIN_REPO", ""),
-    ) if c
-] + [
-    DEFAULT_REPO.parent / "trade-data",            # 主仓布局: <repo>/../trade-data
-    Path("/Users/linhuichen/code/trade-data"),      # worktree 布局: .claude/worktrees/<agent> 下 parent 无 trade-data, 回退主仓数据仓
-]
-DEFAULT_DATA_REPO = next((p for p in _DEFAULT_DATA_CANDIDATES if (p / "static-site" / "data" / "index").exists()), _DEFAULT_DATA_CANDIDATES[0])
+DEFAULT_REPO = SCRIPT_DIR.parent  # 代码根(本文件读代码仓内快照/生成器/公示, 不随数据根变化)
+sys.path.insert(0, str(SCRIPT_DIR))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
+# 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
+# 不再自建 env + 主仓/本机 trade-data 硬编码候选(worktree 回退由调用方 --data-repo 显式给)。
+_DEFAULT_DATA_CANDIDATES = [data_root()]
+DEFAULT_DATA_REPO = _DEFAULT_DATA_CANDIDATES[0]
 
 RESULTS: list[tuple[str, bool, str]] = []
 

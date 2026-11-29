@@ -68,6 +68,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
 # ── 巡检消费端契约常量（check_failed_units.py 直接 import，避免两处清单漂移）──
 STATE_DIRNAME = "d1_sync_state"          # <REPO>/data/ 下的状态目录名
 ALERT_THRESHOLD = 2                      # 连续失败 >= 2 次才告警（#275 任务书口径）
@@ -84,11 +87,8 @@ CREDENTIAL_LABELS = {
 
 
 def default_state_dir() -> Path:
-    """状态目录默认值：$REPO/data/d1_sync_state，否则本文件所在仓根/data/...。"""
-    repo = os.environ.get("REPO")
-    if repo:
-        return Path(repo) / "data" / STATE_DIRNAME
-    return Path(__file__).absolute().parent.parent / "data" / STATE_DIRNAME
+    """状态目录默认值：$REPO/data/d1_sync_state；未设时走 pick_repo.data_root() 布局派生(#384 批4)。"""
+    return data_root() / "data" / STATE_DIRNAME
 
 
 def state_path(state_dir: Path, script: str) -> Path:

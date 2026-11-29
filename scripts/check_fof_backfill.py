@@ -46,17 +46,11 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).absolute().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 from ops_legacy_events import observe, dispatch, observe_failure, close_observe_failure  # noqa: E402
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
-DEFAULT_REPO_CANDIDATES = [
-    Path(c) for c in (
-        os.environ.get("REPO", ""),
-        os.environ.get("GIT_REPO", ""),
-        os.environ.get("MAIN_REPO", ""),
-        "/Users/linhuichen/code/trade-data",
-    ) if c
-]
-DEFAULT_REPO = next((p for p in DEFAULT_REPO_CANDIDATES if (p / "data" / "public_fund.db").exists()),
-                    DEFAULT_REPO_CANDIDATES[0])
+# 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
+DEFAULT_REPO_CANDIDATES = [data_root()]
+DEFAULT_REPO = DEFAULT_REPO_CANDIDATES[0]
 LAG_LIMIT_TRADING_DAYS = 7   # 用户拍板: >7 个交易日才告警(恰好 7 天不报)
 
 

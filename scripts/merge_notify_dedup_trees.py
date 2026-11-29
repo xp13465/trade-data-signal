@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# #384 批4 判定: dev-only(切换瞬态一次性运维工具, 无 systemd/cron/CI/deploy 调用方)——
+# 不接生产链路, 不委托 data_root(); 保留现有双树参数解析。
 """#245 L3e 切换瞬态配套: 合并两树 `data/notify_dedup.json`(幂等, 可反复跑)。
 
 背景(为什么需要它)

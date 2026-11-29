@@ -21,11 +21,15 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent.parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
 DEFAULT_STATE_REL = Path("data") / "logs" / ".backup_alert_streak.json"
 
 
 def default_state_path(repo=None):
-    root = Path(repo or os.environ.get("REPO") or os.getcwd())
+    # #384 批4: env REPO(读侧守卫) → 按布局派生; 不再回退 os.getcwd()(cwd 不可作为仓库身份)。
+    root = Path(repo) if repo else data_root()
     return root / DEFAULT_STATE_REL
 
 

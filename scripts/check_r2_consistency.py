@@ -44,15 +44,16 @@ try:
 except Exception:
     _SSL_CTX = ssl.create_default_context()  # 兜底：系统证书
 
-LOCAL_DATA = Path(__file__).resolve().parent.parent / "static-site" / "data"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pick_repo import code_root, data_root  # noqa: E402  (#384 批4: 两根唯一权威入口)
+
+LOCAL_DATA = code_root() / "static-site" / "data"
 
 # overfit 条目 local 双树探测的默认树序(B件 #57, 2026-08-25; 权威树优先):
-#   权威树=trade-data(overfit_monitor.sh REPO 打点后即时 upload_r2 上传源);
-#   git 渠道树=trade(deploy.sh rsync 兜底副本, 相对新打点滞后 ~20h 属常态非异常)。
-OVERFIT_LOCAL_TREES = [
-    "/Users/linhuichen/code/trade-data",
-    "/Users/linhuichen/code/trade",
-]
+#   权威树=data_root()(overfit_monitor.sh REPO 打点后即时 upload_r2 上传源);
+#   git 渠道树=code_root()(deploy.sh rsync 兜底副本, 相对新打点滞后 ~20h 属常态非异常)。
+# #384 批4: 原本机双树硬编码改为两根 authority 派生(env REPO/GIT_REPO → 布局推导)。
+OVERFIT_LOCAL_TREES = [str(data_root()), str(code_root())]
 TIMEOUT = 25
 # 传输用 Accept-Encoding: gzip(2026-10-05 #160 接线实测):云上(阿里云境内)→ CF 边缘
 # 未压缩下载极慢(concepts 32.3MB 需 95s;identity 下行 ~0.34MB/s),全量三站裸跑 >12min。
@@ -351,18 +352,15 @@ def _local_candidates(kind: str, local_rel: str) -> list[Path]:
     选型=双树任一与远端一致即 PASS(方案①强化), 不选「砍 local 只比 R2/CF」(方案②):
     「local 权威树 vs R2」是抓 R2 被旧库覆盖事故的唯一探针(2026-08-19 手动忘带 REPO 致
     R2 被 trade 侧旧库整体覆盖), 砍掉 local=把刚补上的盲区再挖开。
-    树序: REPO env > GIT_REPO env > 默认权威树 > 默认渠道树(env 缺省回落现值, 行为不变)。
+    树序: pick_repo.data_root()(env REPO → 布局派生) > pick_repo.code_root()(env GIT_REPO →
+    脚本祖先)(#384 批4 收敛为两根单源, 不再自建 env + 本机硬编码树序)。
     非 overfit 条目维持单树旧行为(走 deploy 链, local 与 R2 同批快照无此病灶)。
     """
     if not kind.startswith("overfit"):
         return [LOCAL_DATA / local_rel]
     seen: set[Path] = set()
     out: list[Path] = []
-    for tree in (
-        os.environ.get("REPO"),
-        os.environ.get("GIT_REPO"),
-        *OVERFIT_LOCAL_TREES,
-    ):
+    for tree in OVERFIT_LOCAL_TREES:
         if not tree:
             continue
         cand = (Path(tree) / "static-site" / "data" / local_rel).resolve()

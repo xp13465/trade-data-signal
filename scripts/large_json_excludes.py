@@ -85,7 +85,12 @@ _DEFAULT_STATICDATA = "/Users/linhuichen/code/trade-data-signal-staticdata"
 
 
 def staticdata_repo(repo_arg):
-    """解析 staticdata 仓库路径: --repo > env STATICDATA_REPO > 默认; 缺失时云上单仓回退。"""
+    """解析 staticdata 仓库路径: --repo > env STATICDATA_REPO > 默认; 缺失时云上单仓回退。
+
+    #384 批4 判定: 本文件只认「staticdata 独立备份仓」, 非数据根(data_root)/代码根(code_root)
+    语义 —— 它也不是待上传数据的读取入口, 强行套 data_root 会指错仓。故保持既有解析,
+    不加 data_root 委托; 机器路径由批5按 staticdata 仓位统一处理(设计 §2.4)。
+    """
     repo = repo_arg or os.environ.get("STATICDATA_REPO", _DEFAULT_STATICDATA)
     if not os.path.isdir(os.path.join(repo, ".git")):
         # 云上单仓: 本机硬编码路径不存在时回退 GIT_REPO 派生的 sibling 路径(同 staticdata_backup_async.sh)

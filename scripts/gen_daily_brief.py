@@ -59,7 +59,10 @@ except ImportError:  # pragma: no cover
 # ── 路径解析 ────────────────────────────────────────────────────────────
 # ROOT = scripts/ 的父目录(trade/,经 trade-data/scripts symlink resolve 后同此)
 ROOT = Path(__file__).resolve().parent.parent
-MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"))  # launchd 主库/主数据(与 update_all.sh REPO 一致); 云上单仓用 MAIN_REPO env 覆盖
+# launchd 主库/主数据(与 update_all.sh REPO 一致); 云上单仓用 MAIN_REPO env 覆盖。
+# #384 批4 判定: 本文件数据根收编在批5(设计 §2.4 明列), 本次只加注不改逻辑——此处仅用于
+# 定位 <数据根>/.env(第141行), 生产链路显式给 env 时行为不变。
+MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"))
 
 # ── 通知(2026-08-11 追加需求):邮件+飞书报告群 ──────────────────────────────
 # 补仓库根进 sys.path(2026-11-12 修):run_daily_brief.sh 以「直接执行脚本」方式调用时

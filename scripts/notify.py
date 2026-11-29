@@ -68,6 +68,7 @@ from pathlib import Path
 # #123 R4(2026-10-01): staticdata 备份失败分级判定纯函数(scripts/alert_denoise_rules.py,
 # 与 schedule_monitor.sh 共享同一实现; 本文件在同目录, import 直接可用)。
 import alert_denoise_rules as adr  # noqa: E402
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
 
 def _ssl_cafile() -> str | None:
@@ -97,7 +98,9 @@ def _ssl_cafile() -> str | None:
 #   py 侧 `Path(__file__).resolve()` 穿透 symlink 落**代码树**、sh 侧字面路径落**运行树** ⇒
 #   dedup/latest/buffer 双树分裂(37% 键窗仅存单树)、运行树读侧判据对 py 告警失明。
 # 无 env 时回退 absolute()(保持 symlink 字面路径) = 现行为, 零回归。
-REPO = Path(os.environ.get("REPO") or Path(__file__).absolute().parent.parent)
+# #384 批4: 该回退已收敛为 pick_repo.data_root()(env REPO 读侧守卫 → 按调用侧布局派生,
+# 内部即 absolute() 字面路径语义), notify 不再自解析脚本祖先。
+REPO = Path(os.environ.get("REPO") or data_root())
 EMAIL_CONFIG = REPO / "config" / "email.json"
 TELEGRAM_CONFIG = REPO / "config" / "telegram.json"
 FEISHU_CONFIG = REPO / "config" / "feishu.json"

@@ -25,7 +25,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-REPO = Path(os.environ.get("REPO", Path(__file__).absolute().parent.parent)).absolute()
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+REPO = data_root()  # env REPO(读侧守卫) → 布局派生, 不再自解析脚本祖先
 ALERT_STATE_FILE = REPO / "data" / "alert_state.json"
 LOCK_FILE = REPO / "data" / ".alert_state.lock"
 ACK_VALID_HOURS = 24

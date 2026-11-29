@@ -50,6 +50,8 @@ from urllib.parse import quote
 # absolute() 非 resolve(): 保持 <REPO>/scripts symlink 字面路径, 使子进程 notify.py 的 REPO
 # 探测落在与调用方(schedule_monitor flusher)同一棵树(同 check_s06_freshness 先例注释)。
 SCRIPT_DIR = Path(__file__).absolute().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
 # 完成行本身不带日期；只信备份入口、备份目标日期或标准任务轮次，绝不借 mtime/普通日志时间。
 _RE_DONE = re.compile(r"备份完成 copied=(\d+) skipped=(\d+) failed=(-?\d+)")
@@ -60,16 +62,10 @@ _RE_LABEL = re.compile(r"^\[([^]]+)\] ")
 _RE_TARGET = re.compile(r"将被覆盖 key -> \S+/pre-upload/(\d{8})/")
 _RE_LOG_FILE = re.compile(r"^(.*\.log)(?:\.(\d+))?(\.gz)?$")
 
-DEFAULT_REPO_CANDIDATES = [
-    Path(c) for c in (
-        os.environ.get("REPO", ""),
-        os.environ.get("GIT_REPO", ""),
-        os.environ.get("MAIN_REPO", ""),
-        "/Users/linhuichen/code/trade-data",
-    ) if c
-]
-DEFAULT_REPO = next((p for p in DEFAULT_REPO_CANDIDATES if (p / "data" / "logs").exists()),
-                    DEFAULT_REPO_CANDIDATES[0])
+# 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
+# 不再自建 env + 本机 trade-data 硬编码候选(防把代码仓陈旧镜像当数据候选)。
+DEFAULT_REPO_CANDIDATES = [data_root()]
+DEFAULT_REPO = DEFAULT_REPO_CANDIDATES[0]
 
 
 def parse_log_lines(lines) -> dict:

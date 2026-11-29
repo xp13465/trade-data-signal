@@ -49,6 +49,7 @@ _SCRIPTS_DIR = Path(__file__).absolute().parent.parent.parent / "scripts"
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
 # 必须先 import base，应用 trust_env=False 全局补丁（绕 Clash 代理直连东财/上交所）
 from . import base  # noqa: F401
@@ -1588,9 +1589,9 @@ def pipeline_intraday_close() -> dict:
 def _intraday_trades_path() -> Path:
     """定位盘中增量档 JSON（kelly_intraday_rerun.sh 产物，REPO=静态数据侧）。"""
     cands = []
-    rep = os.environ.get("REPO")
-    if rep:
-        cands.append(Path(rep) / "static-site" / "data" / "signal_kelly_trades_intraday.json")
+    # #384 批4: env REPO(读侧守卫) → data_root() 布局派生, 不再「未设 env 就跳过数据根候选」。
+    rep = os.environ.get("REPO") or str(data_root())
+    cands.append(Path(rep) / "static-site" / "data" / "signal_kelly_trades_intraday.json")
     cands.append(STATIC_DATA_DIR / "signal_kelly_trades_intraday.json")
     cands.append(Path.cwd() / "static-site" / "data" / "signal_kelly_trades_intraday.json")
     for p in cands:

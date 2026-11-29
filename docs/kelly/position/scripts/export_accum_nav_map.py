@@ -19,7 +19,7 @@
   「孤立跳变到 1.5」的残留行, 防前端净资产曲线/强平日真价取到 1.5 假价;
   真实 1.5 平滑行(588930@20260908 / 159303@20260721 前后连续)不误删。
 
-输入依赖:  $REPO/data/etf_national_team.db(REPO env 缺省 /Users/linhuichen/code/trade-data)
+输入依赖:  $REPO/data/etf_national_team.db(REPO env 缺省走 pick_repo.data_root() 布局派生)
 输出:       docs/kelly/position/scripts/accum_nav_map.json(全量) + accum_nav/{code}.json(per-ETF 拆分, 仅 --all)
 复现命令:
   python3 scripts/export_accum_nav_map.py --all
@@ -36,8 +36,11 @@ _ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(_SCR
 if _ROOT_DIR not in sys.path:
     sys.path.insert(0, _ROOT_DIR)
 from app.collector.nav_placeholder_defense import is_placeholder_row, trading_gap_between  # noqa: E402
+sys.path.insert(0, os.path.join(_ROOT_DIR, "scripts"))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
-DEFAULT_REPO = "/Users/linhuichen/code/trade-data"
+# #384 批4: env REPO(读侧守卫) → 按布局派生; 不再写死机器路径。
+DEFAULT_REPO = str(data_root())
 OUT_JSON = os.path.join(os.path.dirname(os.path.abspath(__file__)), "accum_nav_map.json")
 # per-ETF 拆分输出目录(懒加载, 2026-09-17): {code}.json = 该 code 的 {YYYYMMDD: accum_nav}(即全量 maps[code])。
 # 与全量 accum_nav_map.json 同源同 dict 逐位一致(§5.4⑦ 生成同源机检对账对象), 前端 per-ETF 懒加载只拉组合涉及 code。
@@ -103,7 +106,7 @@ def main() -> None:
     ap.add_argument("--all", action="store_true", help="全量导出(默认只导出前 1000 只,样例)")
     args = ap.parse_args()
 
-    repo = os.environ.get("REPO", DEFAULT_REPO)
+    repo = os.environ.get("REPO") or DEFAULT_REPO
     db = os.path.join(repo, "data", "etf_national_team.db")
     conn = sqlite3.connect(db)
     conn.row_factory = sqlite3.Row

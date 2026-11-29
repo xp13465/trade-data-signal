@@ -519,6 +519,8 @@ def build_source(args) -> Source:
     if args.source == "local":
         return LocalSource(Path(args.source_dir), args.manifest_name)
     # r2: 凭据优先级 CLI 参数 > .env(仓库根/REPO/GIT_REPO, 与 upload_r2 同键名)
+    # #384 批4 判定: 这里的 REPO/GIT_REPO 只用于「枚举 .env 配置候选位置」, 不是数据根解析;
+    # 空值候选已由 `if cand and cand.exists()` 过滤(空 REPO 不会产生伪 .env 路径), 逻辑不改。
     ak, sk = args.r2_access_key, args.r2_secret_key
     endpoint, bucket = args.r2_endpoint, args.r2_bucket
     if not (ak and sk and endpoint and bucket):

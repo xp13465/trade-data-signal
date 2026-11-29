@@ -44,8 +44,9 @@ from pathlib import Path
 # 噪音判定直接复用 alert_noise_count.classify_rows（§5.4⑦：复刻判定逻辑 = 第二份实现,
 # 必漂移）。import 而非复制；scripts/ 在 sys.path（脚本运行与 pytest conftest 均覆盖）。
 import alert_noise_count as anc
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
-REPO = Path(os.environ.get("REPO") or Path(__file__).resolve().parent.parent)
+REPO = data_root()  # env REPO(读侧守卫) → 布局派生, 与 alert_noise_count 同源
 
 LEDGER_FILENAME = "alert_ledger.jsonl"
 DAILY_FILENAME = "alert_daily.json"

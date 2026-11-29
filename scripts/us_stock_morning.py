@@ -36,9 +36,11 @@ from pathlib import Path
 
 import requests
 
-# 让 app.* 能 import：优先 REPO 环境变量（.sh wrapper 设 trade-data，db.py 读主库），
-# 否则 fallback 到脚本父目录（trade/，读滞后镜像，仅本地测试用）
-REPO = os.environ.get("REPO") or str(Path(__file__).resolve().parent.parent)
+# 让 app.* 能 import 并读主库: 优先 REPO 环境变量(.sh wrapper 显式设), 否则走
+# pick_repo.data_root() 布局派生(#384 批4: 不再回退脚本父目录的代码树旧镜像)。
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402
+REPO = os.environ.get("REPO") or str(data_root())
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 

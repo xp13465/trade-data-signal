@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# #384 批4 判定: dev-only(一次性回填工具, 无 systemd/cron/CI/deploy 调用方)——
+# 已完成使命的历史补数脚本, 不接生产链路, 不委托 data_root()。
 """#252 回填 `fund_daily_nav` 的 `nav_change_pct` / `prev_unit_nav`（2026-10-28）。
 
 背景（根因报告 `docs/ops/fund-nav-pct-rootfix-20261028.md`）

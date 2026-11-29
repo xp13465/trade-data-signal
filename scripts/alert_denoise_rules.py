@@ -40,6 +40,9 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
 # ---- 常量(单一事实源, schedule_monitor.sh 引用本模块而非各自定义) ----
 OVERVIEW_LAG_CONTINUOUS_THRESHOLD = 2   # R1: overview lag 连续 >=2 轮(15min/轮=30min)仍滞后才 SEVERE
 MERGE_PREFIX = "merge|"                  # R2: 超时/耗时双通道同 (task,last_run) 共享去重 key 前缀
@@ -1784,7 +1787,7 @@ def stall_context(key, repo=None, now=None) -> dict:
        · R2 上传触发器无持久状态 ⇒ 连续次数写「未知」。
     """
     _now = now or datetime.now()
-    _repo = Path(repo or os.environ.get("REPO") or Path(__file__).absolute().parent.parent)
+    _repo = Path(repo or data_root())  # #384 批4: env REPO → 布局派生(不再自解析脚本祖先)
     _canon = stall_canonical_key(key) or str(key or "")
     _ctx = {"key": _canon, "first_seen": "未知", "consecutive": "未知",
             "impact": STALL_IMPACT.get(_canon, "未知(该键无状态文件, 见告警正文)")}
@@ -1989,7 +1992,7 @@ SUPPRESS_MECHANISMS = (
 
 
 def suppression_ledger_path(repo=None) -> Path:
-    _repo = Path(repo or os.environ.get("REPO") or Path(__file__).absolute().parent.parent)
+    _repo = Path(repo or data_root())  # #384 批4: env REPO → 布局派生(不再自解析脚本祖先)
     return _repo / "data" / "alerts" / SUPPRESSION_LEDGER_FILENAME
 
 

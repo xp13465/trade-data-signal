@@ -73,7 +73,9 @@ OUT_FILE = DATA_DIR / "news_digest.json"
 ARCHIVE_DIR = DATA_DIR / "news_digest"  # 按日期归档累积: news_digest/<date>.json
 
 # launchd 主库/主数据 = 部署源树(trade-data),update_all/deploy.sh 从它 rsync 到 trade 上线
-# 云上单仓下用 MAIN_REPO env 覆盖(当前仅文档锚点, 实际 repo 解析统一走 pick_repo)。
+# 云上单仓下用 MAIN_REPO env 覆盖(当前仅文档锚点, 本文件未使用, 实际 repo 解析统一走 pick_repo)。
+# #384 批4 判定: 不改逻辑。写入/上传路径已全走 pick_repo(force_env), 此常量非数据根解析入口;
+# 机器路径字面量留待批5统一收编(设计 §2.4 明列), 避免与批5同点两次改写。
 MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"))
 
 

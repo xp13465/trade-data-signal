@@ -82,6 +82,9 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
 SCHEMA = "trade-state-capture-v1"
 
 # F1(2026-11-14 审查): 集合默认出根 = <backup_dir>/state-capture-sets, 与 benefit_capture
@@ -988,7 +991,8 @@ def prune_capture_sets(out_root: Path, retain_days: int,
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="「完整可恢复集合」成套捕获(见模块 docstring)")
     here = Path(__file__).resolve().parent
-    ap.add_argument("--repo", default=os.environ.get("REPO", str(here.parent)))
+    ap.add_argument("--repo", default=os.environ.get("REPO") or str(data_root()),
+                    help="数据仓根(默认 env REPO → 布局派生)")
     ap.add_argument("--backup-dir", required=True, help="同轮 backup_db.sh 热备目录")
     ap.add_argument("--stamp", required=True, help="backup_db.sh 的 STAMP(YYYYMMDD_HHMM)")
     ap.add_argument("--out-root", default=None,

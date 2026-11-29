@@ -38,6 +38,9 @@ import os, sys, re, io, hashlib, hmac, http.client, datetime, ssl, json, time, t
 from pathlib import Path
 from urllib.parse import urlparse, quote, unquote
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import code_root, data_root  # noqa: E402  (#384 批4: 两根唯一权威入口)
+
 try:  # C 方案(2026-10-23): 等锁超时时只读探测「持锁进程」, 写进 fail-closed 提示。
     # 辅助模块缺失/异常也不得影响上传主流程(fail-safe): 退化为「探测不到」空串。
     from r2_lock_probe import probe_lock_holder  # noqa: E402
@@ -187,10 +190,12 @@ def guard_repo_default(cmd: str) -> None:
 # 故定时读 trade-data 新库正确;唯一区别是手动命令没继承 REPO → 退化成读 trade 旧库。
 # 正确手动跑法(必须显式 REPO,缺省即读 trade 旧库覆盖线上):
 #   REPO=/Users/linhuichen/code/trade-data python scripts/upload_r2.py upload-intraday
-# 云上单仓(REPO=GIT_REPO)下 git 仓 = 唯一源树, 用 GIT_REPO env 派生; 默认 macOS 本机 trade。
-_TRADE_STATIC = str((Path(os.environ.get("GIT_REPO", "/Users/linhuichen/code/trade")) / "static-site").resolve())
+# 云上单仓(REPO=GIT_REPO)下 git 仓 = 唯一源树。
+# #384 批4: 两根单源 —— 代码树走 pick_repo.code_root()(env GIT_REPO → 脚本祖先),
+# 数据树走 pick_repo.data_root()(env REPO → 布局派生); 不再写死机器路径。
+_TRADE_STATIC = str((code_root() / "static-site").resolve())
 # 独立源树 trade-data(同 pick_repo.MAIN_REPO): 单仓判定须排除「trade-data 仍存在」的情况(2026-09-12 F1)
-MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"))
+MAIN_REPO = data_root()
 
 
 def _is_trade_side_dir() -> bool:

@@ -124,7 +124,8 @@ def _notify_block_timeout(waited_sec: int) -> None:
     """
     try:
         # REPO 定位：优先环境变量（pipeline.sh/update_all.sh 等调用方已 export REPO），
-        # fallback realpath（脚本在 scripts/，父父级即项目根）
+        # fallback realpath（脚本在 scripts/，父父级即项目根）。
+        # #384 批4 判定: 代码型 —— 这里只为找 .venv 与 scripts/notify.py, 属代码根, 不套 data_root()。
         repo = os.environ.get("REPO")
         if not repo:
             repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))

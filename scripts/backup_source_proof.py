@@ -17,6 +17,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 证据收据写数据根)
+
 TABLES = {
     "sentiment": ["score_daily", "daily_metric", "signal_daily", "index_daily",
                   "industry_width_daily", "futures_position", "futures_accuracy", "collect_log"],
@@ -116,7 +119,9 @@ def restore_bound(ur, receipt, run_id, name, out_dir, downloader):
     try:
         from ops_business_evidence import record_backup, stamp, now
         evidence_start = stamp(now())
-        record_backup(os.environ.get('REPO', str(Path(__file__).resolve().parents[1])), entry, run_id, evidence_start, False)
+        # #384 批4: 收据写数据树(ops_business_evidence emit_receipt(data_root=root)),
+        # 故根 = env REPO → pick_repo.data_root(), 不再回退代码根。
+        record_backup(os.environ.get('REPO') or str(data_root()), entry, run_id, evidence_start, False)
     except Exception:
         pass
 
@@ -156,7 +161,7 @@ def restore_bound(ur, receipt, run_id, name, out_dir, downloader):
         raise ValueError("unknown/not_verified: R2 object changed during restore")
     atomic_json(marker, entry)
     try:
-        record_backup(os.environ.get('REPO', str(Path(__file__).resolve().parents[1])), entry, run_id, evidence_start, True)
+        record_backup(os.environ.get('REPO') or str(data_root()), entry, run_id, evidence_start, True)
     except Exception:
         pass
     gz.unlink()  # only this invocation's temporary download; never touch history

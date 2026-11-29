@@ -49,11 +49,14 @@ import time
 from datetime import datetime, date, timedelta
 from pathlib import Path
 
-# 运行根: 显式 REPO 优先(trade-data 运行副本), 缺省回退脚本所在仓
+# 运行根(#384 批4): 两根单源 —— 数据侧 pick_repo.data_root(), 代码侧 pick_repo.code_root();
+# 不再自建 REPO/GIT_REPO env 解析(env 优先级与读侧守卫在 pick_repo 内统一)。
 ROOT = Path(__file__).resolve().parent.parent
-REPO = Path(os.environ.get("REPO", str(ROOT)))
-GIT_REPO = Path(os.environ.get("GIT_REPO", str(ROOT)))
-PY = os.environ.get("PY", str(REPO / ".venv" / "bin" / "python"))
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import code_root, data_root  # noqa: E402
+REPO = data_root()
+GIT_REPO = code_root()
+PY = os.environ.get("PY", str(code_root() / ".venv" / "bin" / "python"))
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(REPO))  # 优先 REPO(实时数据侧)

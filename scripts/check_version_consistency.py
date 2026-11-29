@@ -172,7 +172,11 @@ def check2(index_refs, site_dir: Path) -> tuple[bool, str]:
 
 
 def _git_repo_of(site_dir: Path):
-    """解析 site_dir 所在 git 仓库根。优先环境变量 GIT_REPO，否则 git -C site_dir rev-parse。"""
+    """解析 site_dir 所在 git 仓库根。优先环境变量 GIT_REPO，否则 git -C site_dir rev-parse。
+
+    #384 批4 判定: 代码型 —— 本文件只取**代码根**(校验 git 仓内的 static-site 版本串),
+    不是数据根; GIT_REPO 即 code_root 语义, 不套 pick_repo.data_root()。
+    """
     env = os.environ.get("GIT_REPO")
     for candidate in (env, site_dir):
         if not candidate:

@@ -29,6 +29,8 @@ def main():
     ap.add_argument("--deploy-mode", action="store_true", help="兼容 deploy.sh 其它 check 传参")
     args = ap.parse_args()
 
+    # #384 批4 判定: 代码型/备份仓 —— 这里 GIT_REPO 只用于派生 staticdata 独立备份仓路径,
+    # 非数据根读取入口; STATICDATA_REPO 语义也不属 data_root, 故保留解析并注明(批5按仓位统一)。
     git_repo = args.repo or os.environ.get("GIT_REPO", "")
     srepo = args.srepo or os.environ.get("STATICDATA_REPO", "")
     if not srepo:

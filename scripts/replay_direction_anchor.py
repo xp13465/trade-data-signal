@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# #384 批4 判定: dev-only(离线 A/B 回放研究脚本, 无 systemd/cron/CI/deploy 调用方)——
+# 只读零侵入、不接生产链路, 不委托 data_root()。
 """
 AI 预测「方向锚」离线回放 A/B 验证脚本（2026-08-20,AI 预测升级第一步,只读零侵入）
 

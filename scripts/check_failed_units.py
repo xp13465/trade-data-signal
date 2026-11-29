@@ -140,18 +140,12 @@ SCRIPT_DIR = Path(__file__).absolute().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 import alert_denoise_rules as adr  # noqa: E402
 import d1_sync_state as d1ss  # noqa: E402  (#275 状态文件模块: 常量/读写单一事实源)
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 
-# 数据仓候选: env 注入优先(云上 REPO=/home/ubuntu/code/trade-data), 回退 mac 本机 trade-data
-DEFAULT_REPO_CANDIDATES = [
-    Path(c) for c in (
-        os.environ.get("REPO", ""),
-        os.environ.get("GIT_REPO", ""),
-        os.environ.get("MAIN_REPO", ""),
-        "/Users/linhuichen/code/trade-data",
-    ) if c
-]
-DEFAULT_REPO = next((p for p in DEFAULT_REPO_CANDIDATES if (p / "static-site" / "data").exists()),
-                    DEFAULT_REPO_CANDIDATES[0])
+# 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
+# 不再自建 env + mac 硬编码候选(防把代码仓陈旧镜像当数据候选)。
+DEFAULT_REPO_CANDIDATES = [data_root()]
+DEFAULT_REPO = DEFAULT_REPO_CANDIDATES[0]
 
 # 巡检者: 由 alert_denoise_rules.WATCHMAN_UNITS 单一事实源提供(避免「清单两份」漂移)
 WATCHMAN_UNITS = adr.WATCHMAN_UNITS

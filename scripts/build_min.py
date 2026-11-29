@@ -57,6 +57,9 @@ def _resolve_git_repo():
     优先级：环境变量 GIT_REPO（deploy.sh 从 trade-data 跑时传 trade 仓库）→ 检测 BASE 自身是否 git 仓库
     （build_min.py 在 trade 本地跑时，BASE=trade，直接可用）。候选均经 git rev-parse 验证；
     linked worktree 的 .git 是文件，不能只认普通仓库的 .git 目录。
+
+    #384 批4 判定: 代码型 —— 本文件只取**代码根**(读 git HEAD 源 + 写 min), 不是数据根;
+    故 GIT_REPO/BASE 保留(且经 rev-parse 实证), 不套 pick_repo.data_root()。
     """
     env = os.environ.get("GIT_REPO")
     for candidate in (env, BASE):

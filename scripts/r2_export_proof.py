@@ -1,6 +1,9 @@
 """Pure export inventory and per-run local output proof. No network/DB/S3 credentials."""
-import hashlib, json, os
+import hashlib, json, os, sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
 try:
     from .delivery_evidence import evidence_stage, capture_identity, capture_loaded, validate_run_proof
 except ImportError:
@@ -59,7 +62,8 @@ def build_export_manifest() -> dict[str, str]:
     return m
 
 def _proof_data_root():
-    return Path(os.environ.get("REPO", str(Path(__file__).absolute().parent.parent)))
+    # #384 批4: env REPO(读侧守卫) → 按布局派生; 不再自解析脚本祖先。
+    return Path(os.environ.get("REPO") or data_root())
 
 
 def output_record(payload):

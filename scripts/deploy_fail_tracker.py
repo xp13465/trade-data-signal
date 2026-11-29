@@ -31,6 +31,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+
 STATE_FILENAME = "deploy_fail_state.json"
 
 
@@ -63,7 +66,7 @@ def _write(path: Path, state: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="deploy 连续失败记账 + 阈值判定(零外发)")
     ap.add_argument("command", choices=["failure", "success"])
-    ap.add_argument("--repo", default=os.environ.get("REPO", "."),
+    ap.add_argument("--repo", default=os.environ.get("REPO") or str(data_root()),
                     help="数据仓根(状态写 <repo>/data/deploy_fail_state.json)")
     ap.add_argument("--rc", type=int, default=None, help="本次 deploy 退出码(failure 用)")
     ap.add_argument("--stage", default="", help="失败阶段标记(见 deploy.sh DEPLOY_STAGE)")
