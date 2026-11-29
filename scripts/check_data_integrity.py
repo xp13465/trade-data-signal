@@ -2727,10 +2727,11 @@ def detect_dirs(data_dir_arg: str | None) -> tuple[Path, Path]:
     if data_dir.exists():
         return data_dir, repo_data_dir
 
-    # trade-data 兜底（symlink 指向 trade，但 data/ 各自独立）
-    trade_data = Path("/Users/linhuichen/code/trade-data")
-    if (trade_data / "static-site" / "data").exists():
-        return trade_data / "static-site" / "data", trade_data / "data"
+    # 数据根兜底(#384 批4): 布局派生数据树, 不再写死机器路径
+    derived_root = data_root()
+    trade_data_dir = derived_root / "static-site" / "data"
+    if trade_data_dir.exists():
+        return trade_data_dir, derived_root / "data"
 
     # 当前工作目录兜底
     cwd = Path.cwd()
