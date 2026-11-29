@@ -1,12 +1,21 @@
 """SQLite 连接与建表。"""
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
-# 仓库根。刻意**不**用 resolve():从 trade-data/ 运行(__file__ 落在 trade-data/app/,
-# 该目录是 trade/app 的 symlink)时,只有保留 symlink 路径才能把本仓定位到实时数据树;
-# realpath 会把它折回 trade/,读到的是陈旧镜像。
-_HERE = Path(__file__).absolute().parent.parent
+# #384 批2(2026-11-29):本模块不再自解析数据根。旧版用 `.absolute()` 视角的仓库根,
+# 在「经数据树 D(trade-data)导入 app.db」与「经代码仓 C 导入」两条路径下会推出不同的库
+# 位置(absolute 保留调用树视角 vs resolve 折叠 symlink),同一目录两个答案 = 病灶。
+# 现在库路径唯一委托 scripts/pick_repo.py 的 data_root()(env REPO 读侧守卫 → 布局派生,
+# 派生算法只此一份,见 docs/ops/repo-unify-design-20261127.md §2.2)。
+# _CODE_ROOT 恒折叠 symlink(resolve),只作 import pick_repo 的定位锚,不参与库路径推导。
+_CODE_ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = _CODE_ROOT / "scripts"
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from pick_repo import code_root, data_root  # noqa: E402  (pick_repo 只依赖标准库,无循环)
 
 # #335 根因:旧版直接把 DB_PATH 定死成「本仓 data/sentiment.db」,路径推导错(worktree /
 # 非 trade-data 树 / symlink 视角)时会 mkdir + sqlite3.connect 静默建出 0 字节空库,
@@ -14,7 +23,10 @@ _HERE = Path(__file__).absolute().parent.parent
 # 现在改为:首次 get_conn() 时按 resolve_db_path() 的解析阶梯找真实库,全都不存在就
 # 明确报错;DB_PATH 仅作为「尚未解析」的哨兵(兼容既有 from app.db import DB_PATH 的读方,
 # 也兼容测试 monkeypatch.setattr(app.db, "DB_PATH", tmp) 的显式覆盖)。
-_DEFAULT_DB_PATH = _HERE / "data" / "sentiment.db"
+# 哨兵刻意保持调用树视角(.absolute() 不 resolve,值与旧版仓库根锚完全相同):除本文件外
+# app/backfill_lianban.py:543 还把 DB_PATH 当「生产主库路径」做 realpath 比对,改视角会让
+# 该写入护栏对真实主库失灵。哨兵只用于「是否被显式改写」判定,**不参与解析**。
+_DEFAULT_DB_PATH = Path(__file__).absolute().parent.parent / "data" / "sentiment.db"
 DB_PATH = _DEFAULT_DB_PATH
 
 _resolved_db_path: Path | None = None
@@ -226,38 +238,26 @@ def _is_usable_db(p: Path) -> bool:
 
 
 def _db_candidates() -> list[tuple[str, Path]]:
-    """解析阶梯候选(按优先级,去重保序)。"""
-    cands: list[tuple[str, Path]] = []
-    for var in ("TRADE_SENTIMENT_DB", "REPO", "MAIN_REPO"):
-        raw = os.environ.get(var)
-        if not raw:
-            continue
-        p = Path(raw).expanduser()
-        # TRADE_SENTIMENT_DB 是「库文件路径」;REPO/MAIN_REPO 是「仓库根」。
-        cands.append((var, p if var == "TRADE_SENTIMENT_DB" else p / "data" / "sentiment.db"))
-    cands.append(("兄弟仓 ../trade-data", _HERE.parent / "trade-data" / "data" / "sentiment.db"))
-    cands.append(("本仓 data", _DEFAULT_DB_PATH))
-    seen: set[str] = set()
-    out: list[tuple[str, Path]] = []
-    for src, p in cands:
-        key = str(p)
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append((src, p))
-    return out
+    """解析候选(#384 批2 收敛为单源):唯一非显式候选 = data_root()/data/sentiment.db。
+
+    TRADE_SENTIMENT_DB(显式库文件)在 resolve_db_path() 里最高优先单独处理,不进本列表。
+    不再由本文件拼 REPO/MAIN_REPO/兄弟仓/本仓各路径 —— env REPO(含读侧守卫)与部署布局
+    派生全部由 pick_repo.data_root() 一处裁定;本文件若再实现任何一条,就是第二份派生算法
+    (设计 §2.2「边界/不改」)。错配 REPO(指向代码仓 + 独立部署树存在)时 data_root()
+    与批1 同款 SystemExit 响亮失败,绝不静默回退读陈旧库(§23.11)。
+    """
+    root = data_root()
+    return [(f"data_root()={root}", root / "data" / "sentiment.db")]
 
 
 def resolve_db_path() -> Path:
     """按解析阶梯找真实的 sentiment.db;全都不存在则明确报错(#335)。
 
-    阶梯(按序,第一个「存在且非空的普通文件」胜出):
+    阶梯(#384 批2 起;按序,第一个「存在且非空的普通文件」胜出):
       ① TRADE_SENTIMENT_DB —— 显式指定的库文件路径(最高优先;设了但无效 → 直接报错,
          绝不静默回退到别的库,免得读错数据)
-      ② REPO/data/sentiment.db —— 云上 systemd unit 全量注入 REPO,本机手动跑也可显式指定
-      ③ MAIN_REPO/data/sentiment.db —— 云上同规注入(双仓布局)
-      ④ 兄弟仓 ../trade-data/data/sentiment.db —— 本机 trade/ 与 trade-data/ 双树布局
-      ⑤ 本仓 data/sentiment.db
+      ② data_root()/data/sentiment.db —— 数据根唯一权威入口(pick_repo:env REPO →
+         读侧守卫 → 部署布局派生;本机双树 / 云上 D-C 布局 / 单仓均一处裁定)
     全部不存在 ⇒ raise SystemExit 明说「找不到库」并列出每个候选的状态与修法,**绝不建空库**。
 
     DB_PATH 覆盖口(与 get_conn() 同口径): 若调用方/测试已显式改写 DB_PATH(≠ 默认哨兵),
@@ -301,9 +301,11 @@ def resolve_db_path() -> Path:
         else:
             state = "不可用"
         lines.append(f"  - {src}: {p} → {state}")
-    lines.append("修法:把真实库放到上述任一位置,或显式指定其一:")
+    lines.append(f"  根解析:code_root()={code_root()}  data_root()={data_root()}")
+    lines.append("修法:把真实库放到 data_root() 数据根的 data/sentiment.db,或显式指定:")
     lines.append("  export TRADE_SENTIMENT_DB=/path/to/sentiment.db")
-    lines.append("  export REPO=/path/to/repo   # 该仓 data/sentiment.db")
+    lines.append("  export REPO=/path/to/data-tree   # 库应在 <数据根>/data/sentiment.db")
+    lines.append('  查看当前数据根: python -c "import pick_repo;print(pick_repo.data_root())"')
     raise SystemExit("\n".join(lines))
 
 
