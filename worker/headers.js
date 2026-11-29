@@ -36,8 +36,11 @@ const SECURITY_HEADERS = {
   // 2026-09-30 补外部行情数据源 connect-src 白名单(console 消噪, 根治 Report-Only CSP 违规刷屏):
   //   东财 push2*.eastmoney.com(_EM_HOSTS) / 腾讯 proxy.finance.qq.com+ifzq.finance.qq.com(_QQ_HOSTS)
   //   / qt.gtimg.cn / d.10jqka.com.cn / open.er-api.com / api.gold-api.com。
+  // 2026-11-29 补 ssd.fx8.store(R2 公开桶直读域):app.js fetchJSON 的 #326 失败阶梯第三腿
+  //   (主站整域挂掉时的最后一级)会直连 https://ssd.fx8.store/<key>;白名单缺失时连接被
+  //   connect-src 记违规(Report-Only 不拦请求, 但 console 洁净度哨兵判 FAIL 阻断发版)。
   //   ⚠️ 与 static-site/_headers 的 connect-src 必须逐字一致(§22, 两处为同一 CSP 的 worker/回退实现)。
-  "Content-Security-Policy-Report-Only": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://hm.baidu.com https://zz.bdstatic.com https://push.zhanzhang.baidu.com https://static.cloudflareinsights.com https://widgets.tradingview-widget.com https://s3.tradingview.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://web.ifzq.gtimg.cn https://hm.baidu.com https://push2delay.eastmoney.com https://push2.eastmoney.com https://2.push2.eastmoney.com https://10.push2.eastmoney.com https://20.push2.eastmoney.com https://proxy.finance.qq.com https://ifzq.finance.qq.com https://qt.gtimg.cn https://d.10jqka.com.cn https://open.er-api.com https://api.gold-api.com https://*.tradingview.com wss://*.tradingview.com; frame-src 'self' https://www.tradingview.com https://s.tradingview.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
+  "Content-Security-Policy-Report-Only": "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://hm.baidu.com https://zz.bdstatic.com https://push.zhanzhang.baidu.com https://static.cloudflareinsights.com https://widgets.tradingview-widget.com https://s3.tradingview.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://ssd.fx8.store https://web.ifzq.gtimg.cn https://hm.baidu.com https://push2delay.eastmoney.com https://push2.eastmoney.com https://2.push2.eastmoney.com https://10.push2.eastmoney.com https://20.push2.eastmoney.com https://proxy.finance.qq.com https://ifzq.finance.qq.com https://qt.gtimg.cn https://d.10jqka.com.cn https://open.er-api.com https://api.gold-api.com https://*.tradingview.com wss://*.tradingview.com; frame-src 'self' https://www.tradingview.com https://s.tradingview.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'",
 };
 
 // 有序规则：第一条匹配的生效（first-match-wins = 精确/具体优先，兜底放最后）。
