@@ -154,6 +154,7 @@ echo "-> 同步 intraday 数据 JSON 到 R2（阶段3：去 git push，前端走
 # 2.5) 同步 index/ 到 R2（走势图源 kc50-all.json 等）
 #      非阻塞：R2 失败发告警邮件（notify.py --severe），不阻断后续 upload-intraday。
 echo "-> 同步 index 到 R2（前端 R2 源）..." | tee -a "$LOG"
+_idx_log_before=$(wc -l < "$LOG" 2>/dev/null || echo 0)
 if ! env R2_UPLOAD_LOCK_DOMAIN=index R2_UPLOAD_LOCK_TIMEOUT=600 "$PY" "$REPO/scripts/upload_r2.py" $SKIP_OR_EMPTY upload-index 2>&1 | tee -a "$LOG"; then
   echo "✗ upload-index R2 失败，发告警邮件" | tee -a "$LOG"
   FAILED_FILES=$(grep "^FAILED_FILES:" "$LOG" | tail -1 | sed "s/^FAILED_FILES: //") || true
@@ -161,7 +162,7 @@ if ! env R2_UPLOAD_LOCK_DOMAIN=index R2_UPLOAD_LOCK_TIMEOUT=600 "$PY" "$REPO/scr
   "$PY" "$REPO/scripts/notify.py" "[告警] intraday R2上传失败 ${ALERT_TIME}" "走势图数据源(kc50-all.json等)未推 R2，需手动补刷 R2: bash scripts/upload_r2.py upload-index<br>汇总: ${OK_TOTAL}<br>失败文件: ${FAILED_FILES}" --severe --from-prefix "[告警]" --dedup-key intraday_upload_index_r2_fail --dedup-window 1800 2>&1 | tee -a "$LOG" || true
 else
   # 2026-11-30 体检 P1-3: 真上传成功(非锁跳过) ⇒ 补 [恢复] 并入当日摘要。
-  if ! grep -q "SKIPPED_LOCKED" "$LOG"; then
+  if ! tail -n +$((_idx_log_before + 1)) "$LOG" | grep -q "SKIPPED_LOCKED"; then
     "$PY" "$REPO/scripts/notify.py" --recover-key intraday_upload_index_r2_fail \
       "[恢复] intraday_upload_index_r2_fail 已恢复" \
       "intraday index 数据本轮已成功推 R2, 此前上传失败事件已恢复。" \
@@ -175,11 +176,12 @@ fi
 #       + a-stock/hk/global/sentiment-3m/6m/1y + etf_national_team-1m/3m/6m/1y。
 #       R2 上传失败发告警邮件（notify.py --severe），让 schedule_monitor 发现。
 echo "-> 同步 intraday 数据到 R2（upload-intraday）..." | tee -a "$LOG"
+_intra_log_before=$(wc -l < "$LOG" 2>/dev/null || echo 0)
 if ! env R2_UPLOAD_LOCK_DOMAIN=data R2_UPLOAD_LOCK_TIMEOUT=600 "$PY" "$REPO/scripts/upload_r2.py" $SKIP_OR_EMPTY upload-intraday 2>&1 | tee -a "$LOG"; then
   echo "✗ upload-intraday R2 失败，发告警邮件" | tee -a "$LOG"
   "$PY" "$REPO/scripts/notify.py" "[告警] intraday R2上传失败 ${ALERT_TIME}" "intraday 数据(overview/intraday_snapshot/a-stock等)未推 R2，前端将读旧数据，需手动补刷: bash scripts/upload_r2.py upload-intraday<br>日志: $LOG" --severe --from-prefix "[告警]" --dedup-key intraday_upload_intraday_r2_fail --dedup-window 1800 2>&1 | tee -a "$LOG" || true
 else
-  if ! grep -q "SKIPPED_LOCKED" "$LOG"; then
+  if ! tail -n +$((_intra_log_before + 1)) "$LOG" | grep -q "SKIPPED_LOCKED"; then
     "$PY" "$REPO/scripts/notify.py" --recover-key intraday_upload_intraday_r2_fail \
       "[恢复] intraday_upload_intraday_r2_fail 已恢复" \
       "intraday 数据本轮已成功推 R2, 此前上传失败事件已恢复。" \
@@ -244,9 +246,10 @@ echo "=== intraday_snapshot.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=$SN
 # 5) schedule_stats.json 上传 R2（阶段3：替代 git push，gen_stats 后立即上传无滞后）
 #    gen_stats 刷新本地 schedule_stats.json 后，upload-data-files 上传到 R2 + purge_cache。
 #    失败不阻塞：下一轮 intraday 或其他任务脚本结尾会再上传。R2 失败发告警邮件与其他脚本一致。
+_stats_log_before=$(wc -l < "$LOG" 2>/dev/null || echo 0)
 if env R2_UPLOAD_LOCK_DOMAIN=data R2_UPLOAD_LOCK_TIMEOUT=600 "$PY" "$REPO/scripts/upload_r2.py" $SKIP_OR_EMPTY upload-data-files schedule_stats.json 2>&1 | tee -a "$LOG"; then
   # 2026-11-30 体检 P1-3: 真上传成功(非锁跳过) ⇒ 补 [恢复] 并入当日摘要。
-  if ! grep -q "SKIPPED_LOCKED" "$LOG"; then
+  if ! tail -n +$((_stats_log_before + 1)) "$LOG" | grep -q "SKIPPED_LOCKED"; then
     "$PY" "$REPO/scripts/notify.py" --recover-key intraday_schedule_stats_r2_fail \
       "[恢复] intraday_schedule_stats_r2_fail 已恢复" \
       "intraday schedule_stats 本轮已成功推 R2, 此前上传失败事件已恢复。" \

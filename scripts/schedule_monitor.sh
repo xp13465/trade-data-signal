@@ -3467,6 +3467,10 @@ try:
     _ALERT_MAIL_COUNTER["sent"] += _cfu_alert_mail_delta(_cfu_out)
     if _r_cfu.returncode == 0:
         print(f"[196] {_cfu_out.splitlines()[0] if _cfu_out else 'failed-unit 巡检 OK'}")
+        # F1/F3(审查): 健康轮的恢复重试失败只在子进程 stderr; rc=0 也必须可见, 否则恢复静默死。
+        _cfu_err = (_r_cfu.stderr or "").strip()
+        if _cfu_err:
+            print(f"[196][stderr] {_cfu_err[:300]}")
     elif _r_cfu.returncode == 1:
         # 2026-10-21 告警黑洞根因修: rc=1 只表示「巡检发现异常且已按契约处理」
         # (告警真发出 或 降噪设计性静默), **不得再自证「自身通道已发告警」**——
@@ -5261,9 +5265,13 @@ try:
                                timeout=90, check=False)
         if _r_fe.stdout:
             print(_r_fe.stdout.strip()[:600])
+        # F3(审查): 守卫自身失败/状态损坏只打子进程 stderr; rc=0 也必须进主日志, 否则守卫静默死。
+        _fe_err_stderr = (_r_fe.stderr or "").strip()
+        if _fe_err_stderr:
+            print(f"[fe-err][stderr] {_fe_err_stderr[:400]}")
         if _r_fe.returncode != 0:
             print(f"[warn] fe-err check rc={_r_fe.returncode}: "
-                  f"{_r_fe.stderr.strip()[:200]}", file=sys.stderr)
+                  f"{_fe_err_stderr[:200]}", file=sys.stderr)
 except Exception as e:
     print(f"[warn] fe-err check 失败(不阻塞): {e}", file=sys.stderr)
 PYEOF

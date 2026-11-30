@@ -72,6 +72,14 @@ def _today_iso() -> str:
     return _now_sh().isoformat()
 
 
+def _to_int(value, default: int = 0) -> int:
+    """F2(审查): 状态文件「合法 JSON 但字段类型坏」不得抛 ValueError —— 坏值按 default。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _skip_state_path() -> Path:
     """优先落运行数据树(env REPO, 云上=/home/ubuntu/code/trade-data), 与告警台账同树。"""
     return Path(os.environ.get("REPO") or REPO) / "data" / "alerts" / SKIP_STATE_NAME
@@ -144,7 +152,7 @@ def _record_skip(reason: str, ns, dry_run: bool = False) -> None:
     state = _load_skip_state()
     today = _today_day()
     last = str(state.get("last_skip_day") or "")
-    streak = int(state.get("streak") or 0)
+    streak = _to_int(state.get("streak"), 0)
     if last == today:
         # 同日多次（理论上 23:25 一天只有一次）不重复累加
         pass
@@ -169,7 +177,7 @@ def _record_success(ns, dry_run: bool = False) -> None:
         return
     state = _load_skip_state()
     was_warned = bool(state.get("warned"))
-    had_skip = int(state.get("streak") or 0) > 0
+    had_skip = _to_int(state.get("streak"), 0) > 0
     if not had_skip and not was_warned:
         return
     recovered_ok = True
@@ -263,7 +271,10 @@ def run(args=None) -> int:
     ns = p.parse_args(args)
 
     _dry = ns.dry_run == "1"
-    _guarded = ns.guard == "1" and not _dry
+    # F7(审查): 测试环境用 FE_ERR_GUARD_DISABLE=1 关死状态机/通知(conftest 默认设),
+# 防全量测试在带真实配置的树里误发 warning/恢复(L48)。
+    _guarded = (ns.guard == "1" and not _dry
+                and os.environ.get("FE_ERR_GUARD_DISABLE") != "1")
     if not ns.admin_pwd:
         print("[fe-err] 未配置 ERR_STATS_ADMIN_PWD/FEEDBACK_ADMIN_PASSWORD, 跳过本轮")
         if _guarded:
@@ -315,17 +326,37 @@ def run(args=None) -> int:
             print(f"[fe-err dry-run] dedup_key={dedup_key} count={count} msg={msg[:60]!r}")
             continue
         # 真调 notify --severe（云上 schedule_monitor 调度时才走此分支）
+        # F0(2026-11-30 审查): notify CLI 只有 positional subject/body, 无 --subject;
+        # 旧写法 rc=2 静默失败且台账照写=假绿。改为 positional + --result-file 判真送达,
+        # 未送达不写台账(避免"台账像发过")。
+        fd, rf = tempfile.mkstemp(prefix="fe_err_severe_", suffix=".json")
+        os.close(fd)
+        delivered = False
         try:
             subprocess.run(
                 [sys.executable, str(ns.notify_bin),
-                 "--severe", "--dedup-key", dedup_key,
-                 "--subject", f"[前端错误汇总] {msg[:40]} ×{count}"],
-                input=body, text=True, capture_output=True,
+                 f"[前端错误汇总] {msg[:40]} ×{count}", body,
+                 "--severe", "--dedup-key", dedup_key, "--result-file", rf],
+                text=True, capture_output=True,
                 timeout=TIMEOUT_NOTIFY, check=False,
             )
+            try:
+                status = json.loads(Path(rf).read_text(encoding="utf-8")).get("status")
+            except Exception:  # noqa: BLE001
+                status = None
+            delivered = status in ("sent", "digested", "suppressed")
+            if not delivered:
+                print(f"[fe-err] notify 未送达(status={status}), 本轮不写台账, 下轮重试",
+                      file=sys.stderr)
         except Exception as e2:
             print(f"[fe-err] notify 调用失败(不阻塞): {e2}", file=sys.stderr)
-        _write_ledger(md5, count, date_str)
+        finally:
+            try:
+                os.unlink(rf)
+            except OSError:
+                pass
+        if delivered:
+            _write_ledger(md5, count, date_str)
     if _guarded:
         _record_success(ns)
     return 0

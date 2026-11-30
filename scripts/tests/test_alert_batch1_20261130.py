@@ -29,6 +29,7 @@ SH_TZ = ZoneInfo("Asia/Shanghai")
 
 def _wire_skip_state(monkeypatch, tmp_path):
     import check_fe_err_stats as mod
+    monkeypatch.delenv("FE_ERR_GUARD_DISABLE", raising=False)
     monkeypatch.setattr(mod, "_skip_state_path", lambda: tmp_path / "fe_err_skip_state.json")
     calls = []
 
@@ -106,6 +107,7 @@ def test_fe_err_ledger_path_follows_env_repo(monkeypatch, tmp_path):
 def test_fe_err_run_without_guard_has_no_side_effects(monkeypatch, tmp_path):
     """本机/单测调用不带 --guard 1: 不写状态、不发任何通知(L48)。"""
     import check_fe_err_stats as mod
+    monkeypatch.delenv("FE_ERR_GUARD_DISABLE", raising=False)
     monkeypatch.setattr(mod, "_skip_state_path", lambda: tmp_path / "fe_err_skip_state.json")
     calls = []
     monkeypatch.setattr(mod.subprocess, "run",
@@ -119,6 +121,7 @@ def test_fe_err_run_without_guard_has_no_side_effects(monkeypatch, tmp_path):
 
 def _wire_episode(monkeypatch, tmp_path):
     import notify as mod
+    monkeypatch.delenv("ALERT_EPISODE_DISABLE", raising=False)
     episode_path = tmp_path / "critical_episode_state.json"
     monkeypatch.setattr(mod, "_episode_path", lambda: episode_path)
     sent = []
