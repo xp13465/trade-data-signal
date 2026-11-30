@@ -154,7 +154,7 @@ def test_04_bad_date_format_is_fail(monkeypatch, tmp_path):
 def test_08_db_locked_is_fail_with_hint(monkeypatch, tmp_path):
     """库被占用(sqlite3.OperationalError: database is locked)= FAIL 且 msg 显式标注「库被占用」。
 
-    场景(实文 cdi L1672-1679): 采集进程(public_fund_daily 16:30/17:00 → fetch_index_daily)
+    场景(实文 cdi L1672-1679): 采集进程(public_fund_daily 16:20/17:00 → fetch_index_daily)
     持写锁时, cdi 读库抛异常走 except → _fail。机检失败必须**环境可对齐、根因可自解释**,
     不许让后续审计者把「锁竞争」误读成「数据缺失 / schema 不匹配」(同 a_fund_north_quarterly
     2026-08-24 codex 外审误报教训, §23.11 绝不静默精神)。故 locked 类异常必须带「库被占用」提示。

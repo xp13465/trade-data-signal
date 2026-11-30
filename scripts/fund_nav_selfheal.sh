@@ -3,7 +3,7 @@
 #
 # 背景（根因全文: docs/ops/stale-navbucket-rootcause-20261013.md）:
 #   nav_bucket 256 桶产物**一天只在 17:50 update_all 重出一次**（update_all.sh L101-107），
-#   其余带 deploy 的链（public_fund_daily 16:30/17:00、backfill 16:35/21:00/02:00、
+#   其余带 deploy 的链（public_fund_daily 16:20/17:00、backfill 16:35/21:00/02:00、
 #   us_stock_morning 05:00、public_fund_full 22:00）只过闸**不重出**。一旦 DB 被改新
 #   （当日采集写库 / 手工修复 / #251 回填）而产物未重出，到次日 17:50 之间**每个** deploy 的
 #   fund_nav 校验必 FAIL ⇒ 「终止部署(4 类事故拦截)」+ severe 告警（10-12 22:41 修复 →

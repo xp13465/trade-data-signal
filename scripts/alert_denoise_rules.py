@@ -1647,6 +1647,9 @@ NON_STALL_KEYS = frozenset({
     # 冻结表/信号缺失: 是「缺输入数据」告警, 由回测链路自身重跑补齐, 非发布/备份停摆
     "kelly_freeze_orphan_buy", "signal_kelly_frozen_missing",
     "signal_kelly_frozen_missing_small",
+    # 公募日更 E3 指数降级(2026-11-30 P2-2): 指数只是反推算法基准, 净值照常导出/发布;
+    # 同日 17:00 补档 + 次日重采自愈, 且 check_data_integrity 3/7 交易日升 WARN/FAIL 兜底 ⇒ 非停摆级。
+    "pf_daily_index_fail",
     # 恢复通知(报「已恢复」, 不是故障本身)
     "schedule_monitor_recovery",
 })
