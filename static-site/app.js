@@ -3641,6 +3641,7 @@ var _simPartsCache = new Map();  // "recent" | "t2011"... -> 已解析分片(切
 var _simHotMinDate = "";         // recent 片最小 signal_date(热区下界 YYYYMMDD, 空=未加载)
 var _simHotMaxDate = "";         // recent 片最大 signal_date(=数据最新日, 热区上界)
 var _simAllHistReady = false;    // 全史分片(2011..最新)是否已全部就绪(决定 peakAllHist 口径可信)
+var _simAllHistMergedRef = null; // F4(2026-11-30): 当前 _simKellyData 是否为「全史全量合并」对象(切热区时据此零请求保持全史峰值口径)
 var _simAllHistLoading = false;  // 后台补齐进行中(防重入)
 
 // 读取数据版本号(破缓存, 与 lab.js 同机制: <meta name="lab-asset-url"> 持有 ?v=)
@@ -3967,6 +3968,7 @@ async function _simSetBuyBasis(basis) {
   _simKellyCfg = null;
   _simHotMinDate = "";
   _simHotMaxDate = "";
+  _simAllHistMergedRef = null;
   _simKellyLoadErr = null;
   _simPartsCache = new Map();
   const modal = document.getElementById("simBacktestModal");
@@ -4044,6 +4046,7 @@ async function _loadSimKellyData() {
     _simHotMinDate = mn;
     _simHotMaxDate = mx;
     _simKellyData = parsed;
+    _simAllHistMergedRef = null;         // F4: recent 单片≠全史全量
     const cfg = await cfgP;
     if (stale()) return null;            // #72 cfg 等待期间切档 → 不写旧口径 cfg
     _simKellyCfg = (cfg && cfg.config) ? cfg.config : { sell_modes: {} };
@@ -4065,12 +4068,20 @@ async function _simEnsureRange(startD, endD, onStep, opts) {
   const gen = _simBasisGen;              // #72 捕获切档代际: 切档后本拉片作废(写回前校验拦截)
   const stale = () => gen !== _simBasisGen;
   if (!_simKellyData || !_simHotMinDate) return !!_simKellyData;
-  // 热区判定: 仅当「设了下界且下界落在热区内」时 recent 已覆盖所选范围(startD 为空=不筛下界=要最老数据, 须拉年片)
+  // F4(2026-11-30, review 回归): 全史年片都已缓存时, 任意窗口都保持「全史全量」数据对象(纯内存合并, 零请求)——
+  //   peakAllHist 分母恒为全史峰值, 30/60/全史三窗口数字一致; 窗口范围由渲染层按 startD/endD 过滤,
+  //   与后台补齐完成后的既有行为一致。不做这层会把数据换成子区间/recent, 分母变小却仍标全史口径(§23.15/§22)。
+  if (_simAllHistCached()) {
+    _simMergeAllCachedHistory();
+    return true;
+  }
+  // 热区判定(全史未缓存): 设了下界且落在热区内 → 用 recent 覆盖所选范围(全史口径未就绪, 显式校准中)。
   // F1(2026-11-30): 若之前成功加载过更早区间(_simKellyData 已被年片合并覆盖), 切回纯热区时必须恢复 recent 数据,
   //   否则会把旧区间数据当作热区结果渲染(0 笔/假数)。
   if (startD && startD >= _simHotMinDate) {
     const _recentShard = _simPartsCache.get("recent");
-    if (_recentShard) _simKellyData = _recentShard;
+    if (_recentShard) { _simKellyData = _recentShard; _simAllHistMergedRef = null; }
+    _simAllHistReady = false;   // recent 单片不是全史覆盖, 显式校准中
     return true;
   }
   const toY = parseInt((endD || _simHotMaxDate || "").slice(0, 4), 10);
@@ -4120,7 +4131,16 @@ async function _simEnsureRange(startD, endD, onStep, opts) {
   if (stale()) return false;             // #72 合并前切档 → 丢弃, 等新口径重拉
   // 合并年片(互斥策略: 走年片就不用 recent —— 年片覆盖含热区内全部日期, 拼接无重复行)
   const shards = years.map((nm) => _simPartsCache.get(nm)).filter(Boolean);
-  if (shards.length) _simKellyData = _simMergeShards(shards);
+  if (shards.length) {
+    _simKellyData = _simMergeShards(shards);
+    // F4: 只有「本次确实合并了 2011..最新全部年片」才算全史覆盖对象(供切热区零请求复用)。
+    const _toYhAll = parseInt(String(_simHotMaxDate || "").slice(0, 4), 10);
+    let _isFull = fromY === 2011 && toY === _toYhAll && shards.length === years.length;
+    if (_isFull) {
+      for (let _y = 2011; _y <= _toYhAll; _y++) { if (!_simPartsCache.has("t" + _y)) { _isFull = false; break; } }
+    }
+    _simAllHistMergedRef = _isFull ? _simKellyData : null;
+  }
   return true;
 }
 
@@ -4134,6 +4154,22 @@ function _simAllHistCached() {
   return true;
 }
 
+// F4(2026-11-30): 全史年片都在缓存时, 纯内存合并成全史全量(零网络请求)。
+// 用途: 切热区 / 后台补齐收尾时保持 _simKellyData 的全史覆盖, 让 peakAllHist 分母恒为全史峰值(§22/§23.15)。
+// 返回 true=当前 _simKellyData 已是全史全量; false=年片不齐未合并。
+function _simMergeAllCachedHistory() {
+  if (!_simAllHistCached()) return false;
+  if (_simAllHistMergedRef === _simKellyData) return true;
+  const toY = parseInt(String(_simHotMaxDate || "").slice(0, 4), 10);
+  const names = [];
+  for (let y = 2011; y <= toY; y++) names.push("t" + y);
+  const shards = names.map((nm) => _simPartsCache.get(nm)).filter(Boolean);
+  if (shards.length !== names.length || !shards.length) return false;
+  _simKellyData = _simMergeShards(shards);
+  _simAllHistMergedRef = _simKellyData;
+  return true;
+}
+
 // 后台补齐全史(2026-09-07 渐进加载): 窗口先渲染可看, 全史年片后台拉齐后原地重渲染,
 // 把「累积盈亏%分母 / 净资产曲线初始资金」从窗口内峰值刷新成全史峰值口径。复用 _simEnsureRange, 不重复拉已缓存片。
 async function _simEnsureBackgroundAll(modal) {
@@ -4143,7 +4179,7 @@ async function _simEnsureBackgroundAll(modal) {
   if (!_simKellyData || !_simHotMaxDate) return;
   _simAllHistLoading = true;
   try {
-    if (_simAllHistCached()) { _simAllHistReady = true; return; }
+    if (_simAllHistCached()) { _simMergeAllCachedHistory(); _simAllHistReady = true; return; }
     const ok = await _simEnsureRange("20110101", _simHotMaxDate, null, { background: true });
     _simAllHistReady = ok;
     if (ok && modal && !modal.classList.contains("hidden")) {
@@ -4690,9 +4726,9 @@ async function _simRenderOnce(modal) {
       return;
     }
   }
-  // 渐进加载(2026-09-07): 分片就绪后同步全史就绪标记 —— 窗口=全史(startD 空)时此处即全史就绪;
-  // 窗口=部分时 false, peakAllHist 取窗口内峰值并标「全史校准中」, 由 _simEnsureBackgroundAll 补齐后置 true。
-  _simAllHistReady = _simAllHistCached();
+  // 渐进加载(2026-09-07): 分片就绪后同步全史就绪标记 —— 只有「全史年片齐 + 当前数据确为全史全量合并」才置 true;
+  // 否则取窗口内峰值并标「全史校准中」, 由 _simEnsureBackgroundAll 补齐后置 true(F4 2026-11-30 收紧)。
+  _simAllHistReady = _simAllHistCached() && _simAllHistMergedRef === _simKellyData;
 
   // ① 模式: signal_kelly_trades.json 的 quadrants[qk][mode] 每模式是完整副本(同 base 在不同 mode 下
   //    sell_date/sell_price 不同), 必须按所选 mode 从 quadrants[*][mode] 现筛构建基笔池(去重+聚合维度),
