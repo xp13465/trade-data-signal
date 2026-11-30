@@ -13,7 +13,7 @@
   (锚点「已越过硬顶」)并清掉分轮 state——监控零捕获。本检测器以 DB 状态推导为主信号
   (内部断档洞 >15 天), 日志扫描为辅证实锤, 不依赖日志轮转不丢信号。
 
-检查器(均只读生产库, 不写任何业务数据; 下列为初版九个, 后续新增 checker 11/12/13 见对应函数注释):
+检查器(均只读生产库, 不写任何业务数据; 下列为初版九个, 后续新增 checker 11/12/13/14 见对应函数注释):
   north_hole          a_fund_north 内部断档洞>15天。洞+无分轮state=SEVERE(不自愈,
                       需人工 fallback1 全量); 洞+有state=WARN(分轮累积推进中, 观察)。
                       附带扫 backfill_evening 日志尾部「已越过硬顶」实锤行。
@@ -76,6 +76,13 @@
                       warn, 滞后数周)。本条只新增不删旧(checker 12 原判定保留)。
                       真实日历锚点(2026-10-12 核对 data/trade_dates.txt): 10-09→10-12 =1 交易日,
                       10-08→10-12 =2 交易日(即本检查器要抓的形态)。(纯新增, 不改现有检查器)
+  fund_holding_freshness
+                      公募季报/重仓股新鲜度(2026-11-30 体检 c.md 优化1):
+                      期望季末 = 最近一个「季末后 15 个交易日披露窗口已过」的季末;
+                      actual = fund_holding_stock MAX(report_date); 交易日滞后 >15 → SEVERE,
+                      0<lag<=15 只记 info。真实形态: 2026-11-30 库内仍 Q2(20260630),
+                      应到 Q3(20260930), lag≈61 交易日 —— Q3 季报漏采约 1 个月无告警。
+                      (纯新增, 不改现有检查器; 四元组: severe/86400/data-gap/首报必达)
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
@@ -112,6 +119,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import gzip
 import json
 import os
@@ -938,6 +946,101 @@ def check_fund_nav_freshness(repo: Path, today: datetime) -> list[Finding]:
         f"建议: 查 public_fund_daily 16:30/17:00 运行日志与数据源发布状态; "
         f"日志: {repo}/data/logs/public_fund_daily_YYYYMMDD_HHMM.log。<br>"
         f"口径来源: 站点「T+1 入图」承诺(README/产物 source 文案)。")]
+
+
+# ── checker 14: 公募季报(+重仓股)新鲜度(2026-11-30 体检 c.md 优化1) ──
+#    病灶: Q3 季报漏采约 1 个月, 现有缺口检测只覆盖交易记录/ETF 净值/公募日净值,
+#    fund_holding_stock 的 report_date 停在 Q2 无人知 ⇒ 检出从「月级」提到「日级」。
+#    季报披露窗口 = 季末后 15 个交易日(公募基金季报法定披露期); 窗口过后仍拿不到最新季末
+#    ⇒ 应到 vs 实际 MAX(report_date) 的交易日滞后 >15 → severe。
+#    告警四元组(implementer skill §0 登记要求, 与 check_data_gap_alerts 主表同口径):
+#      tier=severe(--severe critical) / dedup window=86400(同 key 每自然日一次) /
+#      聚合域=data-gap / 首报策略=首报必达(run_alerts 新 key 直发)
+FUND_HOLD_KEY = "data_gap:fund_holding_freshness"
+FUND_HOLD_DISCLOSURE_TD = 15   # 季末后 15 个交易日 = 季报披露窗口(法定 15 个工作日, 按交易日近似)
+FUND_HOLD_LAG_TD = 15          # 应到季末 vs 实际 MAX(report_date) 滞后 >15 交易日 → severe
+
+
+def _quarter_ends_on_or_before(day: str, years: int = 3) -> list[str]:
+    """day(YYYYMMDD) 当天/之前最近 years 年的季末(YYYYMMDD), 升序。季末=0331/0630/0930/1231。"""
+    y = int(day[:4])
+    out = [f"{yy}{md}" for yy in range(y - years, y + 1)
+           for md in ("0331", "0630", "0930", "1231")]
+    return [q for q in out if q <= day]
+
+
+def check_fund_holding_freshness(repo: Path, today: datetime) -> list[Finding]:
+    """checker 14: 公募季报/重仓股新鲜度(2026-11-30 体检 c.md 优化1)。
+
+    判定口径(数据说话, 不用自然日估算):
+      expected = 最近一个「披露窗口已过」的季末: 季末后第 15 个交易日 <= 最近交易日;
+      actual   = public_fund.db `fund_holding_stock` 的 MAX(report_date);
+      lag      = 交易日历中 actual → expected 的交易日数(bisect, 季末非交易日也成立)。
+      lag > FUND_HOLD_LAG_TD(15) → severe(应到季报早已披露而库里没有);
+      0 < lag <= 15             → info(窗口刚过/轻微滞后, 只记日志观察, 不刷邮件);
+      actual >= expected        → 不告警。
+    库缺失/表缺失/日历缺失 → 跳过或 warn(环境异常, 不误报为数据滞后)。
+    真实形态: 2026-11-30 库内 MAX=20260630(Q2), expected=20260930(Q3 已于 10 月下旬过窗口)
+    ⇒ lag≈61 交易日, 正是本次 Q3 漏采约 1 个月的形态。
+    """
+    db = repo / "data" / "public_fund.db"
+    if not db.exists():
+        return []  # 环境无 public_fund.db(本机可能没拉公募库), 跳过不误报
+    ds = _load_trade_dates(repo)
+    if not ds:
+        return []  # 交易日历缺失(异常) → 不判, 防误报
+    t = today.strftime("%Y%m%d")
+    ref = max((d for d in ds if d <= t), default="")
+    if not ref:
+        return []  # 今日早于日历起点(异常) → 跳过
+    expected = ""
+    for q in _quarter_ends_on_or_before(ref):
+        i = bisect.bisect_left(ds, q)          # 季末当天或之后第一个交易日
+        if i + FUND_HOLD_DISCLOSURE_TD < len(ds) and ds[i + FUND_HOLD_DISCLOSURE_TD] <= ref:
+            expected = q
+    if not expected:
+        return []  # 日历太短/无已过披露窗口的季末 → 跳过
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+    try:
+        row = conn.execute("SELECT MAX(report_date) FROM fund_holding_stock").fetchone()
+    except sqlite3.OperationalError:
+        return [Finding(FUND_HOLD_KEY, "warn",
+                        "公募季报新鲜度检测跳过(fund_holding_stock 表缺失)",
+                        f"{db} 无 fund_holding_stock 表, 本条未执行(库结构异常/未初始化)。<br>"
+                        f"建议: 核对 app/collector/public_fund.py 建表段与公募采集是否跑过。")]
+    finally:
+        conn.close()
+    actual = str(row[0] or "") if row else ""
+    if not actual:
+        return [Finding(
+            FUND_HOLD_KEY, "severe",
+            f"公募季报重仓股表无任何数据(应到 {expected} 季报)",
+            f"fund_holding_stock 表 0 行, 而按披露窗口应已有 {expected} 季报数据。<br>"
+            f"影响: 抱团度/重叠度/Top20 调仓/行业配置等公募分析全部缺失。<br>"
+            f"建议: 查 public_fund 采集(fetch_holding_cninfo, 巨潮 fund_report_stock_cninfo)链路。")]
+    if actual >= expected:
+        return []
+    ai = bisect.bisect_left(ds, actual)
+    ei = bisect.bisect_left(ds, expected)
+    lag = ei - ai
+    if lag <= 0:
+        return []  # 口径不符(actual 晚于 expected 但字符串比较不成立), 不误报
+    if lag <= FUND_HOLD_LAG_TD:
+        return [Finding(
+            FUND_HOLD_KEY, "info",
+            f"公募季报轻微滞后({lag} 交易日, 实际 {actual} / 应到 {expected})",
+            f"fund_holding_stock MAX(report_date)={actual}, 应到季末 {expected}, 滞后 {lag} 交易日"
+            f"(severe 线 >{FUND_HOLD_LAG_TD})。披露窗口刚过或数据源延迟入库, 只记日志观察。")]
+    return [Finding(
+        FUND_HOLD_KEY, "severe",
+        f"公募季报已滞后 {lag} 个交易日(实际 {actual} / 应到 {expected})",
+        f"fund_holding_stock MAX(report_date)={actual}, 而按「季末后 "
+        f"{FUND_HOLD_DISCLOSURE_TD} 个交易日披露窗口」应到 {expected}, 滞后 {lag} 交易日"
+        f"(阈值 >{FUND_HOLD_LAG_TD})。<br>"
+        f"影响: 抱团度/重叠度/Top20 调仓等公募分析读到上一季旧值(本次 Q3 漏采约 1 个月的形态)。<br>"
+        f"建议: 查 public_fund 采集(fetch_holding_cninfo → 巨潮 fund_report_stock_cninfo)是否跑到"
+        f"新报告期; 数据源未发布则等待, 采集失败则手动补跑。<br>"
+        f"日志: {repo}/data/logs/public_fund_daily_YYYYMMDD_HHMM.log")]
 
 
 # ── checker 6/7/8: 交易记录断档监控(2026-09-08 用户核心诉求根治, 9/7 停更三天零告警)
@@ -1837,6 +1940,7 @@ def run(repo: Path, dry_run: bool) -> int:
     findings += check_fund_nav_accnav(repo, today)
     findings += check_fund_nav_allnull(repo, today)
     findings += check_fund_nav_freshness(repo, today)
+    findings += check_fund_holding_freshness(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "
@@ -2570,6 +2674,56 @@ def self_test() -> int:
         if check_fund_nav_freshness(Path(td), _e_today):   # 不建库
             fails.append("case E6 库缺失应跳过零命中")
 
+    # ── case Q(checker 14, 2026-11-30 体检 c.md 优化1): 公募季报新鲜度 two-way ──
+    #    Q1 应到 Q3 实际 Q2(2026-11-30 真实形态) → severe
+    #    Q2 已到应到季末 → 零命中 / Q3 披露窗口未过(10-10) → 零命中
+    #    Q4 表缺失 → warn(环境异常, 不误报成滞后) / Q5 滞后 <=15 交易日 → 仅 info
+    #    日历取真实 data/trade_dates.txt(2026 全年), 不用人工臆造的交易日。
+    def _mk_holding(base: Path, report_dates: list[str]):
+        (base / "data").mkdir(parents=True, exist_ok=True)
+        c = sqlite3.connect(base / "data" / "public_fund.db")
+        c.execute("DROP TABLE IF EXISTS fund_holding_stock")
+        c.execute("""CREATE TABLE IF NOT EXISTS fund_holding_stock (
+            report_date TEXT NOT NULL, stock_code TEXT NOT NULL, stock_name TEXT,
+            fund_count INTEGER, hold_share_total REAL, hold_value_total REAL,
+            PRIMARY KEY (report_date, stock_code))""")
+        c.executemany("INSERT OR REPLACE INTO fund_holding_stock VALUES (?,?,?,?,?,?)",
+                      [(d, f"{i:06d}", f"s{i}", 1, 1.0, 1.0) for d in report_dates
+                       for i in range(3)])
+        c.commit()
+        c.close()
+
+    _cal_2026 = [d for d in _cal_real if "20260101" <= d <= "20261231"]
+    if _cal_2026:
+        with tempfile.TemporaryDirectory(prefix="gap_alert_holding_") as td:
+            bq = Path(td)
+            _mk_cal(bq, _cal_2026)
+            _mk_holding(bq, ["20260630"])
+            fQ1 = check_fund_holding_freshness(bq, datetime(2026, 11, 30, 22, 35))
+            if not (fQ1 and fQ1[0].level == "severe" and fQ1[0].key == FUND_HOLD_KEY
+                    and "20260630" in fQ1[0].title and "20260930" in fQ1[0].title):
+                fails.append(f"case Q1 应到Q3实际Q2 应 severe 命中, 实得 {[(f.level, f.title) for f in fQ1]}")
+            _mk_holding(bq, ["20260930"])
+            fQ2 = check_fund_holding_freshness(bq, datetime(2026, 11, 30, 22, 35))
+            if fQ2:
+                fails.append(f"case Q2 已到应到季末不应命中: {[(f.level, f.title) for f in fQ2]}")
+            _mk_holding(bq, ["20260630"])
+            fQ3 = check_fund_holding_freshness(bq, datetime(2026, 10, 10, 22, 35))
+            if fQ3:
+                fails.append(f"case Q3 披露窗口未过(10-10)不应命中: {[(f.level, f.title) for f in fQ3]}")
+            _mk_holding(bq, ["20260925"])
+            fQ5 = check_fund_holding_freshness(bq, datetime(2026, 11, 30, 22, 35))
+            if not (fQ5 and fQ5[0].level == "info"):
+                fails.append(f"case Q5 滞后<=15 交易日应仅 info, 实得 {[(f.level, f.title) for f in fQ5]}")
+        with tempfile.TemporaryDirectory(prefix="gap_alert_holding_notbl_") as td:
+            bq2 = Path(td)
+            _mk_cal(bq2, _cal_2026)
+            (bq2 / "data").mkdir(parents=True, exist_ok=True)
+            sqlite3.connect(bq2 / "data" / "public_fund.db").close()   # 有库无表
+            fQ4 = check_fund_holding_freshness(bq2, datetime(2026, 11, 30, 22, 35))
+            if not (fQ4 and fQ4[0].level == "warn"):
+                fails.append(f"case Q4 表缺失应 warn(不误报 severe), 实得 {[(f.level, f.title) for f in fQ4]}")
+
     if fails:
         for x in fails:
             print(f"[self-test] FAIL: {x}")
@@ -2588,7 +2742,9 @@ def self_test() -> int:
           " / D1 公募正常态零命中 / D2 acc_nav 被清→accnav warn / D3 采集全NULL→allnull severe / D4 库缺失跳过"
           " / E1 fresh lag=1 零命中 / E2 fresh lag=2→severe / E2b 与 allnull 正交 / E3 lag=0 零命中"
           " / E4 日历缺失跳过 / E5 mx 不在日历跳过 / E6 库缺失跳过"
-          " / E7 最新日全NULL+前一日有值(lag=1)零命中 / E8 取已发布净值日(lag=2)→severe)")
+          " / E7 最新日全NULL+前一日有值(lag=1)零命中 / E8 取已发布净值日(lag=2)→severe"
+          " / Q1 应到Q3实际Q2→季报severe / Q2 已到季末零命中 / Q3 披露窗口未过零命中"
+          " / Q4 表缺失→warn / Q5 滞后<=15交易日仅info)")
     return 0
 
 

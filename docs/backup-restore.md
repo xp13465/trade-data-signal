@@ -114,7 +114,7 @@ sqlite3 <下载的.db> "PRAGMA integrity_check;"   # 期望输出 ok
 bash scripts/verify_backup.sh
 ```
 
-`verify_backup.sh` 流程：从 R2 下载最新 → `PRAGMA integrity_check` → 关键表 `COUNT(*)` 与本地 `data/*.db` 对比 → 失败告警（单独跑时 severe；被 `backup_db.sh` 调用时 `VERIFY_NOTIFY_SUPPRESS=1`，结果并入备份链统一告警）。全程只读 mode=ro，不动真实 `data/*.db`。
+`verify_backup.sh` 流程：从 R2 下载最新 → `PRAGMA integrity_check` → 关键表 `COUNT(*)` 与本地 `data/*.db` 对比 → 失败告警（单独跑时 severe；被 `backup_db.sh` 调用时 `VERIFY_NOTIFY_SUPPRESS=1`，结果并入备份链统一告警）。全程只读 mode=ro，不动真实 `data/*.db`。启用交付证据（`OPS_DELIVERY_EVIDENCE_ENABLED=1`）时，末尾 C4 恢复证据按 `scripts/lib/verify_evidence.py` 归类并在日志输出 `VERIFY_EVIDENCE=` / `VERIFY_EVIDENCE_DETAIL=`：未配置 manifest 的 `unknown/not_verified` 记 warning（不影响退出码），不再把“日志 ✓ 通过”当成机器可核通过。
 
 ---
 

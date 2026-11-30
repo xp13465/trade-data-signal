@@ -90,6 +90,8 @@ OPS_DELIVERY_EVIDENCE_ENABLED=1 python3 ops/monitoring/benefit_restore.py \
 
 `verify_backup.sh` 从 `OPS_BENEFIT_RESTORE_MANIFEST` 和 `OPS_BENEFIT_RESTORE_MANIFEST_SHA256` 获取明确集合，目标为本轮新建 `/tmp/verify-backup-*/benefit-restore`，结束由原 trap 清理。不默认选择“最新”集合。只有 DB 下载成功不产生 C4 成功。未配置集合时为 unknown/not_verified。即使隔离检查通过，也仅 `restore_status=validated`、整链 `status=unknown`；没有远端获取证明和真实兼容消费者见证，不 emit 链成功。
 
+**证据层判定（2026-11-30，体检 b.md P2-2）**：`verify_backup.sh` 调 `scripts/lib/verify_evidence.py` 归类本轮证据 JSON——`restore_status=validated` 记 `ok`；`unknown/not_verified`、`status=failure`、receipt `metadata_failure` 或恢复步骤非零退出记 `warning`；拿不到可解析 JSON 记 `missing`；开关关闭记 `disabled`。日志固定输出 `VERIFY_EVIDENCE=` / `VERIFY_EVIDENCE_DETAIL=`，`warning/missing` 追加一行「证据层提醒」并进入失败告警正文；**不改变原退出码与告警档位**（避免未配置 manifest 时 nightly 噪声）。因此“日志 ✓ 通过”不再默认等于“恢复链条已机器可核”，看日志时以这两行为准。
+
 CLI 的可见结果：默认关闭打印 `status=disabled`；启用但缺 policy/manifest 打印 `capture_policy_unconfigured` / `capture_manifest_unconfigured` 并写 unknown receipt，CLI rc=0；显式路径不可读、配置格式错误、内容校验拒绝时 CLI rc=1，stderr 有本地诊断，stdout/receipt 标 failure，恢复保持 not_verified；缺必填参数由 argparse 输出用法及 required 参数，rc=2。receipt 写入失败打印 metadata_failure 且 CLI rc=1。shell 挂接块统一记录失败并保留调用前原 RC。单测实际执行了原 verify 挂接块、真实本地 CLI 和 helper，用临时配置验证其 `$TMPDIR/benefit-restore` 目标可用，不调用生产 verify/backup 主入口。
 
 ## 成套副本容量与全操作时限（IBR-01 修订）
