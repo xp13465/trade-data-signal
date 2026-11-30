@@ -26,6 +26,8 @@ deploy.sh 会在 export.py 后调用本脚本，确保上线前 min 文件总是
 - git show 失败（非 git 环境 / 文件首次未 commit 到 HEAD）时 fallback 回读工作区源（保持原行为不崩），
   但打告警日志（"回退工作区"提示）。
 """
+import gzip
+import io
 import os
 import subprocess
 import sys
@@ -49,6 +51,62 @@ PAIRS = [
     ("static-site/style.css", "static-site/style.min.css"),
     ("static-site/lab.css", "static-site/lab.min.css"),
 ]
+
+# s 站客户端压缩(2026-11-30 方案 E, docs/ops/s-site-compression-plan-20261025.md):
+#   帽子云 MaoziYun 静态托管对 HTML/JS/CSS 一律不回 Content-Encoding, 前端只能自带 gzip 解压。
+#   本脚本生成 <asset>.gz 供 s.sugas.site 的客户端 loader 解压(其它站点仍走原生标签, 零影响)。
+#   index.html 不在列表(loader 就在 HTML 内, HTML 无法自我解压; 方案 E 天花板见文档 §E2)。
+#   约定: .gz 内容必须与被服务的原文件逐字节一致 —— build_min 用同一份字节同时写两者,
+#         探针/测试 scripts/tests/test_build_gz_assets.py 逐文件校验, 防"改了源忘重建 gz"漂移。
+GZ_MIN_TARGETS = [
+    "static-site/app.min.js",
+    "static-site/common.min.js",
+    "static-site/purpose-notes.min.js",
+    "static-site/style.min.css",
+    "static-site/lab.min.css",
+]
+# 非 min 源文件(qr/i18n/inline-init 直接原样上线): 从 git HEAD(回退工作区)读源生成 .gz。
+GZ_SOURCE_TARGETS = [
+    "static-site/qr.js",
+    "static-site/i18n.js",
+    "static-site/inline-init.js",
+]
+
+
+def _gzip_deterministic(data: bytes) -> bytes:
+    """gzip -9 + 去时间戳/文件名(可复现: 同内容必得同字节, 避免每次 build 产出 diff)。"""
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb", compresslevel=9, mtime=0) as gz:
+        gz.write(data)
+    return buf.getvalue()
+
+
+def _write_gz(dst_rel: str, data: bytes, repo=None) -> int:
+    """把 data 写成 <dst_rel>.gz, 读回解压自检(不一致 = 构建损坏, 立即报错)。返回 gz 字节数。
+
+    ⚠️ 落盘位置 = 原文件 **真实路径**(realpath)的旁边, 不是 BASE 下:
+      云上 trade-data/static-site/*.min.js 等是被服务文件的 symlink(指向代码仓
+      trade-data-signal/static-site/), build_min 在 trade-data 树跑时 BASE=trade-data。
+      若直接写 BASE 下, 新文件 .gz 会在数据树里变成「真文件」而不是写进代码仓 →
+      deploy 的 `git add $GIT_REPO/static-site/*.gz` 抓不到、s 站 404 回退原文件(静默失效)。
+      有些源文件(如 i18n.js)在数据树里连 symlink 都没有 → 退到 git 仓库(repo)里找真实位置。
+      按 realpath 写 ⇒ 与 min/源文件永远同目录同仓(本地两树同目录时行为不变)。
+    """
+    dst_path = os.path.join(BASE, dst_rel)
+    if os.path.exists(dst_path):
+        real_dst = os.path.realpath(dst_path)
+    elif repo and os.path.exists(os.path.join(repo, dst_rel)):
+        real_dst = os.path.realpath(os.path.join(repo, dst_rel))
+    else:
+        real_dst = dst_path
+    gz_path = real_dst + ".gz"
+    gz_bytes = _gzip_deterministic(data)
+    with open(gz_path, "wb") as f:
+        f.write(gz_bytes)
+    with open(gz_path, "rb") as f:
+        if gzip.decompress(f.read()) != data:
+            raise RuntimeError(f"gz 自检失败(解压后与原文件不一致): {gz_path}")
+    return len(gz_bytes)
 
 
 def _resolve_git_repo():
@@ -244,7 +302,32 @@ def main():
         with open(dst, "wb") as f:
             f.write(content)
 
-    print(f"完成（built={len(out)}）。记得跑 bump_asset_version.py 刷新 ?v= 版本号。")
+    # s 站客户端压缩(方案 E): 生成首屏资源 .gz(内容 == 被服务文件, 同一次构建同一份字节)
+    gz_ok = 0
+    for dst_rel in GZ_MIN_TARGETS:
+        content = out.get(dst_rel)
+        if content is None:
+            print(f"  · 跳过 .gz（本次未生成 min）：{dst_rel}.gz")
+            continue
+        n = _write_gz(dst_rel, content, repo=repo)
+        gz_ok += 1
+        pct = (1 - n / len(content)) * 100 if content else 0
+        print(f"  ✓ {dst_rel}.gz ({len(content):,}B -> {n:,}B, -{pct:.1f}%)")
+    for src_rel in GZ_SOURCE_TARGETS:
+        content, _desc = _read_source(src_rel, repo=repo)
+        if content is None:
+            print(f"  · 跳过 .gz（源不存在）：{src_rel}.gz")
+            continue
+        n = _write_gz(src_rel, content, repo=repo)
+        gz_ok += 1
+        pct = (1 - n / len(content)) * 100 if content else 0
+        print(f"  ✓ {src_rel}.gz ({len(content):,}B -> {n:,}B, -{pct:.1f}%)")
+
+    total_gz = len(GZ_MIN_TARGETS) + len(GZ_SOURCE_TARGETS)
+    print(f"完成（built={len(out)}, gz={gz_ok}/{total_gz}）。记得跑 bump_asset_version.py 刷新 ?v= 版本号。")
+    if gz_ok < total_gz:
+        print("  ⚠ 部分 .gz 未生成：s.sugas.site 客户端 loader 对该资源会回退原生文件(功能不坏但不省流量);"
+              " 上线完整性要求(§23.15)要求 8/8 全部生成, 请检查源文件是否在 git HEAD。")
     return 0
 
 

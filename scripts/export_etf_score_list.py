@@ -13,7 +13,8 @@
 复用 compute_alert_for_target(target_type="etf") (app/alert_score.py L527 已支持 ETF)
 + build_reason (app/alert_reason.py L363) 取 human_text 摘要。
 
-输出: static-site/data/ 下 3 个 JSON (+ 各自 .json.gz), 2026-08-05 P0-2 拆分(原单文件 18MB 懒加载):
+输出: static-site/data/ 下 3 个 JSON(2026-11-30 起不再生成 .json.gz: 前端 tryGz=false, 死产物),
+      2026-08-05 P0-2 拆分(原单文件 18MB 懒加载):
   - etf_score_list_buy.json  (~1.4MB, br~80KB): meta + counts + buy_list
   - etf_score_list_sell.json (~1.2MB, br~73KB): meta + counts + sell_list
   - etf_score_list_hold.json (~13MB,  br~783KB): meta + counts + hold_list
@@ -71,7 +72,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
-import gzip
 import json
 import sys
 import time
@@ -175,14 +175,16 @@ REPRESENTATIVE_ETF_CODES: list[tuple[str, str, str]] = [
 ]
 
 
-def _write_json_gz(out_path: Path, payload: dict) -> None:
-    """写 JSON + 同名 .json.gz (前端 fetchJSON 优先 .gz 通道)。"""
+def _write_json(out_path: Path, payload: dict) -> None:
+    """写 JSON(不再生成 .json.gz, 2026-11-30 域D P3-3 死产物清理)。
+
+    前端 fetchJSON 自 2026-08-01 起 tryGz=false, 统一走 .json + CF br 压缩;
+    .gz 无人读取只白占磁盘/部署体积。停生成侧(§23.2 根因), 不只是删存量。
+    """
     # perf批一 P3-A(2026-08-24): 去 indent=2 改 compact separators, hold/buy/sell 三分件同源同参一处生效;
     # indent 纯缩进空白占 ~49% 体积(16.4MB->7.9MB), 前端 JSON.parse 不受影响(结构零变化)。
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     out_path.write_text(text, encoding="utf-8")
-    with gzip.open(out_path.with_suffix(out_path.suffix + ".gz"), "wb") as f:
-        f.write(text.encode("utf-8"))
 
 
 def _summarize(text: str | None, max_len: int = 100) -> str:
@@ -783,17 +785,17 @@ def main() -> None:
     if errors:
         payload_buy["errors"] = errors
     out_buy = DATA_DIR / "etf_score_list_buy.json"
-    _write_json_gz(out_buy, payload_buy)
+    _write_json(out_buy, payload_buy)
 
     payload_sell = dict(meta)
     payload_sell["sell_list"] = sell_list
     out_sell = DATA_DIR / "etf_score_list_sell.json"
-    _write_json_gz(out_sell, payload_sell)
+    _write_json(out_sell, payload_sell)
 
     payload_hold = dict(meta)
     payload_hold["hold_list"] = hold_list
     out_hold = DATA_DIR / "etf_score_list_hold.json"
-    _write_json_gz(out_hold, payload_hold)
+    _write_json(out_hold, payload_hold)
 
     elapsed = time.time() - t_start
     print(f"\n✓ 完成: universe={len(universe)} buy={len(buy_list)} sell={len(sell_list)} "

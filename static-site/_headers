@@ -24,6 +24,17 @@
 # HTML 入口与内联回测页：每次验证，确保拿到最新版本号 / 内容
 /index.html
 /trade_sim_*
+# 2026-11-30 域D P3-2: 无扩展名导航页 + 同名 .html 显式并入 HTML 规则(原先落 /* 兜底, 行为不确定)
+/guide
+/about
+/privacy
+/trade_sim
+/databrief
+/guide.html
+/about.html
+/privacy.html
+/trade_sim.html
+/databrief.html
   Cache-Control: private, no-cache, must-revalidate
 
 # 带版本号的静态资源：长缓存 immutable（改动后靠 ?v= 换 URL 破缓存）

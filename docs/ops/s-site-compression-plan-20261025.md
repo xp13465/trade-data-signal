@@ -1,5 +1,12 @@
 # s.sugas.site 未压缩:根因与开启方案(只读调研)
 
+> **2026-11-30 更新(实施方案 E,已完成首屏全部文本资源,非仅 app.min.js)**:
+> 用户拍板「帽子云的问题不管了」→ 方案 A 关闭,客户端解压为唯一路径。落地范围从 E-1 扩展到
+> E-3(8 个首屏资源全部 .gz;HTML 自身不在内,理由见 §E2 注),实现与证据见文末「§6 实施记录」。
+> 结论数字:首屏 8 资源 gz 合计 **482,241 B**(原 1,681,060 B,HTML 另 40,910 B 不变),
+> 即首屏壳 ~520KB vs 原 ~1.72MB(**-69.7%**);本地 Playwright 探针 gz 模式 8/8 命中、
+> 原生/404 回退均 0 pageerror。
+
 - 日期:2026-10-25
 - 性质:只读调研 + 方案。**未改任何配置/代码/Worker,未 purge 缓存,未部署。**
 - 任务书:`/tmp/task-s-compress-20261025.md`
@@ -632,3 +639,55 @@ curl -sS --resolve s.sugas.site:443:104.233.148.233 -o /dev/null --max-time 20 -
 - **本地 gzip -9 / brotli -q11 是理论上限**:本地 `gzip -9` 478,894 B、`br -q11` 370,702 B;线上 CF 的 br 对 app.min.js 是 318,665 B(不是 254,386),所以不要把 370,702 当线上承诺。
 - **任务书 1,672,352 B**:是 ss 侧 HTML(39,507)算出的; s 侧 HTML 38,569,合计 1,671,414;差 938 B 是 CF 注入脚本,不是资源差异。
 - **未做**:未改任何配置/代码/Worker,未 purge,未部署;未上传 `.gz` 到帽子云;未做 CF for SaaS/zone move 实测;未在大陆真实网络测。
+
+## 6. 实施记录:方案 E 全量落地(2026-11-30,域 D)
+
+### 6.1 为什么是 E-3 而不是 E-1
+
+用户 2026-11-30 拍板「帽子云的问题不管了」(方案 A 关闭),并要求首屏全部文本资源都做客户端解压。
+落地范围 = **8 个资源**(app/common/purpose-notes 三个 `.min.js` + style/lab 两个 `.min.css`
++ qr/i18n/inline-init 三个源 JS)。
+**`index.html` 不在内**:解压器本身必须写在 HTML 里,HTML 无法先解压自己;方案 E 的真实天花板
+就是「8 资源 gz + HTML 原文」≈ 520KB,与 §E2 注一致(不要把 478KB 当可实现目标)。
+
+### 6.2 改了什么(文件级)
+
+| 文件 | 改动 |
+|---|---|
+| `scripts/build_min.py` | 新增 `GZ_MIN_TARGETS`(5 个 min 产物)+ `GZ_SOURCE_TARGETS`(qr/i18n/inline-init);`_gzip_deterministic`(gzip -9、mtime=0 可复现)+ `_write_gz`(写后解压自检);每次 build_min 同批生成,内容 == 被服务文件 |
+| `static-site/index.html` | 新增共享 loader `window.__tdsAsset`(css/js):**仅 `s.sugas.site` + 支持 `DecompressionStream`** 时走 `.gz` 解压;其它站点/老浏览器用 `document.write` 输出原生 preload/defer 标签,行为逐字不变。脚本「并行预取 + readyState 转 interactive 时按注册顺序注入」,等价原生 defer(解析完、DCL 前、文档序);失败回退原文件并等 onload。`?gz=1`/`?nogz=1` 调试开关 |
+| `static-site/sw.js` | `IS_GZ_SITE` + `_shell()`:s 站核心壳/预缓存用 `.gz` 同键(否则每次发版 SW 安装白下 1.09MB 未压缩 app.min.js);`APP_SHELL_ASSET_PATTERN` 加 `gz`(数据 JSON 的 `.gz` 仍先命中 `/data/` networkFirst 分支) |
+| `scripts/deploy.sh` | `DATA_FILES` 增 8 个 `.gz`(与 min 同 commit 上线) |
+| `scripts/main-merge.sh` | `BUMP_PRODUCTS` 增 8 个 `.gz`(统一 bump 阶段 add) |
+| `scripts/tests/test_build_gz_assets.py` | 新测试:8 产物齐全 + 逐字节 == 原文件 + index 接入完整 + 无 `./x.gz?v=` 连写(bump 正则防护)+ sw.js gz 分支存在 |
+
+### 6.3 关键防坑(实现时踩点)
+
+- **bump 正则**:`bump_asset_version.py` 的 `./<asset>(\?v=…)?` 会把 `./app.min.js.gz?v=` 改坏
+  (留下 `.gz?v=旧`)。因此 index 内一律用 `'./' + name + q` 拼 URL,不出现连写字面量;新测试锁死。
+- **执行顺序**:动态注入的脚本若在解析期执行,app 可能早于 common/purpose 执行(白屏风险)。
+  loader 等 `readyState` 离开 `loading`(即 `interactive`,早于 `DOMContentLoaded`)再按序注入,
+  与原生 defer 时序一致;不能用 DOMContentLoaded 回调,否则 `common.js:1095` 的
+  「DCL 时 app 已执行」前提失效。
+- **CSS**:原站本就是 preload+onload 异步套用,无渲染阻塞;gz 路径解压后注入 `<style>`,
+  时序等价,页面另有 `critical-css` 内联,未加额外隐藏守卫。
+
+### 6.4 证据(2026-11-30 本机实测)
+
+- 产物字节:`app 346,853 | common 25,161 | purpose 38,354 | style 42,530 | lab 18,254 |
+  qr 393 | i18n 5,306 | inline-init 5,390` = **482,241 B**;原 8 资源 1,681,060 B → **-71.3%**;
+  加 HTML 40,910 B,首屏壳 **~523KB vs 1.72MB(-69.6%)**。
+- 移动端探针(390×844,`?gz=1`):8/8 个 `.gz` 请求命中,`/app.min.js?v=` 请求 0 次,
+  `pageerror=0`,`bodyTextLen=14,969`(原生模式 14,925,功能等价)。
+- 原生模式(`?nogz=1`):加载原 `app.min.js`,`gz 请求=0`,`pageerror=0`。
+- gz 全 404 回退:测试拦截 `**/*.gz*` 全 404 后,页面仍渲染(`tabs` 存在、背景色 `rgb(26,29,41)` 红金主题生效)、`pageerror=0`。
+- 数据 .gz 死产物清理(同批 §D P3-3)见 `docs/ops/dead-asset-cleanup-20261130.md`。
+
+### 6.5 遗留/边界(诚实标注)
+
+- **首访无 SW 时**仍走网络拉 8 个 gz(约 482KB);第二次起 SW `cacheFirst` 命中。SW 新装版本的
+  预缓存改拉 gz 同键,避免白下 1.09MB。
+- **不支持 `DecompressionStream` 的浏览器**(Safari < 16.4 等)自动走原生文件,不省流量但功能不坏。
+- **帽子云缓存**:s 站 `cache-control: max-age=1200`,发布后旧 HTML/gz 最长 20 分钟窗口;
+  版本 query 参与 URL,不会串版本。
+- 真机/弱网 LCP 未测(本机无网络限速);本次只承诺字节与洁净度证据,不承诺 LCP 秒数。

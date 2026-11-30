@@ -383,7 +383,8 @@ def test_real_compute_cli_uses_old_canonical_metadata(sandbox, monkeypatch, fail
     assert seen["price_codes"] == {"510300"}
     assert json.loads(freeze_file(sandbox).read_text())[A] == old
     assert ("写盘失败" in err.getvalue()) == fail_write
-    assert output.exists() and trades.with_suffix(".json.gz").exists()
+    # 2026-11-30 域D P3-3: 主产物 .gz 已停生成(前端 tryGz=false, 死产物清理); 断言不再产出
+    assert output.exists() and not trades.with_suffix(".json.gz").exists()
 
 
 if __name__ == "__main__" and sys.argv[1] == "worker":

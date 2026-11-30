@@ -31,11 +31,17 @@ const CACHE_NAME = 'tdsignal-' + CACHE_VERSION;
 const ASSET_VERSION = (CACHE_VERSION.match(/^v\d+-(.+)$/) || [])[1] || '';
 const _av = (u) => (ASSET_VERSION ? u + '?v=' + ASSET_VERSION : u);
 
+// 2026-11-30(方案 E): s.sugas.site 首屏改走客户端压缩(<asset>.gz + DecompressionStream),
+//   SW 预缓存也必须同键: 否则每次发版 SW 安装都会白下 1.09MB 未压缩 app.min.js(页面已不再请求它)。
+//   其它站点保持原文件; s 的 gz 缺失 = install 核心未就绪不激活(保留旧 SW 兜底, 与既有 P0 机制一致)。
+const IS_GZ_SITE = self.location.hostname === 's.sugas.site';
+const _shell = (u) => _av(IS_GZ_SITE ? u + '.gz' : u);
+
 const CORE_SHELL_URLS = [
   './',                 // 导航请求回退目标
   './index.html',       // HTML 壳
-  _av('./app.min.js'),  // 首屏渲染 JS(缺=全白)
-  _av('./common.min.js') // app 依赖的公共 JS(缺=渲染异常)
+  _shell('./app.min.js'),   // 首屏渲染 JS(缺=全白)
+  _shell('./common.min.js') // app 依赖的公共 JS(缺=渲染异常)
 ];
 
 // 核心 shell 的 pathname 归一形态('./' → '/', './x?v=..' → '/x'), 供 fetch 路由判定核心资源
@@ -48,10 +54,11 @@ const CORE_SHELL_PATHNAMES = CORE_SHELL_URLS.map((u) => {
 // 注: 图标/manifest 保持无 ?v=(它们由 index.html/manifest 内部以内容 md5 或不带版本引用),
 //     只有 JS/CSS 走资产版本串(与 bump_asset_version.py ASSETS 清单同口径)。
 const PRECACHE_URLS = CORE_SHELL_URLS.concat([
-  _av('./style.min.css'),
-  _av('./purpose-notes.min.js'),
+  _shell('./style.min.css'),
+  _shell('./purpose-notes.min.js'),
+  // kelly-review-notes 不在首屏 8 资源内(lab.js 懒加载, 走原文件, 无 .gz), 保持原 URL
   _av('./kelly-review-notes.min.js'),
-  _av('./qr.js'),
+  _shell('./qr.js'),
   './manifest.json',
   './favicon.svg',
   './favicon.ico',
@@ -61,7 +68,11 @@ const PRECACHE_URLS = CORE_SHELL_URLS.concat([
 ]);
 
 // App Shell 静态资源的文件扩展名(CacheFirst 适用)
-const APP_SHELL_ASSET_PATTERN = /\.(?:css|js|svg|png|ico|woff2?|ttf|woff)$/i;
+// 2026-11-30: 加 gz —— s.sugas.site 客户端压缩(方案 E)会请求 <asset>.gz 再前端解压;
+//   不加 gz 会落到默认分支(每次 fetch no-store 回源)。URL 带 ?v= 且 CACHE_VERSION 每次发版换新,
+//   旧 gz 条目随旧缓存目录在 activate 清掉, 不存在跨版本复用。
+//   数据 JSON 的 .gz 不受影响: /data/* 命中更靠前的 networkFirstJson 分支。
+const APP_SHELL_ASSET_PATTERN = /\.(?:css|js|gz|svg|png|ico|woff2?|ttf|woff)$/i;
 
 // ============== install: 预缓存 App Shell + 核心就绪才 skipWaiting ==============
 // P0(2026-08-14 a227): 修复「点更新新版→切换 SW→reload→全白」裸崩。

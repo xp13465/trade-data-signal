@@ -3357,13 +3357,8 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"⚠ 分片导出失败(不影响全量文件): {type(e).__name__}: {e}", file=sys.stderr)
 
-    # 生成 .gz
-    import gzip
-    for p in [output_path, trades_path]:
-        gz_path = p + ".gz"
-        with open(p, "rb") as src, gzip.open(gz_path, "wb") as dst:
-            dst.write(src.read())
-        print(f"✓ gzip: {gz_path} ({os.path.getsize(gz_path)} bytes)")
+    # 2026-11-30 域D P3-3 死产物清理: 不再生成 .gz(前端 fetchJSON tryGz=false 自 2026-08-01,
+    #   .gz 无人读取, 只白占磁盘/部署体积; 全树 77 个 30.9MB)。要恢复 .gz 通道须先改前端再恢复本段。
 
     # 基笔唯一化三表导出(L42 数据瘦身步1, 2026-09-20; 开关 KELLY_UNIQUE_EXPORT 默认关; 纯新增不消费)。
     # 双口径各自生成: 主档 signal_kelly_trades_unique.json / sdc signal_kelly_trades_sdc_unique.json
@@ -3377,10 +3372,6 @@ def main():
             u_size = os.path.getsize(unique_path)
             print(f"✓ 基笔唯一化三表: {unique_path} ({u_size} bytes = {u_size / 1024:.1f} KB, "
                   f"base={unique_data['n_base']} × 10mode)")
-            gz_path = unique_path + ".gz"
-            with open(unique_path, "rb") as src, gzip.open(gz_path, "wb") as dst:
-                dst.write(src.read())
-            print(f"✓ gzip: {gz_path} ({os.path.getsize(gz_path)} bytes)")
         except Exception as e:  # noqa: BLE001
             print(f"⚠ 基笔唯一化三表导出失败(不影响主产物): {type(e).__name__}: {e}", file=sys.stderr)
 

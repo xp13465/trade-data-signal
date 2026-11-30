@@ -878,6 +878,14 @@ DATA_FILES+=( \
   "static-site/app.min.js" "static-site/lab.min.js" \
   "static-site/common.min.js" "static-site/purpose-notes.min.js" \
   "static-site/style.min.css" "static-site/lab.min.css")
+# s 站客户端压缩产物(2026-11-30 方案 E, build_min.py 同一次构建生成, 与 min/源逐字节一致):
+#   漏 add = s.sugas.site 请求 <asset>.gz 404 → 客户端回退原文件(功能不坏但省不到流量, 且与
+#   SW 预缓存(gz 同键)不一致 → install 核心未就绪不激活。必须与 min 同 commit 上线。
+DATA_FILES+=( \
+  "static-site/app.min.js.gz" "static-site/common.min.js.gz" \
+  "static-site/purpose-notes.min.js.gz" \
+  "static-site/style.min.css.gz" "static-site/lab.min.css.gz" \
+  "static-site/qr.js.gz" "static-site/i18n.js.gz" "static-site/inline-init.js.gz")
 # 精确文件列表 git add（部分文件不存在时 git 报 fatal 但继续，不影响其余 add；deploy 无 set -e 不阻塞）
 git -C "$GIT_REPO" add "${DATA_FILES[@]}" 2>&1 | tee -a "$LOG" || true
 
