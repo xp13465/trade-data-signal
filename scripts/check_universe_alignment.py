@@ -238,8 +238,8 @@ def assertion5(indicators, rules, board_map, frontend_texts) -> bool:
     ④disclosure_token 必填, purpose-notes.js / lab.js / app.js 三处公示都必须含它
       (前端算法公示 = 用户可读的宇宙口径, §23.6②);
     ⑤反向钉清单 `expected_structural_exits`: 声明项与清单必须双向全等(删声明只留 enabled:false
-      ⇒ FAIL);若 purpose-notes 已公示「结构性移出信号宇宙」但清单为空/缺失, 同样 FAIL(防连声明
-      一起删却留公示)。任一项缺失 → FAIL。
+      ⇒ FAIL);若 purpose-notes.js / lab.js / app.js 任一已公示「结构性移出」但清单为空/缺失,
+      同样 FAIL(防连声明一起删却留公示)。任一项缺失 → FAIL。
     frontend_texts: {文件名: 文本或 None(读不到)}。
     """
     problems: list[str] = []
@@ -250,10 +250,13 @@ def assertion5(indicators, rules, board_map, frontend_texts) -> bool:
     if not isinstance(expected, list) or not all(isinstance(x, str) and x for x in expected):
         problems.append("expected_structural_exits 必须是 index_id 字符串列表")
         expected = []
-    _pn_text = frontend_texts.get("purpose-notes.js") or ""
     if not exits and not expected:
-        if "结构性移出信号宇宙" in _pn_text:
-            return False, ("purpose-notes.js 已公示「结构性移出信号宇宙」但 universe_rules.yaml "
+        # 反向探针(2026-11-30 审查残余①): 三处公示任一残留「结构性移出」即 FAIL。
+        # 旧实现只认 purpose-notes.js, 只清它而留 lab.js/app.js 时不红(公示↔声明仍不对称)。
+        _leftover = [label for label in ("purpose-notes.js", "lab.js", "app.js")
+                     if "结构性移出" in (frontend_texts.get(label) or "")]
+        if _leftover:
+            return False, (f"{'/'.join(_leftover)} 已公示「结构性移出」但 universe_rules.yaml "
                            "无 expected_structural_exits / structural_exit 声明(公示↔声明不对称)")
         return True, "universe_rules.yaml 未声明 structural_exit 类目(无需校验)"
     declared = {c.get("match") for c in exits if isinstance(c.get("match"), str)}

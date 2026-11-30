@@ -415,3 +415,40 @@ payloads 声明排除 / 瞬态锁记账 / **出根与 C4 分离(F1)** / **超预
 - `common_business_cutoff` 只表示「集合内最新触点」（含 sidecar 的 mtime 兜底，可能是运行日），
   **不能拿来判定数据业务截止日**；它仍保留用于排查 sidecar 新鲜度与 mtime 兜底项
 - `.env` 凭据**不入归档**（deny-list 拒绝），接管时人工受控配置；manifest 只记配置名与凭据引用
+
+## 七、预上传备份失败的 ack 销账（初始化 / 恢复，2026-11-30）
+
+`scripts/check_preupload_backup.py` 对历史失败事件有两条出口（互不替代，可叠加）：默认
+`--history-ttl-days 14` 把超期未 ack 事件降级为「历史已过期(仅审计)」；`data/preupload_backup_ack.json`
+则把用户确认过的历史失败显式核销为「历史已核销」。二者都不计 FAIL，但完整事件仍保留在手动 dry 的
+`PREUPLOAD_AUDIT` JSON 审计行；**当日新失败永远照常 FAIL，不会被 ack/TTL 吞掉**。
+
+- 运行状态文件（云上，不进 git）：`/home/ubuntu/code/trade-data/data/preupload_backup_ack.json`
+  （`data/.gitignore=*`）；可审计种子（进 git）：`docs/ops/preupload-backup-ack-seed-20261130.json`。
+- **初始化/恢复必须 fail-closed**：目标文件已存在时**先备份或中止**，禁止 `scp` 直接覆盖；写入走
+  「临时文件 + `mv` 原子落位」，防 15 分钟轮询读到半写 JSON。
+
+```bash
+# 0) 先看目标状态（存在=先备份或停下确认；不存在=首次初始化）
+ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 \
+  "ls -l /home/ubuntu/code/trade-data/data/preupload_backup_ack.json 2>&1"
+# 1) 种子传到云上临时路径（不直接写目标）
+scp -i ~/tdsignal.pem docs/ops/preupload-backup-ack-seed-20261130.json \
+  ubuntu@122.51.111.173:/tmp/preupload_backup_ack.seed.json
+# 2) fail-closed 落位：已存在先带时间戳备份；临时文件 + mv 原子替换；权限 600
+ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 'set -e
+  TGT=/home/ubuntu/code/trade-data/data/preupload_backup_ack.json
+  if [ -e "$TGT" ]; then cp -a "$TGT" "$TGT.bak-$(date +%Y%m%d%H%M%S)"; fi
+  install -m 600 /tmp/preupload_backup_ack.seed.json "$TGT.new"
+  mv "$TGT.new" "$TGT"
+  python3 -c "import json,sys;print(len(json.load(open(\"$TGT\"))))"'
+# 3) 复核（dry，不加 --notify，零外发）
+ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 \
+  "cd /home/ubuntu/code/trade-data && REPO=/home/ubuntu/code/trade-data \
+   GIT_REPO=/home/ubuntu/code/trade-data-signal MAIN_REPO=/home/ubuntu/code/trade-data \
+   python3 scripts/check_preupload_backup.py --repo /home/ubuntu/code/trade-data --day \$(date +%Y%m%d)"
+# 期望：rc=0，输出含「历史已核销」；恢复路径：有 .bak-* 用 mv 盖回；首次初始化无旧文件则 rm 目标回到「仅靠 TTL14」。
+```
+
+> 依据：2026-11-30 备份护栏销账审查低危③（原操作方案直接覆盖、未 fail-closed、seed 路径只在 `/tmp` 报告里不可发现）。
+> 关联登记：`docs/ops/alert-checker-registry-20261015.md` 第 6 行 `check_preupload_backup.py`。

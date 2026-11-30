@@ -117,7 +117,9 @@ def test_disclosure_has_no_stale_track_score_claim():
     """F1 回归锁: 公示不得再写死过时的「最高 track_score 2.0」(云上实测 4.3/冻结 4.6)。"""
     names = ("config/indicators.yaml", "config/universe_rules.yaml", "README.md",
              "static-site/purpose-notes.js", "static-site/lab.js")
-    stale = ("最高 track_score 仅 2.0", "最高跟踪分仅 2.0", "track_score 仅 2.0")
+    # 2026-11-30 审查残余②: 补无「仅」变体(旧 universe_rules 行曾写「track_score 2.0」)。
+    stale = ("最高 track_score 仅 2.0", "最高跟踪分仅 2.0", "track_score 仅 2.0",
+             "最高 track_score 2.0", "最高跟踪分 2.0", "track_score 2.0")
     for name in names:
         text = (ROOT / name).read_text(encoding="utf-8")
         for phrase in stale:
@@ -178,6 +180,28 @@ def test_disclosure_consistency_mutations_go_red():
     no_decl_no_expected.pop("expected_structural_exits", None)
     assert cua.assertion5({"indices": [real_ind]}, no_decl_no_expected, {}, texts)[0] is False, \
         "声明+钉清单全删但 purpose-notes 仍公示 ⇒ FAIL"
+
+
+def test_reverse_probe_checks_all_three_disclosures():
+    """审查残余①: 无声明时,三处公示任一残留「结构性移出」都必须 FAIL。
+
+    旧反向探针只扫 purpose-notes.js,只清它而留 lab.js/app.js 公示时不红(M6a=True)。
+    """
+    cua = _assertion5_module()
+    _, real_ind = _indicator()
+    rules = _load_yaml("config/universe_rules.yaml")
+    no_decl = dict(rules)
+    no_decl["excluded_categories"] = [c for c in rules["excluded_categories"]
+                                      if not c.get("structural_exit")]
+    no_decl.pop("expected_structural_exits", None)
+    texts = _real_frontend_texts()
+    assert cua.assertion5({"indices": [real_ind]}, no_decl, {}, texts)[0] is False, \
+        "三处公示全留而无声明必须 FAIL(基线反向探针)"
+    for kept in FE_FILES:
+        broken = {name: (texts[name] if name == kept else texts[name].replace("结构性移出", ""))
+                  for name in FE_FILES}
+        assert cua.assertion5({"indices": [real_ind]}, no_decl, {}, broken)[0] is False, \
+            f"仅 {kept} 残留「结构性移出」而无声明必须 FAIL(三处任一残留即红)"
 
 
 # ── ④ 冻结表孤儿检测豁免(判别维度不丢) ───────────────────────────────────────

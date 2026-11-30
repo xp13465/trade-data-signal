@@ -1,5 +1,9 @@
 # 凯利 AI 预测命中口径说明(2026-08-14)
 
+> **注记(2026-11-30)**:文中提及的 `scripts/rebackfill_daily_brief.py` 已归档到
+> `docs/kelly/scripts/rebackfill_daily_brief.py`(原 `scripts/` 路径不存在);`scripts/gen_daily_brief.py`
+> 仍为生产脚本、路径不变。正文保留当时路径不改,按现路径查阅。
+
 > 生成:2026-08-14。只读分析。
 > 复用管线:`scripts/rebackfill_daily_brief.py`(口径变更后历史命中重刷)、`scripts/gen_daily_brief.py`(HIT_THRESHOLD 定义,生产脚本)。
 
