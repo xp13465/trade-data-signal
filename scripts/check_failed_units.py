@@ -697,6 +697,25 @@ def _defer_digest(repo, subject, body):
             pass
 
 
+def _send_critical_recovery(repo, key: str, note: str) -> None:
+    """2026-11-30 体检 P1-3: critical 事件恢复通知(并入当日摘要, 不单独发邮件)。
+
+    只有 notify 侧登记过 open 事件才会真补; 无 open 时 notify 返回 noop, 这里静默。
+    """
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "notify.py"),
+             f"[恢复] {key} 已恢复", note,
+             "--recover-key", key, "--from-prefix", "[恢复]"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        if out:
+            print(f"[failed-units][recovery] {key}: {out[-200:]}", file=sys.stderr)
+    except Exception as e:  # noqa: BLE001
+        print(f"[failed-units][recovery] {key} 调用失败(不阻塞): {e}", file=sys.stderr)
+
+
 def _check_d1_sync(repo, do_notify):
     """消费 D1 同步失败状态(#275, 2026-10-22)。返回通道 rc: 0=无待报 / 1=已报或按设计静默 / 4=告警未送达。
 
@@ -937,10 +956,19 @@ def _main_impl() -> int:
         # 并打 1 行 stderr(微写+日志, 无害)。原注释「仅在曾观测到非空集合时写一次」与实态不符, 已订正。
         if do_notify and (_prev_state.get("items") or _prev_state.get("prev_signature")
                           or _prev_state.get("signature")):
+            # 上一轮观测到的成员非空 = 此前确有 failed unit/巡检者异常, 本轮才补恢复。
+            _prev_had_items = bool(_prev_state.get("items"))
             _write_sig_state(_sig_state_path, _prev_state, sent=False, reason="empty",
                              observed_sig="", observed_items=[],
                              today_str=today_str, now_str=now_str)
             print("[failed-units] 记录「集合已空」观测(供方向判定)", file=sys.stderr)
+            # 2026-11-30 体检 P1-3: 此前报过 failed_units_patrol, 现在健康 ⇒ 补一条
+            # [恢复] 并入当日摘要(notify 内部只对 open 事件生效, 无 open 则 noop)。
+            if _prev_had_items:
+                for _rk in ("failed_units_patrol", "failed_units_patrol_escalated"):
+                    _send_critical_recovery(
+                        repo, _rk,
+                        f"云上 failed-unit 巡检本轮无异常(failed=0, 巡检者 {len(WATCHMAN_UNITS)} 个 timer 全部在跑)")
         if observed_problems:
             print("[ops-unit] failed observations retained; legacy candidates=0")
         else:

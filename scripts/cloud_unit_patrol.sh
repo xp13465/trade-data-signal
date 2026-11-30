@@ -119,6 +119,15 @@ if [ -n "${CLOUD_UNIT_PATROL_ARBITER_DUMP:-}" ]; then
 else
   _MODE=units; _SRC="$_UNITS_DIR"; _NOTIFY=1; _SRC_KIND="unit 目录"                      # 生产/沙箱,可通知
 fi
+_maybe_recover() {
+  # 2026-11-30 体检 P1-3: 巡检 PASS 时补一条 [恢复](notify 内部只对 open 事件生效,
+  # 无 open 则 noop)。并入当日摘要, 不单独发邮件; dump 诊断模式/DRYRUN 不真补。
+  [ "$_NOTIFY" = 1 ] || return 0
+  local _k="$1" _n="$2" _dry=""
+  [ "${CLOUD_UNIT_PATROL_NOTIFY_DRYRUN:-}" = "1" ] && _dry="--dry-run"
+  "$PY" scripts/notify.py --recover-key "$_k" "[恢复] $_k 已恢复" "$_n" \
+    --from-prefix "[恢复]" $_dry >> "$LOG" 2>&1 || true
+}
 _env_ok() {
   if [ "$_MODE" = dump ]; then
     [ -s "$_SRC" ]
@@ -163,6 +172,8 @@ if [ "$RC" -ne 0 ]; then
   else
     echo "✗ 漂移 rc=${RC},但当前为 dump 诊断模式(#194-F2),不发通知(仅日志)" >> "$LOG"
   fi
+else
+  _maybe_recover cloud_unit_patrol_drift "云上 systemd unit 与仓库快照已一致(本轮巡检 PASS)"
 fi
 
 # ── ② R2 上传锁域/超时梯度(2026-10-31 常态化, L55): 云上真 unit 值 vs 脚本内层预算 ──
@@ -203,6 +214,7 @@ printf '%s\n' "$OUT3" >> "$LOG"
 if [ "$RC3" -eq 0 ]; then
   printf '[patrol] unit_registry_drift: PASS %s\n' \
     "$(printf '%s\n' "$OUT3" | grep -E '无漂移|==' | head -1)" >> "$LOG"
+  _maybe_recover unit_registry_drift "UNIT_REGISTRY 与真实 systemd unit 已一致(本轮 PASS)"
 elif [ "$RC3" -eq 2 ]; then
   # 漂移: 摘录 stderr「登记表多/真实侧多」两组(check_unit_registry_drift.py:141-149)
   BODY3="$(printf '%s\n' "$OUT3" | head -1)"

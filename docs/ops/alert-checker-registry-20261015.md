@@ -186,5 +186,33 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
 4. **只认 seen,不认时间**:恢复不看「多久没报」,只看本轮是否覆盖该键;因此每一轮
    所有仍然存在的故障都必须进 seen(新增通道时这是必查项)。
 
+### 2.4 2026-11-30 体检第一批增补(告警域三合一)
+
+来源:`docs/ops/healthcheck-20261130/b-alerts.md` P1-2/P1-3/P2-4、`d-frontend.md` P1-2;
+落地分支 `feat/alert-batch1-20261130`。
+
+**A. fe-err 静默跳过守卫(#1)** — `scripts/check_fe_err_stats.py`
+- 四元组:**默认 tier=warning** / **dedup window=604800s(7 天)** / **聚合域=warning_batch(30min 聚合批, 同其它 warning 档)** / **首报策略=连续跳过 ≥2 个自然日才首次发,之后状态机 `warned` + dedup 双保险只发一次;恢复后清零并补一条 `[恢复]` 并入当日摘要**。
+- 状态文件 `data/alerts/fe_err_skip_state.json`(按 `REPO` 环境变量落运行数据树);单测/本机默认 `--guard 0` 零副作用,生产由 `schedule_monitor.sh` 显式传 `--guard 1`。
+- 键:`fe_err_unconfigured`(warning);恢复走 `[恢复]` 前缀(摘要吸收,不单独发邮件)。
+
+**B. critical 事件恢复闭环(#6)** — `scripts/notify.py` `--recover-key`
+- 语义:critical 直发时登记 open 事件(仅白名单键);生产脚本的成功路径调 `--recover-key KEY`,
+  notify 只在「确有 open 事件」时补一条 `[恢复]`(交给既有 B3 恢复吸收 → 并入 23:25 当日摘要,
+  **不新增 critical 邮件**);已恢复/无 open/白名单外 → noop/拒绝,不产生噪声。
+- 白名单与生产者接线(源码形状守卫见 `scripts/tests/test_alert_batch1_20261130.py`):
+  `failed_units_patrol`/`failed_units_patrol_escalated`(check_failed_units.py 健康轮)、
+  `cloud_unit_patrol_drift`/`unit_registry_drift`(cloud_unit_patrol.sh PASS 段)、
+  `deploy_r2_upload_fail`(r2_upload_async.sh 收尾)、`fund_nav_async_upload_fail`(fund_nav_upload_async.sh 成功)、
+  `intraday_upload_intraday_r2_fail`/`intraday_upload_index_r2_fail`/`intraday_schedule_stats_r2_fail`(intraday_snapshot.sh)、
+  `schedule_stats_r2_fail`(push_schedule_stats.sh 真上传成功)、
+  `deploy_check_data_integrity_fail`(deploy.sh 收尾)、`board_etf_map_stale`(deploy.sh map 正常轮)。
+
+**C. 摘要分片台账(#7)** — `scripts/notify.py` `_record_ledger(part=...)`
+- 飞书单条 80 行/16KB 上限导致长摘要按同一 subject 分多片发送;台账新增 `part="i/n"` 字段
+  (`scripts/notify.py` `_flush_digest_locked` 逐片传入)。审计时同一 subject 的多行**先看 part**:
+  有 part = 同一封摘要的分片,不是重复推送;无 part 的同秒两行才是真重复候选。
+
 ---
-(报告完;本文件随 #264 包3 落档。生成:2026-10-15;§2.3 于 2026-10-25 #309 审查修复时同步。)
+(报告完;本文件随 #264 包3 落档。生成:2026-10-15;§2.3 于 2026-10-25 #309 审查修复时同步;
+§2.4 于 2026-11-30 体检第一批增补。)

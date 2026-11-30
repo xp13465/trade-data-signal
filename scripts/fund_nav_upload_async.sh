@@ -62,6 +62,11 @@ if [ "$rc" -ne 0 ]; then
   exit "$rc"
 fi
 echo "✓ upload-fund-nav 异步上传完成 $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$LOG"
+# 2026-11-30 体检 P1-3: 上传成功 ⇒ 补一条 [恢复] 并入当日摘要(no open 则 noop)。
+"$PY" "$REPO/scripts/notify.py" --recover-key fund_nav_async_upload_fail \
+  "[恢复] fund_nav_async_upload_fail 已恢复" \
+  "fund_nav 异步上传本轮成功, 此前 fund-nav R2 上传失败事件已恢复。" \
+  --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
 
 # 可选元数据回读位于异步任务尾部，不增加采集/主链等待，不把上传 rc0 当发布凭证。
 # 只 GET 固定公开路径，默认 60s/64MiB；不足可手动对同轮续验，未知不发恢复通知。

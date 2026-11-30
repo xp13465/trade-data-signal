@@ -439,5 +439,12 @@ fi
 
 # #239-J1: 收尾汇总加「等锁次数 / 最长等锁时长」两指标(既有收尾 banner 同位, 按现有格式追加)
 echo "R2交付汇总: 上传失败记录=$R2_FAIL purge失败=$R2_PURGE_FAIL purge回执=${LOG%.log}.purge.json (缺失或pending不代表成功)" | tee -a "$LOG"
+# 2026-11-30 体检 P1-3: 本轮全部通道对账通过 ⇒ 补一条 [恢复] 并入当日摘要(no open 则 noop)。
+if [ "$R2_DELIVERY_FAIL" -eq 0 ]; then
+  "$PY" "$REPO/scripts/notify.py" --recover-key deploy_r2_upload_fail \
+    "[恢复] deploy_r2_upload_fail 已恢复" \
+    "r2_upload_async 本轮上传/对账全部通过, 此前 R2 上传失败事件已恢复。" \
+    --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
+fi
 echo "=== r2_upload_async 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=$R2_DELIVERY_FAIL 等锁: 次数=$R2_LOCK_WAIT_N 最长=${R2_LOCK_WAIT_MAX}s ===" | tee -a "$LOG"
 exit "$R2_DELIVERY_FAIL"

@@ -9,8 +9,10 @@ import pytest
 
 
 @pytest.mark.parametrize('enabled,optin,upload_rc,readback_rc,expected_calls', [
-    ('0','1',0,0,['upload']), ('1','0',0,0,['upload']),
-    ('1','1',0,0,['upload','verify']), ('1','1',0,7,['upload','verify']),
+    # 2026-11-30 体检 P1-3: 上传成功路径新增 `notify.py --recover-key fund_nav_async_upload_fail`
+    # (无 open 事件时 notify 侧 noop, 零外发)。失败路径仍是 notify(失败告警), 成功不再多一条。
+    ('0','1',0,0,['upload','notify']), ('1','0',0,0,['upload','notify']),
+    ('1','1',0,0,['upload','notify','verify']), ('1','1',0,7,['upload','notify','verify']),
     ('1','1',2,0,['upload','notify'])])
 def test_async_readback_does_not_change_upload_result(tmp_path, enabled, optin, upload_rc, readback_rc, expected_calls):
     root = Path(__file__).resolve().parents[2]

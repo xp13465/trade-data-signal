@@ -5253,7 +5253,7 @@ try:
     _fe_err_hhmm = NOW.strftime("%H:%M")
     if "23:20" <= _fe_err_hhmm <= "23:30":
         print(f"[{NOW_STR}] [fe-err] 23:25 窗口, 拉 /api/err/stats 汇总")
-        _fe_err_args = [sys.executable, str(REPO / "scripts" / "check_fe_err_stats.py")]
+        _fe_err_args = [sys.executable, str(REPO / "scripts" / "check_fe_err_stats.py"), "--guard", "1"]
         # FE_ERR_DRY_RUN=1 时透传 --dry-run 1（单测/灰度用, 生产默认 0 真发）
         if os.environ.get("FE_ERR_DRY_RUN", "0") == "1":
             _fe_err_args += ["--dry-run", "1"]
