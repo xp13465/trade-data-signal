@@ -777,7 +777,11 @@
   }
   function showTriggerChain(trade) {
     const all = list(object(state.simtrade) ? state.simtrade.triggers : []);
-    const chain = all.filter(t => (known(trade.order_id) && t.order_id === trade.order_id) || (known(trade.fill_id) && t.fill_id === trade.fill_id))
+    const chain = all.filter(t =>
+      (known(trade.order_id) && t.order_id === trade.order_id)
+      || (known(trade.fill_id) && t.fill_id === trade.fill_id)
+      // 同信号的「信号定格」行(order_id 为空)也纳入, 让链从为什么买开始讲
+      || (known(trade.signal_id) && t.signal_id === trade.signal_id && t.action === 'freeze_signal'))
       .sort((a, b) => String(a.triggered_at || '').localeCompare(String(b.triggered_at || '')));
     const host = openDetail('成交触发器链 · ' + text(trade.etf_code) + ' ' + text(trade.etf_name),
       '成交 ' + text(trade.fill_id) + (known(trade.order_id) ? ' / 指令 ' + text(trade.order_id) : ''));

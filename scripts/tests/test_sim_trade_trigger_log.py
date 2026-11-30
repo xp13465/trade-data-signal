@@ -16,6 +16,7 @@ if str(SCRIPTS) not in sys.path:
 
 import sim_trade_db as db  # noqa: E402
 import sim_trade_trigger as trig  # noqa: E402
+import check_sim_trade_trigger_consistency as gate  # noqa: E402
 
 DATES = ["20260105", "20260106", "20260107", "20260108", "20260109",
          "20260112", "20260113", "20260114", "20260115", "20260116",
@@ -120,6 +121,9 @@ def test_main_flow_states_and_bidirectional(tmp_path):
     for date in ("20260105", "20260106", "20260119"):
         assert sorted(_jsonl_ids(a.log_dir, date)) == sorted(
             r["trigger_id"] for r in rows if r["business_date"] == date)
+    # 全四阶段跑完: 一致性闸门必须 PASS(append-only 坏行不可改, 发布闸门不能永久堵死)
+    out = gate.run(a.db, a.log_dir)
+    assert out["pass"] is True, out["failures"]
 
 
 def test_rerun_is_idempotent_db_and_jsonl(tmp_path):
@@ -271,7 +275,64 @@ def test_settle_confirm_error_when_open_missing(tmp_path):
     assert stats["no_bar"] == 1
     row = _by(_rows(a.db), action="buy_confirm")[0]
     assert (row["status"], row["reason"]) == ("error", "no_etf_daily_open")
-    assert row["fill_id"]  # 指向待复核的 provisional 成交
+    # P1 修复: 非产出行不得带 fill_id(provisional 的 trigger_id 属于 buy_fill 那行)
+    assert row["fill_id"] is None
+    assert "provisional" in (row["note"] or "")
+    # 端到端: 全链路跑完一致性闸门必须 PASS
+    out = gate.run(a.db, a.log_dir)
+    assert out["pass"] is True, out["failures"]
+
+
+def test_already_confirmed_skip_has_no_fill_link_and_gate_passes(tmp_path):
+    """B3 已确认成交重跑跳过: 非产出行 fill_id 必须为空, 否则双向闸门永久 FAIL。"""
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    trig.run_buy_fill(a)
+    a.prices_json = None
+    trig.run_settle(a)  # provisional → confirmed
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    stats = trig.run_buy_fill(a)
+    assert stats["confirmed_existing"] == 1
+    row = _by(_rows(a.db), action="buy", status="skipped", reason="already_confirmed")[0]
+    assert row["fill_id"] is None
+    assert "confirmed" in (row["note"] or "")
+    out = gate.run(a.db, a.log_dir)
+    assert out["pass"] is True, out["failures"]
+
+
+def test_duplicate_gen_signal_rerun_observable_and_gate_passes(tmp_path):
+    """signal 重跑幂等: 正常重跑静默; 历史信号无触发器时首次重跑落 skipped/duplicate_gen。"""
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    # 正常重跑: 同 ID 静默, 行数不变
+    before = len(_rows(a.db))
+    trig.run_signal(a)
+    assert len(_rows(a.db)) == before
+    # 构造「历史信号存在但无触发器」: 新库直接落信号行, 不写触发器
+    b = _env(tmp_path / "legacy", plan=None)
+    sid = db.stable_id("A", "20260105", "20260106", "510300",
+                       db.stable_id("plan", "20260105", "20260106", "510300", "buy",
+                                    90.0, 4.00, 10000))
+    con = db.init_db(b.db)
+    now = db.now_iso()
+    con.execute(
+        "INSERT INTO sim_trade_signal (signal_id, signal_date, exec_date, sell_due_date, index_id,"
+        " etf_code, etf_name, source, frozen_at, trigger_source, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (sid, "20260105", "20260106", "20260119", "idx", "510300", "沪深300ETF", "log",
+         now, "nextday_plan.json", now))
+    con.commit()
+    con.close()
+    trig.run_signal(b)
+    row = _by(_rows(b.db), action="freeze_signal", status="skipped", reason="duplicate_gen")[0]
+    assert row["signal_id"] == sid and row["fill_id"] is None
+    # 再跑一次不新增
+    n = len(_rows(b.db))
+    trig.run_signal(b)
+    assert len(_rows(b.db)) == n
+    out = gate.run(b.db, b.log_dir)
+    assert out["pass"] is True, out["failures"]
 
 
 def test_settle_sell_missing_close(tmp_path):

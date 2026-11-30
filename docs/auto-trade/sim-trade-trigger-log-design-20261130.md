@@ -877,9 +877,14 @@ python3 -m pytest -q scripts/tests/test_sim_trade_trigger_log.py scripts/tests/t
      DB 行数 == JSONL 行数(一致性闸门据此判定)。
   6. **「同一结果重跑」的成功/跳过分支共用确定性 ID**(S1/S2、B4/B5、L3/L4、T2/T3、T5、T8/T9),
      重跑时 `INSERT OR IGNORE` 静默、不新增行(幂等铁律);只有当「历史成交/信号存在但触发器缺失」时,
-     首次重跑才会落一条 `skipped/*duplicate*` 行,且该行**不带 fill_id**(避免 `trigger.fill_id →
-     fill.trigger_id=NULL` 的单边链,保证双向机检恒成立)。
-  7. **部署窗口容忍**:`check_sim_trade_trigger_consistency.py` 遇到「触发器表与 fill.trigger_id
+     首次重跑才会落一条 `skipped/*duplicate*` 行。**所有非「产生成交」的行(skipped/error/rejected,
+     含 B3 already_confirmed、T4 buy_confirm 缺 open、各 duplicate_fill、sell_settle no_valid_buy_fill)
+     一律 `fill_id=NULL`**:成交侧的权威反向键只属于「真正产生该成交」的那一条触发器,其它行若带
+     fill_id 会指向别的 trigger_id 的成交,双向机检必 FAIL,且 append-only 坏行不可改删 —— 这是
+     B3/T4 首版缺陷的根治点(2026-11-30 审查 P1)。需要追溯时把成交号写进 note 文本,不进 fill_id 字段。
+  7. **成交触发器链包含「信号定格」行**:`trades[i]` 导出 `signal_id`,页面链按 order/fill 匹配,
+     并额外纳入同 `signal_id` 的 `freeze_signal` 行,链从「为什么买」开始。
+  8. **部署窗口容忍**:`check_sim_trade_trigger_consistency.py` 遇到「触发器表与 fill.trigger_id
      列都不存在」的旧库时判 PASS 并注明「尚未激活」(等下一次四阶段运行自动建表/迁移);
      列已在而表缺仍判 FAIL(真异常)。
 - **未做(设计允许)**:无新 timer/unit/R2 key;历史成交不补造触发器(legacy);真实客户端报文字段仅占位。

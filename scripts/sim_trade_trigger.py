@@ -323,14 +323,6 @@ def flush_trigger_jsonl(log_dir: str | Path, business_date: str, rows: list) -> 
     return written
 
 
-def existing_fill_trigger_id(con: sqlite3.Connection, fill_id: str | None) -> str | None:
-    """成交行已有的 trigger_id(无=legacy)。重复/跳过类触发器只在成交已有触发器时才带 fill_id,
-    否则会出现「trigger.fill_id → fill.trigger_id=NULL」的单边链, 违反双向一致机检。"""
-    if not fill_id:
-        return None
-    row = con.execute("SELECT trigger_id FROM sim_trade_fill WHERE fill_id=?",
-                      (fill_id,)).fetchone()
-    return row[0] if row and row[0] else None
 
 
 def previous_trigger_id(con: sqlite3.Connection, *, order_id=None, signal_id=None,
@@ -607,16 +599,18 @@ def run_buy_fill(args) -> dict:
                 (s["signal_id"],)).fetchone()
             if confirmed:
                 stats["confirmed_existing"] += 1
+                # 非「产生成交」的跳过行不写 fill_id:否则 trigger.fill_id 会指向另一条触发器
+                # 产生的成交,双向闸门判「fill.trigger_id ≠ 本条 trigger_id」而 FAIL(append-only 坏行不可改)。
                 _, ins = emit(t0, action="buy", status="skipped", reason="already_confirmed",
                               attempt_key=confirmed[0], signal_id=s["signal_id"], order_id=order_id,
-                              fill_id=existing_fill_trigger_id(con, confirmed[0]),
+                              fill_id=None,
                               etf_code=code, etf_name=s["etf_name"], side="buy",
                               action_time=iso_at(date, STAGE_ACTION_TIME["buy_fill"]),
                               qty=s["amount"] and float(int((s["amount"] or 10000) / (s["plan_prev_close"] or 1) / 100) * 100),
                               amount=s["amount"], signal_source=s["trigger_source"],
                               signal_type=s["signal"], track_score=s["track_score"],
                               decision=_decision_snapshot(s), snapshot=_position_snapshot(con),
-                              note="已有 confirmed 买入成交, 重跑跳过")
+                              note=f"已有 confirmed 买入成交({confirmed[0]}) , 重跑跳过")
                 stats["triggers"] += int(ins)
                 continue
             if args.dry_run:
@@ -703,7 +697,7 @@ def run_buy_fill(args) -> dict:
                                     source="sim_trade_trigger")
             else:
                 stats["skipped"] += 1
-            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            link_fill = fill_id if fill_inserted else None
             _, trig_inserted = emit(
                 t0, action="buy", status="filled" if fill_inserted else "skipped",
                 reason="buy_fill_ok" if fill_inserted else "duplicate_fill",
@@ -842,7 +836,7 @@ def run_sell_order(args) -> dict:
                 stats["fills"] += 1
             else:
                 stats["skipped"] += 1
-            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            link_fill = fill_id if fill_inserted else None
             _, ins = emit(
                 t0, action="sell", status="filled" if fill_inserted else "skipped",
                 reason="sell_intraday_ok" if fill_inserted else "duplicate_fill",
@@ -969,7 +963,7 @@ def run_settle(args) -> dict:
                                 source="sim_trade_trigger")
             else:
                 stats["skipped"] += 1
-            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            link_fill = fill_id if fill_inserted else None
             _, ins = emit(
                 t0, action="buy_backfill", status="filled" if fill_inserted else "skipped",
                 reason="buy_backfilled" if fill_inserted else "duplicate_fill",
@@ -1009,14 +1003,16 @@ def run_settle(args) -> dict:
                                   reason="no_etf_daily_open",
                                   attempt_key=f"no_etf_daily_open:{exec_date}:{s['etf_code']}",
                                   signal_id=s["signal_id"], order_id=s["order_id"],
-                                  fill_id=s["prev_fill_id"], etf_code=s["etf_code"],
+                                  # 非产出行的 fill_id 必须为空:prev_fill_id 的 trigger_id 是
+                                  # buy_fill 那条,不是本条 error 行,写了会破坏双向闸门(坏行不可改)。
+                                  fill_id=None, etf_code=s["etf_code"],
                                   etf_name=s["etf_name"], side="buy",
                                   action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
                                   amount=s["amount"], error_detail="etf_daily 缺该执行日开盘价",
                                   signal_source=s["trigger_source"], signal_type=s["signal"],
                                   track_score=s["track_score"], decision=_decision_snapshot(s),
                                   snapshot=_position_snapshot(con),
-                                  note="复核 provisional 失败: etf_daily 无 open")
+                                  note=f"复核 provisional({s['prev_fill_id']}) 失败: etf_daily 无 open")
                     stats["triggers"] += int(ins)
                 stats["no_bar"] += 1
                 continue
@@ -1054,7 +1050,7 @@ def run_settle(args) -> dict:
                 stats["buy_confirmed"] += 1
             else:
                 stats["skipped"] += 1
-            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            link_fill = fill_id if fill_inserted else None
             _, ins = emit(
                 t0, action="buy_confirm", status="filled" if fill_inserted else "skipped",
                 reason="buy_confirmed" if fill_inserted else "duplicate_fill",
@@ -1165,7 +1161,7 @@ def run_settle(args) -> dict:
                                          "price_equiv": equiv}, source="sim_trade_trigger")
             else:
                 stats["skipped"] += 1
-            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            link_fill = fill_id if fill_inserted else None
             _, ins = emit(
                 t0, action="sell_settle", status="filled" if fill_inserted else "skipped",
                 reason="sell_settled_close" if fill_inserted else "duplicate_fill",

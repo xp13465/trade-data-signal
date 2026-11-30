@@ -215,7 +215,7 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
         fee, slip, slip_rate = _fee_of(r)
         tid = r["trigger_id"]
         item = {
-            "fill_id": r["fill_id"], "order_id": r["order_id"],
+            "fill_id": r["fill_id"], "order_id": r["order_id"], "signal_id": r["signal_id"],
             "side": r["side"], "fill_date": r["fill_date"],
             "price_kind": r["price_kind"], "price": r["price_raw"],
             "shares": r["shares_real"], "status": r["status"], "source": r["source"],
