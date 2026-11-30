@@ -15,7 +15,8 @@ jobs:
   ci-gate:
     if: github.repository == 'xp13465/trade-data-signal' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # 最坏路径 = 首次 35min + 重试前 sleep 1min + 重试 20min = 56min（测试有预算等式断言）。
+    timeout-minutes: 60
     permissions:
       actions: read
       contents: read
@@ -29,7 +30,14 @@ jobs:
           python-version: '3.11'
       - run: python3 -m pip install PyYAML==6.0.3
       - name: 等待同 SHA 的 CI 质量门禁
-        run: python3 scripts/check_release_ci_gate.py
+        # 失败后 sleep 60 重试一次（仅一次，防死循环）：主要兜「CI run 还没被 API 索引到」
+        # 这类暂时性失败；真红/真超时会再失败，不影响拦截。
+        run: |
+          python3 scripts/check_release_ci_gate.py || {
+            echo "::warning::首次门禁未通过，60 秒后重试一次（仅一次）"
+            sleep 60
+            python3 scripts/check_release_ci_gate.py --timeout 1200
+          }
         env:
           GITHUB_TOKEN: ${{ github.token }}
   build:

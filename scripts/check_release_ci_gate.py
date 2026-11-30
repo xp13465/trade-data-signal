@@ -23,6 +23,15 @@ OPS = 'ops-monitoring-checks.yml'
 QUALITY = 'ci.yml'
 SHA = re.compile(r'[0-9a-f]{40}')
 PENDING = {'queued', 'in_progress', 'waiting', 'pending', 'requested'}
+# 发现窗口：从 wait_for_ci 入口计时，默认 300s（2026-11-30 P2-2，第 4 次发布跳过）。
+# 为什么不从 push 时刻算：脚本拿不到可靠的事件时间戳（GITHUB_EVENT_PATH 的推送给的
+# head_commit 时间可被本地时钟影响，查当前 run 详情又多一条会失败的 API 路径）；
+# 而入口之前只有 checkout+setup 约 60~90s 固定开销，300s ⇒ 净发现窗口 ≥200s，
+# 足以覆盖 GitHub workflow runs 列表的索引延迟。
+# 与 --timeout 的关系：--timeout 是「发现 + 等待运行完成」的整体上限（默认 2100s），
+# 发现窗口永远取 min(timeout, DISCOVERY_SECONDS)，所以 `--timeout 0` 的临发布复核
+# 仍是「立即判当前结论」，自定义短 timeout 也不会被发现窗口拖长。
+DISCOVERY_SECONDS = 300
 RECOVERY = ('在 Actions 重跑该 SHA 的 CI Quality Gate；Ops 缺运行时，'
             '在 main 手动运行 Operations monitoring checks，成功后重跑部署。'
             'main 已前进则只发布新 main，不能用旧 SHA 补跑发布。')
@@ -136,7 +145,7 @@ def trusted(run, sha, workflow):
             and run.get('path', '').split('@')[0] == '.github/workflows/' + workflow)
 
 
-def latest_run(api, workflow, sha):
+def latest_run(api, workflow, sha, observed=None):
     runs = []
     page = 1
     while True:
@@ -145,6 +154,9 @@ def latest_run(api, workflow, sha):
         batch, total = response.get('workflow_runs'), response.get('total_count')
         require(isinstance(batch, list) and isinstance(total, int) and 0 <= total < 1000,
                 'workflow runs 列表不完整')
+        if observed is not None:
+            # 诊断用：最后一次 API 观测到的该 SHA 运行数（0 = API 还没索引到）。
+            observed[workflow] = total
         require(all(isinstance(run, dict) and
                     all(key in run for key in ('id', 'run_attempt', 'workflow_id', 'head_sha',
                                               'head_branch', 'event', 'repository',
@@ -181,14 +193,24 @@ def current_main(api, sha):
             'main 已前进或无法读取，拒绝旧 head 发布')
 
 
-def wait_for_ci(api, sha, expect_ops, timeout, *, now=time.monotonic, sleep=time.sleep, discovery_timeout=120):
+def discovery_error(sha, missing, elapsed, budget, observed):
+    counts = '，'.join(f'{workflow}={observed.get(workflow, "未观测")}' for workflow in missing)
+    return (f'同 SHA CI 运行缺失，发现等待超时：workflow={"、".join(missing)} sha={sha} '
+            f'已等 {elapsed}s（发现预算 {budget}s；最后一次 API 观测该 SHA 的 runs 数：{counts}），'
+            '需补跑后重试')
+
+
+def wait_for_ci(api, sha, expect_ops, timeout, *, now=time.monotonic, sleep=time.sleep,
+                discovery_timeout=DISCOVERY_SECONDS):
     started = now()
     deadline = started + timeout
-    discovery_deadline = started + min(timeout, discovery_timeout)
+    budget = min(timeout, discovery_timeout)
+    discovery_deadline = started + budget
+    observed = {}
     while True:
         current_main(api, sha)
-        quality = latest_run(api, QUALITY, sha)
-        ops = latest_run(api, OPS, sha)
+        quality = latest_run(api, QUALITY, sha, observed)
+        ops = latest_run(api, OPS, sha, observed)
         required = [(QUALITY, quality)]
         if expect_ops or ops is not None:
             required.append((OPS, ops))
@@ -206,8 +228,10 @@ def wait_for_ci(api, sha, expect_ops, timeout, *, now=time.monotonic, sleep=time
         if complete:
             current_main(api, sha)
             return 'quality=success ops=' + ('success' if len(required) == 2 else 'not-triggered')
-        if any(run is None for _, run in required):
-            require(now() < discovery_deadline, '同 SHA CI 运行缺失，发现等待超时，需补跑后重试')
+        missing = [workflow for workflow, run in required if run is None]
+        if missing:
+            if not now() < discovery_deadline:
+                raise GateError(discovery_error(sha, missing, int(now() - started), budget, observed))
         remaining = deadline - now()
         require(remaining > 0, '等待同 SHA CI 超时或运行缺失，拒绝发布')
         sleep(min(15, remaining))
@@ -216,7 +240,7 @@ def wait_for_ci(api, sha, expect_ops, timeout, *, now=time.monotonic, sleep=time
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--timeout', type=int, default=2100,
-                        help='等待秒数；临发布复核用 0，仅检查当前结论')
+                        help='整体等待上限（含发现窗口，默认 2100 秒）；临发布复核用 0，仅检查当前结论')
     args = parser.parse_args()
     try:
         require(0 <= args.timeout <= 2100, 'timeout 超出范围')
@@ -231,7 +255,8 @@ def main():
         expected, reason = ops_expected(api, event, os.environ['GITHUB_EVENT_NAME'], sha,
                                        Path('.github/workflows/' + OPS).read_text())
         summary = wait_for_ci(api, sha, expected, args.timeout,
-                              discovery_timeout=0 if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' else 120)
+                              discovery_timeout=0 if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+                              else DISCOVERY_SECONDS)
         print(f'RELEASE_CI_GATE_OK head={sha} {summary}; {reason}')
         return 0
     except (GateError, AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
