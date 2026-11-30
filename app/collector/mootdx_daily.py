@@ -38,9 +38,10 @@ schema/PK 不同避免冲突）。
   走 `run_failover` 统一兜底链，字段映射后写 **同一张 mootdx_daily_raw** 表
   （下游 run_recent/width_history/industry_width 无感）：
     ① **腾讯（首选）**：`tencent_daily` 批量实时快照（收盘后=当日最终日线，
-       60 只/请求，5200 只 ~1min，覆盖沪/深/北/新三板）补「只差当日一根」；
-       多日缺口用日K历史翻页补。免登录、不封 IP——修 2026-11-27 baostock
-       串行 1625s + 15 只失败的病灶。
+       60 只/请求，实测 120 只 0.5s，覆盖沪/深/北/新三板）补「只差当日一根」；
+       是否只缺当日一根**按交易日历判定**（缺失交易日<=1 才用快照，长假不失速）；
+       含中间交易日则逐只日K补齐（快照只有最后一根，防中间交易日漏采）。免登录、
+       不封 IP——修 2026-11-27 baostock 串行 1625s + 15 只失败的病灶。
     ② **baostock（限流+熔断）**：只采腾讯未解决的残余；请求间隔限流，连续
        登录/网络错误（10001011/10002007）达阈值即熔断，剩余交末级源，防把
        baostock 会话再次打黑（与 public_fund 16:20/17:00 任务结构性错峰）。
@@ -468,9 +469,8 @@ _BAOSTOCK_FALLBACK_INTERVAL = float(os.environ.get("BAOSTOCK_FALLBACK_INTERVAL",
 #   baostock 兜底请求间隔秒(叠加 baostock_daily 自带 0.1s 节流 = ~0.5s/只,限流防黑)
 _BAOSTOCK_FALLBACK_BREAKER = int(os.environ.get("BAOSTOCK_FALLBACK_BREAKER", "5"))
 #   连续登录/网络错误达此数即熔断(交 akshare),防 10001011/10002007 风暴
-_SPOT_MAX_GAP_DAYS = int(os.environ.get("TENCENT_SPOT_MAX_GAP_DAYS", "5"))
-#   快照只覆盖「当日一根」:progress 落后 today 不超过该日历天数才走快照(覆盖周末+1天假)
-#   否则走日K历史补齐多日缺口(防只补最后一根、中间漏采)
+#   快照只覆盖「当日一根」:是否可走快照按**交易日历**判定(见 _trading_days_missing)——
+#   缺失交易日 <=1 才走快照;长假/周末的自然空档不算缺口, 不会把全市场推去逐只日K。
 #   baostock 网络/黑名单错误码(与 baostock_daily._NETWORK_ERROR_CODES 同族 + 登录失败),
 #   命中即计入熔断(残余交 akshare, 不硬刷)
 _BAOSTOCK_NET_ERROR_CODES = (
@@ -509,6 +509,67 @@ def _gap_days(last: str | None, today: str) -> int | None:
     return (d2 - d1).days
 
 
+def _weekday_days(start: str, end: str) -> list[str]:
+    """[start, end] 内的周一至周五(周末启发式, 不含节假日)。
+
+    仅当日历不可用/未覆盖 today 时的保守兜底: 节假日的工作日会被多算,
+    方向=「宁可多走日K, 绝不漏交易日」。
+    """
+    try:
+        d0 = dt.datetime.strptime(start, "%Y%m%d").date()
+        d1 = dt.datetime.strptime(end, "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return []
+    out: list[str] = []
+    cur = d0
+    while cur <= d1:
+        if cur.weekday() < 5:
+            out.append(cur.strftime("%Y%m%d"))
+        cur += dt.timedelta(days=1)
+    return out
+
+
+def _calendar_missing_days(last: str, today: str) -> int | None:
+    """(last, today] 内缺失的交易日个数(用 app/calendar 交易日历);不可用/未覆盖 -> None。
+
+    日历覆盖判据: 缓存最大日期 >= today(akshare 年度交易日表含未来日期, 正常刷新
+    必覆盖 today; 跨年未刷新则判不可用 -> 走周末启发式保守兜底)。
+    """
+    try:
+        from .. import calendar as _cal  # app/calendar.py(延迟 import, 不拖慢采集启动)
+        dates = _cal._load_trade_dates()  # 只读, 仅用于「是否覆盖 today」判定
+        if not dates or max(dates) < today:
+            return None
+        return sum(1 for d in _cal.trading_days_between(last, today) if d > last)
+    except Exception:  # noqa: BLE001  日历异常 -> None(保守兜底)
+        return None
+
+
+def _trading_days_missing(last: str | None, today: str) -> int | None:
+    """(last, today] 内缺失的**交易日**个数;last 缺失/非法 -> None。
+
+    用途(2026-11-30 组7 审查 F1): 腾讯快照只有「当日一根」, 只有当缺失交易日
+    <=1 时才能用快照;否则中间交易日会被永久漏采(progress 被推到 today 后不再回补)。
+    旧实现按自然日 gap<=5 判定 -> progress=周四、today=次周一(含周五交易日)会漏采。
+
+    判定链: ①交易日历(准, 长假不误判) ②日历不可用/跨年未刷新 -> 周末启发式
+    (节假日偏保守, 宁可多走日K不漏交易日)。
+    """
+    if not last:
+        return None
+    gap = _gap_days(last, today)
+    if gap is None:
+        return None
+    if gap <= 0:
+        return 0
+    cal_missing = _calendar_missing_days(last, today)
+    if cal_missing is not None:
+        return cal_missing
+    if gap > 40:  # 远超任何法定长假(<=9 天), 必是多交易日缺口, 不必逐日枚举
+        return 2
+    return sum(1 for d in _weekday_days(last, today) if d > last)
+
+
 def _to_mootdx_row(code: str, bar: dict) -> tuple:
     """腾讯 bar -> mootdx_daily_raw 行(字段顺序与 fetch_one 一致)。"""
     return (str(code), bar["date"], bar["open"], bar["high"], bar["low"],
@@ -522,10 +583,11 @@ def _run_tencent_fallback(codes: list[str], *, progress: dict[str, str],
                           budget: float | None = None) -> tuple[int, int, set[str]]:
     """腾讯异源兜底(停服自动切主源的首选)。返回 (写入行数, 已解决数, 已解决集合)。
 
-    两路分流(按 progress 缺口):
-      · 只缺当日一根(incremental 且 gap<=_SPOT_MAX_GAP_DAYS): 批量实时快照
-        (60 只/请求, 收盘后即当日最终日线, 含北交所);
-      · 多日缺口 / 非增量 / 无 progress: 逐只日K历史(2016 起, 按预算翻页)。
+    两路分流(按 progress 缺口的**交易日**数, 见 _trading_days_missing):
+      · 只缺当日一根(incremental 且缺失交易日 <=1; 长假/周末空档不算缺口):
+        批量实时快照(60 只/请求, 收盘后即当日最终日线);
+      · 缺多个交易日 / 非增量 / 无 progress: 逐只日K历史(2016 起, 按预算翻页),
+        中间交易日一并补齐(快照只给最后一根, 不能用于多日缺口, 见审查 F1)。
 
     停牌/盘前判定: 同批快照里「有成交」占比 >=50% 才认定当日是交易日;此时
     volume==0 的 code 按「当日停牌无日线」记已解决(不计失败);同批全无成交
@@ -549,8 +611,10 @@ def _run_tencent_fallback(codes: list[str], *, progress: dict[str, str],
         if last and last >= today:
             done.add(c)
             continue
-        gap = _gap_days(last, today)
-        if incremental and gap is not None and gap <= _SPOT_MAX_GAP_DAYS:
+        # 只有「缺 <=1 个交易日」才走快照(快照只含最后一根);多日缺口走日K补齐,
+        # 否则 progress 推到 today 后中间交易日永久缺失(F1)
+        missing = _trading_days_missing(last, today)
+        if incremental and missing is not None and missing <= 1:
             spot_codes.append(c)
 
     # ① 批量实时快照(只差当日一根)

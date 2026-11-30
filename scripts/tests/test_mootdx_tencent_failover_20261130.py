@@ -67,6 +67,17 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", deny)
 
 
+# 固定交易日历(2026-09-30 节前 / 10-01~10-08 国庆假 / 11-26 周四 / 11-27 周五 /
+# 11-30 周一 / 12-01 周二)。用例显式注入, 不读真实日历文件/不触发 akshare 网络。
+CAL_DAYS = {"20260930", "20261009", "20261126", "20261127", "20261130", "20261201"}
+
+
+@pytest.fixture(autouse=True)
+def fixed_calendar(monkeypatch):
+    import app.calendar as ac
+    monkeypatch.setattr(ac, "_load_trade_dates", lambda: set(CAL_DAYS))
+
+
 @pytest.fixture
 def store(monkeypatch, tmp_path):
     """隔离 DB/progress(不触碰生产 data/)。"""
@@ -446,6 +457,74 @@ def test_multi_day_gap_uses_kline(monkeypatch, store):
     assert calls[0][1] < "20261001"      # 45 天回看保证 pct 有前收盘
     assert rows == 2 and ok == 1 and done == {"000001"}
     assert prog["000001"] == _DAY
+
+
+# ── 6b. 审查 F1: 中间交易日不得漏采(快照只有最后一根) ───────────────────────
+def test_progress_gap_with_trading_days_backfills_all(monkeypatch, store):
+    """progress 落后且区间含交易日 -> 走日K, 中间交易日全补(断言行数=交易日数)。"""
+    codes = ["000001"]
+    monkeypatch.setattr(td, "fetch_spot_batch",
+                        lambda chunk: pytest.fail(
+                            "区间含中间交易日时不得走快照(会漏采 11-27)"))
+    calls = []
+
+    def fake_kline(code, start, end):
+        calls.append((code, start, end))
+        return [("000001", "20261127", 10.0, 11.0, 9.0, 10.5, 1000.0, 1e5,
+                 None, 1.0),
+                ("000001", "20261130", 10.5, 11.5, 10.0, 11.0, 2000.0, 2e5,
+                 4.76, 1.1)], "ok 2 rows"
+
+    monkeypatch.setattr(td, "fetch_kline", fake_kline)
+    prog = {"000001": "20261126"}   # 周四; (last, today] = 11-27 周五 + 11-30 周一
+    assert md._trading_days_missing("20261126", _DAY) == 2
+    rows, ok, done = md._run_tencent_fallback(
+        codes, progress=prog, incremental=True, today=_DAY, verbose=False)
+    assert calls and calls[0][0] == "000001"
+    assert rows == 2 and ok == 1 and done == {"000001"}
+    assert prog["000001"] == _DAY
+    db_dates = sorted(r[1] for r in _db_rows(store[0]))
+    assert db_dates == ["20261127", "20261130"]      # 行数=交易日数, 中间日不丢
+
+
+def test_long_holiday_gap_uses_spot_not_kline(monkeypatch, store):
+    """审查 F2: 长假(日历内只缺 1 个交易日)走快照, 不因自然日 gap>5 推全市场日K。"""
+    codes = ["000001"]
+    assert md._gap_days("20260930", "20261009") == 9          # 自然日 9 天(>旧阈值5)
+    assert md._trading_days_missing("20260930", "20261009") == 1  # 但只缺 1 个交易日
+    monkeypatch.setattr(td, "fetch_spot_batch",
+                        lambda chunk: {c: _bar(date="20261009") for c in chunk})
+    monkeypatch.setattr(td, "fetch_kline",
+                        lambda *a, **k: pytest.fail("长假只缺 1 个交易日, 不应走日K"))
+    prog = {"000001": "20260930"}
+    rows, ok, done = md._run_tencent_fallback(
+        codes, progress=prog, incremental=True, today="20261009", verbose=False)
+    assert rows == 1 and ok == 1 and done == {"000001"}
+    assert prog["000001"] == "20261009"
+
+
+def test_multi_trading_day_gap_budget_resumes(monkeypatch, store):
+    """审查 F2 预算路径: 日历不可用+多交易日缺口 -> 日K预算用尽不丢断点, 下次续跑补齐。"""
+    import app.calendar as ac
+    monkeypatch.setattr(ac, "_load_trade_dates", lambda: set())  # 日历不可用
+    codes = ["000001", "600519"]
+    monkeypatch.setattr(td, "fetch_spot_batch",
+                        lambda chunk: pytest.fail("多交易日缺口不应走快照"))
+
+    def fake_kline(code, start, end):
+        return [(code, _DAY, 10.0, 11.0, 9.0, 10.5, 1000.0, 1e5, 1.0, 1.0)], "ok"
+
+    monkeypatch.setattr(td, "fetch_kline", fake_kline)
+    prog = {c: "20261001" for c in codes}
+    rows1, ok1, done1 = md._run_tencent_fallback(
+        codes, progress=prog, incremental=True, today=_DAY, verbose=False,
+        budget=1e-6)
+    assert rows1 == 0 and done1 == set()                 # 预算不足 -> 不虚报
+    assert prog == {c: "20261001" for c in codes}        # 断点保留
+    rows2, ok2, done2 = md._run_tencent_fallback(
+        codes, progress=prog, incremental=True, today=_DAY, verbose=False,
+        budget=60)
+    assert rows2 == 2 and done2 == set(codes)            # 续跑补齐
 
 
 # ── 7. baostock 残余源限流/熔断: 连续网络错误即停 ─────────────────────────────

@@ -32,7 +32,10 @@
     D7 cleanup source=mootdx 聚合五指标+非法 source raise+daily_metric source 标记
   F组(2026-11-30 组7: mootdx 停服自动切源):F1 腾讯异源模块;F2 兜底链函数;
     F3 链顺序 腾讯->baostock->akshare;F4 run_batch 两处+runner 接线;
-    F5 baostock 残余源限流+熔断(行为级由 scripts/tests/test_mootdx_tencent_failover_*.py 覆盖)
+    F5 baostock 残余源限流+熔断;F6 快照适用性按交易日历判定(缺失交易日<=1,
+    审查 2026-11-30 F1: 防 progress 推到 today 后中间交易日永久漏采);
+    F7 长假不误推日K(F2: 日历内只缺 1 个交易日即走快照);
+    行为级由 scripts/tests/test_mootdx_tencent_failover_*.py 覆盖
   E组(P2 内审修复批 2026-08-27):
     E1 P2-1 并发锁内读改写:_update_latest 单一入口(flock+read+compose 同锁段),
        _mirror_latest_entry 锁外零直读(镜像真身,#218-⑥-K1 起 _mirror_severe 为委托薄壳);
@@ -177,6 +180,11 @@ def static_checks() -> None:
     check("F5 baostock 残余源限流+熔断(间隔/熔断阈值/网络错误判据)",
           "BAOSTOCK_FALLBACK_INTERVAL" in m3 and "BAOSTOCK_FALLBACK_BREAKER" in m3
           and "_is_baostock_net_err" in m3)
+    check("F6 快照适用性按交易日历判定(缺失交易日<=1; 旧自然日 gap 阈值已移除)",
+          "def _trading_days_missing" in m3 and "def _calendar_missing_days" in m3
+          and "trading_days_between" in m3
+          and "_SPOT_MAX_GAP_DAYS" not in m3
+          and "_trading_days_missing(last, today)" in m3)
 
 
 # ──────────────────────────── 行为断言(A5/B4/B5) ────────────────────────────
@@ -565,6 +573,25 @@ def behavior_checks() -> None:
                   f"universe={len(merged)} fixed={fixed} disk_match={on_disk == merged}")
         except Exception as e:  # noqa: BLE001
             check("E组 P2 修复批行为断言", False, f"{type(e).__name__}: {e}")
+
+    # F7 行为: 快照适用性按交易日历(审查 2026-11-30 F1/F2)
+    #   含中间交易日(周四->次周一: 11-27+11-30)=2 必须走日K; 长假(09-30->10-09)只缺 1 天可走快照
+    try:
+        import importlib
+        amod = importlib.import_module("app.collector.mootdx_daily")
+        cal_mod = importlib.import_module("app.calendar")
+        real_loader = cal_mod._load_trade_dates
+        cal_mod._load_trade_dates = lambda: {
+            "20260930", "20261009", "20261126", "20261127", "20261130", "20261201"}
+        try:
+            f1 = amod._trading_days_missing("20261126", "20261130")
+            f2 = amod._trading_days_missing("20260930", "20261009")
+        finally:
+            cal_mod._load_trade_dates = real_loader
+        check("F7 交易日历判定(含中间交易日=2 需补K线; 长假=1 可快照)",
+              f1 == 2 and f2 == 1, f"f1={f1} f2={f2}")
+    except Exception as e:  # noqa: BLE001
+        check("F7 交易日历判定行为", False, f"{type(e).__name__}: {e}")
 
 
 def main() -> int:
