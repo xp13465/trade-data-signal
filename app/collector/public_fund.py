@@ -42,10 +42,11 @@
   - 断点续采 /tmp/fund-collect-progress.json (逐只子页 fetcher 失败记录, 重跑跳过已采)
 
 CLI 子命令:
-  python -m app.collector.public_fund quarterly       季度全量(5汇总+top1000×2子页+8指标, ~35min)
+  python -m app.collector.public_fund quarterly [--no-export]  季度全量(5汇总+top1000×2子页+组合持仓+8指标, ~55min)
   python -m app.collector.public_fund full             全量9000只×2子页(~5.25h, 凌晨解耦)
   python -m app.collector.public_fund daily            日更净值+估算仓位变化(8s)
-  python -m app.collector.public_fund metrics          重算8指标
+  python -m app.collector.public_fund metrics [--date] 重算8指标
+  python -m app.collector.public_fund portfolio-hold [--date]  组合持仓(申万反查口径)补采
   python -m app.collector.public_fund export           导出JSON产物
   python -m app.collector.public_fund backfill --start 20240101 --end 20241231  历史回填
   python -m app.collector.public_fund check-fresh [--top N]  数据新鲜度闸门(exit 0=应跑, 1=跳过)
@@ -163,23 +164,70 @@ IND_MERGE_MAP: dict[str, str] = {
     '50电信服务': '通信服务', '电信服务': '通信服务', '电信业务': '通信服务', '通信服务CommunicationServices': '通信服务',
 }
 
-# 最新报告期（YYYYMMDD）：默认用最近年末/半年末
+# ── 报告期(季末)生成 ─────────────────────────────────────────────────────────────
+# 口径(三源核对 2026-11-30, 修 P1-1): 公募持仓类数据 = 季度报告口径
+#   - scripts/public_fund_quarterly.sh 头注释: 季报披露(1/22, 4/22, 7/22, 10/22)次日才有新数据
+#   - 体检报告 P1-1: 季报一般季末后 1 个月内
+#   - 实测: 20260930 报告期在 2026-11-30 源侧已可采(ak.fund_report_stock_cninfo 3088 行)
+QUARTER_END_MMDD = ("0331", "0630", "0930", "1231")
+# 季末 -> 数据可得的起始日: 统一按「季末后 22 天」保守估计(与上面 1/22,4/22,7/22,10/22 一致)
+_QUARTER_DISCLOSE_DAYS = 22
+
+
+def _iter_quarter_ends_desc(today: dt.date):
+    """从「今天所在季度末」开始向前逐季迭代季末(date, 降序)。"""
+    y = today.year
+    q = (today.month - 1) // 3 + 1  # 1..4
+    for _ in range(80):  # 20 年, 足够覆盖全历史
+        mmdd = QUARTER_END_MMDD[q - 1]
+        yield dt.date(y, int(mmdd[:2]), int(mmdd[2:]))
+        q -= 1
+        if q == 0:
+            q = 4
+            y -= 1
+
+
+def _latest_quarter_dates(n: int = 4, today: dt.date | None = None) -> list[str]:
+    """最近 n 个「已过披露窗口」的季末 YYYYMMDD(降序, [0]=最新)。
+
+    2026-11-30 修 P1-1: 原实现只生成 0630/1231(半年报/年报规则), 与季度 timer、
+    quarter_label、cninfo 季报闸门自相矛盾 -> 闸门永远 should_run=True 却永远抓 Q2。
+    现在全季末 0331/0630/0930/1231, 只取已过披露窗口(季末+22 天)的。
+
+    Args:
+      n: 返回个数
+      today: 注入「今天」便于测试冻结运行日(L51); 缺省取 dt.date.today()
+    Returns:
+      YYYYMMDD 降序列表
+    """
+    today = today or dt.date.today()
+    out: list[str] = []
+    for qend in _iter_quarter_ends_desc(today):
+        if qend + dt.timedelta(days=_QUARTER_DISCLOSE_DAYS) <= today:
+            out.append(qend.strftime("%Y%m%d"))
+            if len(out) >= n:
+                break
+    return out
+
+
 def _latest_report_dates(n: int = 4) -> list[str]:
-    """最近 n 个报告期: 季末日期 YYYYMMDD（半年报 0630 / 年报 1231）。"""
-    today = dt.date.today()
-    dates: list[str] = []
-    y, m = today.year, today.month
-    # 半年报/年报规则: 4-9月用去年年报+前年半年报, 10-3月用今年半年报+去年年报
-    for _ in range(n * 2):
-        if m >= 7:
-            dates.append(f"{y}0630")
-            y, m = y - 1, 12
-        else:
-            dates.append(f"{y - 1}1231")
-            y, m = y - 1, 6
-        if len(dates) >= n:
-            break
-    return dates[:n]
+    """历史兼容别名: 口径同 _latest_quarter_dates(已过披露窗口的最新季末)。
+
+    保留旧名给 app/queries.py 等既有调用方; 自 2026-11-30 起语义=季度报告期。
+    """
+    return _latest_quarter_dates(n)
+
+
+def _quarter_ends_between(start: str, end: str) -> list[str]:
+    """YYYYMMDD 区间 [start, end] 内的全部季末(升序), 供历史回填用。"""
+    sy, ey = int(start[:4]), int(end[:4])
+    out: list[str] = []
+    for y in range(sy, ey + 1):
+        for mmdd in QUARTER_END_MMDD:
+            d = f"{y}{mmdd}"
+            if start <= d <= end:
+                out.append(d)
+    return out
 
 
 # ── DB schema ───────────────────────────────────────────────────────────────────
@@ -774,30 +822,29 @@ def _fetch_source_latest_report_date() -> str | None:
         return None
 
 
-def has_new_data(top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str]:
-    """数据新鲜度闸门: 跑前检查源是否有新季报数据可采, 无新数据则跳过避免重复跑。
+def _fetch_source_holding_row_count(report_date: str) -> int | None:
+    """源侧某报告期的重仓股聚合行数(只读, 不写 DB), 用于「采全」判定。
 
-    核心逻辑(非季报日历闸门, 是数据新鲜度判断):
-      - 源最新 report_date > DB 已采 report_date -> 跑(新季报披露了)
-      - 源 == DB 但覆盖率不足(有失败) -> 补采(兜底重试)
-      - 源 == DB 且采全 -> 跳过(无新数据, 重复跑没意义)
-
-    实现:
-      1. 源最新季报 report_date: 调 cninfo B2 接口(全市场资产配置汇总, 季度频, ~76 行)
-         注意: fund_position_history 的 lg 源是周频不能用, cninfo 源才是季报
-      2. DB 最新季报 report_date: fund_holding_stock MAX(report_date)(重仓股表, 季报频)
-         fallback: fund_asset_alloc MAX(report_date); 再 fallback: None(首次跑必采)
-      3. 覆盖率判断(源==DB 时):
-         - fund_holding_stock @ db_latest 行数 < 4500(历史采全约 5285 行, 85% 阈值)
-         - fund_asset_alloc @ db_latest DISTINCT fund_code < top_n * 0.95
-         任一不足 -> 补采
-
-    Args:
-      top_n: 期望采全的基金数(quarterly=1000, full=9000), 用于 asset_alloc 覆盖率阈值
-    Returns:
-      (should_run, reason): should_run=True 应跑/补采, False 跳过
+    半年报(0630)/年报(1231)披露全部持仓(~5300 行), 一季报(0331)/三季报(0930)只披露
+    前十大重仓(~3000 行, 实测 20260930=3088)。用源自身行数做阈值可避免写死一个数
+    在季报期误判"未采全"从而天天空转。
     """
-    src_latest = _fetch_source_latest_report_date()
+    try:
+        df = safe_call(ak.fund_report_stock_cninfo, retries=2, date=report_date)
+        if isinstance(df, Exception) or df is None:
+            return None
+        return len(df)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _expected_holding_rows(report_date: str) -> int:
+    """源行数拿不到时的兜底期望行数(按报告期类型)。"""
+    return 4500 if report_date[4:6] in ("06", "12") else 2000
+
+
+def _judge_freshness(src_latest: str | None, top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str]:
+    """数据新鲜度判定(纯判定, src_latest 由调用方查好传入 = 单一事实源)。"""
     if src_latest is None:
         return (True, "源查询失败, 默认跑(安全侧不跳过)")
 
@@ -820,8 +867,14 @@ def has_new_data(top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str]:
         return (False, f"DB 比源新 db={db_latest} src={src_latest}, 跳过(防御性)")
 
     # src == db: 检查覆盖率(判断是否有失败基金需补采)
-    holding_threshold = 4500  # 历史采全约 5285 行/季, 85% 阈值
-    asset_threshold = int(top_n * 0.95)
+    # 2026-11-30 P1-1: 阈值改为「源侧该报告期行数 × 85%」——半年报/年报全量披露(~5300 行),
+    # 一/三季报只披露前十大(~3000 行), 写死 4500 会让季报期天天空转"补采"。
+    expected_holding = _fetch_source_holding_row_count(db_latest) or _expected_holding_rows(db_latest)
+    holding_threshold = int(expected_holding * 0.85)
+    # asset_alloc 阈值 95%->90%(2026-11-30 实测): top1000 里 xq 源覆盖约 94.6%, 未覆盖的基金
+    # 两个季度都拿不到数据(000002 等 Q2/Q3 均 KeyError), 属结构缺口不是采集失败; 95% 会让
+    # 季报期每次都判"未采全"反复重跑。90% 仍能兜住系统性故障(源挂了成功率会远低于 90%)。
+    asset_threshold = int(top_n * 0.90)
     conn = get_conn()
     try:
         row = conn.execute(
@@ -842,6 +895,51 @@ def has_new_data(top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str]:
                       f"asset_alloc={asset_cnt}/{top_n}, 应跑")
     return (False, f"无新数据 report_date={db_latest} 已采全 "
                    f"holding={holding_cnt} asset_alloc={asset_cnt}/{top_n}, 跳过")
+
+
+def _resolve_report_date(top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str, str]:
+    """闸门判定 + 报告期解析(单一事实源): 跑不跑 & 抓哪一期, 共用同一次源查询。
+
+    修 P1-1 前: 闸门比较源最新季报(src=20260930), 抓取却用日历半年报规则(20260630),
+    永远 should_run=True 永远抓 Q2。现在抓取报告期 = 源侧最新季报(实际可采的那期),
+    源查询失败才回退日历季末。
+
+    Returns:
+      (should_run, reason, report_date)
+    """
+    src_latest = _fetch_source_latest_report_date()
+    should_run, reason = _judge_freshness(src_latest, top_n)
+    report_date = src_latest or _latest_quarter_dates(1)[0]
+    return should_run, reason, report_date
+
+
+def has_new_data(top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str]:
+    """数据新鲜度闸门: 跑前检查源是否有新季报数据可采, 无新数据则跳过避免重复跑。
+
+    核心逻辑(非季报日历闸门, 是数据新鲜度判断):
+      - 源最新 report_date > DB 已采 report_date -> 跑(新季报披露了)
+      - 源 == DB 但覆盖率不足(有失败) -> 补采(兜底重试)
+      - 源 == DB 且采全 -> 跳过(无新数据, 重复跑没意义)
+
+    实现:
+      1. 源最新季报 report_date: 调 cninfo B2 接口(全市场资产配置汇总, 季度频, ~76 行)
+         注意: fund_position_history 的 lg 源是周频不能用, cninfo 源才是季报
+      2. DB 最新季报 report_date: fund_holding_stock MAX(report_date)(重仓股表, 季报频)
+         fallback: fund_asset_alloc MAX(report_date); 再 fallback: None(首次跑必采)
+      3. 覆盖率判断(源==DB 时):
+         - fund_holding_stock @ db_latest 行数 < 源侧行数×85%(半年报~5300 / 季报~3000)
+         - fund_asset_alloc @ db_latest DISTINCT fund_code < top_n * 0.90(xq 源覆盖上限 ~94.6%)
+         任一不足 -> 补采
+
+    抓取报告期与判定共用 `_resolve_report_date()`(见 pipeline_quarterly), 不再各算一套。
+
+    Args:
+      top_n: 期望采全的基金数(quarterly=1000, full=9000), 用于 asset_alloc 覆盖率阈值
+    Returns:
+      (should_run, reason): should_run=True 应跑/补采, False 跳过
+    """
+    should_run, reason, _ = _resolve_report_date(top_n)
+    return (should_run, reason)
 
 
 # ── Fetcher D: 持有人结构 ───────────────────────────────────────────────────────
@@ -1642,7 +1740,11 @@ def fetch_fund_industry_alloc(code: str, year: str | None = None) -> int:
         value = _safe_float(r.get("市值"))
         report_date_raw = str(r.get("截止时间", "")).strip()
         report_date = _to_yyyymmdd(report_date_raw)
-        if not industry or not report_date:
+        # 只收真日期(2026-11-30 实测: 源偶发返回错位表, 「截止时间」列是基金类型文本,
+        # 会写出 report_date='股票型' 之类脏行; industry 恰等于基金代码同样是错位特征)。
+        if not industry or not report_date or len(report_date) != 8 or not report_date.isdigit():
+            continue
+        if industry == code:
             continue
         rows.append((report_date, code, industry, weight, value))
     if not rows:
@@ -1781,7 +1883,8 @@ def fetch_fund_portfolio_hold(code: str, year: str | None = None, retries: int =
     return []
 
 
-def collect_portfolio_hold(report_date: str | None = None) -> dict:
+def collect_portfolio_hold(report_date: str | None = None,
+                           top_n: int = QUARTERLY_TOP_N) -> dict:
     """采集头部主动权益基金的重仓股明细, 用于申万一级口径行业配置 + 制造业拆分子行业(方案C Step1)。
 
     流程:
@@ -1797,7 +1900,8 @@ def collect_portfolio_hold(report_date: str | None = None) -> dict:
     只补采新增基金(不重置丢已有进度)。
 
     Args:
-      report_date: YYYYMMDD 报告期(如 '20260630'), 默认最近半年报
+      report_date: YYYYMMDD 报告期(如 '20260630'), 默认最近季末
+      top_n: 该期行业数据缺失时的回退基金池大小(与 quarterly 头部基金同规模)
     Returns: {ok, fail, total, rows_written, fail_list}
     """
     if report_date is None:
@@ -1806,37 +1910,49 @@ def collect_portfolio_hold(report_date: str | None = None) -> dict:
     target_label = _report_date_to_quarter_label(report_date)
     print(f"[I-collect] report_date={report_date} year={year} target_label={target_label}", flush=True)
 
-    # 从 DB 取头部基金清单(去制造业硬编码, 采全市场头部主动权益基金)
+    # 基金池: 取本期已有行业配置的基金(即本季度链路刚采的头部基金, 与 asset/industry 子页同一批)。
+    # 2026-11-30 修: 原用「fund_industry_alloc 全历史 DISTINCT」, backfill-industry 回填 8 年后
+    # 膨胀到 8300+ 只 -> 每期全采 2.5h+; 绑定本期名单后与季度链路同规模(~1000 只, ~20min)。
     conn = get_conn()
     try:
+        # LIMIT top_n: full 链路(9000 只)跑完后本期行业表会有 8000+ 只, 不设上限又会退回
+        # 「全采 2.5h」; top_n 与 universe_top_funds(n) 的 ORDER BY fund_code LIMIT n 对齐。
         rows = conn.execute(
-            "SELECT DISTINCT fund_code FROM fund_industry_alloc "
-            "ORDER BY fund_code"
+            "SELECT DISTINCT fund_code FROM fund_industry_alloc WHERE report_date=? "
+            "ORDER BY fund_code LIMIT ?",
+            (report_date, top_n),
         ).fetchall()
     finally:
         conn.close()
     fund_codes = [r[0] for r in rows]
+    if not fund_codes:
+        fund_codes = [c for c, _n, _t in universe_top_funds(n=top_n)]
     total = len(fund_codes)
     print(f"[I-collect] 头部基金 {total} 只", flush=True)
     if total == 0:
         return {"ok": 0, "fail": 0, "total": 0, "rows_written": 0, "fail_list": []}
 
-    # 断点续采
-    prog = {"done": [], "fail": [], "total": total}
+    # 断点续采(按报告期隔离: 新季报重置, 否则已采过 Q2 的基金会被永久跳过)
+    prog = {"report_date": report_date, "done": [], "fail": [], "total": total}
     if PF_HOLD_PROGRESS_PATH.exists():
         try:
             prog = json.loads(PF_HOLD_PROGRESS_PATH.read_text(encoding="utf-8"))
+            if prog.get("report_date") != report_date:
+                print(f"[I-collect] 报告期 {prog.get('report_date')} -> {report_date}, 重置进度",
+                      flush=True)
+                prog = {"report_date": report_date, "done": [], "fail": [], "total": total}
             # total 变化(新增基金) -> 保留仍在新清单的 done, 只补采新增(不重置丢已有进度)
-            if prog.get("total") != total:
+            elif prog.get("total") != total:
                 old_done = set(prog.get("done", []))
                 retained = old_done & set(fund_codes)
                 new_count = total - len(retained)
                 print(f"[I-collect] progress total {prog.get('total')} != 当前 {total}, "
                       f"保留已采 {len(retained)} 只, 补采新增 {new_count} 只",
                       flush=True)
-                prog = {"done": sorted(retained), "fail": [], "total": total}
+                prog = {"report_date": report_date, "done": sorted(retained), "fail": [],
+                        "total": total}
         except Exception:  # noqa: BLE001
-            prog = {"done": [], "fail": [], "total": total}
+            prog = {"report_date": report_date, "done": [], "fail": [], "total": total}
     done_set = set(prog.get("done", []))
     fail_list: list[str] = list(prog.get("fail", []))
 
@@ -1899,6 +2015,7 @@ def collect_portfolio_hold(report_date: str | None = None) -> dict:
                 conn.commit()
                 conn.close()
                 pending_rows = []
+            prog["report_date"] = report_date
             prog["done"] = sorted(done_set)
             prog["fail"] = sorted(fail_list)
             prog["total"] = total
@@ -4253,13 +4370,27 @@ def _save_progress(prog: dict) -> None:
         print(f"  [progress] WARN 写入失败: {e}", flush=True)
 
 
-def _fetch_per_fund_batch(funds: list[tuple[str, str, str]], label: str = "quarterly") -> dict:
+def _fetch_per_fund_batch(funds: list[tuple[str, str, str]], label: str = "quarterly",
+                          report_date: str | None = None) -> dict:
     """逐只跑 fetch_fund_asset_alloc + fetch_fund_industry_alloc。
 
     反爬: 延时 0.5s + retry3(已含 safe_call) + 断点续采 /tmp/fund-collect-progress.json
+    断点进度按报告期隔离(2026-11-30 修): 原实现只按 fund_code 去重、永不清, 新季报来了
+    全部基金被当"已采"跳过 -> 资产配置永远停在旧季。现在 report_date 变化即重置 done。
+
+    Args:
+      report_date: 目标报告期 YYYYMMDD; None 时回退日历季末(_latest_quarter_dates)
     Returns: {"asset_alloc_ok": n, "asset_alloc_fail": n, "industry_ok": n, "industry_fail": n}
     """
+    if report_date is None:
+        report_date = _latest_quarter_dates(1)[0]
+    industry_year = report_date[:4]
     prog = _load_progress()
+    if prog.get("report_date") != report_date:
+        if prog.get("report_date"):
+            print(f"  [progress] 报告期 {prog.get('report_date')} -> {report_date}, 重置逐只采集进度",
+                  flush=True)
+        prog = {"report_date": report_date, "asset_alloc": [], "industry_alloc": []}
     asset_done = set(prog.get("asset_alloc", []))
     industry_done = set(prog.get("industry_alloc", []))
     asset_ok = asset_fail = industry_ok = industry_fail = 0
@@ -4269,7 +4400,7 @@ def _fetch_per_fund_batch(funds: list[tuple[str, str, str]], label: str = "quart
         # 资产配置 (G)
         if code not in asset_done:
             try:
-                n = fetch_fund_asset_alloc(code)
+                n = fetch_fund_asset_alloc(code, report_date)
                 if n > 0:
                     asset_ok += 1
                     asset_done.add(code)
@@ -4282,7 +4413,7 @@ def _fetch_per_fund_batch(funds: list[tuple[str, str, str]], label: str = "quart
         # 行业配置 (H)
         if code not in industry_done:
             try:
-                n = fetch_fund_industry_alloc(code)
+                n = fetch_fund_industry_alloc(code, industry_year)
                 if n > 0:
                     industry_ok += 1
                     industry_done.add(code)
@@ -4294,6 +4425,7 @@ def _fetch_per_fund_batch(funds: list[tuple[str, str, str]], label: str = "quart
             time.sleep(THROTTLE_SEC)
         # 每 50 只回写进度
         if i % 50 == 0 or i == total:
+            prog["report_date"] = report_date
             prog["asset_alloc"] = sorted(asset_done)
             prog["industry_alloc"] = sorted(industry_done)
             _save_progress(prog)
@@ -4566,10 +4698,15 @@ def pipeline_quarterly(top_n: int = QUARTERLY_TOP_N) -> dict:
     print(f"=== pipeline_quarterly(top_n={top_n}) ===", flush=True)
     stats: dict = {"top_n": top_n}
 
+    # 报告期单一事实源: 与 check-fresh 闸门共用同一次源查询(修 P1-1)
+    should_run, reason, report_date = _resolve_report_date(top_n)
+    stats["report_date"] = report_date
+    stats["freshness"] = reason
+    print(f"[quarterly] 报告期={report_date} 闸门={reason}", flush=True)
+
     # 5 汇总
     stats["fund_basic"] = fetch_fund_name()
     stats["fund_position_history"] = fetch_position_lg()
-    report_date = _latest_report_dates(1)[0]
     stats["fund_holding_stock"] = fetch_holding_cninfo(report_date)
     stats["fund_hold_structure"] = fetch_hold_structure()
     stats["fund_scale_change"] = fetch_scale_change()
@@ -4577,11 +4714,15 @@ def pipeline_quarterly(top_n: int = QUARTERLY_TOP_N) -> dict:
     # 头部 top_n 只 × 2 子页（asset_alloc + industry_alloc）
     funds = universe_top_funds(n=top_n)
     print(f"[quarterly] 头部 {len(funds)} 只逐只跑 G+H 子页 ...", flush=True)
-    per_fund_stats = _fetch_per_fund_batch(funds, label="quarterly")
+    per_fund_stats = _fetch_per_fund_batch(funds, label="quarterly", report_date=report_date)
     stats.update(per_fund_stats)
 
     # 8 指标
     stats["metrics"] = compute_metrics(report_date)
+
+    # 组合持仓（申万反查口径, fund_portfolio_hold）: 原无任何调用方 -> 每期靠人工重采,
+    # 一旦 _latest_report_dates 前进, 申万行业档会查到空期。这里并入季度链路, 断点续采按报告期隔离。
+    stats["portfolio_hold"] = collect_portfolio_hold(report_date)
 
     stats["elapsed_sec"] = round(time.time() - t0, 1)
     print(f"=== pipeline_quarterly 完成: {stats} ===", flush=True)
@@ -4593,6 +4734,10 @@ def pipeline_full(top_n: int = FULL_TOP_N) -> dict:
     t0 = time.time()
     print(f"=== pipeline_full(top_n={top_n}) ===", flush=True)
     stats: dict = {"top_n": top_n}
+    should_run, reason, report_date = _resolve_report_date(top_n)
+    stats["report_date"] = report_date
+    stats["freshness"] = reason
+    print(f"[full] 报告期={report_date} 闸门={reason}", flush=True)
     # 确保有 fund_basic
     conn = get_conn()
     cnt = conn.execute("SELECT COUNT(*) FROM fund_basic").fetchone()[0]
@@ -4601,9 +4746,9 @@ def pipeline_full(top_n: int = FULL_TOP_N) -> dict:
         stats["fund_basic"] = fetch_fund_name()
     funds = universe_top_funds(n=top_n)
     print(f"[full] 全量 {len(funds)} 只逐只跑 G+H 子页 ...", flush=True)
-    per_fund_stats = _fetch_per_fund_batch(funds, label="full")
+    per_fund_stats = _fetch_per_fund_batch(funds, label="full", report_date=report_date)
     stats.update(per_fund_stats)
-    stats["metrics"] = compute_metrics(_latest_report_dates(1)[0])
+    stats["metrics"] = compute_metrics(report_date)
     stats["elapsed_sec"] = round(time.time() - t0, 1)
     print(f"=== pipeline_full 完成: {stats} ===", flush=True)
     return stats
@@ -5855,14 +6000,15 @@ def export_json_files() -> None:
 def main():
     init_db()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "quarterly"
-    if cmd not in ("quarterly", "full", "daily", "metrics", "export", "backfill", "backfill-industry", "check-fresh", "backfill-nav", "estimate", "fetch-estimation",
+    if cmd not in ("quarterly", "full", "daily", "metrics", "export", "backfill", "backfill-industry", "check-fresh", "backfill-nav", "estimate", "fetch-estimation", "portfolio-hold",
                    "stage0-daily", "stage0-overview", "stage0-risk", "stage0-manager", "stage0-nav", "stage0-sample"):
         print(__doc__)
         print(f"\n用法: python -m app.collector.public_fund <command>")
-        print(f"  quarterly       季度全量(5汇总+top1000×2子页+8指标, ~35min)")
+        print(f"  quarterly [--no-export]  季度全量(5汇总+top1000×2子页+组合持仓+8指标, ~55min)")
         print(f"  full            全量9000只×2子页(~5.25h, 凌晨解耦)")
         print(f"  daily           日更净值+估算仓位变化+三指数刷新(~15s)")
-        print(f"  metrics         重算8指标")
+        print(f"  metrics [--date] 重算8指标")
+        print(f"  portfolio-hold [--date]  组合持仓(申万反查口径)补采(平时由 quarterly 自动并入)")
         print(f"  export          只导出5类JSON")
         print(f"  backfill --start 20240101 --end 20241231  历史重仓股回填")
         print(f"  backfill-industry --years 2017-2024 --top 1000  行业配置历史回填(8年)")
@@ -5880,7 +6026,7 @@ def main():
         sys.exit(1)
 
     # 进程互斥:
-    #   - quarterly/full/daily/backfill/backfill-industry/backfill-nav 持 public_fund.lock(默认)
+    #   - quarterly/full/daily/backfill/backfill-industry/backfill-nav/portfolio-hold 持 public_fund.lock(默认)
     #   - stage0-* 持 public_fund_stage0.lock 独立锁, 不阻塞 daily/quarterly/full
     #     修复b(2026-08-03): 原 stage0 持公共锁 15h+ 阻塞 daily, daily 撞锁 exit0 当成功
     #     继续 export+deploy 旧数据上线; stage0 写 risk_indicator/fee_detail/manager/overview,
@@ -5888,7 +6034,8 @@ def main():
     #   - metrics/export/check-fresh/estimate/fetch-estimation 不需要锁
     # 修复a(2026-08-03): 撞锁 sys.exit(2) 而非 return, 让 daily.sh 检测 RC!=0 跳过 export+deploy
     STAGE0_CMDS = ("stage0-daily", "stage0-overview", "stage0-risk", "stage0-manager", "stage0-nav")
-    if cmd in ("quarterly", "full", "daily", "backfill", "backfill-industry", "backfill-nav"):
+    if cmd in ("quarterly", "full", "daily", "backfill", "backfill-industry", "backfill-nav",
+               "portfolio-hold"):
         if not _acquire_lock(nonblock=True):
             print(f"[public_fund] 已有进程在跑（{_DATA_DIR}/public_fund.lock），跳过", file=sys.stderr)
             sys.exit(2)
@@ -5898,13 +6045,19 @@ def main():
             sys.exit(2)
 
     if cmd == "quarterly":
-        # 支持 --top N 覆盖默认 1000（小样本验证用）
+        # 支持 --top N 覆盖默认 1000（小样本验证用）; --no-export 只补库不写 JSON(盘中手动补采)
         top_n = QUARTERLY_TOP_N
+        no_export = False
         for i, a in enumerate(sys.argv[2:], 2):
             if a == "--top" and i + 1 < len(sys.argv):
                 top_n = int(sys.argv[i + 1])
+            elif a == "--no-export":
+                no_export = True
         stats = pipeline_quarterly(top_n=top_n)
-        export_json_files()
+        if no_export:
+            print("[quarterly] --no-export: 跳过 JSON 导出(仅补库)", flush=True)
+        else:
+            export_json_files()
         print(f"[quarterly] stats: {stats}", flush=True)
     elif cmd == "full":
         top_n = FULL_TOP_N
@@ -5929,6 +6082,14 @@ def main():
                 report_date = sys.argv[i + 1].replace("-", "")
         results = compute_metrics(report_date)
         print(f"[metrics] results: {results}", flush=True)
+    elif cmd == "portfolio-hold":
+        # 单独采集/补采组合持仓(申万反查口径); 平时由 quarterly 链路自动并入
+        report_date = None
+        for i, a in enumerate(sys.argv[2:], 2):
+            if a == "--date" and i + 1 < len(sys.argv):
+                report_date = sys.argv[i + 1].replace("-", "")
+        stats = collect_portfolio_hold(report_date)
+        print(f"[portfolio-hold] stats: {stats}", flush=True)
     elif cmd == "export":
         export_json_files()
     elif cmd == "backfill":
@@ -5939,31 +6100,12 @@ def main():
                 start = sys.argv[i + 1].replace("-", "")
             elif a == "--end" and i + 1 < len(sys.argv):
                 end = sys.argv[i + 1].replace("-", "")
-        # 生成半年报/年报报告期列表
+        # 生成季度报告期列表(0331/0630/0930/1231; 2026-11-30 修 P1-1 同款半年报硬编码)
         if not start:
             start = "20200101"
         if not end:
-            end = _latest_report_dates(1)[0]
-        sy, sm = int(start[:4]), int(start[4:6])
-        ey, em = int(end[:4]), int(end[4:6])
-        dates: list[str] = []
-        y, m = sy, sm
-        while (y, m) <= (ey, em):
-            if m <= 6:
-                dates.append(f"{y-1 if m<=6 and m>=1 else y}1231" if m < 7 else f"{y}0630")
-            if m >= 7:
-                dates.append(f"{y}0630")
-            # 推进到下一年
-            y += 1
-            m = 1
-            if (y, m) > (ey, em):
-                break
-        # 简化: 直接生成年末+半年末
-        dates = []
-        for y in range(int(start[:4]), int(end[:4]) + 1):
-            dates.append(f"{y}0630")
-            dates.append(f"{y}1231")
-        dates = [d for d in dates if start <= d <= end]
+            end = _latest_quarter_dates(1)[0]
+        dates = _quarter_ends_between(start, end)
         print(f"[backfill] 报告期: {dates}", flush=True)
         total = 0
         for d in dates:

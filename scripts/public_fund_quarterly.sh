@@ -1,13 +1,15 @@
 #!/bin/bash
-# public_fund_quarterly.sh - 公募基金季度主链路（launchd 03:00 定时）
+# public_fund_quarterly.sh - 公募基金季度主链路（云上 systemd timer 03:00/04:00/07:00）
 #
-# 调 python -m app.collector.public_fund quarterly（5汇总+top1000×2子页+8指标, ~35min）
+# 调 python -m app.collector.public_fund quarterly（5汇总+top1000×2子页+组合持仓+8指标, ~55min）
 # + export JSON + 持 deploy 锁推送 static-site/data/public_fund_*.json
 #
-# 时点: 每日 03:00（主槽）+ 04:00（兜槽1）+ 08:00（兜槽2）。
-# 季报披露（1/22, 4/22, 7/22, 10/22）次日才真有新数据，但 collector 无季报期判断，
-# 每天都跑（幂等，无新数据 fetch 返回 0 行）。03:00/04:00 撞 full 02:00 跑 5.25h 锁会跳过
-# （public_fund.py 内部 public_fund.lock nonblock），08:00 兜槽在 full 07:15 跑完后真跑。
+# 时点: 每日 03:00（主槽）+ 04:00（兜槽1）+ 07:00（兜槽2）。
+# 季报披露（1/22, 4/22, 7/22, 10/22）次日才真有新数据。check-fresh 数据新鲜度闸门
+# （源最新季报 vs DB MAX + 覆盖率）无新数据即跳过；报告期口径 = 季末 0331/0630/0930/1231
+# （2026-11-30 修 P1-1：原 _latest_report_dates 只生成半年报/年报日期，与季度闸门自相矛盾，
+# 导致闸门永远 should_run 却永远抓 Q2）。03:00/04:00 撞 full 02:00 跑 5.25h 锁会跳过
+# （public_fund.py 内部 public_fund.lock nonblock），07:00 兜槽在 full 跑完后真跑。
 #
 # 进程互斥:
 #   - quarterly 锁 /tmp/trade_public_fund_quarterly.lock（--nb 非阻塞）: 防自身重复并发
