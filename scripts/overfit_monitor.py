@@ -2157,6 +2157,41 @@ def _overfit_seconds_to_midnight():
     return (midnight - now).total_seconds()
 
 
+def _backup_catchup_phase(uploader):
+    """主对象发布+公开核验成功后的旧版备份补传(2026-11-30 发布解耦, 独立预算)。
+
+    失败只打 warning、不改变本 worker 的 rc(主文件成功即 rc=0); 仍失败的 deferred 备份
+    由 upload_r2.backup_catchup 发告警(§25 备份失败不能静默), 次日发布会自动再试。
+    独立预算取 min(上限 90s, 当前内层剩余 + 90s): +90s 仍小于 publish_overfit 留给父进程
+    的 120s 余量, 不会把 worker 顶到父进程 subprocess 墙钟之外。
+    """
+    fn = getattr(uploader, 'backup_catchup', None)
+    if fn is None:
+        return None
+    try:
+        try:
+            cap = max(0, min(180, int(os.environ.get('R2_BACKUP_CATCHUP_BUDGET') or '90')))
+        except ValueError:
+            cap = 90
+        if cap <= 0:
+            print("overfit 旧版备份补传已禁用(R2_BACKUP_CATCHUP_BUDGET=0)", flush=True)
+            return None
+        remaining = uploader._remaining_work()
+        slot = float(cap) if remaining is None else min(float(cap), max(0.0, remaining) + 90.0)
+        if slot < 5:
+            print("overfit 旧版备份补传跳过(剩余预算不足 5s)", flush=True)
+            return None
+        reopen = getattr(uploader, '_work_budget_reopen', None)
+        if reopen is not None:
+            reopen(int(slot), 'backup-catchup')
+        print(f"overfit 旧版受保护备份补传(独立预算 {slot:.0f}s)", flush=True)
+        return fn(time.monotonic() + slot)
+    except (Exception, SystemExit) as exc:
+        print(f"⚠ overfit 旧版备份补传失败(主发布已完成, rc 不受影响): "
+              f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        return None
+
+
 def _delivery_worker():
     """持原data域/全局屏障锁读当前产物；不暂存旧快照，不计算/发模型预警。"""
     from pathlib import Path
@@ -2204,6 +2239,8 @@ def _delivery_worker():
         if publication_day != _overfit_publication_day():
             raise ValueError("发布期间跨日，不确认旧产物为当日交付")
         print(f"overfit 发布已核验: 主/ext {generations[0]}，两站逐字节一致", flush=True)
+        # 主文件已发布+核验成功 ⇒ 本 worker rc 由主文件决定; 旧版备份补传独立预算、失败不阻断。
+        _backup_catchup_phase(uploader)
         try:
             from ops_business_evidence import record_publication, identity_for_bytes
             from r2_export_proof import output_record

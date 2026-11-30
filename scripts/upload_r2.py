@@ -448,6 +448,24 @@ def _work_sleep(wait):
     if wait > 0:
         time.sleep(wait)
 
+
+def _work_budget_reopen(seconds, label="reopen"):
+    """主发布完成后为独立补传阶段重开一段有界工作预算(2026-11-30 overfit 脱钩)。
+
+    只由 overfit delivery worker 在主对象发布+公开核验成功后调用: 该阶段失败不改变主
+    rc, 因此重开预算不得越过外层 subprocess 墙钟 —— 调用方用 `min(补传上限, 剩余+90s)`,
+    其中 90s < publish_overfit 留给父进程的 120s 余量。未启用预算(deadline=None)时 no-op。
+    """
+    global _WORK_DEADLINE, _WORK_BUDGET_S, _WORK_EXPIRED
+    seconds = int(seconds)
+    if _WORK_DEADLINE is None or seconds <= 0:
+        return False
+    _WORK_DEADLINE = time.monotonic() + seconds
+    _WORK_BUDGET_S += seconds
+    _WORK_EXPIRED = False
+    print(f"[{_WORK_LABEL}] 独立补传预算 {seconds}s(主发布已完成, 补传失败不改变 rc)", flush=True)
+    return True
+
 # TLS 证书 CA 束按序探测(2026-11-15 F3 生产 P1 根治):
 #   原实现只认 macOS 的 /etc/ssl/cert.pem, 云上 Ubuntu 22.04 无该文件 ⇒ 退
 #   ssl._create_unverified_context() = **生产上传链实际未校验证书**。现改为
@@ -4045,6 +4063,53 @@ def cmd_upload_data_files(filenames):
     # 阶段3：上传成功后清 CF 边缘缓存（purge_cache 失败不中断）
     purge_keys = [f"data/{f}" for f in existing]
     purge_cache(purge_keys)
+
+
+def _notify_protected_backup_deferred(summary):
+    """旧版受保护备份补传仍失败 → 告警(§25: 备份失败不能静默)。
+
+    主数据已发布, 此处只告警不改变发布 rc; 旧字节仍在本地 journal(次日发布自动重试)。
+    24h 去重, 非 severe(走 [告警] 路由 alert 群), 不占用 critical 预算。
+    ⚠️ 自测涉及本路径必须先打桩 notify(§18 L48 / memory notify-script-selftest-must-stub)。
+    """
+    try:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import notify  # noqa: E402
+        dk = "r2_protected_backup_deferred"
+        if notify.check_dedup(dk, 86400):
+            return
+        detail = "\n".join(summary.get("errors") or [])[:1500] or "无明细"
+        notify.send(
+            "[告警] R2 受保护旧版备份补传失败(主数据已发布)",
+            f"主对象发布已完成、rc 不受影响; 但 protected-versions 旧版备份仍有 "
+            f"{summary.get('failed', 0)} 个失败(本轮尝试 {summary.get('attempted', 0)} 个)。\n"
+            f"影响: 旧版回滚副本尚未落到备份桶; 旧字节已保留本地 journal, 次日发布自动重试。\n"
+            f"失败明细: {detail}\n"
+            f"处置: 查备份桶凭据/网络; 次日 overfit 发布自动重试, 或手动 "
+            f"python scripts/overfit_monitor.py --publish-only 触发补传",
+            severe=False, from_prefix="[告警]",
+        )
+        notify.update_dedup(dk)
+    except Exception as _exc:
+        print(f"⚠ 备份补传告警发送失败(不阻塞): {_exc}", file=sys.stderr)
+
+
+def backup_catchup(deadline=None):
+    """主发布成功后的旧版受保护备份补传(2026-11-30 overfit 发布解耦)。
+
+    独立预算/重试阶段: 只处理 journal 里 backup_state/pair_manifest_backup_state=deferred
+    的 overfit pair 行; 失败只告警不抛(调用方 rc 不变)。normal 运行无 deferred 行时零 I/O。
+    """
+    try:
+        safe = SafeWriter(globals())
+        summary = safe.retry_deferred_backups(deadline)
+    except (Exception, SystemExit) as exc:
+        summary = {'attempted': 0, 'succeeded': 0, 'failed': 1, 'skipped': 0,
+                   'errors': [f'{type(exc).__name__}: {exc}']}
+    print('R2_BACKUP_CATCHUP: ' + json.dumps(summary, ensure_ascii=False), flush=True)
+    if summary.get('failed'):
+        _notify_protected_backup_deferred(summary)
+    return summary
 
 
 # ---- deploy 末尾统一 purge 低频文件(决策清单项5+项8, 2026-08-18) ----
