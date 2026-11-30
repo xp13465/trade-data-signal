@@ -1579,6 +1579,8 @@ NON_STALL_KEYS = frozenset({
     "kelly_intraday_upload_r2_fail", "kelly_intraday_rerun_fail",
     "kelly_intraday_verify_fail", "kelly_intraday_gate_decider_crash",
     "update_lab_r2_upload_fail", "update_lab_labjson_r2_fail", "update_lab_tradesim_r2_fail",
+    # 2026-11-30 P3: 真实键带未核销事件指纹(preupload_backup_fail:<sha1 前8>)以让事件集合变化
+    # 立即重计窗; 空转等其他 FAIL 仍用基键。两种形态同属非停摆级(单轮/历史事件, 6h 窗)。
     "preupload_backup_fail", "r2_upload_async_skip", "update_all_severe",
     # deploy 单次闸门失败(非连续失败聚合通道; 连续停摆由 deploy_consecutive_fail 覆盖)
     "deploy_check_data_integrity_fail", "deploy_check_data_integrity_alertonly",

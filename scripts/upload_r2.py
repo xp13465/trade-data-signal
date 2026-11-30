@@ -876,11 +876,14 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
             resp_headers = dict(resp.getheaders()) if with_headers else None
             if not keep_alive:
                 conn.close()
-            # HTTP 5xx 重试(R2 S3 API 偶发 InternalError,与网络异常重试对称)。
+            # HTTP 5xx / 429 / 408 重试(R2 S3 API 偶发 InternalError,与网络异常重试对称)。
             # R2 侧偶发 500 InternalError 自愈,重试 1-2 次通常即成功,避免单文件 5xx
             # 致整批 ok!=total -> intraday 告警邮件轰炸(2026-07-30 修复)。
+            # 429(TooManyRequests, R2 同 key 并发写限速~1 写/秒)/408(RequestTimeout) 是瞬时限流,
+            # 与同文件 _classify_transfer_error 的 408/425/429→network 可重试口径对齐(2026-11-30 P1,
+            # 依据: 10-21 589050-all.json [PUT] 429 无重试直接落 failed / 11-12 thsc_301079 回读 429)。
             # attempt 0-3 重试(sleep 1s/2s/4s/8s),attempt 4(最后一次)return 让调用方记失败。
-            if resp.status >= 500 and attempt < attempts - 1:
+            if (resp.status in (408, 429) or resp.status >= 500) and attempt < attempts - 1:
                 import time
                 wait = 2 ** attempt  # 1s, 2s, 4s, 8s
                 print(f"  ⚠ {method} {key} HTTP {resp.status} attempt {attempt+1}, {wait}s 后重试", file=sys.stderr)
@@ -968,7 +971,8 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
             resp.read()
             if not keep_alive:
                 conn.close()
-            if status >= 500 and attempt < 4:
+            # 429/408 同 s3_request(P1, 2026-11-30): HEAD 回读 429 曾被误判为「对象不存在」。
+            if (status in (408, 429) or status >= 500) and attempt < 4:
                 wait = 2 ** attempt
                 if keep_alive:
                     _drop_keepalive_conn(host)

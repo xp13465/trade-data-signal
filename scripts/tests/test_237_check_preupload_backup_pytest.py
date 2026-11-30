@@ -186,3 +186,218 @@ def test_wired_into_schedule_monitor():
     seg = sm[i - 260:i + 700]
     assert '"--notify"' in seg and "capture_output=True" in seg and "timeout=" in seg
     assert '"/tmp"' not in seg   # 不落 /tmp 日志
+
+
+# ── ⑦ P2(2026-11-30): 失败文件清单前置(200 字符截断下仍可见 key)──────────────
+def _event_lines(day, run_id, label, key=None, stage="PUT", detail="status=429", failed=1):
+    lines = [f"=== {label} 开始 {day[:4]}-{day[4:6]}-{day[6:]} 00:07:02 ===",
+             f"[{label}] 备份开始 day={day} run_id={run_id}"]
+    if key:
+        lines.append(f"[{label}] ⚠ 备份失败样本 {key} [{stage}] {detail}")
+    lines.append(f"[{label}] 备份完成 copied=176 skipped=0 failed={failed}")
+    return lines
+
+
+def _scan(tmp_path, *files):
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    for name, lines in files:
+        (logs / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return cpb.scan_today_logs(logs, "20261130")
+
+
+def test_p2_failure_key_in_first_200_chars(tmp_path):
+    """P2: FAIL 消息前 200 字符内可见失败 key(旧版 key 在尾部 JSON, 被 200 字符截断吃掉)。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261130", "r1", "etf-hist",
+                                                    "etf/589050-all.json")))
+    rc, verdict, msg, active, _audit = cpb.evaluate(100, stat, day="20261130")
+    assert (rc, verdict) == (1, "FAIL")
+    assert "etf/589050-all.json" in msg[:200]
+    assert msg.startswith("失败文件=")
+    assert "failed=" in msg                      # 计数在 key 之后
+    assert active and active[0]["run_id"] == "r1"
+
+
+def test_p2_lists_at_most_three_keys_plus_more(tmp_path):
+    """P2: 超过 3 个失败 key 时只列前 3 个 +N, 不把消息头部撑爆。"""
+    keys = [f"data/k{i}.json" for i in range(5)]
+    lines = ["=== etf-hist 开始 2026-11-30 00:07:02 ===",
+             "[etf-hist] 备份开始 day=20261130 run_id=r1"]
+    lines += [f"[etf-hist] ⚠ 备份失败样本 {k} [PUT] status=429" for k in keys]
+    lines.append("[etf-hist] 备份完成 copied=0 skipped=0 failed=5")
+    stat = _scan(tmp_path, ("etf.log", lines))
+    _, _, msg, _, _audit = cpb.evaluate(0, stat, day="20261130")
+    head = msg.split(" 备份失败 ")[0]
+    assert "data/k0.json" in head and "data/k1.json" in head and "data/k2.json" in head
+    assert "data/k3.json" not in head
+    assert "+2" in head
+
+
+def test_p2_no_failure_text_unchanged(tmp_path):
+    """P2: 无失败时文案不带「失败文件=」前缀(不改变正常 OK 输出)。"""
+    stat = _scan(tmp_path, ("ok.log", ["=== etf-hist 开始 2026-11-30 00:07:02 ===",
+                                       "[etf-hist] 备份开始 day=20261130 run_id=r2",
+                                       "[etf-hist] 备份完成 copied=10 skipped=0 failed=0"]))
+    rc, verdict, msg, _, _audit = cpb.evaluate(10, stat, day="20261130")
+    assert (rc, verdict) == (0, "OK")
+    assert not msg.startswith("失败文件=")
+
+
+# ── ⑧ P3(2026-11-30): 历史事件 ack 核销 + TTL 降级 ─────────────────────────
+def test_p3_old_event_expired_is_ok_and_audited(tmp_path):
+    """用例 1: 冻结运行日 20261130 + 10-21 事件(>14 天)+ 未 ack ⇒ OK, 含「历史已过期」。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261021", "r-old", "etf-hist",
+                                                    "etf/589050-all.json")),
+                 ("ok.log", _event_lines("20261130", "r-today", "nav", failed=0)))
+    rc, verdict, msg, active, audit = cpb.evaluate(100, stat, day="20261130", ttl_days=14)
+    assert (rc, verdict) == (0, "OK")
+    assert "历史已过期(仅审计)" in msg              # 首行只带计数(不灌 JSON 进 15min 日志)
+    assert "etf/589050-all.json" in json.dumps(audit, ensure_ascii=False)  # 全量审计另列
+    assert active == []
+
+
+def test_p3_recent_unacked_event_still_fails(tmp_path):
+    """用例 2: 冻结 20261130 + 11-29 事件(<14 天)+ 未 ack ⇒ FAIL。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261129", "r-new", "etf-hist",
+                                                    "etf/589050-all.json")))
+    rc, verdict, msg, _, _audit = cpb.evaluate(100, stat, day="20261130", ttl_days=14)
+    assert (rc, verdict) == (1, "FAIL")
+    assert "etf/589050-all.json" in msg[:200]
+
+
+def test_p3_acked_event_is_ok_and_audited(tmp_path):
+    """用例 3: 同一 11-29 事件 + ack ⇒ OK, 含「历史已核销」。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261129", "r-new", "etf-hist",
+                                                    "etf/589050-all.json")),
+                 ("ok.log", _event_lines("20261130", "r-today", "nav", failed=0)))
+    ack = [{"day": "20261129", "run_id": "r-new", "label": "etf-hist",
+            "key": "etf/589050-all.json", "acked_at": "2026-11-30T10:00:00",
+            "reason": "瞬时 429"}]
+    rc, verdict, msg, _, audit = cpb.evaluate(100, stat, day="20261130", ttl_days=14, ack=ack)
+    assert (rc, verdict) == (0, "OK")
+    assert "历史已核销" in msg
+    assert "etf/589050-all.json" in json.dumps(audit, ensure_ascii=False)
+
+
+def test_p3_new_today_event_still_fails_with_key(tmp_path):
+    """用例 4: 新增当日事件 ⇒ FAIL 且 msg[:200] 含新 key。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261130", "r-today", "etf-hist",
+                                                    "etf/512200-all.json")))
+    rc, verdict, msg, _, _audit = cpb.evaluate(100, stat, day="20261130")
+    assert (rc, verdict) == (1, "FAIL")
+    assert "etf/512200-all.json" in msg[:200]
+
+
+def test_p3_ttl_boundary_and_disable(tmp_path):
+    """TTL 边界: cutoff 当日(11-16)不算过期仍 FAIL; 早一天(11-15)过期 OK; TTL<=0 关闭降级。"""
+    stat = _scan(tmp_path / "a", ("etf.log", _event_lines("20261116", "r-b", "etf-hist",
+                                                          "etf/589050-all.json")))
+    assert cpb.evaluate(1, stat, day="20261130", ttl_days=14)[0] == 1
+    stat2 = _scan(tmp_path / "b", ("etf.log", _event_lines("20261115", "r-b", "etf-hist",
+                                                           "etf/589050-all.json")))
+    assert cpb.evaluate(1, stat2, day="20261130", ttl_days=14)[0] == 0
+    assert cpb.evaluate(1, stat2, day="20261130", ttl_days=0)[0] == 1
+
+
+@pytest.mark.parametrize("day", ["20261130", "20261201"])
+def test_p3_ttl_stable_across_next_day(tmp_path, day):
+    """隔天仍绿(L51): 同一批历史日志在 11-30 与 12-01 两个冻结运行日判定一致(全过期 ⇒ OK)。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261021", "r-old", "etf-hist",
+                                                    "etf/589050-all.json")),
+                 ("ok.log", _event_lines("20261130", "r-today", "nav", failed=0)))
+    rc, verdict, _, _, _audit = cpb.evaluate(100, stat, day=day, ttl_days=14)
+    assert (rc, verdict) == (0, "OK")
+
+
+def test_p3_ack_requires_key_match(tmp_path):
+    """ack 条目 key 不匹配(误写别的 key)不得核销该事件。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261129", "r-new", "etf-hist",
+                                                    "etf/589050-all.json")))
+    ack = [{"day": "20261129", "run_id": "r-new", "label": "etf-hist",
+            "key": "etf/WRONG.json"}]
+    assert cpb.evaluate(100, stat, day="20261130", ttl_days=14, ack=ack)[0] == 1
+
+
+def test_p3_ack_file_missing_and_malformed(tmp_path):
+    """ack 文件缺失=空台账(不报错); 损坏 ⇒ 返回错误提示并按空台账继续(告警仍会响)。"""
+    missing = tmp_path / "nope.json"
+    assert cpb._load_ack(missing) == ([], None)
+    bad = tmp_path / "bad.json"
+    bad.write_text("{oops", encoding="utf-8")
+    entries, err = cpb._load_ack(bad)
+    assert entries == [] and "ack 台账不可用" in err
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"acks": [{"day": "20261129"}]}), encoding="utf-8")
+    assert cpb._load_ack(good)[0] == [{"day": "20261129"}]
+
+
+def test_p3_main_passes_fingerprint_dedup_key(tmp_path, monkeypatch):
+    """主入口 --notify: dedup key 带未核销事件指纹(事件集合变化立即重计窗)。"""
+    import types
+    repo = tmp_path / "repo"
+    (repo / "data" / "logs").mkdir(parents=True)
+    stat = {
+        "runs": 1, "copied": 176, "skipped": 0, "failed": 0, "exceptions": 0,
+        "candidates": 176, "current_failures": [], "undated_failures": [],
+        "undated_runs": 0, "log_errors": [], "prior_undated_successes": [],
+        "historical_failures": [{"day": "20261129", "run_id": "r-new", "label": "etf-hist",
+                                 "source": "etf.log", "line": 1,
+                                 "stat": {"failed": 1, "exceptions": 0},
+                                 "samples": ["[etf-hist] ⚠ 备份失败样本 "
+                                             "etf/589050-all.json [PUT] status=429"]}],
+    }
+    monkeypatch.setitem(sys.modules, "upload_r2", types.SimpleNamespace(BACKUP_BUCKET="b"))
+    monkeypatch.setattr(cpb, "count_landed", lambda ur, day: 176)
+    monkeypatch.setattr(cpb, "scan_today_logs", lambda logs_dir, day: dict(stat))
+    sent = []
+    monkeypatch.setattr(cpb, "do_notify", lambda *a, **k: sent.append(k) or True)
+    monkeypatch.setattr(sys, "argv", ["check_preupload_backup.py", "--repo", str(repo),
+                                      "--day", "20261130", "--notify"])
+    with ZeroOutboundTrap() as trap:
+        assert cpb.main() == 1 and trap.hits == []
+    assert len(sent) == 1
+    assert sent[0]["dedup_key"].startswith("preupload_backup_fail:")
+    assert len(sent[0]["dedup_key"].split(":")[1]) == 8
+
+
+def test_p3_dedup_fingerprint_tracks_event_set(tmp_path):
+    """dedup key 带未核销事件指纹: 同一集合稳定, 事件集合变化即换 key。"""
+    stat = _scan(tmp_path, ("etf.log", _event_lines("20261129", "r-new", "etf-hist",
+                                                    "etf/589050-all.json")))
+    _, _, _, active, _audit = cpb.evaluate(100, stat, day="20261130")
+    key1 = cpb._fingerprint(active)
+    assert key1.startswith("preupload_backup_fail:") and len(key1.split(":")[1]) == 8
+    assert cpb._fingerprint(list(active)) == key1
+    more = active + [{"day": "20261128", "run_id": "r-x", "label": "x", "samples": []}]
+    assert cpb._fingerprint(more) != key1
+
+
+def test_p3_main_consumes_ack_and_ttl_flags(tmp_path, monkeypatch):
+    """主入口非 dump 路径: --ack-file 命中 ⇒ rc=0; 同事件去掉 ack 且 TTL 关闭 ⇒ rc=1。"""
+    import types
+    repo = tmp_path / "repo"
+    (repo / "data" / "logs").mkdir(parents=True)
+    stat = {
+        "runs": 1, "copied": 176, "skipped": 0, "failed": 0, "exceptions": 0,
+        "candidates": 176, "current_failures": [], "undated_failures": [],
+        "undated_runs": 0, "log_errors": [], "prior_undated_successes": [],
+        "historical_failures": [{"day": "20261129", "run_id": "r-new", "label": "etf-hist",
+                                 "source": "etf.log", "line": 1,
+                                 "stat": {"failed": 1, "exceptions": 0},
+                                 "samples": ["[etf-hist] ⚠ 备份失败样本 "
+                                             "etf/589050-all.json [PUT] status=429"]}],
+    }
+    ack = tmp_path / "ack.json"
+    ack.write_text(json.dumps([{"day": "20261129", "run_id": "r-new", "label": "etf-hist",
+                                "key": "etf/589050-all.json"}]), encoding="utf-8")
+    monkeypatch.setitem(sys.modules, "upload_r2", types.SimpleNamespace(BACKUP_BUCKET="b"))
+    monkeypatch.setattr(cpb, "count_landed", lambda ur, day: 176)
+    monkeypatch.setattr(cpb, "scan_today_logs", lambda logs_dir, day: dict(stat))
+    base = ["check_preupload_backup.py", "--repo", str(repo), "--day", "20261130"]
+    monkeypatch.setattr(sys, "argv", base + ["--ack-file", str(ack)])
+    with ZeroOutboundTrap() as trap:
+        assert cpb.main() == 0 and trap.hits == []
+    monkeypatch.setattr(sys, "argv", base + ["--ack-file", str(tmp_path / "none.json"),
+                                             "--history-ttl-days", "0"])
+    with ZeroOutboundTrap() as trap:
+        assert cpb.main() == 1 and trap.hits == []

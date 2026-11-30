@@ -12,7 +12,9 @@
     入口日期是 helper 选定的实际备份目录日期，跨午夜完成也不挪到次日；绝不依赖 mtime。
   · failed 只累计非负失败数，负值单独计 exceptions，任意一次异常均不能被成功/失败相抵。
   · 当日失败、历史未解决错误、日期未知错误任一存在 ⇒ FAIL；后续成功不自动解除历史错误。
-    历史事件保留日期、轮次、通道和失败样本，与当日计数分开。PhaseA 是否阻断上传不在本脚本修改。
+    历史事件的显式解除出口只有「ack 核销」与「TTL 过期降级」两条(见下节)，二者仍全量审计输出，
+    绝不静默清零。历史事件保留日期、轮次、通道和失败样本，与当日计数分开。
+    PhaseA 是否阻断上传不在本脚本修改。
   · 可靠当前轮次边界之前、同日志族的旧无日期纯成功另列审计；未知日期错误不随边界清除。
   · 其余无日期完成记录或日志读取失败 ⇒ UNKNOWN(exit 2)，不能报护栏正常。
   · 无完成记录 ⇒ NO_RUN；当日 claimed(copied+skipped)>0 而 landed==0 ⇒ FAIL(护栏空转)。
@@ -20,24 +22,39 @@
   · 全量流式读取留存 *.log 及数字轮换(.log.1/.log.2.gz)，不裁尾丢弃旧错；
     已被外部日志保留策略永久删除的事件无法重建，本检查器不是永久事故账本。
 
+【历史事件核销/过期(2026-11-30 P3, 销账降噪)】
+  · ack 台账(默认 <repo>/data/preupload_backup_ack.json，条目
+    {day, run_id, label, key, acked_at, reason}): 命中事件列入「历史已核销」，不计 FAIL，
+    JSON 审计区仍全量可见(绝不静默丢)。
+  · --history-ttl-days(默认 14 = pre-upload 7 天保留期 + 7 天缓冲; <=0 关闭): 事件日早于
+    cutoff(day - TTL) 列入「历史已过期(仅审计)」，不计 FAIL；未过期且未核销的仍 FAIL。
+    依据: pre-upload 前缀 7 天 prune(upload_r2.py `_PREUPLOAD_RETENTION_DAYS`)后已无补救动作。
+  · dedup key 带未核销事件指纹 preupload_backup_fail:<sha1(sorted(day:run_id:key))[:8]>，
+    事件集合变化立即重新计窗(同一集合仍 6h 去重)。
+
 【告警】--notify 才真发: notify.py --tier warning 入既有聚合队列(schedule_monitor 尾部
-  --flush-warnings 统一批发), **--dedup-key preupload_backup_fail --dedup-window 21600**(6h 去重,
-  防 15min 周期轰炸)。默认 dry 只打印(自测/手动排查安全, §18 L48 精神: 真发链路先打桩)。
+  --flush-warnings 统一批发), **--dedup-window 21600**(6h 去重, 防 15min 周期轰炸)。
+  默认 dry 只打印(自测/手动排查安全, §18 L48 精神: 真发链路先打桩)。
   落签判据 = scripts/notify_sent.py(真实路由结果, 不看 rc; 与 #240 F1 / #241 同实现)。
 
 【输入依赖】--repo(默认按 REPO/GIT_REPO/MAIN_REPO env 候选, 回退本机 trade-data)+ data/logs/。
 【输出】stdout 判定行 + exit 0=OK/NO_RUN / 1=FAIL / 2=无法判定(日期/日志/R2 证据不足)
+  P2(2026-11-30): FAIL 消息把失败文件清单(key[stage]，最多前 3 +N)放最前 ——
+  schedule_monitor.sh 只留 stdout 前 200 字符、notify.py latest.md 只留 497 字符，
+  完整 JSON 证据仍附消息尾部不删。
 【dry 单测】--dump JSON({"landed": N, "log_lines": [...]})替代 R2 LIST + 日志扫描 ⇒ 判定纯函数可测。
 【用法】
   python3 scripts/check_preupload_backup.py                 # dry 打印, 不告警
   python3 scripts/check_preupload_backup.py --notify        # 真发(入聚合队列)
   python3 scripts/check_preupload_backup.py --dump /tmp/x.json
+  python3 scripts/check_preupload_backup.py --day 20261130 --history-ttl-days 14 --ack-file data/preupload_backup_ack.json
 """
 from __future__ import annotations
 
 import argparse
 import datetime
 import gzip
+import hashlib
 import json
 import os
 os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))  # #245 批2 W1: 台账 source 溯源
@@ -61,6 +78,14 @@ _RE_BANNER = re.compile(r"^=== (\S+) (开始|结束).*?(\d{4}-\d{2}-\d{2} \d{2}:
 _RE_LABEL = re.compile(r"^\[([^]]+)\] ")
 _RE_TARGET = re.compile(r"将被覆盖 key -> \S+/pre-upload/(\d{8})/")
 _RE_LOG_FILE = re.compile(r"^(.*\.log)(?:\.(\d+))?(\.gz)?$")
+# 失败样本行: `[label] ⚠ 备份失败样本 <key> [<stage>] <detail>`(upload_r2.py 打印格式)
+_RE_SAMPLE_KEY = re.compile(r"备份失败样本\s+(\S+)\s+\[([^\]]+)\]")
+# 异常哨兵行: `[label] ⚠ 覆盖前备份异常(不阻断): <detail>`(无 key)
+_RE_SAMPLE_EXC = re.compile(r"覆盖前备份异常[^:]*:\s*(.+)$")
+
+# P3(2026-11-30): 历史事件默认 TTL 14 天 = pre-upload 7 天保留期 + 7 天缓冲。
+DEFAULT_HISTORY_TTL_DAYS = 14
+DEFAULT_ACK_NAME = "preupload_backup_ack.json"
 
 # 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
 # 不再自建 env + 本机 trade-data 硬编码候选(防把代码仓陈旧镜像当数据候选)。
@@ -241,45 +266,161 @@ def count_landed(ur, day: str) -> int:
     return len(ur._list_keys(prefix, bucket=ur.BACKUP_BUCKET))
 
 
-def judge(landed: int, stat: dict) -> tuple:
-    """返回 (rc, verdict, msg)。判定口径见模块 docstring(纯函数, 可单测)。
+def _event_samples(event: dict) -> list:
+    """从事件样本行提取 [(key, stage, detail)]；异常哨兵行无 key, 返回 [('覆盖前备份异常', '异常', detail)]。"""
+    out = []
+    for row in event.get("samples", []):
+        m = _RE_SAMPLE_KEY.search(row)
+        if m:
+            out.append((m[1], m[2], row.strip()))
+            continue
+        m = _RE_SAMPLE_EXC.search(row)
+        if m:
+            out.append(("覆盖前备份异常", "异常", m[1].strip()))
+    return out
+
+
+def _failure_files(events, limit: int = 3) -> str:
+    """P2: 失败文件清单前缀(最多前 limit 个 +N)。无样本的事件如实标 <无样本>。"""
+    labels = []
+    for event in events:
+        samples = _event_samples(event)
+        if not samples:
+            labels.append(f"<无样本 day={event.get('day') or '?'}>")
+        else:
+            labels.extend(f"{key}[{stage}]" for key, stage, _ in samples)
+    if not labels:
+        return ""
+    shown = labels[:limit]
+    more = f" +{len(labels) - limit}" if len(labels) > limit else ""
+    return "失败文件=" + ", ".join(shown) + more + " "
+
+
+def _load_ack(path):
+    """读 ack 台账；缺失=空台账。损坏/格式不符 ⇒ 打警告并按空台账继续(不静默: 告警仍会响)。"""
+    if path is None or not Path(path).exists():
+        return [], None
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data = data.get("acks", [])
+        if not isinstance(data, list):
+            raise ValueError("顶层须为 list 或 {'acks': list}")
+    except (OSError, ValueError) as exc:
+        return [], f"ack 台账不可用({path}): {type(exc).__name__}: {exc}"
+    return [entry for entry in data if isinstance(entry, dict)], None
+
+
+def _ack_matches(event: dict, entry: dict) -> bool:
+    """ack 条目与事件匹配: day 必填; run_id/label 给了就须一致; key 给了须命中样本。"""
+    if str(entry.get("day") or "") != str(event.get("day") or ""):
+        return False
+    if entry.get("run_id") and str(entry["run_id"]) != str(event.get("run_id")):
+        return False
+    if entry.get("label") and entry["label"] != event.get("label"):
+        return False
+    key = entry.get("key")
+    if key:
+        return any(key == sample_key for sample_key, _, _ in _event_samples(event))
+    return True
+
+
+def _partition_history(historical, ack, day, ttl_days):
+    """历史事件三分: 未核销未过期(仍 FAIL) / 已核销 / 已过期(仅审计)。"""
+    cutoff = None
+    if day and ttl_days is not None and ttl_days > 0:
+        try:
+            cutoff = (datetime.datetime.strptime(str(day), "%Y%m%d")
+                      - datetime.timedelta(days=int(ttl_days))).strftime("%Y%m%d")
+        except ValueError:
+            cutoff = None
+    active, acked, expired = [], [], []
+    for event in historical:
+        if any(_ack_matches(event, entry) for entry in ack):
+            acked.append(event)
+        elif cutoff and event.get("day") and str(event["day"]) < cutoff:
+            expired.append(event)
+        else:
+            active.append(event)
+    return active, acked, expired
+
+
+def _fingerprint(events) -> str:
+    """未核销事件指纹(事件集合变化即换 dedup key, 同一集合仍 6h 去重)。"""
+    parts = []
+    for event in events:
+        keys = [sample_key for sample_key, _, _ in _event_samples(event)] or ["<no-sample>"]
+        for key in keys:
+            parts.append(f"{event.get('day') or '?'}:{event.get('run_id')}:{key}")
+    digest = hashlib.sha1("\n".join(sorted(parts)).encode("utf-8")).hexdigest()[:8]
+    return f"preupload_backup_fail:{digest}"
+
+
+def evaluate(landed: int, stat: dict, *, ack=(), ttl_days: int = DEFAULT_HISTORY_TTL_DAYS,
+             day: str | None = None) -> tuple:
+    """返回 (rc, verdict, msg, active_events, audit_sections)。判定口径见模块 docstring(纯函数, 可单测)。
 
     ③ 的判据用「日志自称(claimed=copied+skipped) vs R2 实见(landed)」而非「候选数 vs landed」:
       候选数(candidates)只说明"这一轮有 N 个待备 key",**不代表应当落地** —— 首次上传的
       新 key 源侧 HEAD 404(无备份必要)是合法常态 ⇒ 那一轮 copied=skipped=0 且 landed=0,
       用候选数判会**每周首次全量必假 FAIL**。claimed>0 而 landed==0 才是铁证矛盾(§5.2-7
       「不许只看日志自证」)。
+    P3: 历史事件先按 ack 台账核销、再按 TTL 过期降级；只有「未核销且未过期」才计入 FAIL。
     """
+    active_hist, acked_hist, expired_hist = _partition_history(
+        stat.get("historical_failures", []), ack, day, ttl_days)
+    current_events = stat.get("current_failures", [])
+    undated = stat.get("undated_failures", [])
+    active_events = list(current_events) + list(active_hist) + list(undated)
     current = (f"failed={stat['failed']} exceptions={stat.get('exceptions', 0)} "
                f"copied={stat['copied']} skipped={stat['skipped']} runs={stat['runs']} landed={landed}")
-    historical = stat.get("historical_failures", [])
-    undated = stat.get("undated_failures", [])
     evidence = []
-    for title, events in (("当日", stat.get("current_failures", [])),
-                          ("历史未解决", historical), ("日期未知", undated)):
+    audit_sections = []
+    for title, events in (("当日", current_events),
+                          ("历史未解决", active_hist), ("日期未知", undated),
+                          ("历史已核销", acked_hist),
+                          ("历史已过期(仅审计)", expired_hist)):
         if events:
             evidence.append(f"{title}备份错误 " + json.dumps(events, ensure_ascii=False))
-    if stat["failed"] != 0 or stat.get("exceptions", 0) or evidence:
-        return 1, "FAIL", "备份失败 " + current + ("; " + "; ".join(evidence) if evidence else "")
+            if title in ("历史已核销", "历史已过期(仅审计)"):
+                audit_sections.append((title, events))
+    audit = "; ".join(evidence)
+    # 非 FAIL 路径首行只带计数(每 15min 进 schedule_monitor 日志, 不灌 3KB JSON);
+    # 全量审计 JSON 由 main 另起 PREUPLOAD_AUDIT 行输出(手动/dry 仍全量可见)。
+    audit_brief = " ".join(f"{title}={len(events)}" for title, events in audit_sections)
+    if stat["failed"] != 0 or stat.get("exceptions", 0) or active_events:
+        msg = _failure_files(active_events) + "备份失败 " + current
+        return 1, "FAIL", msg + ("; " + audit if audit else ""), active_events, audit_sections
     if stat.get("undated_runs", 0) or stat.get("log_errors"):
         return 2, "UNKNOWN", (f"日期/日志证据不完整 {current} "
                               f"undated_runs={stat.get('undated_runs', 0)} "
-                              f"log_errors={stat.get('log_errors', [])}")
+                              f"log_errors={stat.get('log_errors', [])}"
+                              + ("; " + audit_brief if audit_brief else "")), [], audit_sections
     if stat["runs"] == 0:
-        return 0, "NO_RUN", (f"当日无备份完成记录(未跑/过渡期/在飞; landed={landed}), 不判定")
+        return 0, "NO_RUN", (f"当日无备份完成记录(未跑/过渡期/在飞; landed={landed}), 不判定"
+                             + ("; " + audit_brief if audit_brief else "")), [], audit_sections
     claimed = stat["copied"] + stat["skipped"]
     if claimed > 0 and landed == 0:
         return 1, "FAIL", (f"护栏空转: 日志自称已备份 {claimed} 个(copied={stat['copied']} "
                            f"skipped={stat['skipped']})但备份桶 pre-upload 零对象 —— "
-                           f"日志与 R2 实测矛盾(§5.2-7 不许只看日志自证)")
+                           f"日志与 R2 实测矛盾(§5.2-7 不许只看日志自证)"
+                           + ("; " + audit if audit else "")), [], audit_sections
     prior_successes = stat.get("prior_undated_successes", [])
     return 0, "OK", (f"护栏正常: copied={stat['copied']} skipped={stat['skipped']} failed=0 exceptions=0 "
                      f"claimed={claimed} candidates={stat['candidates']} landed={landed} "
                      f"runs={stat['runs']} prior_undated_successes="
-                     f"{json.dumps(prior_successes, ensure_ascii=False)}")
+                     f"{json.dumps(prior_successes, ensure_ascii=False)}"
+                     + ("; " + audit_brief if audit_brief else "")), [], audit_sections
 
 
-def do_notify(subject: str, detail: str) -> bool:
+def judge(landed: int, stat: dict, *, ack=(), ttl_days: int = DEFAULT_HISTORY_TTL_DAYS,
+          day: str | None = None) -> tuple:
+    """兼容入口: 返回 (rc, verdict, msg)。"""
+    rc, verdict, msg, _, _ = evaluate(landed, stat, ack=ack, ttl_days=ttl_days, day=day)
+    return rc, verdict, msg
+
+
+def do_notify(subject: str, detail: str, dedup_key: str = "preupload_backup_fail") -> bool:
     """真发(--notify); 落签判据 = notify_sent(真实路由结果, 不看 rc)。异常一律返回 False。"""
     try:
         sys.path.insert(0, str(SCRIPT_DIR))
@@ -288,7 +429,7 @@ def do_notify(subject: str, detail: str) -> bool:
             [sys.executable, str(SCRIPT_DIR / "notify.py"), subject,
              detail.replace("\n", "<br>"),
              "--tier", "warning", "--from-prefix", "[告警·聚合]",
-             "--dedup-key", "preupload_backup_fail", "--dedup-window", "21600"],
+             "--dedup-key", dedup_key, "--dedup-window", "21600"],
             capture_output=True, text=True, timeout=60, check=False,
         )
         out = (proc.stdout or "") + (proc.stderr or "")
@@ -308,6 +449,11 @@ def main() -> int:
     ap.add_argument("--day", default=None, help="查证日 YYYYMMDD(默认今天)")
     ap.add_argument("--logs-dir", default=None, help="日志目录(默认 <repo>/data/logs)")
     ap.add_argument("--notify", action="store_true", help="FAIL 时真发(入聚合队列; 默认 dry)")
+    ap.add_argument("--ack-file", default=None,
+                    help=f"历史事件核销台账(默认 <repo>/data/{DEFAULT_ACK_NAME}; 条目 "
+                         f"{{day, run_id, label, key, acked_at, reason}})")
+    ap.add_argument("--history-ttl-days", type=int, default=DEFAULT_HISTORY_TTL_DAYS,
+                    help=f"历史失败事件 TTL 天(默认 {DEFAULT_HISTORY_TTL_DAYS}; <=0 关闭降级)")
     ap.add_argument("--dump", default=None,
                     help="自测桩: JSON {'landed': N, 'log_lines': [...]}(替代 R2 LIST + 日志扫描)")
     args = ap.parse_args()
@@ -320,6 +466,10 @@ def main() -> int:
         return 2
     repo = Path(args.repo)
     logs_dir = Path(args.logs_dir) if args.logs_dir else repo / "data" / "logs"
+    ack_path = Path(args.ack_file) if args.ack_file else repo / "data" / DEFAULT_ACK_NAME
+    ack, ack_error = _load_ack(ack_path)
+    if ack_error:
+        print(f"[preupload] ⚠ {ack_error}; 本次按空台账继续(历史事件仍会 FAIL)", file=sys.stderr)
 
     if args.dump:
         try:
@@ -347,13 +497,21 @@ def main() -> int:
         except OSError as e:
             print(f"PREUPLOAD_ERROR 日志不可读: {type(e).__name__}: {e}")
             return 2
-    rc, verdict, msg = judge(landed, stat)
+    rc, verdict, msg, active_events, audit_sections = evaluate(
+        landed, stat, ack=ack, ttl_days=args.history_ttl_days, day=day)
     print(f"PREUPLOAD_{verdict} day={day} {msg}")
+    if rc != 1 and audit_sections:
+        # 全量审计 JSON 单列一行: schedule_monitor 只取首行, 不把 3KB JSON 灌进每 15min 日志。
+        print("PREUPLOAD_AUDIT day=" + day + " " + "; ".join(
+            f"{title}备份错误 " + json.dumps(events, ensure_ascii=False)
+            for title, events in audit_sections))
 
     if rc == 1 and args.notify:
+        dedup_key = _fingerprint(active_events) if active_events else "preupload_backup_fail"
         ok = do_notify(f"pre-upload 覆盖前备份护栏异常({verdict})",
                        f"day={day} {msg}。pre-upload 为 §25「备份先于覆盖」的唯一回滚层, "
-                       f"护栏失效=覆盖不可逆。查 upload_r2.py _backup_overwritten_keys 与当日通道日志。")
+                       f"护栏失效=覆盖不可逆。查 upload_r2.py _backup_overwritten_keys 与当日通道日志。",
+                       dedup_key=dedup_key)
         if ok:
             print("[preupload] 告警已入聚合队列", file=sys.stderr)
     return rc

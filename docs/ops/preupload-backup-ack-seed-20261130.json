@@ -1,0 +1,50 @@
+[
+  {
+    "day": "20261021",
+    "run_id": "legacy:('etf_national_team_backfill.sh', '2026-10-21 00:07:02'):etf-hist:1",
+    "label": "etf-hist",
+    "key": "etf/589050-all.json",
+    "acked_at": "2026-11-30",
+    "reason": "瞬时 429(同 key 并发写限流)导致 PUT 备份失败,单 key 单轮;pre-upload 7 天保留期已过无法补做;P1 已补 429/408 重试防复发。销账见 /tmp/backup-ledger-report-20261130.md §2.1/§4 P4"
+  },
+  {
+    "day": "20261103",
+    "run_id": "legacy:('etf_national_team_backfill.sh', '2026-11-03 20:07:00'):etf-hist:1",
+    "label": "etf-hist",
+    "key": "etf/512200-all.json",
+    "acked_at": "2026-11-30",
+    "reason": "瞬时 503 导致 GET 源对象失败,单 key 单轮;pre-upload 7 天保留期已过无法补做;销账见 /tmp/backup-ledger-report-20261130.md §2.5"
+  },
+  {
+    "day": "20261104",
+    "run_id": "legacy:('turnover_backfill.sh', '2026-11-04 21:10:00'):data-large:1",
+    "label": "data-large",
+    "key": null,
+    "acked_at": "2026-11-30",
+    "reason": "覆盖前备份异常 SSL EOF(_ssl.c:2437),单轮瞬断;pre-upload 7 天保留期已过无法补做;销账见 /tmp/backup-ledger-report-20261130.md §2.5"
+  },
+  {
+    "day": "20261112",
+    "run_id": "3813764-1794460287165141001",
+    "label": "index",
+    "key": "index/sw_801980-all.json",
+    "acked_at": "2026-11-30",
+    "reason": "瞬时 429 导致 PUT 备份失败,单 key 单轮;pre-upload 7 天保留期已过无法补做;P1 已补 429/408 重试防复发。销账见 /tmp/backup-ledger-report-20261130.md §2.5"
+  },
+  {
+    "day": "20261112",
+    "run_id": "3837224-1794465455303537788",
+    "label": "index",
+    "key": "index/thsc_301079-all.json",
+    "acked_at": "2026-11-30",
+    "reason": "PUT 已成功、HEAD 回读 429 被误判为缺失(疑似误判);P1 已补 HEAD 429/408 重试。销账见 /tmp/backup-ledger-report-20261130.md §2.5/§4 P4"
+  },
+  {
+    "day": "20261113",
+    "run_id": "232155-1794576886270264558",
+    "label": "etf-hist",
+    "key": "etf/589070-all.json",
+    "acked_at": "2026-11-30",
+    "reason": "瞬时 429 导致 PUT 备份失败,单 key 单轮;pre-upload 7 天保留期已过无法补做;P1 已补 429/408 重试防复发。销账见 /tmp/backup-ledger-report-20261130.md §2.5"
+  }
+]
