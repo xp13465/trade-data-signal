@@ -325,5 +325,8 @@
   ],
   "20261130-a669": [
     "chore(#hot-unify): hot-tier-metrics.json \u8865\u6bcf\u6863 mode \u5b57\u6bb5(\u4efb\u52a1\u4e66\u5b57\u6bb5\u6e05\u5355\u5bf9\u9f50)"
+  ],
+  "20261130-a670": [
+    "fix(universe): \u5ba1\u67e5\u8fd4\u4fee F1-F4(\u516c\u793a\u53bb\u5199\u6b7b\u6570\u5b57/\u5254\u9664\u679a\u4e3e\u8865\u5168/\u8ba1\u6570/\u65ad\u8a005\u53cd\u5411\u9489\u6e05\u5355)"
   ]
 }
