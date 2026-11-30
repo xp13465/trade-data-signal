@@ -6,9 +6,16 @@ import worker from '../../../worker/headers.js';
 const ORIGIN = 'https://fixture.invalid';
 const fresh = JSON.stringify({ round: 'new', value: 732 / 5189 });
 const stale = JSON.stringify({ round: 'old' });
+// P3-1 收盘后缓存窗口(worker/headers.js)按真实时钟判定; 用例必须固定注入北京时间,
+// 否则 CI 在不同时段跑会真红/真绿漂移(盘中 no-store / 收盘后 300s, L51 冻结运行日):
+//   2026-11-30 周一 12:00 北京 = 盘中(非窗口) / 同日 17:00 北京 = 收盘后窗口边界。
+const OPEN_WINDOW_NOW = Date.UTC(2026, 10, 30, 4, 0);
+const CLOSED_WINDOW_NOW = Date.UTC(2026, 10, 30, 9, 0);
 
-async function fixture(run, { cacheHit = true, r2 = 'ok' } = {}) {
+async function fixture(run, { cacheHit = true, r2 = 'ok', now = OPEN_WINDOW_NOW } = {}) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  const realNow = Date.now;
+  Date.now = () => now;
   const calls = { match: [], put: [], get: [], assets: [], pending: [] };
   Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
     async match(request) {
@@ -47,6 +54,7 @@ async function fixture(run, { cacheHit = true, r2 = 'ok' } = {}) {
     await run({ calls, fetchPath });
     await Promise.all(calls.pending);
   } finally {
+    Date.now = realNow;
     if (original) Object.defineProperty(globalThis, 'caches', original);
     else delete globalThis.caches;
   }
@@ -130,4 +138,28 @@ for (const mode of ['missing', 'error']) {
     assert.deepEqual(calls.assets, [ORIGIN + '/data/boot.json']);
     assertNoCache(calls);
   }, { r2: mode }));
+}
+
+// P3-1 收盘后窗口内引导数据改为 max-age=300 边缘缓存(周六/周日全天、工作日 17:00-次日 08:30)。
+// 两条分支都要锁住: 窗口内缓存命中直接回旧副本(≤300s) / 窗口内未命中回源并写 300s 缓存。
+for (const prefix of ['/data/', '/r2/data/']) {
+  const path = `${prefix}boot.json`;
+  test(`bootstrap ${path} serves closed-window cache hit`, () => fixture(async ({ calls, fetchPath }) => {
+    const response = await fetchPath(path);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), stale);
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.deepEqual(calls.match, [ORIGIN + path]);
+    assert.deepEqual(calls.get, []);
+    assert.deepEqual(calls.put, []);
+  }, { now: CLOSED_WINDOW_NOW }));
+  test(`bootstrap ${path} closed-window R2 read caches at 300s`, () => fixture(async ({ calls, fetchPath }) => {
+    const response = await fetchPath(path);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), fresh);
+    assert.equal(response.headers.get('Cache-Control'), 'public, max-age=300');
+    assert.deepEqual(calls.get, ['data/boot.json']);
+    await Promise.all(calls.pending);
+    assert.deepEqual(calls.put, [{ url: ORIGIN + path, body: fresh, cc: 'public, max-age=300' }]);
+  }, { cacheHit: false, now: CLOSED_WINDOW_NOW }));
 }
