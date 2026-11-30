@@ -7,12 +7,16 @@ check_doc_staleness.py — 文档「时点/调度口径」一致性机检(2026-0
 执行方(含 AI)用眼睛扫全仓文档必然会漏, 只有机器不会漏。本脚本把「过时口径」做成 merge 前
 硬闸门, 根治「改邻行漏紧邻行」老毛病。
 
-触发词: 发版/merge main/任何文档含 launchd·launchctl·LaunchAgents·15:33·废弃 unit 名的改动。
+触发词: 发版/merge main/任何文档含 launchd·launchctl·LaunchAgents·15:33·废弃 unit 名·基准版本字面量的改动。
 
 过时口径 = 现行规范类文档里出现以下任一断言, 且不在豁免上下文:
   - `launchd` / `launchctl` / `~/Library/LaunchAgents`(生产定时任务已迁云上 systemd timer)
   - `15:33`(全量采集 15:33 已实测否决, 后移 17:50, 权威见 scripts/README.md 定时任务配置)
   - 已废弃 unit 名(如 com.trade.update-all 作为现行时点, 现行 unit=trade-update-all)
+  - 「基准」/「基线」+ `v1.1.x` 字面量同行(2026-11-30 P1-1 根治): 回测/挖掘基准是「状态型」
+    内容, 权威 = memory `test-baseline-v112-anchor`(每会话注入)。指导性活文档把基准钉成某个
+    v1.1.x 字面量, 子 agent 会照抄旧口径跑回测(§5.4③ 派单钉基准)。历史回测/调研报告(目录见
+    BASELINE_REPORT_SKIP_PREFIXES)里的「当时测试基准 v1.1.0」属历史记录, 不按本规则拦。
 
 豁免(避免误伤大量历史陈述):
   - 路径豁免: docs/archive/**, docs/deploy/migration-*, NOTES.md
@@ -55,6 +59,44 @@ STALE_PATTERNS = [
 ]
 # launchd 单独处理(它出现在「launchd 已废弃」等否定声明中, 需上下文豁免后才是 stale)
 LAUNCHD_RE = re.compile(r"launchd")
+
+# --- 基准版本字面量护栏(2026-11-30, 体检 P1-1「agent-quickstart 带错基准」根治) ---
+# 回测/挖掘基准 = 状态型内容, 权威 = memory `test-baseline-v112-anchor`(每会话注入, 随版本升级
+# 只改 memory 一处)。指导性活文档若同行出现「基准/基线」+ v1.1.x 字面量, 就是把某个历史版本
+# 钉成了现行基准, 派单时会被子 agent 照抄(§5.4③ 派单钉基准 / §5.4② 非基准口径须声明)。
+# 判据刻意用「同一行同时命中」而非全文共现: 报告正文引用历史基准但同段另有版本链说明时不误伤。
+BASELINE_KEYWORDS = ("基准", "基线")
+# 边界用 lookaround 而非 \b: Python re 的 \w 含中文, 「基准v1.1.0」「v1.1.7版」里
+# 中文与 v/数字都算 word char ⇒ \b 不成立 ⇒ 中文紧邻写法漏拦(2026-11-30 审查差集)。
+# 只把 ASCII 字母/数字视为相邻词字符, 中文字符不再阻断命中。
+BASELINE_VERSION_RE = re.compile(r"(?<![A-Za-z0-9])v1\.1\.\d+(?![A-Za-z0-9])")
+# 行内历史上下文豁免(命中任一即认为该行是「版本演进/历史对照/指针到 memory」而非现行基准断言)
+BASELINE_HISTORY_EXEMPT_WORDS = [
+    "历史", "当时", "曾", "原先", "旧版", "老版本", "版本链", "先例", "升级",
+    "拍板", "复盘", "报告", "对照", "归档", "已切换", "已迁移", "新增", "changelog",
+    "memory", "为准", "不复制", "非基准", "供对照", "保留在", "口径差异",
+]
+# 历史回测/调研报告目录(研究产物 = 当时的真实记录, 内含「测试基准 v1.1.0」属历史陈述,
+# 按 §6「历史不追改」不拦)+ 退役资产目录 claude-work-mode/(2026-11-30 主控拍板)。
+# 活规范/指导性文档(docs 其他目录 + .claude + 根 README/CLAUDE.md)仍在扫描面内。
+BASELINE_REPORT_SKIP_PREFIXES = [
+    "docs/archive/",
+    "docs/ops/",
+    # claude-work-mode = 退役资产目录(2026-11-30 主控拍板): 21 文件已下沉/退役, 内容为历史
+    # 模板与版本链对照, 不算活文档, 不参与「基准字面量」护栏(其口径权威已迁 memory/现行 skill)。
+    "claude-work-mode/",
+    "docs/market-state/",
+    "docs/kelly/backtest-ai/",
+    "docs/kelly/position/",
+    "docs/kelly/toggle/",
+    "docs/kelly/mining/",
+    "docs/lab/",
+    "docs/auto-trade/",
+    "docs/ai-predict/",
+    "docs/sugas-dev/",
+    "docs/uumit-knowledge/",
+    "docs/deploy/migration-",
+]
 
 # 行内上下文豁免词(命中即认为该行是历史陈述/迁移注/否定声明/本机工具例外, 不算过时口径)
 CONTEXT_EXEMPT_WORDS = [
@@ -189,6 +231,26 @@ def _is_line_exempt(line: str) -> bool:
     return False
 
 
+def _is_baseline_scope(relpath: str) -> bool:
+    """基准版本护栏只扫「指导性活文档」; 历史回测/调研报告目录整目录跳过(见常量注释)。"""
+    if relpath in FORCE_SCAN_FILES:
+        return True
+    for p in BASELINE_REPORT_SKIP_PREFIXES:
+        if relpath.startswith(p):
+            return False
+    if "/analysis/" in relpath:
+        return False
+    return True
+
+
+def _is_baseline_history_exempt(line: str) -> bool:
+    """基准同行断言的「历史上下文」豁免(版本演进/对照/memory 指针)。"""
+    for w in BASELINE_HISTORY_EXEMPT_WORDS:
+        if w in line:
+            return True
+    return False
+
+
 def _machine_block_ranges(lines: list) -> list:
     """返回机器自动生成块的 (start, end) 0-based 行区间(含 begin/end 标记行)。
 
@@ -315,10 +377,20 @@ def _check_file(root: str, relpath: str) -> list:
     skip = set()
     for s, e in _machine_block_ranges(lines):
         skip.update(range(s, e + 1))
+    baseline_scope = _is_baseline_scope(relpath)
     for i, line in enumerate(lines, 1):
         if (i - 1) in skip:
             continue
         if _is_line_exempt(line):
+            continue
+        # 基准版本字面量护栏(2026-11-30): 指导性活文档同行出现「基准/基线」+ v1.1.x = FAIL
+        if (baseline_scope and BASELINE_VERSION_RE.search(line)
+                and any(k in line for k in BASELINE_KEYWORDS)
+                and not _is_baseline_history_exempt(line)):
+            hits.append((i, line.rstrip("\n"),
+                         "回测/挖掘基准是状态型内容, 权威=memory `test-baseline-v112-anchor`"
+                         "(当前版本以该 memory 为准); 活文档请改成指针(如「基准以 memory 为准」),"
+                         "不要钉 v1.1.x 字面量(§5.4③ 派单钉基准)"))
             continue
         # launchd 命中(独立判定: 上下文豁免已过滤掉历史/否定声明)
         if LAUNCHD_RE.search(line):
@@ -358,11 +430,12 @@ def main() -> int:
 
     print(f"\n扫描文件 {len(files)} 个")
     if total_hits:
-        print(f"✗ 文档过时口径命中 {total_hits} 处, FAIL(§22 一致性铁律 + B 线 launchd 扫除)")
-        print("  修复指引: 对照权威锚点 docs/deploy/systemd-units-20260912.md + scripts/README.md 定时任务配置")
+        print(f"✗ 文档过时口径命中 {total_hits} 处, FAIL(§22 一致性铁律 + B 线 launchd 扫除 + §5.4③ 基准指针)")
+        print("  修复指引: ①时点/调度口径对照 docs/deploy/systemd-units-20260912.md + scripts/README.md 定时任务配置;")
+        print("            ②基准版本改为指针「以 memory test-baseline-v112-anchor 为准」, 不钉 v1.1.x 字面量")
         print("  若为历史陈述/迁移注: 行内补豁免上下文词(如「历史存档」「已迁云」)或显式标记 <!-- staleness-ok: 历史陈述 -->")
         return 1
-    print("✓ 文档时点/调度口径一致性机检通过")
+    print("✓ 文档时点/调度口径 + 基准版本指针一致性机检通过")
     return 0
 
 
