@@ -1564,6 +1564,9 @@ NON_STALL_KEYS = frozenset({
     "board_etf_map_stale", "s06_snapshot_fail", "turnover_backfill_fail",
     # 预算自检 FATAL: 开跑前中止本轮 R2 上传(下一轮 21:10 自愈;数据已落 REPO 主库, 次日 deploy 追上)
     "turnover_backfill_budget_fatal",
+    # 2026-11-30 组C 2c 生效校验: 重算已执行但 ind_turn MAX(date)!=当日 ⇒ 仅换手率指标
+    # 落后 T-1(数据其余正常), 下一轮 21:10 重算即自愈, 非整条产物停摆 ⇒ NON_STALL。
+    "ind_turn_recompute_stale",
     "gold_night_collect_fail", "gold_night_r2_upload_fail",
     "intraday_upload_index_r2_fail", "intraday_upload_intraday_r2_fail",
     "intraday_schedule_stats_r2_fail", "intraday_sentiment_r2_upload_fail",
