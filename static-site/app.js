@@ -4061,12 +4061,18 @@ async function _loadSimKellyData() {
 // 切范围不重复拉), 全部到位合并后渲染。P2-3(2026-11-30): 单片失败退避后按年重试一次,仍失败则显式报错
 // (不再回退 95MB 全量 signal_kelly_trades.json)。返回 true=就绪 / false=失败(_simKellyLoadErr 已置)。
 // onStep(msg): 拉片期间更新 loading 文案(如「正在加载 2020 年数据…」)。
-async function _simEnsureRange(startD, endD, onStep) {
+async function _simEnsureRange(startD, endD, onStep, opts) {
   const gen = _simBasisGen;              // #72 捕获切档代际: 切档后本拉片作废(写回前校验拦截)
   const stale = () => gen !== _simBasisGen;
   if (!_simKellyData || !_simHotMinDate) return !!_simKellyData;
   // 热区判定: 仅当「设了下界且下界落在热区内」时 recent 已覆盖所选范围(startD 为空=不筛下界=要最老数据, 须拉年片)
-  if (startD && startD >= _simHotMinDate) return true;
+  // F1(2026-11-30): 若之前成功加载过更早区间(_simKellyData 已被年片合并覆盖), 切回纯热区时必须恢复 recent 数据,
+  //   否则会把旧区间数据当作热区结果渲染(0 笔/假数)。
+  if (startD && startD >= _simHotMinDate) {
+    const _recentShard = _simPartsCache.get("recent");
+    if (_recentShard) _simKellyData = _recentShard;
+    return true;
+  }
   const toY = parseInt((endD || _simHotMaxDate || "").slice(0, 4), 10);
   // 数据最早 2011 年(signal_date 自 20110119 起), 早于 2011 无片可拉
   const fromY = Math.max(2011, parseInt(String(startD || "2011").slice(0, 4), 10));
@@ -4100,8 +4106,14 @@ async function _simEnsureRange(startD, endD, onStep) {
     ));
     if (results.some((r) => !r)) {
       if (stale()) return false;       // #72 期间已切档 → 不写旧口径错误
-      _simKellyLoadErr = "历史分片 " + failedYears.map((nm) => nm.slice(1) + "年").join("、") +
-        " 加载失败(已按年重试)。为避免下载约 95MB 全量大文件已停止;已成功年份已缓存,请检查网络后重试。";
+      const _msg = "历史分片 " + failedYears.map((nm) => nm.slice(1) + "年").join("、") +
+        " 加载失败(已按年重试)。为避免下载约 95MB 全量大文件已停止;已成功年份已缓存,请检查网络后点「重试」重新加载。";
+      if (opts && opts.background) {
+        // F1 配套: 后台补全全史失败只影响 peakAllHist 校准口径, 不锁当前已完整加载的窗口(不置全局错误门禁)。
+        console.warn("[simbt] 后台全史补齐失败(当前窗口数据完整, 保持「全史校准中」):", _msg);
+      } else {
+        _simKellyLoadErr = _msg;
+      }
       return false;
     }
   }
@@ -4125,13 +4137,14 @@ function _simAllHistCached() {
 // 后台补齐全史(2026-09-07 渐进加载): 窗口先渲染可看, 全史年片后台拉齐后原地重渲染,
 // 把「累积盈亏%分母 / 净资产曲线初始资金」从窗口内峰值刷新成全史峰值口径。复用 _simEnsureRange, 不重复拉已缓存片。
 async function _simEnsureBackgroundAll(modal) {
-  if (_simKellyLoadErr) { _simAllHistReady = true; return; }
+  // F1(2026-11-30): 前景加载失败时 render 已提前 return, 本函数不会被调用; 这里只防并发重入。
+  if (_simKellyLoadErr) return;
   if (_simAllHistReady || _simAllHistLoading) return;
   if (!_simKellyData || !_simHotMaxDate) return;
   _simAllHistLoading = true;
   try {
     if (_simAllHistCached()) { _simAllHistReady = true; return; }
-    const ok = await _simEnsureRange("20110101", _simHotMaxDate, null);
+    const ok = await _simEnsureRange("20110101", _simHotMaxDate, null, { background: true });
     _simAllHistReady = ok;
     if (ok && modal && !modal.classList.contains("hidden")) {
       // 全史就绪 → 原地重渲染(不关弹窗不重开, 峰值口径自动切全史)
@@ -4583,10 +4596,7 @@ async function _simRenderOnce(modal) {
     bodyEl.innerHTML = "";
     await _loadSimKellyData();
     loadingEl.style.display = "none";
-    if (_simKellyLoadErr) {
-      bodyEl.innerHTML = '<div class="sim-err">数据加载失败: ' + _simKellyLoadErr + '</div>';
-      return;
-    }
+    // F1(2026-11-30): 不再在此裸展示无重试入口的错误; 统一走下方错误门禁(显式错误+真实重试按钮)。
     // 数据加载完(可能 sell_modes 才有), 无条件重建模式下拉 options(P1-1 修复: 首开 HTML 有 fallback A 项,
     // 旧条件 !sel.options.length 永不成立致只有 A; 重建时保留当前已选值, 若仍有效)
     const _sm = (_simKellyCfg && _simKellyCfg.sell_modes) || {};
@@ -4600,6 +4610,19 @@ async function _simRenderOnce(modal) {
     }
   } else if (_simKellyLoading) {
     loadingEl.style.display = "block";
+    return;
+  }
+  // F1(2026-11-30, review FAIL 必修): 加载失败(近1年/recent 或所选区间年片)后, 任何控件变化(模式/K档/费率/日期)
+  //   都必须继续展示「显式错误+真实重试」, 绝不退回用 recent/已缓存旧年片静默渲染残缺数(§23.15/§22)。
+  //   重试=清错误后重新走本渲染: recent 失败会重拉 recent; 年片失败会按当前所选区间重新拉缺失年片(已成功片走缓存)。
+  if (_simKellyLoadErr) {
+    loadingEl.style.display = "none";
+    summaryEl.innerHTML = "";
+    pagerEl.innerHTML = "";
+    bodyEl.innerHTML = '<div class="sim-err">数据加载失败: ' + _simKellyLoadErr +
+      '<div style="margin-top:8px"><button type="button" class="sim-retry-btn">重试</button></div></div>';
+    const _rb = bodyEl.querySelector(".sim-retry-btn");
+    if (_rb) _rb.onclick = () => { _simKellyLoadErr = null; _simRender(modal); };
     return;
   }
   // 读取控件状态
