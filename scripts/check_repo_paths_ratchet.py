@@ -18,6 +18,12 @@ mac 默认值(#195 分批迁移到 scripts/lib 的单点 resolve_repo)。本脚�
       抢先设 REPO ⇒ resolve_repo「env 优先」分支取到错值(比死代码更坏)。#205 病灶:restore 两脚本
       用 `REPO="${REPO:-$(pwd)}"` 假兜底 + **未 export**,云上裸调用(灾难恢复场景)拿不到 .env 凭证 exit=1。
       ⚠️ 已知盲区:只认**双引号**形态 `"${...}"`,无引号 `REPO=${REPO:-$(pwd)}` 不命中(现仓 0 实例;如需收口扩正则)。
+  R5(.py 回潮面,2026-11-30 组5 体检 e P2-3 增):`scripts/**/*.py` 的**代码行**写死 mac 路径
+      (`/Users/linhuichen`,注释/docstring 豁免)必须落在「按文件计数的基线 PY_PENDING_BASELINE」内;
+      新文件出现或已知文件**计数增加** = 回潮 → FAIL。计数减少 = INFO(建议把基线调小,棘轮只收紧)。
+      基线快照 = 2026-11-30 体检 e:27 个文件 / 48 行(scripts 内、非 tests、AST 剔除注释与 docstring)。
+      代码行判定:tokenize 找 COMMENT 行 + AST 找模块/类/函数首条 docstring 的字符串行 ⇒ 这两类豁免;
+      其余含 needle 的行算命中(函数参数默认值、常量字符串等**真实会影响运行**的写法必须拦)。
 
 判定用**代码行**(行首 `#` 视为注释跳过):lib 自身头注释里对病灶的举例提及不算命中。
 
@@ -34,9 +40,12 @@ mac 默认值(#195 分批迁移到 scripts/lib 的单点 resolve_repo)。本脚�
 
 随批次推进:某批迁移的文件从 PENDING_BASELINE **删**、加入 MIGRATED(R1 只收紧不放松)。
 """
+import ast
+import io
 import os
 import re
 import sys
+import tokenize
 from pathlib import Path
 
 # RATCHET_ROOT:测试/变异自测用「仓根覆盖」(默认 = 本脚本所在仓根);生产/日常不设。
@@ -118,6 +127,42 @@ MIGRATED = {
 # 全仓 57 个 mac 字面量脚本已全部迁移)。保留空集以维持「R1 = known = MIGRATED ∪ PENDING」语义不变。
 PENDING_BASELINE = set()
 
+# ── R5(.py 回潮面,2026-11-30 组5):scripts/**/*.py 代码行写死 mac 路径的基线(文件 → 允许行数)──
+# 快照 = 体检 e P2-3:27 个文件 / 48 行(AST 剔除注释与 docstring 后的**代码行**)。
+# 棘轮语义:出现新文件 = FAIL;已知文件计数**增加** = FAIL;计数减少 = INFO(建议下调基线)。
+# 迁移完某文件(改用 repo_paths/env)后,把该行从本表删除或下调计数(R1/R5 只收紧不放松)。
+# 本脚本自身也在表内(5 行 = R3 正则/恒在样本/输出文案/变异样本,测试闸门本体必需的 needle)。
+PY_NEEDLE = "/Users/" + "linhuichen"
+PY_PENDING_BASELINE = {
+    "scripts/agent_inbox_watcher.py": 2,
+    "scripts/backfill_futures_acc.py": 1,
+    "scripts/backfill_futures_acc_7_15.py": 1,
+    "scripts/backtest_buy_aux.py": 3,
+    "scripts/check_large_json_excluded.py": 1,
+    "scripts/check_loss_rules_vs_mining.py": 1,
+    "scripts/check_repo_paths_ratchet.py": 5,
+    "scripts/check_version_consistency.py": 1,
+    "scripts/feishu_ws_listener.py": 3,
+    "scripts/fetch_news.py": 2,
+    "scripts/gen_daily_brief.py": 2,
+    "scripts/gen_kelly_loss_features.py": 1,
+    "scripts/gen_kelly_mode_s06_state.py": 2,
+    "scripts/large_json_excludes.py": 1,
+    "scripts/lhb_history_backfill.py": 1,
+    "scripts/notify.py": 1,
+    "scripts/r2_capacity_measure.py": 1,
+    "scripts/r2_delete_prefix.py": 1,
+    "scripts/r2_list_prefix.py": 1,
+    "scripts/sensenova-proxy-healthcheck.py": 2,
+    "scripts/sensenova-rotate-proxy-kimi.py": 4,
+    "scripts/shadow_track_md.py": 1,
+    "scripts/standby_sync.py": 2,
+    "scripts/staticdata_write_guard.py": 1,
+    "scripts/thinking_proxy.py": 1,
+    "scripts/token_cache_stats.py": 1,
+    "scripts/upload_r2.py": 5,
+}
+
 PATTERN = re.compile(r"(REPO|GIT_REPO|TRADE_DIR|STATICDATA_REPO):-/Users/linhuichen")
 # R3 残留面正则:2026-10-06 返修 —— `:-?` 同时覆盖 `:-/Users/...`(全仓主流形态)与 `:/Users/...`。
 MAC_DEFAULT = re.compile(r":-?/Users/linhuichen")
@@ -145,6 +190,47 @@ def _code_lines(text: str):
         if ln.lstrip().startswith("#"):
             continue
         yield ln
+
+
+def _iter_py():
+    for p in sorted(SCRIPTS.rglob("*.py")):
+        rel = p.relative_to(ROOT).as_posix()
+        if "/worktrees/" in rel:
+            continue
+        parts = rel.split("/")
+        if "tests" in parts or (parts and parts[0] == "tests"):
+            continue
+        yield rel, p
+
+
+def _py_docstring_lines(tree: ast.AST) -> set[int]:
+    """模块/类/函数的首条字符串表达式 = docstring ⇒ 其覆盖行豁免。"""
+    lines: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = getattr(node, "body", [])
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
+                    and isinstance(body[0].value.value, str):
+                c = body[0].value
+                lines.update(range(c.lineno, (c.end_lineno or c.lineno) + 1))
+    return lines
+
+
+def _py_code_hit_lines(text: str) -> list[int] | None:
+    """→ 含 mac 路径的**代码行**行号(注释行 / docstring 行豁免);无法解析 → None。"""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return None
+    exempt = _py_docstring_lines(tree)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                exempt.update(range(tok.start[0], tok.end[0] + 1))
+    except tokenize.TokenError:
+        pass
+    return [i for i, ln in enumerate(text.splitlines(), 1)
+            if PY_NEEDLE in ln and i not in exempt]
 
 
 def main() -> int:
@@ -196,6 +282,34 @@ def main() -> int:
         if n_src == 1 and n_res == 1 and n_mac == 0 and n_fake == 0:
             pass_n += 1
 
+    # ── R5 恒在自检(防空转):代码行判定必须「代码样本命中 / docstring + 注释样本豁免」──
+    _probe_ok = (_py_code_hit_lines("X = " + repr(PY_NEEDLE)) == [1]
+                 and _py_code_hit_lines('"""' + PY_NEEDLE + '"""') == []
+                 and _py_code_hit_lines("# " + PY_NEEDLE) == [])
+    if not _probe_ok:
+        fails.append("R5 空转自检: .py 代码行判定失效"
+                     "(代码样本应命中 / docstring+注释样本应豁免)")
+
+    # ── R5:scripts/**/*.py 代码行 mac 路径计数不得超基线 ─────────────────────────
+    py_hits: dict[str, int] = {}
+    for rel, p in _iter_py():
+        hits = _py_code_hit_lines(p.read_text(encoding="utf-8", errors="replace"))
+        if hits is None:
+            fails.append(f"R5 {rel}: 无法解析(语法错误),无法判定是否回潮")
+            continue
+        if hits:
+            py_hits[rel] = len(hits)
+    for rel, n in sorted(py_hits.items()):
+        allowed = PY_PENDING_BASELINE.get(rel, 0)
+        if n > allowed:
+            fails.append(f"R5 回潮: {rel} 代码行 mac 路径 {n} 处 > 基线 {allowed}"
+                         f"(新写死或加行;改走 repo_paths/env 或登记基线理由)")
+    py_tightened = sorted(
+        (rel, allowed, py_hits.get(rel, 0))
+        for rel, allowed in PY_PENDING_BASELINE.items()
+        if py_hits.get(rel, 0) < allowed
+    )
+
     # ── 输出 ────────────────────────────────────────────────────────────────
     print(f"[ratchet] ROOT={ROOT}")
     print(f"[ratchet] 扫描 scripts/**/*.sh:pattern 命中 {len(pattern_files)} 个"
@@ -203,8 +317,16 @@ def main() -> int:
     print(f"[ratchet] MIGRATED {len(MIGRATED)} 个,PASS {pass_n};R3 残留命中={n_mac_total}")
     print(f"[ratchet] R3 正则健康自检: {MAC_DEFAULT.pattern!r} 命中标准样本 "
           f"{'OK' if MAC_DEFAULT.search(_VACUITY_PROBE) else 'FAIL(空转!)'}")
+    print(f"[ratchet] 扫描 scripts/**/*.py(R5):命中 {len(py_hits)} 个文件 / "
+          f"{sum(py_hits.values())} 行,基线 {len(PY_PENDING_BASELINE)} 文件 / "
+          f"{sum(PY_PENDING_BASELINE.values())} 行")
+    print(f"[ratchet] R5 代码行判定健康自检: "
+          f"{'OK' if _probe_ok else 'FAIL(空转!)'}")
     if tightened:
         print(f"[ratchet] INFO 基线内已不再命中(建议移入 MIGRATED): {', '.join(tightened)}")
+    if py_tightened:
+        detail = "; ".join(f"{rel}({now}<{base})" for rel, base, now in py_tightened)
+        print(f"[ratchet] INFO .py 基线内计数下降(建议下调基线): {detail}")
     for f in fails:
         print(f"[ratchet] FAIL {f}")
     if fails:
@@ -289,6 +411,19 @@ def selftest() -> int:
             ok = False
             print(f"  FAIL: 假兜底变异样本竟 rc={rc2}(应 FAIL)⇒ R4 空转, tail={out2.strip().splitlines()[-4:]}")
 
+        # ④ 变异(2026-11-30 组5,R5):临时树里新增 .py 写死 mac 路径 → 必须 R5 FAIL
+        #    样本路径用 PY_NEEDLE 拼接,避免本脚本自己多一条命中行(基线才稳)。
+        (t / "scripts" / "new_script.py").write_text(
+            "P = " + repr(PY_NEEDLE + "/code/trade") + "\n", encoding="utf-8")
+        rc3, out3 = _run(t)
+        if rc3 != 0 and "R5 回潮" in out3 and "RESULT=FAIL" in out3:
+            hit3 = [ln for ln in out3.splitlines() if "R5 回潮" in ln]
+            print(f"  PASS: .py 回潮变异样本 → RESULT=FAIL(R5 闸门真响);{hit3[0].strip() if hit3 else ''}")
+        else:
+            ok = False
+            print(f"  FAIL: .py 回潮变异样本竟 rc={rc3}(应 FAIL)⇒ R5 空转, tail={out3.strip().splitlines()[-4:]}")
+        (t / "scripts" / "new_script.py").unlink()
+
     print(f"[ratchet-selftest] {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
@@ -296,4 +431,11 @@ def selftest() -> int:
 if __name__ == "__main__":
     if "--selftest" in sys.argv[1:]:
         sys.exit(selftest())
+    if "--dump-py" in sys.argv[1:]:
+        # 维护用:打印 .py 代码行实测计数,便于迁移后下调 PY_PENDING_BASELINE(不判 PASS/FAIL)。
+        for rel, p in _iter_py():
+            hits = _py_code_hit_lines(p.read_text(encoding="utf-8", errors="replace")) or []
+            if hits:
+                print(f"{rel}\t{len(hits)}\t(hits={hits})")
+        sys.exit(0)
     sys.exit(main())
