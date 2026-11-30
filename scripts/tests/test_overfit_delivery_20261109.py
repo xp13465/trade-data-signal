@@ -20,7 +20,7 @@ SOURCE = Path(__file__).resolve().parents[1] / 'overfit_monitor.py'
 def load_functions():
     wanted = {'build_output', '_run_delivery_process', '_delivery_worker', 'publish_overfit', 'main', '_bind_publication_pair',
               '_read_overfit_public', '_verify_overfit_public_pair', '_overfit_publication_day',
-              '_overfit_seconds_to_midnight'}
+              '_overfit_seconds_to_midnight', '_backup_catchup_phase'}
     tree = ast.parse(SOURCE.read_text())
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in wanted]
     ns = dict(os=os, sys=sys, subprocess=subprocess, json=json, hashlib=hashlib,
@@ -351,3 +351,24 @@ def test_publication_generation_token_contract(tmp_path, monkeypatch, token, val
     for p in data.iterdir():
         obj=json.loads(p.read_text());obj['publication_run_id']=token;p.write_text(json.dumps(obj,separators=(',',':')))
     assert (ns['_delivery_worker']()==0) is valid
+
+
+def test_backup_catchup_failure_does_not_change_worker_success(tmp_path, monkeypatch):
+    """2026-11-30 解耦: 主文件发布核验成功即 rc=0; 旧版备份补传失败只降级, 不阻断。"""
+    ns, events, data = worker_fixture(tmp_path, monkeypatch)
+    fake = sys.modules['upload_r2']
+    calls = []
+    fake.backup_catchup = lambda deadline=None: calls.append(deadline) or {
+        'attempted': 2, 'succeeded': 0, 'failed': 2, 'skipped': 0, 'errors': ['readback_empty']}
+    fake._work_budget_reopen = lambda *a, **k: None
+    assert ns['_delivery_worker']() == 0
+    assert len(calls) == 1
+
+
+def test_backup_catchup_exception_does_not_change_worker_success(tmp_path, monkeypatch):
+    """补传阶段自身异常(含预算类 SystemExit)同样不得把主发布成功改成失败。"""
+    ns, events, data = worker_fixture(tmp_path, monkeypatch)
+    fake = sys.modules['upload_r2']
+    fake.backup_catchup = lambda deadline=None: (_ for _ in ()).throw(SystemExit(124))
+    fake._work_budget_reopen = lambda *a, **k: None
+    assert ns['_delivery_worker']() == 0

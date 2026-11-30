@@ -83,6 +83,14 @@ class UnsafeWrite(RuntimeError):
     pass
 
 
+class BackupDeferred(UnsafeWrite):
+    """overfit 主/ext pair 的旧版备份失败, 降级为延后补传(2026-11-30 解耦)。
+
+    只有 `immutable(..., deferrable=True)` 会抛它: 主对象发布不受影响, prepare 把该键
+    journal 记为 backup_state=deferred, 保留本地旧字节; 主发布核验后的独立补传阶段重试,
+    仍失败则告警(见 upload_r2.backup_catchup / _notify_protected_backup_deferred)。"""
+
+
 class SafeWriter:
     def __init__(self, api):
         self.a = api
@@ -357,11 +365,28 @@ class SafeWriter:
             raise UnsafeWrite('GET length mismatch')
         return body, etag, headers
 
-    def immutable(self, key, body):
+    def immutable(self, key, body, deferrable=False):
         """备份桶不可变写入(内容寻址键)。传输层失败有界重放: 键含内容 sha, 重放同一 bytes 幂等;
-        if-none-match:'*' 下 412 = 同内容已存在(读回 sha 校验通过即成功), 不是覆盖冲突。"""
-        attempts = 1 + TRANSPORT_RETRIES
+        if-none-match:'*' 下 412 = 同内容已存在(读回 sha 校验通过即成功), 不是覆盖冲突。
+
+        2026-11-30 overfit 发布解耦:
+          - deferrable=True 仅用于 overfit 主/ext pair 的旧版备份/配对清单备份。失败抛
+            BackupDeferred 而不是 UnsafeWrite, 由 prepare 降级记录并继续主对象发布。
+            attempts 收到 2(正常 3), 避免备份重试吃掉主发布预算。
+          - 读回校验优先用 HEAD 的 ETag=R2 单 PUT 内容 md5(<multipart 阈值): 命中即成功,
+            不再整包 GET 5.7/18MB 对象(2026-11 连续失败的 125~181s 放大器)。HEAD 明确 404
+            直接判读回为空; 其他形态回落整包 GET 真相校验(旧语义不变)。
+        """
+        attempts = (1 + TRANSPORT_RETRIES) if not deferrable else 2
         digest = sha(body)
+        md5 = hashlib.md5(body).hexdigest()   # R2 单 PUT 的 ETag = 内容 md5(与 digest 的 sha256 不同)
+        threshold = int(self.a.get('_MULTIPART_THRESHOLD') or 100 * 1024 * 1024)
+
+        def _fail(message):
+            if deferrable:
+                raise BackupDeferred(message)
+            raise UnsafeWrite(message)
+
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
             with self.phase(key, 'backup_write' if attempt == 1 else 'backup_write_retry'):
@@ -372,34 +397,64 @@ class SafeWriter:
                     st = 0
             if st not in (0, 200, 412) and st < 500:
                 # 永久性 4xx(412 除外): 不重试(412 = 同内容已存在, 走读回校验)。
-                raise UnsafeWrite(f'backup HTTP {st}')
+                _fail(f'backup HTTP {st}')
             error_kind = None
+            skip_get = False
+            if len(body) < threshold:
+                # HEAD 快路径: 单 PUT 对象 ETag=内容 md5(与主桶对账同口径)。
+                try:
+                    hs, hetag, hlen = self.a['s3_head'](key, bucket=self.backup,
+                                                        keep_alive=True, with_len=True)
+                except Exception:
+                    hs, hetag, hlen = 0, None, None
+                if hs == 200 and hetag:
+                    etag = hetag.strip('"')
+                    if etag == md5:
+                        if hlen is None or int(hlen) == len(body):
+                            return
+                        _fail('backup HEAD length mismatch')
+                    if re.fullmatch(r'[a-f0-9]{32}', etag):
+                        # 内容寻址路径上读到别的字节 = 真异常(不是传输抖动), 不重试、不覆盖。
+                        _fail('backup readback SHA256 mismatch')
+                    # 其他 ETag 形态(multipart 组合等)无法直接判定 → 回落整包 GET。
+                elif hs == 404:
+                    skip_get = True   # 读回为空 = PUT 未落地; 不再为 404 整包 GET 大对象。
             actual = None
-            try:
-                actual = self.get(key, self.backup)
-            except UnsafeWrite as exc:
-                # 读回 GET 失败: 404(含「404 + 空 body」这种响应形态)一律视为「读回为空」可重试
-                # —— 真实故障 `backup readback SHA256 mismatch` 的语义就是读回空; 其余 GET 失败属
-                # 传输层可重试; 永久 4xx(GET 的 403 等)不重试。
-                error_kind = 'readback_error'
-                m = re.search(r'HTTP (\d{3})', str(exc))
-                if m:
-                    code = int(m.group(1))
-                    if code == 404:
-                        error_kind = 'readback_empty'
-                    elif _permanent_http(code):
+            if not skip_get:
+                try:
+                    actual = self.get(key, self.backup)
+                except UnsafeWrite as exc:
+                    # 读回 GET 失败: 404(含「404 + 空 body」这种响应形态)一律视为「读回为空」可重试
+                    # —— 真实故障 `backup readback SHA256 mismatch` 的语义就是读回空; 其余 GET 失败属
+                    # 传输层可重试; 永久 4xx(GET 的 403 等)不重试。
+                    error_kind = 'readback_error'
+                    m = re.search(r'HTTP (\d{3})', str(exc))
+                    if m:
+                        code = int(m.group(1))
+                        if code == 404:
+                            error_kind = 'readback_empty'
+                        elif _permanent_http(code):
+                            _fail(f'backup GET HTTP {code}')
+                except (OSError, self.a['http'].client.HTTPException) as exc:
+                    # 2026-11-30 审查 F1: s3_request 耗尽传输层重试后抛 OSError/HTTPException
+                    # (R2 "connection" 抖动族)。deferrable(pair 旧版备份)必须把它计入可重试的
+                    # 读回错误, 耗尽后抛 BackupDeferred 降级; 否则异常穿透 prepare_pair 仍会阻断
+                    # 主发布。非 deferrable 保持原样上抛(备份失败阻断契约不变)。
+                    if not deferrable:
                         raise
-            if actual is not None:
-                if sha(actual[0]) == digest:
-                    return
-                # 内容寻址路径上读到别的字节 = 真异常(不是传输抖动), 不重试、不覆盖。
-                raise UnsafeWrite('backup readback SHA256 mismatch')
+                    error_kind = 'readback_error'
+                    print(f'  ⚠ backup readback transport {type(exc).__name__}: {exc}', file=sys.stderr)
+                if actual is not None:
+                    if sha(actual[0]) == digest:
+                        return
+                    # 内容寻址路径上读到别的字节 = 真异常(不是传输抖动), 不重试、不覆盖。
+                    _fail('backup readback SHA256 mismatch')
             error_kind = error_kind or 'readback_empty'
             elapsed_ms = int((time.monotonic() - started) * 1000)
             exhausted = attempt >= attempts
             self._log_retry(key, attempt, error_kind, elapsed_ms, exhausted)
             if exhausted:
-                raise UnsafeWrite('backup readback SHA256 mismatch')
+                _fail('backup readback SHA256 mismatch')
             self.a['_work_budget_check']('backup-write-retry')
             self.a['_work_sleep'](retry_wait(attempt))
 
@@ -456,6 +511,59 @@ class SafeWriter:
             self.purge(row)
             self.save(row)  # 修复主日志落盘、history 写入失败的崩溃窗口。
 
+    def _old_local_hit(self, key):
+        """旧版字节快速路径(2026-11-30): 用上一版 journal 的 sha256 + HEAD ETag 命中本地旧字节,
+        免整包 GET 5.7/18MB 主对象(健康检查 11-19/23/24/25 `门=old_read` 慢失败)。
+
+        命中条件三件全真才返回 (body, etag, headers), 否则返回 None 回落原 GET:
+          ①该键上一版 journal 的 sha256 是 64 位 hex; ②主桶 HEAD 的 ETag(单 PUT=内容 md5)
+          与之逐字相同; ③本地 payloads/<sha256> 存在且重算 sha 一致。
+        任一步不可信 → None, 原路径(整包 GET + 强 ETag 校验)逐字不变。
+        """
+        prev = self.load(key)
+        if not prev:
+            return None
+        digest = prev.get('sha256')
+        if not digest or not re.fullmatch('[a-f0-9]{64}', digest):
+            return None
+        try:
+            st, etag, length = self.a['s3_head'](key, keep_alive=True, with_len=True)
+        except Exception:
+            return None
+        if st != 200 or not etag:
+            return None
+        etag = etag.strip('"')
+        if not re.fullmatch(r'[a-f0-9]{32}', etag):
+            return None
+        path = self.root / 'payloads' / digest
+        if not path.is_file():
+            return None
+        try:
+            body = path.read_bytes()
+        except OSError:
+            return None
+        if sha(body) != digest or hashlib.md5(body).hexdigest() != etag:
+            return None
+        if length is not None and int(length) != len(body):
+            return None
+        print('R2_OLD_READ: ' + json.dumps({'key': key, 'source': 'local-journal',
+                                            'sha256': digest, 'size': len(body)}), flush=True)
+        return body, '"' + etag + '"', {'ETag': '"' + etag + '"', 'Content-Length': str(len(body))}
+
+    def _store_old_backup(self, row, old_bytes):
+        """旧版备份。overfit pair 失败降级 deferred(主发布继续); 其他关键键保持原样阻断。"""
+        deferrable = row['key'] in PAIR
+        try:
+            self.immutable(row['backup_key'], old_bytes, deferrable=deferrable)
+        except BackupDeferred as exc:
+            row.update(backup_state='deferred', backup_last_error=str(exc)[:500],
+                       backup_deferred_at=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+            print('R2_BACKUP_DEFERRED: ' + json.dumps({
+                'key': row['key'], 'reason': str(exc)[:200],
+                'action': 'main-publish-continues; retry after publish'}, ensure_ascii=False),
+                file=sys.stderr)
+            self.save(row)
+
     def prepare(self, key, payload):
         with self.phase(key, 'prepare_hash'):
             digest = sha(payload)
@@ -476,13 +584,15 @@ class SafeWriter:
                     old_bytes = (self.root / 'payloads' / prev['old_sha256']).read_bytes()
                     if sha(old_bytes) != prev['old_sha256']:
                         raise UnsafeWrite('saved old bytes SHA256 mismatch')
-                    self.immutable(prev['backup_key'], old_bytes)
+                    self._store_old_backup(prev, old_bytes)
                 return prev
             if prev['sha256'] == digest and prev['state'] == 'confirmed':
                 obj = self.get(key)
                 if obj and sha(obj[0]) == digest:
                     return prev
-        old = self.get(key)
+        old = self._old_local_hit(key)
+        if old is None:
+            old = self.get(key)
         # 可见性字段(2026-11-14 B批 D1, NAV 发布自动恢复): 全部可选, 读侧 .get 兼容旧 row,
         # 不动 version=1、不进产物字节。来源=调用方 env 注入(fund_nav_upload_async.sh 侧),
         # env 未设 ⇒ None/0, 既有通道行为逐字不变。
@@ -516,7 +626,7 @@ class SafeWriter:
         self.store(self.root / 'payloads' / digest, payload)
         if old:
             self.store(self.root / 'payloads' / sha(old[0]), old[0])
-            self.immutable(row['backup_key'], old[0])
+            self._store_old_backup(row, old[0])
         row['state'] = 'prepared'
         self.save(row)  # 逐键许可，旧 bytes 与 ETag 来自同一 GET。
         return row
@@ -548,7 +658,7 @@ class SafeWriter:
         if len(pair_ids) == 1 and None not in pair_ids:
             pair_id = next(iter(pair_ids))
             body = (self.root / 'pairs' / (pair_id + '.json')).read_bytes()
-            self.immutable(f'protected-pairs/v1/{self.bucket}/{pair_id}.json', body)
+            self._store_pair_manifest_backup(rows, pair_id, body)
             return rows  # 崩溃/部分发布后仍沿原配对恢复。
         olds = [r.get('old_generation') for r in rows.values()]
         old_tokens = [r.get('old_publication_run_id') for r in rows.values()]
@@ -581,8 +691,28 @@ class SafeWriter:
             writes[self.root / 'history' / (row['write_id'] + '.json')] = encoded
         # 一把本地GC锁内先写配对文件、再接两份引用；崩溃只会留下可恢复引用。
         self.store_many(writes)
-        self.immutable(f'protected-pairs/v1/{self.bucket}/{pair_id}.json', body)
+        self._store_pair_manifest_backup(rows, pair_id, body)
         return rows
+
+    def _store_pair_manifest_backup(self, rows, pair_id, body):
+        """配对清单备份: overfit pair 失败同样降级 deferred(主发布继续), 独立补传阶段重试。"""
+        try:
+            self.immutable(f'protected-pairs/v1/{self.bucket}/{pair_id}.json', body, deferrable=True)
+        except BackupDeferred as exc:
+            reason = str(exc)[:500]
+            for row in rows.values():
+                row.update(pair_manifest_backup_state='deferred', pair_manifest_backup_reason=reason)
+                self.save(row)
+            print('R2_BACKUP_DEFERRED: ' + json.dumps({
+                'pair_id': pair_id, 'object': 'protected-pairs', 'reason': str(exc)[:200],
+                'action': 'main-publish-continues; retry after publish'}, ensure_ascii=False),
+                file=sys.stderr)
+        else:
+            for row in rows.values():
+                if row.get('pair_manifest_backup_state') == 'deferred':
+                    row['pair_manifest_backup_state'] = 'ok'
+                    row.pop('pair_manifest_backup_reason', None)
+                    self.save(row)
 
     def commit(self, row, payload):
         if sha(payload) != row['sha256']:
@@ -645,3 +775,114 @@ class SafeWriter:
             transport_failures += 1
             self.a['_work_budget_check']('conditional-write-retry')
             self.a['_work_sleep'](retry_wait(attempt))
+
+    def pending_backup_rows(self):
+        """扫描当前 journal, 返回仍待补传备份的行(deferred)。只读, 不改任何状态。"""
+        rows = []
+        for path in sorted(self.root.glob('*.json')):
+            if path.name == 'gc-manifest.json':
+                continue
+            try:
+                row = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if not isinstance(row, dict) or row.get('bucket') != self.bucket:
+                continue
+            if (row.get('backup_state') == 'deferred'
+                    or row.get('pair_manifest_backup_state') == 'deferred'):
+                rows.append(row)
+        return rows
+
+    def retry_deferred_backups(self, deadline=None):
+        """主发布成功后的独立补传: 重试 deferred 的旧版备份与配对清单备份。
+
+        失败只记录(backup_last_error/retry_count)并返回 summary; 不抛给主发布。
+        deadline(monotonic)到期即停, 剩余计入 skipped。旧字节来自本地 payloads/<old_sha256>
+        (gc 对 confirmed 行的 old_sha256 有硬保留), 内容寻址键重放幂等。
+        """
+        summary = {'attempted': 0, 'succeeded': 0, 'failed': 0, 'skipped': 0, 'errors': []}
+        rows = self.pending_backup_rows()
+        if not rows:
+            return summary
+
+        def _expired():
+            return deadline is not None and time.monotonic() >= deadline
+
+        for row in rows:
+            if row.get('backup_state') != 'deferred':
+                continue
+            if _expired():
+                summary['skipped'] += 1
+                continue
+            key, digest, backup_key = row.get('key'), row.get('old_sha256'), row.get('backup_key')
+            if not key or not digest or not backup_key:
+                summary['skipped'] += 1
+                continue
+            try:
+                body = (self.root / 'payloads' / digest).read_bytes()
+            except OSError:
+                body = None
+            if body is None or sha(body) != digest:
+                summary['failed'] += 1
+                summary['errors'].append(f'{key}: 本地旧版副本缺失或损坏')
+                row['backup_last_error'] = 'local old payload missing or corrupt'
+                self.save(row)
+                continue
+            summary['attempted'] += 1
+            try:
+                self.immutable(backup_key, body, deferrable=True)
+            except SystemExit:
+                summary['failed'] += 1
+                summary['errors'].append(f'{key}: 补传预算耗尽')
+                row['backup_retry_count'] = int(row.get('backup_retry_count') or 0) + 1
+                row['backup_last_error'] = 'catchup budget exhausted'
+                self.save(row)
+                summary['skipped'] += 1
+                break
+            except BackupDeferred as exc:
+                summary['failed'] += 1
+                summary['errors'].append(f'{key}: {exc}')
+                row['backup_retry_count'] = int(row.get('backup_retry_count') or 0) + 1
+                row['backup_last_error'] = str(exc)[:500]
+                self.save(row)
+            else:
+                summary['succeeded'] += 1
+                row['backup_state'] = 'ok'
+                row['backup_last_error'] = None
+                self.save(row)
+
+        pair_ids = sorted({r['pair_id'] for r in rows
+                           if r.get('pair_manifest_backup_state') == 'deferred' and r.get('pair_id')})
+        for pair_id in pair_ids:
+            if _expired():
+                summary['skipped'] += 1
+                continue
+            path = self.root / 'pairs' / (pair_id + '.json')
+            try:
+                body = path.read_bytes()
+            except OSError:
+                summary['failed'] += 1
+                summary['errors'].append(f'pair {pair_id}: 本地配对清单缺失, 无法补传备份')
+                continue
+            summary['attempted'] += 1
+            try:
+                self.immutable(f'protected-pairs/v1/{self.bucket}/{pair_id}.json', body, deferrable=True)
+            except (SystemExit, BackupDeferred) as exc:
+                summary['failed'] += 1
+                summary['errors'].append(f'pair {pair_id}: {exc}')
+                for row in rows:
+                    if row.get('pair_id') != pair_id:
+                        continue
+                    row['pair_manifest_backup_retry_count'] = int(row.get('pair_manifest_backup_retry_count') or 0) + 1
+                    row['pair_manifest_backup_reason'] = str(exc)[:500]
+                    self.save(row)
+                if isinstance(exc, SystemExit):
+                    break
+            else:
+                summary['succeeded'] += 1
+                for row in rows:
+                    if row.get('pair_id') == pair_id and row.get('pair_manifest_backup_state') == 'deferred':
+                        row['pair_manifest_backup_state'] = 'ok'
+                        row.pop('pair_manifest_backup_reason', None)
+                        self.save(row)
+        return summary
