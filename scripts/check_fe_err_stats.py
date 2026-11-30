@@ -40,7 +40,7 @@ except ImportError:  # 单测可打桩
 TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
 REPO = Path(__file__).resolve().parent.parent
 STATS_URL_DEFAULT = "https://ss.fx8.store/api/err/stats"
-ALERT_LEDGER = REPO / "data" / "alerts" / "alert_ledger.jsonl"
+ALERT_LEDGER_NAME = "alert_ledger.jsonl"
 NOTIFY_PY = REPO / "scripts" / "notify.py"
 TIMEOUT_FETCH = 15
 TIMEOUT_NOTIFY = 60
@@ -222,10 +222,19 @@ def _md5_short(s: str) -> str:
     return hashlib.md5(s.encode("utf-8", errors="replace")).hexdigest()[:12]
 
 
+def _ledger_path() -> Path:
+    """按 env REPO 落运行数据树(云上=trade-data), 与 notify 的 _ledger_path 同口径。
+
+    此前用文件位置推导(REPO 常量=trade-data-signal), 云上会写到非活跃树, 台账看不到 fe-err 行。
+    """
+    return Path(os.environ.get("REPO") or REPO) / "data" / "alerts" / ALERT_LEDGER_NAME
+
+
 def _write_ledger(md5: str, count: int, date_str: str) -> None:
     try:
-        ALERT_LEDGER.parent.mkdir(parents=True, exist_ok=True)
-        with open(ALERT_LEDGER, "a", encoding="utf-8") as f:
+        path = _ledger_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
             f.write(f"fe-err|{md5}|{count}|{date_str}\n")
     except Exception as e:
         print(f"[warn] 写 alert_ledger 失败(不阻塞): {e}", file=sys.stderr)

@@ -96,6 +96,13 @@ def test_fe_err_guard_recovers_and_clears(monkeypatch, tmp_path):
     assert len(calls) == 2
 
 
+def test_fe_err_ledger_path_follows_env_repo(monkeypatch, tmp_path):
+    """台账必须落运行数据树(env REPO), 不能落文件位置推导的 code 树。"""
+    import check_fe_err_stats as mod
+    monkeypatch.setenv("REPO", str(tmp_path))
+    assert mod._ledger_path() == tmp_path / "data" / "alerts" / "alert_ledger.jsonl"
+
+
 def test_fe_err_run_without_guard_has_no_side_effects(monkeypatch, tmp_path):
     """本机/单测调用不带 --guard 1: 不写状态、不发任何通知(L48)。"""
     import check_fe_err_stats as mod
