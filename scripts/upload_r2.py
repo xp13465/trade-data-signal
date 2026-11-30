@@ -4079,17 +4079,22 @@ def _notify_protected_backup_deferred(summary):
         if notify.check_dedup(dk, 86400):
             return
         detail = "\n".join(summary.get("errors") or [])[:1500] or "无明细"
-        notify.send(
+        result = notify.send(
             "[告警] R2 受保护旧版备份补传失败(主数据已发布)",
             f"主对象发布已完成、rc 不受影响; 但 protected-versions 旧版备份仍有 "
             f"{summary.get('failed', 0)} 个失败(本轮尝试 {summary.get('attempted', 0)} 个)。\n"
-            f"影响: 旧版回滚副本尚未落到备份桶; 旧字节已保留本地 journal, 次日发布自动重试。\n"
+            f"影响: 旧版回滚副本尚未落到备份桶; 旧字节已保留本地 journal。\n"
             f"失败明细: {detail}\n"
-            f"处置: 查备份桶凭据/网络; 次日 overfit 发布自动重试, 或手动 "
-            f"python scripts/overfit_monitor.py --publish-only 触发补传",
+            f"处置: 查备份桶凭据/网络后立即手动 "
+            f"python scripts/overfit_monitor.py --publish-only 触发补传(可重复执行)",
             severe=False, from_prefix="[告警]",
         )
-        notify.update_dedup(dk)
+        # 审查 F2: 只有真实送达(任一渠道 True)或成功入摘要才占 24h 窗; 全渠道 False
+        # 不得 update_dedup, 否则下一轮告警会被吞(与 verify-r2 同一判据 helper)。
+        if _verify_r2_notification_handled(result):
+            notify.update_dedup(dk)
+        else:
+            print("⚠ 备份补传告警未送达任何渠道(不占 24h 窗, 下轮继续尝试)", file=sys.stderr)
     except Exception as _exc:
         print(f"⚠ 备份补传告警发送失败(不阻塞): {_exc}", file=sys.stderr)
 

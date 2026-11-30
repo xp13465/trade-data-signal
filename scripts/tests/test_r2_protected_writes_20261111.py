@@ -972,6 +972,30 @@ def test_cmd_upload_data_files_exits_zero_on_pair_backup_deferral(client, monkey
         assert f.objects['public', key][0] == new[key]
 
 
+def test_pair_backup_transport_exception_defers_instead_of_blocking(client, monkeypatch):
+    """审查 F1: 备份读回 GET 抛 OSError/HTTPException(R2 connection 抖动族)也必须降级,
+    不得穿透 prepare_pair 阻断主发布。"""
+    m, f = client
+    _, new = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    original = f.request
+    def flaky(method, uri, body, headers):
+        if uri.startswith('/backup/') and method == 'HEAD':
+            return 500, b'', {}
+        if uri.startswith('/backup/') and method == 'GET':
+            raise OSError('connection reset by peer')
+        return original(method, uri, body, headers)
+    monkeypatch.setattr(f, 'request', flaky)
+    assert m._upload_glob(m.STATIC_DIR / 'data', ['overfit*.json'], 'data')[:2] == (2, 2)
+    safe = m.SafeWriter(m.__dict__)
+    for key in m._OVERFIT_PAIR:
+        row = safe.load(key)
+        assert row['state'] == 'confirmed'
+        assert row['backup_state'] == 'deferred'
+        assert f.objects['public', key][0] == new[key]
+
+
 def test_backup_catchup_heals_deferred_without_alert(client, monkeypatch):
     """恢复回读后独立补传阶段把 deferred 备份补齐, 不产生告警。"""
     m, f = client
@@ -1007,6 +1031,42 @@ def test_backup_catchup_failure_alerts_and_does_not_raise(client, monkeypatch):
     assert summary['failed'] >= 1
     assert alerts, '备份补传失败必须有告警'
     assert '备份补传失败' in alerts[0][0][0]
+
+
+def test_backup_catchup_all_channels_false_does_not_occupy_dedup_window(client, monkeypatch):
+    """审查 F2: notify.send 全渠道 False ⇒ 不得 update_dedup, 否则下轮告警被 24h 窗吞掉。"""
+    m, f = client
+    d, _ = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    calls = {'send': 0, 'dedup': 0}
+    monkeypatch.setitem(sys.modules, 'notify', types.SimpleNamespace(
+        send=lambda *a, **k: calls.__setitem__('send', calls['send'] + 1) or {
+            'email': False, 'telegram': False, 'feishu': False},
+        check_dedup=lambda *a: False,
+        update_dedup=lambda *a: calls.__setitem__('dedup', calls['dedup'] + 1)))
+    summary = m.backup_catchup()
+    assert summary['failed'] >= 1
+    assert calls == {'send': 1, 'dedup': 0}
+
+
+def test_backup_catchup_delivered_alert_occupies_dedup_window(client, monkeypatch):
+    """送达(任一渠道 True)才占窗, 防止重复轰炸。"""
+    m, f = client
+    d, _ = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    calls = {'dedup': 0}
+    monkeypatch.setitem(sys.modules, 'notify', types.SimpleNamespace(
+        send=lambda *a, **k: {'email': False, 'telegram': False, 'feishu': True},
+        check_dedup=lambda *a: False,
+        update_dedup=lambda *a: calls.__setitem__('dedup', calls['dedup'] + 1)))
+    assert m.backup_catchup()['failed'] >= 1
+    assert calls['dedup'] == 1
 
 
 def test_backup_catchup_deadline_bounds_work(client, monkeypatch):

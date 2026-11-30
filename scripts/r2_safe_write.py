@@ -435,6 +435,15 @@ class SafeWriter:
                             error_kind = 'readback_empty'
                         elif _permanent_http(code):
                             _fail(f'backup GET HTTP {code}')
+                except (OSError, self.a['http'].client.HTTPException) as exc:
+                    # 2026-11-30 审查 F1: s3_request 耗尽传输层重试后抛 OSError/HTTPException
+                    # (R2 "connection" 抖动族)。deferrable(pair 旧版备份)必须把它计入可重试的
+                    # 读回错误, 耗尽后抛 BackupDeferred 降级; 否则异常穿透 prepare_pair 仍会阻断
+                    # 主发布。非 deferrable 保持原样上抛(备份失败阻断契约不变)。
+                    if not deferrable:
+                        raise
+                    error_kind = 'readback_error'
+                    print(f'  ⚠ backup readback transport {type(exc).__name__}: {exc}', file=sys.stderr)
                 if actual is not None:
                     if sha(actual[0]) == digest:
                         return
