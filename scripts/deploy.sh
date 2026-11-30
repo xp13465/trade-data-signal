@@ -419,6 +419,19 @@ if [ "$EXPORT_RC" -ne 0 ]; then
 fi
 echo "✓ export.py 完成" | tee -a "$LOG"
 
+# 1.0.1 FX 激活每日新鲜度闸门(F9, 2026-11-30 审查): 仅激活态跑; 最新已核验 usdcnh 行距今
+#   > MAX_STALENESS_DAYS(真停更)即 FAIL 阻断部署——防「汇率静默停更但页面照发旧分」。
+#   日常漏采一天(仍 <=4d)不误伤; 未激活环境完全跳过(本地/CI 不受影响)。
+if [ "${FX_ACTIVATION_ENABLED:-}" = "1" ]; then
+  echo "-> FX 激活新鲜度机检(check_fx_activation.py --freshness)..." | tee -a "$LOG"
+  if "$PY" "$GIT_REPO/scripts/check_fx_activation.py" --freshness >> "$LOG" 2>&1; then
+    echo "✓ FX 新鲜度机检 PASS" | tee -a "$LOG"
+  else
+    echo "✗ FX 新鲜度机检 FAIL(最新 usdcnh 行超过缺失上限或有非法行), 阻断部署; 详见 $LOG 末段" | tee -a "$LOG"
+    exit 1
+  fi
+fi
+
 # 1.0.2 accum_nav_map 每日刷新(#52, 2026-09-05): 数据源=etf_daily 主库(盘后采集已最新),
 # 前端 simnetasset 净资产曲线 + G/H/I 强平日真实价(_gihRealizeRealForce)共用同一文件。
 # 生成脚本输出 docs/kelly/position/scripts/accum_nav_map.json -> cp 到 $REPO static-site/data/

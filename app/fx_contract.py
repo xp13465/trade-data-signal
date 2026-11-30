@@ -63,6 +63,39 @@ def activation_enabled() -> bool:
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
 
+def activation_marker() -> str:
+    """导出侧写进 JSON 的激活标记(前端据此决定是否放行, 与后端开关同源)。
+
+    回退机制(F3, 2026-11-30 审查): 关闭后端开关后必须**重新 export/deploy**——导出侧会把
+    所有相关 JSON 的 `fx_activation` 写成 "inactive", 前端据此整体屏蔽静态缓存里的旧
+    verified 值; 仅关 env 不动静态产物不足以回退。
+    """
+    return "active" if activation_enabled() else "inactive"
+
+
+def verified_usdcnh_dates(conn) -> set:
+    """已核验 usdcnh 行的日期集合(单一判据: 契约版本 + 值域),供 cross.store fail-closed 用。"""
+    days = set()
+    rows = conn.execute(
+        "SELECT date, value, source FROM daily_metric WHERE metric_id='usdcnh' AND value IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        date, value, source = row[0], row[1], row[2]
+        try:
+            meta = json.loads(source or "{}")
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(meta, dict) or meta.get("version") != VERIFIED_DAY_VERSION:
+            continue
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            continue
+        if VERIFIED_VALUE_RANGE[0] <= v <= VERIFIED_VALUE_RANGE[1]:
+            days.add(date)
+    return days
+
+
 def fx_metric_blocked(metric_id: str) -> bool:
     """读侧指标闸: 激活后只放行正式 `usdcnh` 指标序列。
 

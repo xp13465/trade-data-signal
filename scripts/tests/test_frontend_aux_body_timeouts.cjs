@@ -28,8 +28,8 @@ const sources = [
   ...["_labKellyFetchTrades", "_labKellyFetchTradesRetry", "_labKellyTradesUrl", "_labKellyTradesUrlCf", "fetchJSONProgress"]
     .map(name => declaration(lab, name)),
   ...["_fundScoreApiFetch", "_fundScreenerApiFetch", "fetchJSON"].map(name => declaration(app, name)),
-  // FX 激活开关常量必须从生产源码原样提取(不伪造 true/false), 再装入真实 guard 函数。
-  ...[...app.matchAll(/^const (_FX_ACTIVATION_ENABLED|_FX_VERIFIED_SCORE_VERSION) = .*;$/gm)].map(match => match[0]),
+  // FX 契约常量必须从生产源码原样提取(激活判据已改为导出标记, 前端无常量开关)。
+  ...[...app.matchAll(/^const _FX_VERIFIED_SCORE_VERSION = .*;$/gm)].map(match => match[0]),
   declaration(app, "_guardFxPayload"),
 ].join("\n");
 

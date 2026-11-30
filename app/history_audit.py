@@ -201,11 +201,16 @@ def audit_signal_daily_store(conn, before: set, after: set, run_date: str | None
         # pure_lost 仍传下去只作正文信息(「纯丢失 N 条」)。
         _plan = plan_signal_daily_alert(changes, before, after)
         if _fx_rewrite_expected(run_date):
-            # FX 激活一次性历史修订(2026-11-30 用户拍板): 已预登记为预期差异,
-            # 只降为提示(仍落审计表可查), 不按 critical 单发, 防告警风暴。
-            _plan["critical"] = False
-            _plan["note"] += ("\n本次变更属 **FX 激活一次性历史修订**(预登记): 情绪分改用已核验"
-                              "离岸 CNH + as-of 口径, s.cross_market/s.fear_greed 历史信号行按新分数重写。")
+            # FX 激活一次性历史修订(2026-11-30 用户拍板): 已预登记为预期差异。
+            # 审查 F5: 降级只允许「本批变化**全部**落在预期 FX 集合」时生效; 同批若混入其他指数
+            # 的真实丢失/改写, 必须保留原 critical 判据(不丢真故障判别维度)。
+            _fx_expected = {"s.cross_market", "s.fear_greed"}
+            if all(c["index_id"] in _fx_expected for c in changes):
+                _plan["critical"] = False
+                _plan["note"] += ("\n本次变更属 **FX 激活一次性历史修订**(预登记): 情绪分改用已核验"
+                                  "离岸 CNH + as-of 口径, s.cross_market/s.fear_greed 历史信号行按新分数重写。")
+            else:
+                _plan["note"] += ("\n本批含非 FX 指数变更, 未按预登记降级(FX 维护窗口只覆盖 s.cross/s.fear)。")
         _alert("signal_daily", changes, run_date, _SIGNAL_DEDUP_WINDOW,
                pure_lost=pure_lost, critical_override=_plan["critical"],
                extra_note=_plan["note"])

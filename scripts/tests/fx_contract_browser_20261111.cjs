@@ -5,12 +5,11 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '../..');
 const src = fs.readFileSync(path.join(root,'static-site/app.js'),'utf8');
 const block = (a,b) => src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
-// FX 激活开关常量从生产源码原样提取; 本文件验证「关闭态」的旧隔离屏蔽行为(回退路径)。
-const fxConsts = [...src.matchAll(/^const (_FX_ACTIVATION_ENABLED|_FX_VERIFIED_SCORE_VERSION) = .*;$/gm)].map(m=>m[0]).join('\n');
-assert.ok(fxConsts.includes('_FX_ACTIVATION_ENABLED') && fxConsts.includes('_FX_VERIFIED_SCORE_VERSION'));
-const fxGuardOff = (fxConsts + '\n' + block('function _guardFxPayload(', '// P1-8(2026-08-05): boot.json'))
-  .replace('const _FX_ACTIVATION_ENABLED = true;', 'const _FX_ACTIVATION_ENABLED = false;');
-assert.ok(fxGuardOff.includes('const _FX_ACTIVATION_ENABLED = false;'), '必须成功切到关闭态');
+// 本文件验证「无激活标记」时的旧隔离屏蔽行为(= 回退路径; 判据已在产品里改为导出标记,
+// 这些 fixture 不带 fx_activation 即等价关闭态)。
+const fxConsts = [...src.matchAll(/^const _FX_VERIFIED_SCORE_VERSION = .*;$/gm)].map(m=>m[0]).join('\n');
+assert.ok(fxConsts.includes('_FX_VERIFIED_SCORE_VERSION'));
+const fxGuardOff = fxConsts + '\n' + block('function _guardFxPayload(', '// P1-8(2026-08-05): boot.json');
 (async()=>{
   const browser=await chromium.launch({headless:true});
   let checks=0;

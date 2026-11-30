@@ -101,6 +101,10 @@ def cmd_purge_legacy(args):
     from app.fx_contract import VERIFIED_DAY_VERSION, activation_enabled
     if not activation_enabled():
         raise SystemExit("FX_ACTIVATION_ENABLED 未开启, 拒绝清理旧行")
+    import os
+    if args.apply and os.environ.get("FX_BACKUP_DONE", "").strip() != "1":
+        raise SystemExit("拒绝删除: 未声明已备份。§25 要求先 snapshot-legacy 备份并实测可恢复, "
+                         "确认后以 FX_BACKUP_DONE=1 重跑")
     conn = _connect()
     try:
         legacy = [r[0] for r in conn.execute(

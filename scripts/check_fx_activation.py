@@ -73,7 +73,9 @@ def check_usdcnh(conn, res):
     else:
         _ok(res, "D2_max_staleness", f"max gap <= {MAX_STALENESS_DAYS}d")
     first = next((r[0] for r in rows if r[0] >= HISTORY_START), None)
-    _ok(res, "D2_first_score_day", f"first row >= {HISTORY_START}: {first}; total={len(rows)}")
+    # 审查 F13: 必须真断言(此前无论 None 都 PASS)。
+    (_fail if first is None else _ok)(
+        res, "D2_first_score_day", f"first row >= {HISTORY_START}: {first}; total={len(rows)}")
 
 
 def check_scores(conn, res, date, expect):
@@ -122,13 +124,36 @@ def check_sentiment_all(res):
         return
     data = json.loads(p.read_text(encoding="utf-8"))
     cross = data.get("cross_market") or []
-    bad = [r for r in cross if r.get("value") is not None and r.get("is_unavailable")]
     dates = [r.get("date") for r in cross if r.get("date")]
+    # 审查 F13: 收紧断言——点数下限(全史应 >1000) + 最早日期 <= 2010-01-04 起点附近 + 末点非空。
+    ok_points = len(cross) > 1000
+    ok_range = bool(dates) and dates[0] <= "20100104" and dates[-1] is not None
+    ok_tail = bool(cross) and cross[-1].get("value") is not None
+    bad = []
+    if not ok_points:
+        bad.append(f"points={len(cross)}<=1000")
+    if not ok_range:
+        bad.append(f"range={dates[0] if dates else None}..{dates[-1] if dates else None}")
+    if not ok_tail:
+        bad.append("last point null")
     if cross and all(r.get("value") is None for r in cross[-30:]):
-        _fail(res, "D5_sentiment_all", "last 30 cross points all null")
-    else:
-        _ok(res, "D5_sentiment_all", f"cross points={len(cross)} range={dates[0] if dates else None}..{dates[-1] if dates else None}")
-    del bad
+        bad.append("last 30 cross points all null")
+    (_fail if bad else _ok)(res, "D5_sentiment_all",
+                            f"cross points={len(cross)} range={dates[0] if dates else None}.."
+                            f"{dates[-1] if dates else None} {';'.join(bad)}")
+
+
+def check_freshness(conn, res):
+    """F9 每日新鲜度: 最新已核验 usdcnh 行距今不得超过缺失上限(超=真停更, 交 deploy 阻断)。"""
+    from datetime import datetime as _dt
+    row = conn.execute("SELECT max(date) FROM daily_metric WHERE metric_id='usdcnh' AND value IS NOT NULL").fetchone()
+    latest = row[0] if row else None
+    if not latest:
+        _fail(res, "F9_freshness", "no usdcnh rows")
+        return
+    gap = (_dt.now() - _dt.strptime(latest, "%Y%m%d")).days
+    (_fail if gap > MAX_STALENESS_DAYS else _ok)(
+        res, "F9_freshness", f"latest={latest} gap={gap}d (允许 <= {MAX_STALENESS_DAYS}d)")
 
 
 def check_alert(res):
@@ -160,6 +185,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", default=None, help="D1 对照日(缺省=数据库内 cross 最新日)")
     ap.add_argument("--expect", default="", help="cross=..,fear=..,high=..,low=..")
+    ap.add_argument("--freshness", action="store_true",
+                    help="只跑 R11 汇率契约 + F9 新鲜度(deploy 链每日闸门用)")
     args = ap.parse_args()
     expect = {}
     for part in filter(None, args.expect.split(",")):
@@ -171,6 +198,12 @@ def main():
     res = []
     try:
         check_usdcnh(conn, res)
+        if args.freshness:
+            check_freshness(conn, res)
+            failed = [r for r in res if not r["ok"]]
+            print(json.dumps(res, ensure_ascii=False, indent=1))
+            print(f"FX freshness checks: {len(res)-len(failed)} passed, {len(failed)} failed")
+            return 1 if failed else 0
         date = args.date
         if not date:
             row = conn.execute("SELECT max(date) AS d FROM score_daily WHERE score_id='cross_market'").fetchone()

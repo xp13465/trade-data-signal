@@ -28,7 +28,7 @@ from app.alert_score import compute_alert_scores  # noqa: E402
 _BENCHMARK = "sh"            # 收益基准: 上证指数
 _HOLDINGS = (5, 10, 20)      # N 日持有期
 _DEFAULT_HIGH = 72           # HIGH_ALERT 触发阈值(离岸CNH B-120 口径重跑: N10 50.0% / N20 60.5%, 样本38)
-_DEFAULT_LOW = 85            # LOW_ALERT 触发阈值(离岸CNH B-120 口径重跑: N10 62.5% / N20 67.7%, 样本32)
+_DEFAULT_LOW = 85            # LOW_ALERT 触发阈值(离岸CNH B-120 口径重跑: N10 62.5%(样本32) / N20 67.7%(样本31))
 _TARGET_HIGH_WIN = 0.55      # 高位预警下跌占比目标
 _TARGET_LOW_WIN = 0.60       # 低位机会上涨占比目标
 _TARGET_PL = 1.2             # 盈亏比目标

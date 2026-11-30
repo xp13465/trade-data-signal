@@ -394,9 +394,11 @@ def export_notifications(date: str | None = None) -> dict:
     # 盘后标志
     post_close = _is_post_close(date)
 
+    from app.fx_contract import activation_marker
     out = {
         "date": date,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "fx_activation": activation_marker(),
         "signals": signals,
         "anomalies": anomalies,
         "alerts": alerts,

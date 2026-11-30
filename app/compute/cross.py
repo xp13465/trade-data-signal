@@ -78,16 +78,15 @@ def compute():
 
 
 def store(score: pd.Series, components_df: pd.DataFrame = None) -> int:
-    from ..fx_contract import active_score_version, activation_enabled, HISTORY_START, score_write_where
+    from ..fx_contract import (active_score_version, activation_enabled, HISTORY_START,
+                               score_write_where, verified_usdcnh_dates)
     conn = get_conn()
     now = datetime.now().isoformat()
     ymd = lambda d: d.replace("-", "") if isinstance(d, str) else d.strftime("%Y%m%d")
     active = activation_enabled()
-    # fail-closed: 激活后当日缺已核验 usdcnh 行 ⇒ 该日不写「完整分」(绝不按部分分冒充)。
-    verified_days = set()
-    if active:
-        verified_days = {r[0] for r in conn.execute(
-            "SELECT date FROM daily_metric WHERE metric_id='usdcnh' AND value IS NOT NULL")}
+    # fail-closed: 激活后当日必须存在「已核验契约 + 值域合法」的 usdcnh 行, 否则不写完整分
+    # (审查 F4: 只认行存在会把 legacy CNY 行也标成 verified, 故判据收敛到 fx_contract 单源)。
+    verified_days = verified_usdcnh_dates(conn) if active else set()
     rows = []
     for date, val in score.dropna().items():
         # 激活时的历史修订范围 = B-120(2015-04-27 起);该日之前的已发布分数保持原样。

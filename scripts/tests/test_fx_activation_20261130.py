@@ -165,19 +165,50 @@ def test_write_verified_rows_requires_activation(db, monkeypatch):
         fx.write_verified_rows(db, rows, source_url=fx.DAY_URL, fetched_at=NOW, payload_sha256="a" * 64)
 
 
+def _verified_src(bar_date):
+    return json.dumps({"version": fx.VERIFIED_DAY_VERSION, "bar_date": bar_date})
+
+
 def test_cross_store_fail_closed_and_bounded(db, monkeypatch):
     import app.compute.cross as cross
     _on(monkeypatch)
     _patch_conn(monkeypatch, cross, _db_path(db))
-    db.execute("INSERT INTO daily_metric VALUES('20150427','usdcnh',6.3,'{}',NULL)")
-    db.execute("INSERT INTO daily_metric VALUES('20150428','usdcnh',6.4,'{}',NULL)")
+    # 审查 F4: 只有「契约版本=已核验 + 值域合法」的行才算可用汇率。
+    db.execute("INSERT INTO daily_metric VALUES('20150427','usdcnh',6.3,?,NULL)", (_verified_src("20150424"),))
+    db.execute("INSERT INTO daily_metric VALUES('20150428','usdcnh',6.4,?,NULL)", (_verified_src("20150427"),))
+    db.execute("INSERT INTO daily_metric VALUES('20150429','usdcnh',679.34,?,NULL)", (_verified_src("20150428"),))  # 量纲错
+    db.execute("INSERT INTO daily_metric VALUES('20150430','usdcnh',6.5,?,NULL)",
+               (json.dumps({"version": "legacy-cny", "bar_date": "20150429"}),))  # 旧契约
     db.commit()
-    score = pd.Series({"20150424": 50.0, "20150427": 51.0, "20150428": 52.0, "20150429": 53.0})
+    score = pd.Series({"20150424": 50.0, "20150427": 51.0, "20150428": 52.0,
+                       "20150429": 53.0, "20150430": 54.0})
     cross.store(score)
     got = {r["date"]: r for r in db.execute("SELECT * FROM score_daily WHERE score_id='cross_market'")}
-    assert set(got) == {"20150427", "20150428"}          # 27/28 有核验汇率; 24 早于 B-120; 29 缺行
+    # 27/28 有合法核验汇率; 24 早于 B-120; 29 值域非法; 30 契约版本非法。
+    assert set(got) == {"20150427", "20150428"}
     meta = json.loads(got["20150427"]["components"])
     assert meta["_fx_contract"] == fx.VERIFIED_SCORE_VERSION and meta["_fx_available"] is True
+
+
+def test_history_start_boundary_has_discriminating_power(db, monkeypatch):
+    """审查 F6: HISTORY_START 必须被真断言——改常数后本用例必须红(同输入不同边界)。"""
+    import app.compute.cross as cross
+    import app.fx_contract as fxc
+    _on(monkeypatch)
+    _patch_conn(monkeypatch, cross, _db_path(db))
+    for day, bar in (("20150424", "20150423"), ("20150427", "20150424")):
+        db.execute("INSERT INTO daily_metric VALUES(?,'usdcnh',6.3,?,NULL)", (day, _verified_src(bar)))
+    db.commit()
+    score = pd.Series({"20150424": 50.0, "20150427": 51.0})
+    cross.store(score)
+    dates = {r["date"] for r in db.execute("SELECT date FROM score_daily WHERE score_id='cross_market'")}
+    assert dates == {"20150427"}                     # 默认 B-120: 2015-04-24 不写
+    db.execute("DELETE FROM score_daily")
+    db.commit()
+    monkeypatch.setattr(fxc, "HISTORY_START", "20050101")   # 变异: 边界放宽 → 两日都写
+    cross.store(score)
+    dates = {r["date"] for r in db.execute("SELECT date FROM score_daily WHERE score_id='cross_market'")}
+    assert dates == {"20150424", "20150427"}
 
 
 def test_fear_greed_requires_cross_and_marks_verified(db, monkeypatch):
@@ -240,11 +271,63 @@ def test_history_audit_downgrades_on_prescheduled_window(monkeypatch, tmp_path):
     assert ha._fx_rewrite_expected("20261201") is False
 
 
-# ───────────── 前端开关与后端同源 ─────────────
-def test_frontend_switch_and_contract_strings_in_sync():
+def _run_audit(monkeypatch, db, before, after, marker=True):
+    import app.history_audit as ha
+    captured, recorded = {}, []
+    monkeypatch.setattr(ha, "_record", lambda conn, t, d, ch: recorded.append(ch))
+    monkeypatch.setattr(ha, "_alert", lambda *a, **k: captured.update(k))
+    if marker:
+        monkeypatch.setenv("FX_HISTORY_REWRITE_EXPECTED", "20261130")
+    else:
+        monkeypatch.delenv("FX_HISTORY_REWRITE_EXPECTED", raising=False)
+    ha.audit_signal_daily_store(db, set(before), set(after), "20261130")
+    return captured
+
+
+def test_history_audit_integration_pre_registered_and_scoped(db, monkeypatch):
+    """审查 G7 + F5: 预登记接线真生效; 且只在本批变化全是 s.cross/s.fear 时降级。"""
+    # 纯 FX 集合(净 -201, 原判据=critical) + 预登记 → 降级为提示
+    fx_rows = [(f"2015{n:04d}", "s.cross_market", "buy") for n in range(101, 302)]
+    cap = _run_audit(monkeypatch, db, fx_rows, [], marker=True)
+    assert cap.get("critical_override") is False
+    assert "预登记" in (cap.get("extra_note") or "")
+    # 同一预登记, 但混入非 FX 指数 → 不降级(保留原 critical 判据)
+    cap2 = _run_audit(monkeypatch, db, fx_rows + [("20150103", "sh", "buy")], [], marker=True)
+    assert cap2.get("critical_override") is True
+    assert "未按预登记降级" in (cap2.get("extra_note") or "")
+    # 无预登记 → 原判据
+    cap3 = _run_audit(monkeypatch, db, fx_rows, [], marker=False)
+    assert cap3.get("critical_override") is True
+
+
+def test_export_writes_activation_marker(monkeypatch, tmp_path):
+    """审查 F3: 导出侧必须写 fx_activation 标记(回退=重新 export 即能让前端整体屏蔽)。"""
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "static_export_probe", Path(__file__).resolve().parents[2] / "static-site" / "export.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    on = tmp_path / "overview.json"
+    monkeypatch.setenv(fx.FX_ACTIVATION_ENV, "1")
+    mod.write_json(on, {"today": {}})
+    assert json.loads(on.read_text(encoding="utf-8"))["fx_activation"] == "active"
+    off = tmp_path / "sentiment-all.json"
+    monkeypatch.delenv(fx.FX_ACTIVATION_ENV)
+    mod.write_json(off, {"cross_market": []})
+    assert json.loads(off.read_text(encoding="utf-8"))["fx_activation"] == "inactive"
+    # 非受管文件名不加标记
+    other = tmp_path / "board_etf_map.json"
+    mod.write_json(other, {"x": 1})
+    assert "fx_activation" not in json.loads(other.read_text(encoding="utf-8"))
+
+
+# ───────────── 前端判据与后端同源 ─────────────
+def test_frontend_uses_export_marker_not_hardcoded_switch():
     from pathlib import Path
     src = (Path(__file__).resolve().parents[2] / "static-site" / "app.js").read_text(encoding="utf-8")
-    assert "const _FX_ACTIVATION_ENABLED = true;" in src
+    assert "const _FX_ACTIVATION_ENABLED" not in src
+    assert 'data.fx_activation === "active"' in src
     assert f'const _FX_VERIFIED_SCORE_VERSION = "{fx.VERIFIED_SCORE_VERSION}";' in src
     assert (Path(__file__).resolve().parents[2] / "static-site" / "purpose-notes.js").read_text(
         encoding="utf-8").count("纽约 17:00 收盘") >= 2

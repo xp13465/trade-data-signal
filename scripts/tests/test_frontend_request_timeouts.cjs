@@ -29,10 +29,10 @@ function declaration(source, name) {
 }
 
 const progressSource = declaration(lab, "fetchJSONProgress");
-const guardConsts = [...app.matchAll(/^const (_FX_ACTIVATION_ENABLED|_FX_VERIFIED_SCORE_VERSION) = .*;$/gm)]
+const guardConsts = [...app.matchAll(/^const _FX_VERIFIED_SCORE_VERSION = .*;$/gm)]
   .map(match => match[0]).join("\n");
-assert.ok(guardConsts.includes("_FX_ACTIVATION_ENABLED") && guardConsts.includes("_FX_VERIFIED_SCORE_VERSION"),
-  "FX 开关常量必须从生产源码提取, 不得在测试里伪造");
+assert.ok(guardConsts.includes("_FX_VERIFIED_SCORE_VERSION"),
+  "FX 契约常量必须从生产源码提取, 不得在测试里伪造");
 const guardSource = guardConsts + "\n" + declaration(app, "_guardFxPayload");
 const fetchSource = guardSource + "\n" + declaration(app, "fetchJSON");
 const bootConsumer = declaration(app, "_bootJSON");

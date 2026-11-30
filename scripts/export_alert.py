@@ -149,7 +149,7 @@ def _round4(v):
 
 def _store_score(conn, date: str, score_id: str, value, is_overheat: int, is_freeze: int, components: dict):
     if value is None or pd.isna(value):
-        return  # unknown is not a replacement for historical scores/freeze flags
+        return 0  # unknown is not a replacement for historical scores/freeze flags
     from app.fx_contract import active_score_version, activation_enabled
     components = {**components, "_fx_contract": active_score_version(), "_fx_available": activation_enabled()}
     conn.execute(
@@ -159,6 +159,7 @@ def _store_score(conn, date: str, score_id: str, value, is_overheat: int, is_fre
          is_freeze, is_overheat, json.dumps(components, ensure_ascii=False),
          datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
     )
+    return 1
 
 
 def backfill(start: str = "20160101") -> int:
@@ -178,16 +179,15 @@ def backfill(start: str = "20160101") -> int:
             la = _round4(row.get("low_alert"))
             hcomps = {k: (None if pd.isna(row.get(k)) else round(float(row[k]), 2)) for k in hkeys}
             lcomps = {k: (None if pd.isna(row.get(k)) else round(float(row[k]), 2)) for k in lkeys}
-            _store_score(c, str(date), "high_alert", ha,
-                         is_overheat=1 if (ha is not None and ha > 75) else 0,
-                         is_freeze=0, components=hcomps)
-            _store_score(c, str(date), "low_alert", la,
-                         is_overheat=0,
-                         is_freeze=1 if (la is not None and la > 75) else 0,
-                         components=lcomps)
-            n += 2
+            n += _store_score(c, str(date), "high_alert", ha,
+                              is_overheat=1 if (ha is not None and ha > 75) else 0,
+                              is_freeze=0, components=hcomps)
+            n += _store_score(c, str(date), "low_alert", la,
+                              is_overheat=0,
+                              is_freeze=1 if (la is not None and la > 75) else 0,
+                              components=lcomps)
         c.execute("COMMIT")
-    print(f"  入库 {n} 行 ({len(df)} 日)")
+    print(f"  实际入库 {n} 行 ({len(df)} 日; NaN 日跳过不计)")
     return n
 
 
@@ -237,9 +237,10 @@ def export_for_date(date: str | None = None) -> dict:
     h_dims = _build_dims(row, hkeys, HIGH_DIM_NAMES, HIGH_WEIGHTS)
     l_dims = _build_dims(row, lkeys, LOW_DIM_NAMES, LOW_WEIGHTS)
 
-    from app.fx_contract import active_score_version
+    from app.fx_contract import active_score_version, activation_marker
     alert = {
         "fx_contract": active_score_version(),
+        "fx_activation": activation_marker(),
         "availability": "unavailable" if pd.isna(ha) or pd.isna(la) else "available",
         "date": actual_date,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
