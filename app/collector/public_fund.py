@@ -1908,10 +1908,12 @@ def collect_portfolio_hold(report_date: str | None = None,
     # 膨胀到 8300+ 只 -> 每期全采 2.5h+; 绑定本期名单后与季度链路同规模(~1000 只, ~20min)。
     conn = get_conn()
     try:
+        # LIMIT top_n: full 链路(9000 只)跑完后本期行业表会有 8000+ 只, 不设上限又会退回
+        # 「全采 2.5h」; top_n 与 universe_top_funds(n) 的 ORDER BY fund_code LIMIT n 对齐。
         rows = conn.execute(
             "SELECT DISTINCT fund_code FROM fund_industry_alloc WHERE report_date=? "
-            "ORDER BY fund_code",
-            (report_date,),
+            "ORDER BY fund_code LIMIT ?",
+            (report_date, top_n),
         ).fetchall()
     finally:
         conn.close()
