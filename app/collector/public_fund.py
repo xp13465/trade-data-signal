@@ -1740,7 +1740,11 @@ def fetch_fund_industry_alloc(code: str, year: str | None = None) -> int:
         value = _safe_float(r.get("市值"))
         report_date_raw = str(r.get("截止时间", "")).strip()
         report_date = _to_yyyymmdd(report_date_raw)
-        if not industry or not report_date:
+        # 只收真日期(2026-11-30 实测: 源偶发返回错位表, 「截止时间」列是基金类型文本,
+        # 会写出 report_date='股票型' 之类脏行; industry 恰等于基金代码同样是错位特征)。
+        if not industry or not report_date or len(report_date) != 8 or not report_date.isdigit():
+            continue
+        if industry == code:
             continue
         rows.append((report_date, code, industry, weight, value))
     if not rows:

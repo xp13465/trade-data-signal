@@ -272,3 +272,38 @@ def test_portfolio_hold_progress_isolated_by_report_date(tmp_path, monkeypatch):
     cur["report_date"] = "20261231"
     pf.collect_portfolio_hold("20261231")  # 新报告期: 重采
     assert len(calls) == n_before + 1
+
+
+# ── 4. 行业配置 fetcher 脏日期防护(2026-11-30 实测源错位表写出 report_date='股票型') ──
+def test_fetch_fund_industry_alloc_rejects_bad_report_date(tmp_path, monkeypatch):
+    import pandas as pd
+
+    db = tmp_path / "ind.db"
+    conn = sqlite3.connect(str(db))
+    conn.executescript("""
+    CREATE TABLE fund_industry_alloc (
+      report_date TEXT, fund_code TEXT, industry_name TEXT,
+      weight_pct REAL, hold_value REAL
+    );
+    """)
+    conn.commit()
+    conn.close()
+
+    def fake_conn():
+        c = sqlite3.connect(str(db))
+        c.row_factory = sqlite3.Row
+        return c
+
+    df = pd.DataFrame([
+        {"行业类别": "制造业", "占净值比例": 1.0, "市值": 2.0, "截止时间": "2026-09-30"},
+        {"行业类别": "000532", "占净值比例": None, "市值": None, "截止时间": "混合型偏股"},
+    ])
+    monkeypatch.setattr(pf, "get_conn", fake_conn)
+    monkeypatch.setattr(pf, "safe_call", lambda *a, **k: df)
+
+    n = pf.fetch_fund_industry_alloc("000532", "2026")
+    assert n == 1
+    c = sqlite3.connect(str(db))
+    rows = c.execute("SELECT report_date, industry_name FROM fund_industry_alloc").fetchall()
+    c.close()
+    assert rows == [("20260930", "制造业")]
