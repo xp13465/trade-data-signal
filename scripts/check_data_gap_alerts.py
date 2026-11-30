@@ -790,6 +790,60 @@ def check_fund_freshness(repo: Path, today: datetime) -> list[Finding]:
     return out
 
 
+# ── checker 14: 31 行业换手率 ind_turn_* 日期同步(2026-11-30 体检 P2-1)──
+# 背景: ind_turn_* 原在 17:50 core 采集时用 baostock 聚合, 但 baostock 当日日线 21:10
+# 才回补 ⇒ 每日永久落后最新交易日 1 天(11-27 全表除 31 个 ind_turn 外均为 11-27)。
+# 修法: turnover_backfill.sh 21:10 回补后重算当日值; 本检查器兜底「重算没跑/又停更」:
+# ind_turn MAX(date) 落后最近交易日 >2 交易日 → WARN(正常重算后 lag=0, 重算窗口内 lag=1)。
+IND_TURN_KEY = "data_gap:ind_turn_freshness"
+IND_TURN_LAG_WARN = 2     # 交易日 lag > 此值告警(留 2 天缓冲, 防 22:35 检查早于 21:10 重算完成误报)
+
+
+def check_ind_turn_freshness(repo: Path, today: datetime) -> list[Finding]:
+    db = repo / "data" / "sentiment.db"
+    if not db.exists():
+        return []  # 主库缺失由其他 checker 报, 这里不重复刷屏
+    t = today.strftime("%Y%m%d")
+    ds = _load_trade_dates(repo)
+    if t not in ds:
+        return []  # 非交易日不判
+    lt = max((d for d in ds if d <= t), default="")
+    if not lt:
+        return []  # 交易日历异常, 跳过不误报
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+    try:
+        row = conn.execute(
+            "SELECT MAX(date), COUNT(DISTINCT metric_id) FROM daily_metric "
+            "WHERE metric_id LIKE 'ind_turn_sw_%'").fetchone()
+    finally:
+        conn.close()
+    mx = str(row[0] or "") if row else ""
+    n_ids = int(row[1] or 0) if row else 0
+    if not mx:
+        return [Finding(IND_TURN_KEY, "severe",
+                        "31 行业换手率 ind_turn_* 无任何数据",
+                        "daily_metric 中 ind_turn_sw_* 零行: 换手率采集从未成功或指标名变更。<br>"
+                        "建议查 update_all core 的 industry_extras 段 + turnover_backfill 日志。")]
+    out: list[Finding] = []
+    lag = _trading_days_gap(repo, mx, lt)
+    if lag > IND_TURN_LAG_WARN:
+        out.append(Finding(
+            IND_TURN_KEY, "warn",
+            f"31 行业换手率已 {lag} 个交易日未更新(最新 {mx}, 最近交易日 {lt})",
+            f"daily_metric ind_turn_sw_* MAX(date)={mx}, 落后最近交易日 {lt} 达 {lag} 交易日"
+            f"(告警线 >{IND_TURN_LAG_WARN})。<br>"
+            f"影响: 行业卡换手率读到旧值, 与价格类指标日期不同步。<br>"
+            f"根因(2026-11-30): 17:50 采集时 baostock 当日日线未回补; 21:10 turnover_backfill "
+            f"应重算 ind_turn_*。检查 `turnover_backfill_launchd.log` 的 ind_turn 段是否失败。"))
+    if n_ids < 31:
+        out.append(Finding(
+            IND_TURN_KEY, "warn",
+            f"31 行业换手率只有 {n_ids}/31 个行业有数据",
+            f"daily_metric 中 ind_turn_sw_* 仅 {n_ids} 个指标存在, 采集覆盖不全(预期 31 个申万一级)。<br>"
+            f"建议查 industry_extras 的 SW_EM_MAP 映射与 fetch_turnover_baostock 失败段。"))
+    return out
+
+
 # ── checker 11: 公募基金 fund_daily_nav acc_nav 完整性(2026-10-02 踩踏事故防再犯)
 #    事故: stage0-nav 回填用 INSERT OR REPLACE 整行覆盖, 把 9-17/21/23/24 acc_nav 从 88646 清到 123。
 #    本检查器独立于 DB↔产物比对(被清+重出产物后自洽, 原 check_fund_nav 测不出), 直接读 DB
@@ -1837,6 +1891,7 @@ def run(repo: Path, dry_run: bool) -> int:
     findings += check_fund_nav_accnav(repo, today)
     findings += check_fund_nav_allnull(repo, today)
     findings += check_fund_nav_freshness(repo, today)
+    findings += check_ind_turn_freshness(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "

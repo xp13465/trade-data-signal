@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from app import fx_contract as fx
+from app.collector import fetchers
 
 ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 11, 11, 10, 0, tzinfo=fx.TZ)
@@ -275,7 +276,7 @@ def test_real_cross_compute_store_and_global_export_chain(db,tmp_path):
     exported=queryscore(db,"cross_market",days[0],days[-1])
     assert exported and all(r["value"] is None and r["is_freeze"] is None and r["is_overheat"] is None for r in exported)
     qs=extract("app/queries.py","signals",{"fx_filter_signals":fx.filter_signals})
-    qm=extract("app/queries.py","metric_series")
+    qm=extract("app/queries.py","metric_series",{"STALE_METRIC_IDS":fetchers.STALE_METRIC_IDS})
     st=extract("app/queries.py","stats_for")
     global_query=extract("app/queries.py","global_market",{"indices_for_market":lambda *a:[],"_enrich_etfs_since_return":lambda *a:None,"metric_series":qm,"signals":qs,"stats_for":st,"strategy_desc":lambda *a:{},"fx_availability":fx.availability})
     payload=global_query(db,cfg,days[0],days[-1],stats_all_dict={"g.usdcnh":{"sell":{"n":88,"score":50}}})

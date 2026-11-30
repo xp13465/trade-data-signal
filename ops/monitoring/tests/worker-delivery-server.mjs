@@ -57,6 +57,8 @@ const server = http.createServer(async (req, res) => {
   const response = await handler(new Request('https://fixture.invalid/api/ops/ingest', {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: req.headers.authorization || '' }, body: raw,
   }), { OPS_DB: binding, OPS_INGEST_TOKEN: 'fixture-token-0123456789', OPS_ALERT_ENABLED: 'false' }, {});
+  // 2026-11-30: handler 已提交入库, 但不回响应(fixture) —— 真实病灶「客户端超时但服务端已收」。
+  if (mode === 'storethenhang') return;
   if (mode === 'dropfirst' && attempts.length === 1) { req.socket.destroy(); return; }
   res.statusCode = response.status;
   res.end(mode === 'badack' ? JSON.stringify({ accepted: true, snapshot_id: 'wrong-id' })

@@ -158,7 +158,7 @@ if [ "${1:-}" != "force" ]; then
   fi
 fi
 
-RC_PIPE=0; RC_EXPORT=0; RC_R2=0; RC_R2L=0
+RC_PIPE=0; RC_IND=0; RC_EXPORT=0; RC_R2=0; RC_R2L=0
 export OPS_BUSINESS_RUN="${INVOCATION_ID:-turnover-$(date +%s)-$$}"
 export OPS_BUSINESS_STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 export OPS_TURNOVER_PROOF="$REPO/data/ops_delivery/turnover-${OPS_BUSINESS_RUN}.json"
@@ -186,6 +186,26 @@ if [ "$RC_PIPE" -ne 0 ]; then
   echo "✗ turnover pipeline 失败 rc=${RC_PIPE}" >> "$LOG"
 else
   echo "✓ turnover pipeline 采集完成" >> "$LOG"
+fi
+
+# 2b) 31 行业换手率 ind_turn_* 当日重算(2026-11-30 体检 P2-1):
+#   17:50 core 采集时 baostock 当日日线尚未回补 ⇒ ind_turn 永久落后最新交易日 1 天,
+#   与其余日度量日期不同步。此处 baostock 增量刚跑完, 立即重算当日值(增量 upsert 幂等,
+#   预计 30-90s)。只做换手率(--turnover-only), 不重复 THS 资金流请求。
+#   顺序必须在第 3 步重导 overview/a-stock 之前, 让展示文件读到的就是当日值。
+if [ "$RC_PIPE" -eq 0 ]; then
+  echo "-> 重算 31 行业换手率 ind_turn_*(baostock 已回补) ..." >> "$LOG"
+  run_to 600 "$PY" -m app.collector.industry_extras --turnover-only >> "$LOG" 2>&1
+  RC_IND=$?
+  if [ "$RC_IND" -ne 0 ]; then
+    # 非致命: 重算失败 = 回到改前形态(ind_turn 停 T-1), 不阻断 turnover 主链/R2 发布;
+    # 但必须留痕 —— 写 collect_log warn(前端数据健康度可见) + 日志行, 由
+    # check_data_gap 的 ind_turn 新鲜度机检在持续停更时升级告警。
+    echo "✗ ind_turn 重算失败 rc=${RC_IND}(31 行业换手率仍落后 T-1, 本任务不阻断)" >> "$LOG"
+    "$PY" -c "from app.collector.base import log_collect; import datetime; log_collect(datetime.datetime.now().strftime('%Y%m%d'), 'ind_turn_recompute', 'warn', 'rc=${RC_IND}')" >> "$LOG" 2>&1 || true
+  else
+    echo "✓ ind_turn 重算完成" >> "$LOG"
+  fi
 fi
 
 # 3) 增量重导换手率相关展示文件(仅采集成功时; overview 必更白名单 + a-stock 6 range 全量重算,
@@ -342,7 +362,7 @@ FINAL_RC=$RC_PIPE
 if [ "$FINAL_RC" -ne 0 ]; then
   "$PY" scripts/notify.py \
     "[告警] turnover 独立任务链路异常 pipe=$RC_PIPE export=$RC_EXPORT r2=$RC_R2 r2large=$RC_R2L $(date '+%m-%d %H:%M')" \
-    "turnover 独立延后任务(21:10)四段(pipeline 采集 / 增量重导 overview+a-stock+首屏依赖 / upload-turnover small / upload-turnover large)任一失败, 当日 a_turnover_* 数据可能缺失或未上线。<br>日志: $LOG (尾部 50 行)<br>影响: 首页折叠区/A股走势图换手率读 T-1(缺当日不报错, 前端 T1_COLLECT_DEADLINE 18:00 会标红色异常至数据上线)。" \
+    "turnover 独立延后任务(21:10)四段(pipeline 采集 / 增量重导 overview+a-stock+首屏依赖 / upload-turnover small / upload-turnover large)任一失败, 当日 a_turnover_* 数据可能缺失或未上线。(ind_turn 当日重算为附段, 失败只记 collect_log warn 不阻断本链)<br>日志: $LOG (尾部 50 行)<br>影响: 首页折叠区/A股走势图换手率读 T-1(缺当日不报错, 前端 T1_COLLECT_DEADLINE 18:00 会标红色异常至数据上线)。" \
     --severe --from-prefix "[告警]" \
     --alert-issue "turnover 独立任务链路异常" --alert-log "$LOG" \
     --dedup-key turnover_backfill_fail --dedup-window 3600 2>&1 | tee -a "$LOG" || true

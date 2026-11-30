@@ -275,12 +275,24 @@ def test_unparseable_cron_falls_back_to_created_at(monkeypatch, tmp_path):
 
 
 # ── ⑧ 既有兜底语义未被削弱 ───────────────────────────────────────────────────
-def test_missing_json_warns_not_fails(monkeypatch, tmp_path):
+def test_missing_json_skips_not_warns(monkeypatch, tmp_path):
+    """2026-11-30 数据卫生批: 清单缺失=本机无 cron 可检(云上部署仓常态), 不算故障;
+    原 WARN 每轮刷 `zombie_crons: scheduled_tasks.json 不存在` 死检查噪音, 改 OK 跳过。
+    文件存在但 JSON 坏仍 WARN —— 见下一个用例。"""
     repo = tmp_path / "repo"
     (repo / ".claude").mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(m, "PROGRESS_DIR", tmp_path / "progress")
     res = m.check_zombie_crons(repo)
-    assert res.status == m.CheckResult.WARN and "不存在" in res.msg
+    assert res.status == m.CheckResult.OK and "不存在" in res.msg and "跳过" in res.msg
+
+
+def test_corrupt_json_warns(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".claude").mkdir(parents=True, exist_ok=True)
+    (repo / ".claude" / "scheduled_tasks.json").write_text("{not json", encoding="utf-8")
+    monkeypatch.setattr(m, "PROGRESS_DIR", tmp_path / "progress")
+    res = m.check_zombie_crons(repo)
+    assert res.status == m.CheckResult.WARN and "读取失败" in res.msg
 
 
 def test_patrol_without_parseable_path_warns(monkeypatch, tmp_path):

@@ -3,8 +3,9 @@
 #
 # 背景(告警兜底批 #103 方案A + S2 用户拍板): 上游源停发超窗口后留下的数据洞
 # 「不自愈」目前监控零捕获。本脚本=launchd com.trade.check-data-gap 的包装, 调
-# check_data_gap_alerts.py 四检查器(north_hole/north_stale/etf_accum_nav_gap/
-# width_freshness), 命中即走 notify.py 既有通道发邮件(SEVERE 另写 alerts/latest.md)。
+# check_data_gap_alerts.py 全部检查器(北向/宽度/公募净值/ind_turn 新鲜度等, 清单与
+# 阈值见 .py 头注释与各 checker 注释), 命中即走 notify.py 既有通道发邮件(SEVERE 另写
+# alerts/latest.md)。
 # 检测器细节/阈值来源/two-way 自测见 scripts/check_data_gap_alerts.py 头注释与
 # docs/ops/data-gap-alert-batch-20260827.md。
 #
