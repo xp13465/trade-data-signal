@@ -35,15 +35,22 @@
 
 ### 第一批(低成本高收益,本次执行)
 
-| # | 项 | 对应组 | 修复方式 | 状态 |
+| # | 项 | 对应组 | 修复方式 | 状态(2026-11-30 12:10) |
 |---|---|---|---|---|
-| 1 | fe-err 注入 secret + 缺配置静默守卫(连续跳过≥2 天告警) | G1 | 云上 .env 配 `ERR_STATS_ADMIN_PWD`(与 worker FEEDBACK_ADMIN_PASSWORD 同源)+ schedule_monitor 跳过分支加告警 | 修复中 |
-| 2 | 前端错误日检恢复(与 #1 同一链) | G1 | 同 #1 | 随 #1 |
-| 3 | 子 agent 引导文档基准过时 | E P1-1 | `docs/agent-quickstart.md:7,:252` 改为「基准以 memory 为准」+ 文档漂移闸门加规则(O-2) | 修复中 |
-| 4 | 公募 Q3 持仓补采 | C P1-1 | `_latest_report_dates` 支持季末(或反向修闸门停空转,二选一按代码事实);修后重跑 quarterly 补 20260930 | 修复中 |
-| 5 | 备份护栏销账 P1-P4 | G3+G4 | feat/backup-ledger-fix-20261130(已完成实施+实施审查中) | 审查中 |
-| 6 | critical 恢复通知并入日摘要 | B P1-3 | 恢复检测 → [恢复] 行并入 report 群摘要,不单独加邮件 | 修复中 |
-| 7 | 摘要重复推送去重 | B P2-4 | flush_digest 双调用方查清+锁内二次确认 | 修复中 |
+| 1 | fe-err 注入 secret + 缺配置静默守卫(连续跳过≥2 天告警) | G1 | 云上 .env 配 `ERR_STATS_ADMIN_PWD`(与 worker FEEDBACK_ADMIN_PASSWORD 同源)+ schedule_monitor 跳过分支加告警 | **代码完成+审查 PASS/复验 PASS**(顺带修存量 P0:severe 调 notify 用了不存在的 --subject,告警永远发不出+台账假绿;F0+F1-F7 已修),待 15:50 后窗口合并;**secret 值待用户提供**(CF secret 不可读回,操作方案见报告,含备份/cmp 验证/回滚) |
+| 2 | 前端错误日检恢复(与 #1 同一链) | G1 | 同 #1 | 随 #1(同上) |
+| 3 | 子 agent 引导文档基准过时 | E P1-1 | `docs/agent-quickstart.md:7,:252` 改为「基准以 memory 为准」 | **已完成**(370f6bec4,零残留;O-2 闸门规则留第二批) |
+| 4 | 公募 Q3 持仓补采 | C P1-1 | `_latest_report_dates` 支持季末;修后重跑 quarterly 补 20260930 | **已完成并上 main**(90f9bdbd9,云上已同步):三表 MAX=20260930(holding 3088/asset 974/portfolio 9565/988),每日 15 分钟空转消除;合并后 CI 红已修(ci-red 005f4b3c8,CI #1130 绿);**待 16:20 导出后核**:summary report_date=20260930、sw 同季、轮动图末点 fund_count≈980/制造业≈51.07 |
+| 5 | 备份护栏销账 P1-P4 | G3+G4 | upload_r2 429/408 重试 + 消息前置 + ack/TTL + 6 条历史 ack | **已完成**:上 main(e5ead0ca7)+ 云上 ack 初始化(6 条核销)+ 周期日志 `PREUPLOAD_OK` 实测 |
+| 6 | critical 恢复通知并入日摘要 | B P1-3 | notify `--recover-key` + 12 键生产者接线,恢复走摘要吸收不新增邮件 | **代码完成+审查 PASS/复验 PASS**,待 15:50 后窗口合并 |
+| 7 | 摘要重复推送去重 | B P2-4 | **前提推翻**:11 对「重复」实为长摘要飞书分片;台账加 `part=i/n` 消除审计歧义(投递行为未改) | **已完成**(同上分支),审查 PASS,待合并 |
+
+### 第一批补充说明(执行中新增/纠正)
+
+- **#12 ci-gate 发现窗口(E P2-2)提前修完**:2026-11-30 第 4 次实例(csi 合并时 Pages 部署被跳过)→ discovery 120→300s + 失败诊断 + 重试一次;**已上 main(7bfff3b0),CI 绿**。
+- **公募合并后 CI 红已修**:CI(Ubuntu,空 akshare 桩)下新测试 `test_fetch_fund_industry_alloc_rejects_bad_report_date` 因测试只打 safe_call 桩未补 `pf.ak` 属性而挂(本机真库假绿,同类先例 test_251/252 已踩过)→ 修测试打桩,**CI #1130 实跑绿**。
+- **审查纠正两条原体检结论**:①B 域 P2-4「摘要重复推送」→ 实为分片假象(见 #7);②公募实施报告「公共库备份缺口」→ 不实,`upload_r2.py` upload-db 已含 public_fund,11-29 日志四库全覆盖 rc=0。
+- **新增发现(待排期)**:公募报告期「双源」(7 JSON 走日历 / sw 档走 DB MAX,季末+22 天边界可同卡不同季,审查 P1-2);前端 sw 档公示硬编码「覆盖约42%」而 Q3 实 38.79%(§21 待同步);portfolio_hold/industry 未纳入新鲜度闸门(P2-4)。
 
 ### 第二批(根因治理,1-2 周)
 
