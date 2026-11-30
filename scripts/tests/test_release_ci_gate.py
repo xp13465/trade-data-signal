@@ -319,6 +319,50 @@ def test_cli_uses_fixed_checkout_and_emits_safe_summary(monkeypatch, tmp_path, c
     assert 'fixture-never-log-token' not in output.err + output.out
 
 
+def test_cli_discovery_timeout_prints_diagnostics_without_token(monkeypatch, tmp_path, capsys):
+    event = tmp_path / 'event.json'
+    event.write_text(json.dumps({'repository': REPO, 'ref': 'refs/heads/main', 'before': BEFORE, 'after': HEAD}))
+    for key, value in {'GITHUB_EVENT_PATH': str(event), 'GITHUB_SHA': HEAD, 'GITHUB_EVENT_NAME': 'push',
+                       'GITHUB_REPOSITORY': gate.REPOSITORY, 'GITHUB_REF': 'refs/heads/main',
+                       'GITHUB_TOKEN': 'fixture-never-log-token'}.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.chdir(ROOT)
+    monkeypatch.setattr(gate.subprocess, 'check_output', lambda *args, **kwargs: HEAD + '\n')
+    api = API(quality=[])
+    monkeypatch.setattr(gate, 'GitHub', lambda token: api)
+    monkeypatch.setattr(sys, 'argv', ['gate', '--timeout', '0'])
+    assert gate.main() == 1
+    error = capsys.readouterr().err
+    assert 'BLOCKED' in error and f'workflow={gate.QUALITY}' in error and HEAD in error
+    assert '已等' in error and 'runs 数' in error and f'{gate.QUALITY}=0' in error
+    assert 'fixture-never-log-token' not in error
+
+
+@pytest.mark.parametrize('name', ['deploy-cf.yml', 'deploy-pages.yml'])
+def test_ci_gate_step_retries_once_and_job_budget_covers_worst_case(name):
+    data = yaml.load((ROOT / '.github/workflows' / name).read_text(), Loader=yaml.BaseLoader)
+    job = data['jobs']['ci-gate']
+    step = next(step for step in job['steps'] if step.get('name') == '等待同 SHA 的 CI 质量门禁')
+    run = step['run']
+    # 失败后 sleep 60 重试一次：恰好两次调用，防死循环。
+    assert run.count('scripts/check_release_ci_gate.py') == 2
+    assert 'sleep 60' in run and '--timeout 1200' in run
+    # 预算等式：首次 2100s + sleep 60s + 重试 1200s = 3360s = 56min，job 超时必须覆盖。
+    assert int(job['timeout-minutes']) * 60 >= 2100 + 60 + 1200
+
+
+def test_discovery_timeout_lists_every_missing_workflow():
+    clock = [0]
+    def advance(seconds):
+        clock[0] += seconds
+    with pytest.raises(gate.GateError) as error:
+        check(API(quality=[], ops=[]), True, timeout=2100, now=lambda: clock[0], sleep=advance)
+    message = str(error.value)
+    assert f'workflow={gate.QUALITY}、{gate.OPS}' in message
+    assert f'{gate.QUALITY}=0' in message and f'{gate.OPS}=0' in message
+    assert clock[0] == gate.DISCOVERY_SECONDS
+
+
 def test_older_run_id_rerun_after_newer_green_is_not_hidden():
     api = API(quality=[run(id=10, run_attempt=2, status='queued', conclusion=None,
                           updated_at='2026-11-09T00:01:00Z'), run(id=11)])
@@ -331,16 +375,50 @@ def test_compare_missing_file_status_is_not_a_docs_only_proof():
         expected(API(files=[{'filename': 'docs/guide.md'}]))
 
 
-def test_no_run_discovery_is_short_and_manual_does_not_wait():
+def test_no_run_discovery_budget_is_300s_and_manual_does_not_wait():
+    # 2026-11-30 P2-2：120s 从脚本启动算，扣掉 checkout/setup 只剩 ~60s，不够 API 索引；
+    # 改为 300s 并从 wait_for_ci 入口计时（见 check_release_ci_gate.py 常量注释）。
     clock = [0]
     def advance(seconds):
         clock[0] += seconds
     with pytest.raises(gate.GateError, match='需补跑'):
         check(API(quality=[]), timeout=2100, now=lambda: clock[0], sleep=advance)
-    assert clock[0] == 120
+    assert clock[0] == gate.DISCOVERY_SECONDS == 300
     with pytest.raises(gate.GateError, match='需补跑'):
         check(API(quality=[]), timeout=2100, discovery_timeout=0, now=lambda: 0,
               sleep=lambda _: pytest.fail('manual missing run must not sleep'))
+
+
+@pytest.mark.parametrize('appears_at', [1, 135, 250, 299])
+def test_same_sha_run_appearing_within_discovery_budget_passes(appears_at):
+    clock = [0]
+    api = API(quality=[])
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= appears_at:
+            api.runs[gate.QUALITY].append(run())
+    assert check(api, timeout=2100, now=lambda: clock[0], sleep=advance).startswith('quality=success')
+
+
+def test_discovery_timeout_reports_workflow_sha_elapsed_and_observed_runs():
+    clock = [0]
+    def advance(seconds):
+        clock[0] += seconds
+    # API 里有一条同 SHA 但不可信的 run（分支不对）：诊断要能区分「没索引到」与「有但不匹配」。
+    api = API(quality=[run(head_branch='feature')])
+    with pytest.raises(gate.GateError) as error:
+        check(api, timeout=2100, now=lambda: clock[0], sleep=advance)
+    message = str(error.value)
+    assert clock[0] == gate.DISCOVERY_SECONDS
+    assert f'workflow={gate.QUALITY}' in message and HEAD in message
+    assert '已等 300s' in message and '发现预算 300s' in message
+    assert f'{gate.QUALITY}=1' in message
+    # 观测数为 0（真没索引到）同样要打出来。
+    empty = API(quality=[])
+    clock = [0]
+    with pytest.raises(gate.GateError) as error:
+        check(empty, timeout=2100, now=lambda: clock[0], sleep=advance)
+    assert f'{gate.QUALITY}=0' in str(error.value)
 
 
 def test_existing_queued_run_can_wait_longer_than_discovery_budget():
