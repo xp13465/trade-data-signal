@@ -2991,10 +2991,16 @@ def public_fund_sw_industry_alloc():
 
     供前端"行业配置"卡第四档 'sw' 切换( vs 证监会口径 industry 19 大类)。"""
     from .collector.public_fund import (
-        _compute_sw_industry_alloc, _load_stock_industry_map, _latest_report_dates, get_conn)
+        _compute_sw_industry_alloc, _load_stock_industry_map, get_conn)
     conn = get_conn()
     try:
-        report_date = _latest_report_dates(1)[0]
+        # 报告期以「表里实际有数据的最新期」为准(2026-11-30 修 P1-1 配套):
+        # 原用日历季末, 一旦日历前进到未采的期, 这里会查到空期 -> sw 档整块空。
+        row = conn.execute("SELECT MAX(report_date) FROM fund_portfolio_hold").fetchone()
+        report_date = row[0] if row and row[0] else None
+        if not report_date:
+            return {"report_date": None, "coverage_pct": None,
+                    "coverage_note": "无重仓股数据", "period_count": 0, "industries": []}
         stock_ind_map = _load_stock_industry_map()
         return _compute_sw_industry_alloc(conn, report_date, stock_ind_map)
     finally:
