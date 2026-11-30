@@ -18,7 +18,9 @@ from pathlib import Path
 
 import pandas as pd
 
-ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根
 sys.path.insert(0, str(ROOT))
 
 from app.alert_score import compute_alert_scores  # noqa: E402

@@ -124,24 +124,14 @@ def update_shadow_track_md(repo_data_root: Path, git_repo_root: Path, silent: bo
 
 
 def _resolve_roots() -> tuple[Path, Path]:
-    """解析部署源树数据根 + git 仓库根。
+    """解析部署源树数据根 + git 仓库根(#384 批5: 委托 pick_repo 两根单源)。
 
-    - git_root = 本脚本上级的上级(trade),md 写 trade/docs/ 用户可查且 git 跟踪
-    - data_root = trade-data 部署源树(影子 JSON 写/读的单一事实源,launchd 主数据),
-                带 REPO/GIT_REPO env 覆盖、回退 trade 侧(读旧镜像也能渲染)。
+    - git_root = pick_repo.code_root()(本脚本上级的上级 = trade), md 写 docs/ 用户可查且 git 跟踪
+    - data_root = pick_repo.data_root()(env REPO → 布局派生, 不写死 mac 路径)
     """
-    git_root = Path(__file__).resolve().parent.parent
-    data_root = git_root
-    import os
-    for env_name in ("REPO", "GIT_REPO"):
-        e = os.environ.get(env_name)
-        if e and Path(e).resolve().is_dir():
-            data_root = Path(e).resolve()
-            break
-    main_trade_data = Path("/Users/linhuichen/code/trade-data")
-    if main_trade_data.exists():
-        data_root = main_trade_data
-    return data_root, git_root
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from pick_repo import data_root, code_root  # noqa: E402
+    return data_root(), code_root()
 
 
 if __name__ == "__main__":

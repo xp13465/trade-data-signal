@@ -256,6 +256,8 @@ def main() -> int:
         shutil.copy2(SCRIPTS / "util_atomic.py", sb / "scripts" / "util_atomic.py")
         # #309: gen_schedule_stats 新增 unit_truth 依赖(systemd 真值读取), 沙箱须一并带上
         shutil.copy2(SCRIPTS / "unit_truth.py", sb / "scripts" / "unit_truth.py")
+        # #384 批5: gen_schedule_stats 数据根改委托 pick_repo.data_root(), 沙箱须带 pick_repo。
+        shutil.copy2(SCRIPTS / "pick_repo.py", sb / "scripts" / "pick_repo.py")
         for nm, content in (("intraday_snapshot_launchd.log", INTRA),
                             ("etf_national_team_launchd.log", ETF),
                             ("update_all_launchd.log", UPDATE_ALL)):
@@ -276,7 +278,11 @@ def main() -> int:
 
     # 本测试只验「日志解析兼容」链路 ⇒ 强制日志口径, 避免 CI 机器有 systemctl 时
     # 自动切 systemd 口径(40 行)导致沙箱期望失真。
-    _env = {**os.environ, "MONITOR_EXIT_SOURCE": "log"}
+    # #384 批5: gen_schedule_stats 数据根改委托 pick_repo.data_root()(env REPO 最高优先);
+    # conftest 统一 setdefault REPO=仓库根 ⇒ 不覆盖的话产物会写进真实仓(view=工作区污染)。
+    # 沙箱 = 单仓形态, REPO/GIT_REPO/MAIN_REPO 全部指到沙箱根。
+    _env = {**os.environ, "MONITOR_EXIT_SOURCE": "log",
+            "REPO": str(sb_mod), "GIT_REPO": str(sb_mod), "MAIN_REPO": str(sb_mod)}
 
     def run_script(sb: Path) -> dict:
         r = subprocess.run([PY, str(sb / "scripts" / "gen_schedule_stats.py")],

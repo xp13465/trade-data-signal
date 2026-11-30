@@ -49,7 +49,9 @@ from pathlib import Path
 # app.db 加载自 trade/app/db.py 读 trade/data/sentiment.db(滞后镜像,§9 事故根因)。
 # .absolute() 不解析 symlink,从 trade-data 跑时 __file__=trade-data/scripts/retry_...,
 # parent.parent=trade-data,sys.path 加 trade-data,app.db 读 trade-data/data/sentiment.db(主库)。
-_ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+_ROOT = data_root()  # #384 批5: 布局派生数据根(语义同原 absolute, 不解析到滞后镜像)
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 

@@ -17,7 +17,9 @@
 - 溯源:2026-10-07 #233 容量查证 / 2026-10-10 #? 释放核查(本脚本首用版本)。"""
 import os, sys, json, time, re
 from urllib.parse import quote
-REPO = "/Users/linhuichen/code/trade"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pick_repo import code_root  # noqa: E402  (#384 批5: 代码根唯一权威入口)
+REPO = str(code_root())  # #384 批5: 原写死 mac 代码仓路径
 os.chdir(REPO)
 for line in open(os.path.join(REPO, ".env")):
     line = line.strip()

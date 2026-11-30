@@ -39,7 +39,7 @@ from pathlib import Path
 from urllib.parse import urlparse, quote, unquote
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
-from pick_repo import code_root, data_root  # noqa: E402  (#384 批4: 两根唯一权威入口)
+from pick_repo import code_root, data_root, staticdata_root  # noqa: E402  (#384 批4/批5: 三个根唯一权威入口)
 
 try:  # C 方案(2026-10-23): 等锁超时时只读探测「持锁进程」, 写进 fail-closed 提示。
     # 辅助模块缺失/异常也不得影响上传主流程(fail-safe): 退化为「探测不到」空串。
@@ -5439,9 +5439,9 @@ def cmd_download_latest_db(name, out_dir=None):
 
 
 def _large_json_staticdata_repo():
-    """解析 staticdata 备份 git 仓库路径(env STATICDATA_REPO > 默认), 云上单仓回退(同
+    """解析 staticdata 备份 git 仓库路径(env STATICDATA_REPO > pick_repo.staticdata_root()), 云上单仓回退(同
     staticdata_backup_async.sh L50-52 / large_json_excludes.py)。"""
-    repo = Path(os.environ.get("STATICDATA_REPO", "/Users/linhuichen/code/trade-data-signal-staticdata"))
+    repo = Path(os.environ.get("STATICDATA_REPO", "").strip() or staticdata_root())
     if not (repo / ".git").is_dir():
         git_repo = os.environ.get("GIT_REPO", "")
         if git_repo and Path(f"{git_repo}-staticdata/.git").is_dir():

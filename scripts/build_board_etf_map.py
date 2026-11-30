@@ -24,7 +24,9 @@ from pathlib import Path
 import akshare as ak
 import numpy as np
 
-ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根(输出 data/*.json 落数据树)
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 from util_atomic import atomic_write_text  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)

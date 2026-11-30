@@ -36,7 +36,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).absolute().parent.parent  # 不 resolve：trade-data/scripts symlink -> trade/scripts
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根(不穿 symlink)
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 

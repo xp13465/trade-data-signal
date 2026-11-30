@@ -27,7 +27,10 @@ import time
 import traceback
 from pathlib import Path
 
-ROOT = Path(__file__).absolute().parent.parent  # 不用 .resolve()：trade-data/scripts 是 trade/scripts 的 symlink，resolve() 会跳回 trade 致 alert*.json 绕过 trade-data 写到 trade
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+# #384 批5: 收编 data_root() —— 语义 = 调用侧数据树(不 resolve symlink), 与原 absolute() 一致。
+ROOT = data_root()
 sys.path.insert(0, str(ROOT))
 
 from app.alert_match import PREGEN_TARGETS, _load_index_name_map  # noqa: E402

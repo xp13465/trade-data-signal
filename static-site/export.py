@@ -34,7 +34,12 @@ import sys
 from pathlib import Path
 
 # 复用 app 包代码（与 API 完全一致的查询逻辑）
-ROOT = Path(__file__).absolute().parent.parent
+# #384 批5: 数据根委托 pick_repo.data_root()(env REPO → 布局派生), 与旧 absolute() 生产同值
+# (deploy.sh 以 REPO/static-site/export.py 调用, 旧 absolute 也落 REPO); 产物写 <数据根>/static-site/data。
+_CODE_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root  # noqa: E402
+ROOT = data_root()
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "scripts"))
 from r2_export_proof import (EXPORT_RANGES, EXPORT_MANIFEST_WARN, build_export_manifest,
@@ -46,7 +51,7 @@ from app.compute import signal_stats as sigstats  # noqa: E402
 from app.db import get_conn  # noqa: E402
 from app import queries  # noqa: E402
 
-STATIC_DIR = Path(__file__).absolute().parent
+STATIC_DIR = ROOT / "static-site"  # #384 批5: 随数据根派生(原 __file__ 同级)
 DATA_DIR = STATIC_DIR / "data"
 INDEX_DIR = DATA_DIR / "index"
 

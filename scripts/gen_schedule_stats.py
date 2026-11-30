@@ -30,7 +30,10 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-REPO = Path(__file__).parent.parent  # 不用 .resolve()：trade-data/scripts 是 trade/scripts 的 symlink，resolve() 会跳回 trade 导致读旧日志。保留 symlink 路径让 REPO=实际调用方(trade-data)
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+# #384 批5: 收编 data_root() —— 语义 = 调用侧数据树(不 resolve symlink), 防读旧日志。
+REPO = data_root()
 sys.path.insert(0, str(Path(__file__).parent))
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 import unit_truth as ut  # noqa: E402  #309 W1/W2: systemd 真值 + ledger(单一事实源)

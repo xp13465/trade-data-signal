@@ -57,12 +57,14 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
-REPO = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root, code_root  # noqa: E402  (#384 批5: 两根唯一权威入口)
+REPO = data_root()  # #384 批5: 布局派生数据根
 CONFIG_PATH = REPO / "config" / "feishu.json"
 # 日志进 trade-data/data/logs（与现有 launchd 任务一致；trade/data/logs 是历史 symlink 等价）
-LOG_PATH = Path("/Users/linhuichen/code/trade-data/data/logs") / "feishu_listener.log"
+LOG_PATH = REPO / "data" / "logs" / "feishu_listener.log"  # #384 批5: 数据根派生, 不写死机器路径
 # 系统信任证书导出 PEM（本地 MITM 代理自签证书信任用，runtime 文件不进 git）
-CACERT_PATH = Path("/Users/linhuichen/code/trade-data/data/feishu_cacert.pem")
+CACERT_PATH = REPO / "data" / "feishu_cacert.pem"  # #384 批5: 同上
 # 接收侧静默假死心跳戳（researcher #25 缺口 A；2026-08-24 语义升级=「WS 帧活性」）：
 # listener 收到任意 WS 帧（服务端 PING/PONG 往返/事件，见 run_listener 的 _handle_message
 # 包装 + handle 入口前置 touch）即更新 mtime。证明的是「连接活性」而非「需求消息流」——
@@ -94,9 +96,8 @@ def load_env() -> dict:
     """读 .env 的 FEISHU_APP_ID/FEISHU_APP_SECRET（trade-data/.env 优先，trade/.env 兜底）。不 echo。"""
     env: dict = {}
     candidates = [
-        Path("/Users/linhuichen/code/trade-data/.env"),
-        REPO.parent / "trade-data" / ".env",
-        REPO / ".env",
+        REPO / ".env",         # 数据根
+        code_root() / ".env",  # 代码根(单仓/无数据树时)
     ]
     for p in candidates:
         if not p.exists():

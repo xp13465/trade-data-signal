@@ -144,8 +144,7 @@ def main():
     # ---- hs300 价格衍生 ----
     # 路径: env HS300_JSON 显式指定(worktree 隔离自测用) → ROOT/static-site/data/index/(生产, gitignore 本地保留)
     hs_path = os.environ.get("HS300_JSON") or os.path.join(ROOT, "static-site", "data", "index", "hs300-all.json")
-    if not os.path.exists(hs_path):
-        hs_path = "/Users/linhuichen/code/trade/static-site/data/index/hs300-all.json"
+    # #384 批5: 原第二条 mac 硬编码回退与上一条(代码仓同路径)完全重复 ⇒ 删除, 不写死机器路径
     with open(hs_path) as f:
         ohlc = json.load(f)["ohlc"]
     dates = [o["date"] for o in ohlc]

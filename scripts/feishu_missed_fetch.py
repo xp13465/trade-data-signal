@@ -54,7 +54,9 @@ from feishu_ws_listener import (  # noqa: PLC0415
     summarize,
 )
 
-REPO = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+REPO = data_root()  # #384 批5: 布局派生数据根
 FEISHU_API_BASE = "https://open.feishu.cn"
 # 补拉游标：记录上次检查到的时间点（ms），下次从该点继续，断线/重启窗口=游标→now
 CURSOR_PATH = REPO / "data" / "feishu_requests" / "missed_fetch_cursor.json"

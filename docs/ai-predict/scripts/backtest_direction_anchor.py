@@ -46,6 +46,8 @@ import json
 import sqlite3
 from pathlib import Path
 
+# #384 批5 登记: docs/ 研究脚本(dev-only), ROOT=代码根; 不收编 data_root()(理由同
+# analyze_direction_anchor_52.py), 棘轮 allowlist 归 docs 面。
 ROOT = Path(__file__).resolve().parent.parent.parent.parent  # trade/
 DB_PATH = ROOT / "data" / "sentiment.db"
 

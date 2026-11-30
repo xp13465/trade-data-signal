@@ -21,6 +21,9 @@ import sys
 import subprocess
 import argparse
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pick_repo import staticdata_root  # noqa: E402  (#384 批5: staticdata 仓位单源)
+
 
 def main():
     ap = argparse.ArgumentParser(description="大 JSON 移出 staticdata git 机检")
@@ -29,13 +32,12 @@ def main():
     ap.add_argument("--deploy-mode", action="store_true", help="兼容 deploy.sh 其它 check 传参")
     args = ap.parse_args()
 
-    # #384 批4 判定: 代码型/备份仓 —— 这里 GIT_REPO 只用于派生 staticdata 独立备份仓路径,
-    # 非数据根读取入口; STATICDATA_REPO 语义也不属 data_root, 故保留解析并注明(批5按仓位统一)。
+    # #384 批5: staticdata 独立备份仓默认 = pick_repo.staticdata_root()(代码根兄弟目录,
+    # 与 staticdata_sync.sh 同构), 不再写死机器路径; GIT_REPO 仅用于旧单仓回退派生。
     git_repo = args.repo or os.environ.get("GIT_REPO", "")
     srepo = args.srepo or os.environ.get("STATICDATA_REPO", "")
     if not srepo:
-        # 与 staticdata_backup_async.sh 同款: 默认本机路径 + 云上单仓回退
-        default_local = "/Users/linhuichen/code/trade-data-signal-staticdata"
+        default_local = str(staticdata_root())
         if os.path.isdir(os.path.join(default_local, ".git")):
             srepo = default_local
         elif git_repo and os.path.isdir(f"{git_repo}-staticdata/.git"):

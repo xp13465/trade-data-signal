@@ -43,8 +43,9 @@ SCRIPT_DIR = Path(__file__).absolute().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 from notify_sent import notify_sent  # noqa: E402  (#241 同族: notify 真发出判据唯一实现, 不看 rc)
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
 DEFAULT_REPO_CANDIDATES = [
-    Path("/Users/linhuichen/code/trade-data"),
+    data_root(),  # #384 批5: env REPO → 布局派生, 不写死机器路径
 ]
 DEFAULT_REPO = next((p for p in DEFAULT_REPO_CANDIDATES if (p / "data").exists()),
                     DEFAULT_REPO_CANDIDATES[0])
@@ -53,7 +54,7 @@ DEFAULT_PORT = 8899
 MAX_FAILS = 3
 PROBE_TIMEOUT = 5          # 单次 GET 超时秒
 PROBE_INTERVAL = 2         # 失败后重试间隔秒(给 launchd KeepAlive 重启窗口)
-LOG_PATH = "/Users/linhuichen/code/trade-data/data/logs/sensenova-healthcheck.err"
+LOG_PATH = str(data_root() / "data" / "logs" / "sensenova-healthcheck.err")  # #384 批5: 数据根派生
 
 
 def _now_str() -> str:

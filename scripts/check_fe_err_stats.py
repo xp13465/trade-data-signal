@@ -38,7 +38,11 @@ except ImportError:  # 单测可打桩
     adr = None
 
 TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
-REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+# #384 批5: 原 .resolve() 会穿透 trade-data/scripts symlink 落到代码树(trade), 读陈旧台账;
+# 改 data_root()(env REPO → 布局派生)保证读到调用侧数据树。
+REPO = data_root()
 STATS_URL_DEFAULT = "https://ss.fx8.store/api/err/stats"
 ALERT_LEDGER_NAME = "alert_ledger.jsonl"
 NOTIFY_PY = REPO / "scripts" / "notify.py"
