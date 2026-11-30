@@ -67,6 +67,13 @@ function independent(rows, empty = false) {
           if (rel === "app.min.js") rel = "app.js";
           const file = path.resolve(root, rel);
           if (!file.startsWith(root + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) return route.abort();
+          if (rel === "app.js") {
+            // 本文件验证「关闭态」(回退路径)的整页屏蔽行为: 从生产源码派生, 只切开关常量。
+            const src = fs.readFileSync(file, "utf8");
+            const off = src.replace("const _FX_ACTIVATION_ENABLED = true;", "const _FX_ACTIVATION_ENABLED = false;");
+            assert.ok(off !== src, "必须成功切到关闭态");
+            return route.fulfill({ contentType: "text/javascript", body: off });
+          }
           return route.fulfill({ path: file, contentType: rel.endsWith(".js") ? "text/javascript" : rel.endsWith(".css") ? "text/css" : rel.endsWith(".html") ? "text/html" : undefined });
         });
         const page = await ctx.newPage();

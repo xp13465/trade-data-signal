@@ -286,7 +286,7 @@ def generate_summary(date: str | None = None) -> dict:
             fg_label = "极度贪婪"
 
     # 冰点检查
-    from ..fx_contract import filter_signals, guard_score, SCORE_VERSION
+    from ..fx_contract import filter_signals, guard_score, active_score_version
     freeze_rows = conn.execute(
         "SELECT score_id, value, components FROM score_daily WHERE date=? AND is_freeze=1", (date,)
     ).fetchall()
@@ -576,7 +576,7 @@ def generate_summary(date: str | None = None) -> dict:
         "down_count": down_count,
         "zt_count": zt_count,
         "dt_count": dt_count,
-        "fx_contract": SCORE_VERSION,
+        "fx_contract": active_score_version(),
         "buy_count": total_buy,
         "sell_count": sell_n,
         "buy_sentiment_count": (buy_sentiment_count or 0),

@@ -112,9 +112,10 @@ source "$1" || { echo LIB_MISSING >&2; exit 9; }
 [ "${2:-}" = resolve ] && resolve_repo "${3:-}" 2>/dev/null
 compgen -v | sort
 EOS
-setA="$(env -u REPO -u GIT_REPO -u PY bash "$TMP/t6.sh" "$LIB")"
-setB="$(env -u REPO -u GIT_REPO -u PY bash "$TMP/t6.sh" "$LIB" resolve "$D3/repo/scripts/x.sh")"
-added="$(comm -13 <(printf '%s\n' "$setA") <(printf '%s\n' "$setB") | tr '\n' ',')"
+setA="$(env -u REPO -u GIT_REPO -u PY -u NOTIFY_SOURCE bash "$TMP/t6.sh" "$LIB")"
+setB="$(env -u REPO -u GIT_REPO -u PY -u NOTIFY_SOURCE bash "$TMP/t6.sh" "$LIB" resolve "$D3/repo/scripts/x.sh")"
+# NOTIFY_SOURCE 是 lib 头注释里登记的 export 例外(#245 溯源), 不计入「无副作用」断言。
+added="$(comm -13 <(printf '%s\n' "$setA") <(printf '%s\n' "$setB") | grep -v '^NOTIFY_SOURCE$' | tr '\n' ',')"
 [ "$added" = "GIT_REPO,REPO," ] \
   && ok "变量集合逐名 diff:仅新增 REPO/GIT_REPO" || bad "added=[$added]"
 
@@ -127,7 +128,7 @@ printf 'CHILD_BEFORE=%s\n' "$(bash -c 'printf %s "${REPO:-UNSET}"')"
 export REPO GIT_REPO
 printf 'CHILD_AFTER=%s\n' "$(bash -c 'printf %s "${REPO:-UNSET}"')"
 EOS
-o6="$(env -u REPO -u GIT_REPO -u PY bash "$TMP/t6b.sh" "$LIB" "$D3/repo/scripts/x.sh")"
+o6="$(env -u REPO -u GIT_REPO -u PY -u NOTIFY_SOURCE bash "$TMP/t6b.sh" "$LIB" "$D3/repo/scripts/x.sh")"
 printf '%s\n' "$o6" | grep -q '^CHILD_BEFORE=UNSET$' \
   && ok "lib assign-only:未 export → 子 shell 不可见(不擅自改 py 侧 os.environ 可见性)" || bad "child_before=[$o6]"
 printf '%s\n' "$o6" | grep -q "^CHILD_AFTER=$D3/trade-data$" \
@@ -152,6 +153,25 @@ p7_git="$([ -n "$r7_git" ] && cd -- "$r7_git" 2>/dev/null && pwd -P || echo "$r7
   && [ "$p7_repo" != "$p7_git" ] && [ "$p7_repo" != "$D7/real/trade" ]; } \
   && ok "REPO=物理姐妹 trade-data / GIT_REPO=物理仓(未静默推出仓目录)" \
   || bad "raw=[[$r7_repo] [$r7_git]] phys=[[$p7_repo] [$p7_git]] 期望 [[$D7/real/trade-data] [$D7/real/trade]]"
+
+echo "== T8 FX 激活 env 文件(存在=导出 1, 删除=关闭态) =="
+cat > "$TMP/t8.sh" <<'EOS'
+#!/usr/bin/env bash
+source "$1" || { echo LIB_MISSING >&2; exit 9; }
+resolve_repo "$2" 2>/dev/null
+bash -c 'printf "CHILD=%s\n" "${FX_ACTIVATION_ENABLED:-UNSET}"'
+EOS
+D8="$TMP/t8"
+mkdir -p "$D8/trade/scripts" "$D8/trade-data/data"
+mk_venv "$D8/trade"; mk_venv "$D8/trade-data"
+printf 'FX_ACTIVATION_ENABLED=1\n' > "$D8/trade-data/data/fx-activation.env"
+o8="$(env -u REPO -u GIT_REPO -u PY -u FX_ACTIVATION_ENABLED bash "$TMP/t8.sh" "$LIB" "$D8/trade/scripts/x.sh")"
+printf '%s\n' "$o8" | grep -q '^CHILD=1$' \
+  && ok "数据根 data/fx-activation.env 存在 → 开关导出到子进程" || bad "t8 on=[$o8]"
+rm -f "$D8/trade-data/data/fx-activation.env"
+o8b="$(env -u REPO -u GIT_REPO -u PY -u FX_ACTIVATION_ENABLED bash "$TMP/t8.sh" "$LIB" "$D8/trade/scripts/x.sh")"
+printf '%s\n' "$o8b" | grep -q '^CHILD=UNSET$' \
+  && ok "无该文件 → 不导出(仓库默认关闭态, 本地/CI 不受影响)" || bad "t8 off=[$o8b]"
 
 echo "== 汇总: PASS=$pass FAIL=$fail =="
 [ "$fail" -eq 0 ]

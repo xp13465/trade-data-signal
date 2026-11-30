@@ -37,7 +37,9 @@ def compute():
             continue
         mid = m["id"]
         if mid == "usdcnh":
-            continue  # HC18: missing FX is excluded, never scored as zero/neutral.
+            import os
+            if os.environ.get("FX_ACTIVATION_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on"):
+                continue  # 未激活: 缺 FX 直接排除, 绝不按 0/中性补位(HC18 fail-closed)。
         s = normalized(mid)
         if not s.empty:
             series[mid] = s
@@ -76,10 +78,23 @@ def compute():
 
 
 def store(score: pd.Series, components_df: pd.DataFrame = None) -> int:
+    from ..fx_contract import active_score_version, activation_enabled, HISTORY_START, score_write_where
     conn = get_conn()
     now = datetime.now().isoformat()
+    ymd = lambda d: d.replace("-", "") if isinstance(d, str) else d.strftime("%Y%m%d")
+    active = activation_enabled()
+    # fail-closed: 激活后当日缺已核验 usdcnh 行 ⇒ 该日不写「完整分」(绝不按部分分冒充)。
+    verified_days = set()
+    if active:
+        verified_days = {r[0] for r in conn.execute(
+            "SELECT date FROM daily_metric WHERE metric_id='usdcnh' AND value IS NOT NULL")}
     rows = []
     for date, val in score.dropna().items():
+        # 激活时的历史修订范围 = B-120(2015-04-27 起);该日之前的已发布分数保持原样。
+        if active and ymd(date) < HISTORY_START:
+            continue
+        if active and ymd(date) not in verified_days:
+            continue
         # 口径漂移修复(2026-09-30): 先舍入再判定, 与入库 value 同口径(见 sentiment.store 同款注释)。
         v = round(float(val), 2)
         comps = {}
@@ -88,9 +103,8 @@ def store(score: pd.Series, components_df: pd.DataFrame = None) -> int:
                 cv = components_df.at[date, c]
                 if pd.notna(cv):
                     comps[c] = round(float(cv), 2)
-        from ..fx_contract import SCORE_VERSION
-        comps["_fx_contract"] = SCORE_VERSION
-        comps["_fx_available"] = False  # partial calculation is not a complete market score
+        comps["_fx_contract"] = active_score_version()
+        comps["_fx_available"] = active  # 激活后=完整评分;未激活=部分分不作完整市场分
         comp_json = json.dumps(comps, ensure_ascii=False)
         rows.append((date, "cross_market", v,
                      int(v < 20), int(v > 80), comp_json, now))
@@ -101,8 +115,7 @@ def store(score: pd.Series, components_df: pd.DataFrame = None) -> int:
         "ON CONFLICT(date, score_id) DO UPDATE SET value=excluded.value, "
         "is_freeze=excluded.is_freeze, is_overheat=excluded.is_overheat, "
         "components=excluded.components, updated_at=excluded.updated_at "
-        "WHERE json_valid(score_daily.components) AND "
-        "json_extract(score_daily.components, '$._fx_contract') = 'fx-excluded-v1'",
+        "WHERE " + score_write_where(),
         rows,
     )
     changed = conn.total_changes - before

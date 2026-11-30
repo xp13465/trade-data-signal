@@ -31,8 +31,10 @@
 #   - env 提供值即便「看起来非法」也**只 warn 不 exit**(显式指令优先,可能指向 NFS / 延迟
 #     挂载等边界形态);**推导值非法 = FATAL**(此刻脚本无论继续与否都必然坏)。
 #   - 只定义 resolve_repo / _resolve_repo_fatal 两个符号,不污染调用者命名空间。
-#   - **唯一例外**:NOTIFY_SOURCE — 本 lib 赋值并 export(其用途即跨进程溯源:notify.py 台账
-#     source 取它;REPO/GIT_REPO 的 assign-not-export 语义不受影响)。#245 批2 W1(2026-10-10)。
+#   - **两个例外**:①NOTIFY_SOURCE — 本 lib 赋值并 export(其用途即跨进程溯源:notify.py 台账
+#     source 取它;#245 批2 W1 2026-10-10);②`data/fx-activation.env` 存在时整体导出里面的变量
+#     (FX 激活开关, v1.1.22 2026-11-30;仓库默认无此文件=关闭态)。REPO/GIT_REPO 的
+#     assign-not-export 语义不受影响。
 #
 # 出口:
 #   - 恒定一行 info 到 stderr:`resolve_repo: REPO=<v> (source=env|derived) GIT_REPO=<v> (source=...)`
@@ -81,6 +83,14 @@ resolve_repo() {
   # (notify.py 台账 source 字段)。env 优先(外层已注入则不覆盖);本行是 lib「绝不 export」
   # 契约的唯一例外(见头注释契约段的例外说明)。
   export NOTIFY_SOURCE="${NOTIFY_SOURCE:-$(basename -- "${caller:-$0}")}"
+
+  # FX 激活开关(v1.1.22, 2026-11-30 用户拍板): 数据根 data/fx-activation.env 存在则整体导出。
+  #   · 云上激活 = 在该文件写 `FX_ACTIVATION_ENABLED=1`(systemd 侧用 EnvironmentFile 读同一文件);
+  #   · 仓库默认不带该文件 ⇒ 关闭态, 本地/CI 行为不变;回退 = 删文件或置 0。
+  #   · 这是 lib「绝不 export」契约的第二个例外(第一个=NOTIFY_SOURCE),用途即跨进程同源开关。
+  if [ -f "${REPO:-}/data/fx-activation.env" ]; then
+    set -a; . "${REPO}/data/fx-activation.env"; set +a
+  fi
 
   printf 'resolve_repo: REPO=%s (source=%s) GIT_REPO=%s (source=%s)\n' \
     "${REPO:-}" "$_src_repo" "${GIT_REPO:-}" "$_src_git" >&2

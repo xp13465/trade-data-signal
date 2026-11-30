@@ -84,6 +84,17 @@
 - 🔹 **场外基金评分排行（#79 方案C 全量化）** — 对全市场约 2.7 万只场外公募基金（申赎型）按「6 维业绩/风险调整/回撤/稳定性/规模流动性/费率 + 5 风险指标夏普/索提诺/卡玛/信息比率/Alpha + 经理 6 维 + 半凯利仓位 + 市场乘数」综合评分；登录用户经 CF Workers + D1 服务端分页查询全市场（每页 50，支持排序/搜索/类型筛选），点击任一基金卡片弹出「决策头/凯利仓位/六维雷达/风险与经理六维/净值走势/基础信息」6 区块详情；API 不可用时自动降级 Top100 兜底数据不白屏。数据源覆盖 akshare 基金基础信息（公司/经理/费率/规模等）。**2026-10-19 新增条件筛选器（#266 一期）**：场外 tab「筛选」按钮展开条件面板（桌面内联 / 手机底部抽屉，默认收起、不影响默认榜单视图），按 8 组条件筛全市场——基础（成立规模/年限）、收益（近 1 月～成立以来 8 档）、风险（近 1/3 年波动率、近 3 年最大回撤、夏普/索提诺/卡玛/信息比率）、评分（综合分/星级/6 子分）、经理（评分/任职与从业年限/在管规模/最佳回报）、费用（4 类费率）、评级（任一机构评级/晨星/五星家数「不低于 N」）、仓位（半凯利/建议仓位），外加类型多选、申购状态多选、基金公司、代码/名称搜索；结果列表与默认榜单同一套排序键（8 项，工具栏右上角下拉）、50/页、行点开仍是同一详情弹窗；每条件旁公示字段覆盖率 + 生效条件显式提示「另有 N 只因该字段缺失被排除」（防入样宇宙静默缩水，§23.6）；API 不可用时明示降级为 Top100 兜底。数据链路：新 D1 表 `fund_screener`（与 fund_score 同库不同表，**不新建数据库**）+ `scripts/sync_fund_screener_to_d1.sh` 全市场平表同步（**每只基金取各自最近可用分区**，工作日也覆盖全市场 ~2.7 万只、不再只剩头部 2000 只），挂在 `scripts/pf_score_daily.sh` 末尾（16:00 后、避 17:50），同步失败不阻塞评分主流程。查询端点 `GET /api/fund_screener`（登录特权同 fund_score；全部条件经白名单 → 服务端参数化，无一处拼接请求值）。二期预留：多窗口正收益期占比、行业维度筛选、预设保存/分享、基金对比、换手率/重仓股重叠
 - 🔹 **基金全史净值走势（#11，2026-08-25；2026-09-23 桶化）** — 基金评分弹窗「净值走势」区块：26,118 只基金全史日净值（单位净值+累计净值，`fund_daily_nav` 表 2,177 万行逐只切片后按 FNV-1a hash(code) 末 8bit 分 **256 桶** `R2 nav_bucket/{xx}.json`，每桶 {code: payload} map，桶内每只 payload 与原 per-code 同构），period tab 30 日/3 月/6 月/1 年/3 年/5 年/全部切换（复刻 #10 ETF 弹窗长历史交互：点开才拉、按桶缓存、轻量 SVG 与 echarts 双版本随皮肤）；前端先按 `_fundNavBucket` 定位桶内读取、miss 回退 per-code 双读口径；R2 增量指纹上传只传真变化桶（清盘老基金序列冻结自然跳过），每日 update_all 盘后链自动刷新；当日净值晚间公布，入图最新通常 T-1。配套机检 `check_fund_nav`（抽样 DB↔产物逐位一致+覆盖率校验）挂 deploy 校验链
 
+#### v1.1.22(2026-11-30 合入)
+
+- 🔹 **USD/CNH 离岸人民币口径修复 + 历史情绪分修订（FX 恢复工程阶段二，2026-11-30 用户拍板「全按建议」）** — 旧的 `usdcnh` 序列实为**央行中间价（CNY、每 100 USD）**、天然滞后一天、含 105 个周六行、盘中还混入过 1 行在岸实时价（888 条 = 887 条 akshare 约百美元报价 + 1 条 6.6724），不是离岸 CNH；2026-11-11 起因合同未验证被整体隔离（四类分数不可用）。本次按已核验合同恢复：
+  - **合同**：USD/CNH 离岸即期、**每 1 USD**、新浪 `fx_susdcnh` 日线（`source_id=sina:NewForexService.getDayKLine:fx_susdcnh`），日界 = **纽约 17:00 收盘**（北京次日 05:00/06:00，随美国夏令时；不是 CFETS 在岸 16:30、不是 WMR 伦敦 16:00 fix）。日 K 作为唯一 canonical 序列，禁止用分钟线合成或与实时报价混拼。
+  - **as-of 防前视**：评分日 D 只用**严格早于 D 的最新完整日线**（D 日用 bar D-1），绝不把 bar D 用于 D 日评分（bar D 覆盖 D+1 清晨，相对 A 股收盘是未来数据）；缺失超过 4 个日历日 ⇒ 当日 FX 视为不可用（fail-closed，不填 0/中性/前值）。
+  - **历史范围 B-120**：自 **2015-04-27** 起（此时 120 个观察窗口完整）按新口径重算跨市场分 / 恐贪分 / 全市场高低位预警（预热期 usdcnh 行自 2014-11-07 写起，但 2015-04-27 之前的已发布分数保持原样）。
+  - **历史修订公告（用户可见）**：`s.cross_market` / `s.fear_greed` 历史信号行按新分数重写（一次性预登记为 `history_overwrite_audit` 预期差异，不按故障告警）；已发出的邮件/飞书/浏览器通知不补发、冻结交易账本与凯利/HOT 数字不受影响（凯利入样宇宙显式排除 `s.*` / `g.*`）。
+  - **公示（§21）**：purpose-notes 全球/情绪板块说明 + 高低位预警 tooltip（阈值与回测 N10 胜率随 `backtest_alert` 重跑结果同步）+ AI 日报口径提示同批更新。
+  - **开关与回退**：代码总开关 `FX_ACTIVATION_ENABLED`（默认关；关=四类分数不可用，前端自动 unknown 不画零线）。数据回退 = `daily_metric` 旧 `usdcnh` 备份表 + `score_daily` 四类目标日备份 + `signal_daily` 三 ID 备份，恢复后关闭开关。
+  - **测试基准仍 v1.1.7**（默认组合/算法未改，仅上游情绪分数据口径修正）；产品版本 v1.1.22。
+
 #### v1.1.21(2026-11-30 合入)
 
 - 🔹 **入样宇宙变更:csi_000813(细分化工)结构性移出信号宇宙(§23.6,2026-11-30 用户拍板方案 A)** — 旧债调研 `/tmp/debt6-research-report-20261129.md` §6 证据:该指数映射化工 ETF 上市晚(最早 2021-03-03 上市)、匹配置信度低(track_low_confidence=true)、2012–2016 早年信号在冻结表无对应可交易 ETF 键(2026-11-19 起仍有 3 个近期冻结键) → 云上 11-27 仍产 buy 信号,`frozen_missing` 每天留报 `20261019|csi_000813|buy_aux` 噪声。处置五件:①显式声明 `config/universe_rules.yaml` excluded_categories「细分化工结构性移出」(mode absent + 上市晚/低置信理由 + structural_exit 标记);②`config/indicators.yaml:297` enabled:false 停采/停产信号;③强制公示 purpose-notes.js `lab.sigkelly` + lab.js AI仓位 tooltip + app.js AI建议 tooltip(三处均含「细分化工(csi_000813)」);④对称校验 `check_universe_alignment.py` 新增断言5(配置/停采/宇宙声明/三处公示五面对称,把指数加回或漏公示即 FAIL);⑤变更联动:凯利回测/首页 AI 建议/降亏统计/过拟合监控/数据缺口检查均共读 universe_rules 自动生效,冻结缺失事件读侧剪枝 + 冻结表孤儿检测对该结构移出豁免(其余指数真故障判别维度不变)。回退=恢复 indicators.yaml enabled:true + 删 universe_rules 条目 + 重跑 `build_board_etf_map.py`/`signal_kelly_backtest.py`/export。**不改默认组合/算法,测试基准仍=v1.1.7**(§5.4⑥ v1.1.1 先例:入样人口口径变更发版本标记,不回测基准定义)。
@@ -338,6 +349,7 @@ snapshot.js / ticker-check.js / verify_sigkelly_y1_render.mjs），纯验收不�
 | [nkuguanrui/ivx](https://github.com/nkuguanrui/ivx) | QVIX 备 A 方差互换自算参考（CBOE VIX 方差互换法 + sse 期权 IV 加权，`multisource.py` 自算实现参考其思路） | 开源项目 |
 | [gold-api](https://gold-api.com) | 首页全球盘面跑马灯现货黄金/白银备源（XAU/XAG 现货，东财挂时兜底，CORS 直连） | 公开接口 |
 | [open.er-api](https://open.er-api.com) | 首页全球盘面跑马灯离岸人民币/美元日元备源（USD 基准汇率日更，东财挂时兜底，CORS 直连） | 公开接口 |
+| [新浪外汇 USD/CNH](https://finance.sina.com.cn/money/forex/hq/USDCNH.shtml) | USD/CNH 离岸即期日线（`NewForexService.getDayKLine`，每 1 USD，纽约 17:00 收盘随美国夏令时）——跨市场分 / 恐贪分 / 全市场高低位预警的汇率输入（2026-11-30 起，替代旧央行中间价 CNY/百美元序列） | 公开接口 |
 
 > 数据源细节、采集时点与合规说明见 [`docs/data-sources.md`](docs/data-sources.md)。
 

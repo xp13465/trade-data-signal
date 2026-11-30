@@ -11,8 +11,10 @@ _MIN_PERIODS = 10  # 涨停板池等快照指标历史仅近 2 周，放宽 min_
 
 
 def load_metric_series(metric_id: str) -> pd.Series:
-    if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
-        # Legacy and staged FX histories are not active indicators.
+    import os
+    if metric_id.startswith("usdcnh.") or (metric_id == "usdcnh" and
+            os.environ.get("FX_ACTIVATION_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on")):
+        # 非正式 FX 序列(实时报价/候选日线)永不进评分; 正式 usdcnh 仅激活态可读。
         return pd.Series(dtype=float)
     conn = get_conn()
     rows = conn.execute(
@@ -29,8 +31,10 @@ def load_metric_value(metric_id: str) -> pd.Series:
 
     与 load_metric_series 区别：过滤 value IS NULL（signals 需严格数值序列，避免 NaN 污染 RSI）。
     """
-    if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
-        # Legacy and staged FX histories are not active indicators.
+    import os
+    if metric_id.startswith("usdcnh.") or (metric_id == "usdcnh" and
+            os.environ.get("FX_ACTIVATION_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on")):
+        # 非正式 FX 序列(实时报价/候选日线)永不进评分; 正式 usdcnh 仅激活态可读。
         return pd.Series(dtype=float)
     conn = get_conn()
     rows = conn.execute(

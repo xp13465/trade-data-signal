@@ -46,7 +46,7 @@ def compute_fear_greed() -> int:
         INPUT_SCORES,
     ).fetchall()
 
-    from ..fx_contract import guard_score, SCORE_VERSION
+    from ..fx_contract import guard_score
     rows = [guard_score(r) if r["score_id"] == "cross_market" else dict(r) for r in rows]
     rows = [(r["date"], r["score_id"], r["value"]) for r in rows]
 
@@ -64,17 +64,24 @@ def compute_fear_greed() -> int:
     score = score.where(avail_count >= 4)
 
     # 写入 score_daily
+    from ..fx_contract import active_score_version, activation_enabled, HISTORY_START, score_write_where
+    active = activation_enabled()
+    if active and "cross_market" in pivoted.columns:
+        # fail-closed: 跨市场分缺失(未核验/未算)时当日不出恐贪分, 不用其余分项拼部分分。
+        score = score.where(pivoted["cross_market"].notna())
     now = datetime.now().isoformat()
     write_rows = []
     for date, val in score.dropna().items():
         if pd.isna(val):
             continue
+        if active and str(date).replace("-", "") < HISTORY_START:
+            continue  # B-120 范围外保持原样
         # 口径漂移修复(2026-09-30): label 改由舍入后的入库值判定, 与 value 同口径;
         # 否则 val=25.004 入库 25.0 却标"恐惧"(阈值 <=25 应为"极度恐惧"), 且与
         # market_summary 用库内 value 重算的 fear_greed_label 不一致(§22 多展示位一致)。
         v = round(float(val), 2)
         label = get_label(v)
-        meta = json.dumps({"_fx_contract": SCORE_VERSION, "_fx_available": False, "label": label, "available_scores": int(avail_count.get(date, 0))}, ensure_ascii=False)
+        meta = json.dumps({"_fx_contract": active_score_version(), "_fx_available": active, "label": label, "available_scores": int(avail_count.get(date, 0))}, ensure_ascii=False)
         write_rows.append((date, OUTPUT_SCORE_ID, v, 0, 0, meta, now))
 
     before = conn.total_changes
@@ -84,8 +91,7 @@ def compute_fear_greed() -> int:
         "ON CONFLICT(date, score_id) DO UPDATE SET value=excluded.value, "
         "is_freeze=excluded.is_freeze, is_overheat=excluded.is_overheat, "
         "components=excluded.components, updated_at=excluded.updated_at "
-        "WHERE json_valid(score_daily.components) AND "
-        "json_extract(score_daily.components, '$._fx_contract') = 'fx-excluded-v1'",
+        "WHERE " + score_write_where(),
         write_rows,
     )
     changed = conn.total_changes - before

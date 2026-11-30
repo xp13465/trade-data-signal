@@ -1446,7 +1446,13 @@ def compute():
 @evidence_stage(data_root=lambda: Path(__file__).absolute().parents[2], stage="signal",
                 chain_id="market_signal_freeze_plan", object_id="signal_daily")
 def store(signals) -> int:
-    signals = [row for row in signals if row[1] not in ("g.usdcnh", "s.cross_market", "s.fear_greed")]
+    from ..fx_contract import activation_enabled
+    # 未激活: 保留隔离期策略(s.cross/s.fear 历史原件不动, 也不进库);
+    # 已激活: s.cross/s.fear 是真实情绪分信号, 按新分数全史重写(用户 2026-11-30 拍板)。
+    # g.usdcnh 不在本次恢复范围(信号口径未拍板), 始终排除。
+    _fx_active = activation_enabled()
+    _blocked = {"g.usdcnh"} if _fx_active else {"g.usdcnh", "s.cross_market", "s.fear_greed"}
+    signals = [row for row in signals if row[1] not in _blocked]
     capture_loaded("signal_daily", signals)
     conn = get_conn()
     capture_connection(conn)
@@ -1467,7 +1473,9 @@ def store(signals) -> int:
     stored_signals = []
     for row in signals:
         original = history_reasons.get(tuple(row[:3]))
-        if isinstance(original, str) and original != row[3] and without_cross_annotation(original) == row[3]:
+        # 激活后情绪分改用新口径, reason 文本变化属预期历史修订, 不再回填旧 reason。
+        if (not _fx_active and isinstance(original, str) and original != row[3]
+                and without_cross_annotation(original) == row[3]):
             row = (*row[:3], original)
             preserved += 1
         stored_signals.append(row)
@@ -1479,7 +1487,12 @@ def store(signals) -> int:
         audit_available = True
     except Exception as e:  # noqa: BLE001
         print(f"[history-audit] signal_daily 历史行快照(前)失败(不阻断): {type(e).__name__} {e}")
-    conn.execute("DELETE FROM signal_daily WHERE index_id NOT IN ('g.usdcnh','s.cross_market','s.fear_greed')")  # 保留不可验证的FX及衍生历史原件，其余按既有逻辑重算
+    if _fx_active:
+        # 激活: 只保留 g.usdcnh 原件; s.cross/s.fear 按新分数重写(一次性预期差异已预登记审计)。
+        conn.execute("DELETE FROM signal_daily WHERE index_id != 'g.usdcnh'")
+    else:
+        # 未激活: 保留不可验证的FX及衍生历史原件，其余按既有逻辑重算
+        conn.execute("DELETE FROM signal_daily WHERE index_id NOT IN ('g.usdcnh','s.cross_market','s.fear_greed')")
     # INSERT OR REPLACE: 全历史 band 信号(接回->buy_aux)可能与标准 buy_aux(布林下轨回归)
     # 同天同品种冲突(30个, cgb_idx 历史)。band 信号后 append, 覆盖标准 buy_aux
     # (cgb 波段仓管是国债主要信号, 有 ratio 仓位比例)。其他品种无 band 无影响。
