@@ -162,3 +162,38 @@ def test_main_repo_default_not_mac_literal():
     got = Path(proc.stdout.strip())
     expected = pick_repo._derive_data_root(pick_repo.CODE_ROOT, pick_repo.INVOKED_ROOT)
     assert got == expected, f"无 env 时默认 MAIN_REPO 应=派生数据根 {expected}, 实际 {got}"
+
+
+# ── #384 批5: invoked_root() 调用侧字面根 + staticdata_root() 第三语义 ─────────
+
+def test_invoked_root_keeps_symlink_literal(tmp_path):
+    """#321 硬约束: 调用侧字面根不 resolve symlink(linkrepo/scripts -> realrepo/scripts 时取 linkrepo)。"""
+    real = tmp_path / "realrepo"
+    (real / "scripts").mkdir(parents=True)
+    link = tmp_path / "linkrepo"
+    link.mkdir()
+    (link / "scripts").symlink_to(real / "scripts")
+    got = pick_repo.invoked_root(link / "scripts" / "alert_noise_count.py")
+    assert got == link, f"invoked_root 穿透了 symlink: {got}"
+    assert got != real
+
+
+def test_staticdata_root_sibling_and_env_override(tmp_path, monkeypatch):
+    """staticdata 独立仓: 默认 = 代码根兄弟目录; env STATICDATA_REPO 最高优先。"""
+    code = tmp_path / "code" / "trade-data-signal"
+    code.mkdir(parents=True)
+    monkeypatch.delenv("STATICDATA_REPO", raising=False)
+    monkeypatch.setattr(pick_repo, "code_root", lambda: code)
+    assert pick_repo.staticdata_root() == tmp_path / "code" / "trade-data-signal-staticdata"
+
+    monkeypatch.setenv("STATICDATA_REPO", str(tmp_path / "sd-override"))
+    assert pick_repo.staticdata_root() == tmp_path / "sd-override"
+
+
+def test_staticdata_root_no_mac_literal_in_source():
+    """源码不再含 staticdata 仓写死 mac 默认(4 处调用点同批收编)。"""
+    for rel in ("scripts/pick_repo.py", "scripts/check_large_json_excluded.py",
+                "scripts/large_json_excludes.py", "scripts/staticdata_write_guard.py",
+                "scripts/upload_r2.py"):
+        src = (SCRIPTS.parent / rel).read_text(encoding="utf-8")
+        assert "/Users/linhuichen/code/trade-data-signal-staticdata" not in src, rel

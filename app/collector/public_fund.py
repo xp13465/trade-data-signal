@@ -74,13 +74,17 @@ from .fund_pct import PrevNavCache, fill_row_prev_pct
 from scripts.ops_fund_evidence import capture as _fund_capture, observe as _fund_observe
 
 # ── 路径与常量 ──────────────────────────────────────────────────────────────────
-_ROOT = Path(__file__).absolute().parent.parent.parent
-sys.path.insert(0, str(_ROOT / "scripts"))  # util_atomic 原子写公共模块(2026-09-22 非 kelly 链路统一)
+# #384 批5: 数据根委托 pick_repo.data_root()(env REPO → 布局派生), 不再自解 __file__;
+# 代码根仅用于 import scripts/ 公共模块(scripts 目录恒在代码根)。
+_CODE_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
 from util_atomic import atomic_write_json  # noqa: E402
+_ROOT = data_root()
 _DATA_DIR = _ROOT / "data"
 DB_PATH = _DATA_DIR / "public_fund.db"
 LOCK_PATH = _DATA_DIR / "public_fund.lock"
-STATIC_DATA_DIR = Path(__file__).absolute().parent.parent.parent / "static-site" / "data"
+STATIC_DATA_DIR = _ROOT / "static-site" / "data"
 PROGRESS_PATH = Path("/tmp/fund-collect-progress.json")
 
 # 申万一级 31 行业 code -> 名称映射(与 industry_extras.py SW_EM_MAP 注释一致, 申万 2021 标准)
@@ -113,9 +117,9 @@ def _load_stock_industry_map() -> dict[str, str]:
     映射率实测 100%(top100 全命中, 5210 成分股覆盖全 A 股)。
     文件不存在或读失败返回空 dict(holdings.stock_industry 留空字符串, 不影响导出)。
     """
-    # 优先 trade-data/data/(主库, §9 cwd 约定), 回退 _DATA_DIR(trade/data/)
+    # #384 批5: 数据根单源 data_root()/data/sw_components.json(env REPO → 布局派生),
+    # 不再写死机器路径; 旧「trade/data 回退」语义由 data_root() 的布局派生覆盖。
     candidates = [
-        Path("/Users/linhuichen/code/trade-data/data/sw_components.json"),
         _DATA_DIR / "sw_components.json",
     ]
     sw_path = next((p for p in candidates if p.exists()), None)
@@ -1262,6 +1266,76 @@ def _e3_write_marker(rows: dict, now: dt.datetime | None = None) -> None:
         "success": True,
         "rows": {k: int(rows.get(k) or 0) for k in ("hs300", "csi500", "gem")},
     })
+
+
+# ── E3 降级状态(2026-11-30 P2-2: 指数失败只告警, 不阻断净值导出/发布) ─────────────
+# 背景: 11-30 16:20 公募日更 exit=124 —— [E] 净值已入库, [E3] baostock 指数超时,
+# 整链因指数失败跳过 export+deploy, 当日公募产物不发布。指数是反推算法基准, 不是主数据;
+# 净值才是主数据。故: 净值失败仍阻断(exit 2/124 不变), 指数失败降级为
+#   「每日一次 warning 告警(dedup 86400) + 继续 export/deploy + 产物明确标注降级」。
+# 本文件记录每次 E3 尝试结果(成功/失败明细), 与 e3_index_daily_success.json 分工:
+# 后者只做「成功后供 17:00 跳过」, 本文件不参与跳过判定, 只供告警正文与 export 降级标记。
+E3_STATUS_PATH = _DATA_DIR / "e3_index_daily_status.json"
+
+
+def _e3_write_status(rows: dict, failed: dict, now: dt.datetime | None = None) -> None:
+    """写本次 E3 尝试状态(成功/失败)。写失败只打日志, 不影响采集与发布。"""
+    now = now or _e3_now()
+    payload = {
+        "date": now.strftime("%Y%m%d"),
+        "round": _e3_round_label(now),
+        "success": not failed,
+        "rows": {k: (v if isinstance(v, int) and not isinstance(v, bool) else None)
+                 for k, v in rows.items()},
+        "failed": {k: str(v) for k, v in failed.items()},
+        "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    try:
+        atomic_write_json(E3_STATUS_PATH, payload)
+    except OSError as exc:
+        print(f"[E3] 降级状态标记写入失败(不影响采集/发布): {exc}", flush=True)
+
+
+def _e3_degraded_for_export(now: dt.datetime | None = None) -> dict | None:
+    """读当日 E3 降级状态; 缺失/损坏/跨日/成功/无失败明细 → None(不标注)。
+
+    兼容旧格式/坏文件: 任何缺键或类型不符一律按「无降级证据」处理, 只影响产物标注,
+    绝不影响导出本身(L60: 解析失败不得升级为故障, 也不得每轮重复炸)。
+    """
+    now = now or _e3_now()
+    try:
+        data = json.loads(E3_STATUS_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("date") != now.strftime("%Y%m%d"):
+        return None
+    if data.get("success") is not False:
+        return None
+    failed = data.get("failed")
+    if not isinstance(failed, dict) or not failed:
+        return None
+    return data
+
+
+def _annotate_position_estimate_degraded(pe: dict, status: dict | None) -> dict:
+    """E3 降级时给 position_estimate 产物打明确标记(不伪造/不删除任何指数值)。
+
+    指数值仍来自 fund_index_daily 最后成功日期(即 current.date), 只新增来源状态字段,
+    供前端/排查一眼区分「今天的指数没采到」与「算法没算」。
+    """
+    if not status:
+        return pe
+    meta = pe.setdefault("meta", {})
+    meta["index_degraded"] = True
+    meta["index_degraded_reason"] = "；".join(
+        f"{k}: {v}" for k, v in sorted((status.get("failed") or {}).items()))
+    meta["index_status_date"] = status.get("date")
+    current = pe.get("current")
+    if isinstance(current, dict):
+        current["index_stale"] = True
+    return pe
 
 
 # ── Fetcher E3: 基准指数日频 (baostock 沪深300) ──────────────────────────────────
@@ -4790,8 +4864,9 @@ def pipeline_daily(*, budget_seconds: float = 290.0) -> dict:
     stats["fund_estimation_nav"] = fetch_estimation()
     # 三指数日频刷新(反推算法基准, baostock ~5s, 每日必采避免 fund_index_daily 滞后)。
     # 2026-11-13 有条件跳过: 17:00 补档且「同交易日 16:20 轮 E3 已成功」(当日标记, 跨日失效)时
-    # 跳过 E3(fund_index_daily 恒 T-1, 17:00 档增量价值≈0); 其余一律照跑, 失败仍走
-    # main daily 分支的 exit 2/124 映射(:5829-5834 一行不改), 防旧数据闭锁不动。
+    # 跳过 E3(fund_index_daily 恒 T-1, 17:00 档增量价值≈0); 其余一律照跑。
+    # 2026-11-30 P2-2: E3 失败由「整链阻断(exit 2/124)」降级为「告警 + 继续 export/deploy」
+    # (净值失败仍由 fetch_daily_nav 抛出, 走 main 原 exit 码映射, 一行不改)。
     _e3_marker = _e3_skip_check()
     if _e3_marker is not None:
         _e3_rows = _e3_marker["rows"]
@@ -4800,15 +4875,32 @@ def pipeline_daily(*, budget_seconds: float = 290.0) -> dict:
         for _idx in ("hs300", "csi500", "gem"):
             stats[f"index_{_idx}"] = f"skipped({_e3_rows[_idx]})"
     else:
+        # 2026-11-30 P2-2(体检 A): 指数是反推算法基准, 不是主数据。单指数失败只降级
+        # 告警 + 继续净值导出/发布(净值失败仍在 fetch_daily_nav 处抛出 → main exit 2/124);
+        # 失败明细入 e3_index_daily_status.json, 供 shell 告警正文与 export 降级标记。
         _e3_rows: dict = {}
+        _e3_failed: dict = {}
         for _idx in ("hs300", "csi500", "gem"):
-            _e3_rows[_idx] = fetch_index_daily(index_id=_idx, deadline=deadline)
-            stats[f"index_{_idx}"] = _e3_rows[_idx]
-        # 成功标记写入失败只降级为「17:00 补档照跑 E3」(安全方向), 不让已成功的采集变 exit≠0。
-        try:
-            _e3_write_marker(_e3_rows)
-        except OSError as exc:
-            print(f"[E3] 成功标记写入失败(17:00 补档将照跑 E3 兜底): {exc}", flush=True)
+            try:
+                _e3_rows[_idx] = fetch_index_daily(index_id=_idx, deadline=deadline)
+                stats[f"index_{_idx}"] = _e3_rows[_idx]
+            except Exception as exc:  # noqa: BLE001 — 指数域任何失败都不阻断净值主链
+                _e3_failed[_idx] = f"{type(exc).__name__}: {exc}"
+                stats[f"index_{_idx}"] = f"failed({type(exc).__name__})"
+                print(f"[E3] {_idx} 采集失败(降级: 不阻断净值导出/发布): "
+                      f"{_e3_failed[_idx]}", flush=True)
+        if _e3_failed:
+            stats["index_degraded"] = True
+            _e3_write_status(_e3_rows, _e3_failed)
+            print(f"[E3] 降级汇总: 失败 {sorted(_e3_failed)} 成功 {sorted(_e3_rows)} "
+                  f"(净值照常导出/发布, 产物 meta.index_degraded=true)", flush=True)
+        else:
+            # 成功标记写入失败只降级为「17:00 补档照跑 E3」(安全方向), 不让已成功的采集变 exit≠0。
+            try:
+                _e3_write_marker(_e3_rows)
+            except OSError as exc:
+                print(f"[E3] 成功标记写入失败(17:00 补档将照跑 E3 兜底): {exc}", flush=True)
+            _e3_write_status(_e3_rows, {})
     # 估算仓位变化（用 fund_position_history 最新两期 cninfo 季报环比）
     conn = get_conn()
     rows = conn.execute(
@@ -5342,6 +5434,22 @@ def _compute_position_estimate(conn: sqlite3.Connection) -> dict | None:
             "note": "hs300单因子OLS最稳(β_hs300~1.06-1.13, 波幅7%), lg全overlap中位数校准吸收β偏差; 固定200只面板口径一致; csi500/gem已采集备用",
         },
     }
+
+
+def compute_position_estimate_for_publish(conn: sqlite3.Connection) -> dict | None:
+    """发布口径的预估仓位 = 反推结果 + 当日 E3 降级标记(单一入口)。
+
+    ⚠️ 两个写者必须共用本函数(2026-11-30 审查 F1):
+      · `export_json_files`(collector 日更内先导出一次);
+      · `static-site/export.py` → `app/queries.public_fund_position_estimate()`
+        (deploy 链 export.py --incremental 会**重算并整体覆盖**同一产物)。
+    若只在 collector 侧标注, deploy 重导出会把标记覆盖掉 ⇒ 发布产物无标记而告警/文档宣称有(§22)。
+    故把「标注」下沉到这一处, 两个写者都经过它; queries 侧 import 本函数(不再直接调 _compute)。
+    """
+    pe = _compute_position_estimate(conn)
+    if pe:
+        _annotate_position_estimate_degraded(pe, _e3_degraded_for_export())
+    return pe
 
 
 def _compute_position_backtest(conn: sqlite3.Connection) -> dict | None:
@@ -5982,7 +6090,8 @@ def export_json_files() -> None:
         scale_change_ts = _compute_scale_change_ts(conn)
         industry_rotation_ts = _compute_industry_rotation_ts(conn)
         # 方案A: 今日预估仓位 (复用 conn, 必须在 close 前算, 2026-08-02 修 latent bug)
-        position_estimate = _compute_position_estimate(conn)
+        # 2026-11-30 F1: 走发布口径单一入口(含 E3 降级标注), 与 deploy 链重导出同源。
+        position_estimate = compute_position_estimate_for_publish(conn)
     finally:
         conn.close()
     if backtest:
@@ -6004,6 +6113,8 @@ def export_json_files() -> None:
     # 方案A: 今日预估仓位 + 历史预估时序 (净值回归反推 + lg 校准, 独立计算非 7 元组)
     # position_estimate 已在 try 块内算好 (复用 conn)
     if position_estimate:
+        # 2026-11-30 P2-2/F1: 降级标注已在 compute_position_estimate_for_publish 内完成
+        # (与 deploy 链 queries 重导出共用同一入口, 不会被覆盖)。
         atomic_write_json(STATIC_DATA_DIR / "public_fund_position_estimate.json", position_estimate, separators=(",", ":"))
         size = (STATIC_DATA_DIR / "public_fund_position_estimate.json").stat().st_size
         print(f"  [export] public_fund_position_estimate.json ({size} bytes)", flush=True)
@@ -6088,6 +6199,10 @@ def main():
             print(f"[daily] 采集失败: {exc}", file=sys.stderr, flush=True)
             sys.exit(124 if isinstance(exc, TimeoutError) else 2)
         print(f"[daily] stats: {stats}", flush=True)
+        if stats.get("index_degraded"):
+            # 2026-11-30 P2-2: 专有退出码 3 = 净值成功、指数降级。
+            # shell 据此发 warning 告警并继续 export/deploy; 2/124(净值失败)仍阻断。
+            sys.exit(3)
     elif cmd == "metrics":
         # 支持自定义 report_date
         report_date = None

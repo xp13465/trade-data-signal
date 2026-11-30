@@ -127,10 +127,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 # 2026-10-28 #321: 默认台账路径必须落在**调用侧数据树**, 不能穿透 symlink 落代码树。
-# #384 批4 判定: 保留 absolute() 字面路径 —— data_root() 会 resolve() 掉 <x>/scripts symlink 名
-# (linkrepo/scripts -> realrepo/scripts 时返回 realrepo), 与 #321 机检硬约束冲突。本文件
-# 不是候选列表型 REPO 解析, 不满足 data_root() 语义; 待批5 统一「调用侧字面根」helper 后再收编。
-ROOT = Path(__file__).absolute().parent.parent
+# #384 批5 收编: 委托 pick_repo.invoked_root(__file__) —— 它保留 absolute() 字面形状(不 resolve),
+# 不改变 #321 机检硬约束(test_254_c4); data_root() 会 resolve symlink 名故不适用于此读者。
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import invoked_root  # noqa: E402  (#384 批5: 调用侧字面根单源)
+
+ROOT = invoked_root(__file__)
 LEDGER_REL = Path("data") / "alerts" / "alert_ledger.jsonl"
 
 # 用户拍板阈值：机制噪音 0~3 条/天（真故障不设上限）。

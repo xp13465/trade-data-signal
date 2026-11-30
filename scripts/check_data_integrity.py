@@ -1887,8 +1887,8 @@ def check_fund_index_daily() -> CheckResult:
     采集节奏（**阈值依据，先考证非拍脑袋**）：
       · 写点 = app/collector/public_fund.py:fetch_index_daily（baostock 拉 hs300/csi500/gem
         三指数日频 INSERT OR REPLACE），由 scripts/public_fund_daily.sh 每交易日
-        16:30（主槽）+ 17:00（兜槽）触发 pipeline_daily → fetch_index_daily(end_date=今日)。
-      · 期望滞后 = 0（当日盘后采到 T）或 1（16:30 采时源未发全、17:00 兜槽补；或盘中读昨值）。
+        16:20（主槽）+ 17:00（兜槽）触发 pipeline_daily → fetch_index_daily(end_date=今日)。
+      · 期望滞后 = 0（当日盘后采到 T）或 1（16:20 采时源未发全、17:00 兜槽补；或盘中读昨值）。
       · 交易日口径（_lag_trading_days，与 check_accum_nav_map_fresh 同源）：长假后首个
         交易日不误报（自然日口径会把国庆后首个交易日误判成 8 天滞后）。
     阈值（**复用仓库既有 daily-freshness 常量，与 6 个同类 check 同源、非新造**）：
@@ -2784,7 +2784,8 @@ def detect_dirs(data_dir_arg: str | None) -> tuple[Path, Path]:
         if data_dir.exists():
             return data_dir, repo_data_dir
 
-    # 脚本所在仓库（scripts/ 的上两级）
+    # 脚本所在仓库（scripts/ 的上两级 = 代码根; #384 批5: 这是「代码仓自带产物」兜底探针,
+    # 主解析已委托 data_root()(见上 detect_dirs), 此处只扫代码仓内是否也有产物, 保留代码根语义）。
     script_root = Path(__file__).resolve().parent.parent
     data_dir = script_root / "static-site" / "data"
     repo_data_dir = script_root / "data"

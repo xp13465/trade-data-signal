@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .fx_contract import availability as fx_availability, filter_signals as fx_filter_signals, guard_score as fx_guard_score
 from .calendar import last_trading_day
-from .collector.fetchers import load_config
+from .collector.fetchers import STALE_METRIC_IDS, load_config
 from .compute import signal_stats as sigstats
 from .compute.market_summary import generate_summary, summary_brief
 from .compute.futures_position import compute_role_ih_detail
@@ -109,8 +109,15 @@ def range_for(rng: str):
 
 
 def metric_series(conn, metric_id, start, end, *, cache=None):
-    """daily_metric 序列。cache 非空时优先读缓存（全量），按 start/end 字符串切片。"""
+    """daily_metric 序列。cache 非空时优先读缓存（全量），按 start/end 字符串切片。
+
+    陈旧/脏键显式排除(2026-11-30 数据卫生批): usdcnh 旧历史合同未验证(专用合同写入器
+    另走 fx_contract), 以及 fetchers.STALE_METRIC_IDS(invalid_metric / 旧 a_bj_* 组)
+    一律不返回 —— 与写入侧停写同一份清单, 防按前缀/全表取数读到陈旧口径。
+    """
     if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
+        return []
+    if metric_id in STALE_METRIC_IDS:
         return []
     if cache is not None:
         key = ("metric", metric_id)
@@ -2941,10 +2948,12 @@ def public_fund_position_estimate():
     返回 {report_date, current{position_estimate,raw_slope,lg_latest_position,...},
     history:[{date,position,raw_slope}], vs_lg:[{date,estimate,lg,diff}], meta}。
     需先跑 `python -m app.collector.public_fund backfill-nav` 回填历史净值 + fetch_index_daily 沪深300。"""
-    from .collector.public_fund import _compute_position_estimate, get_conn
+    # 2026-11-30 F1: 必须走发布口径单一入口(含当日 E3 降级标记), 与 collector 侧 export 同源;
+    # 直接调 _compute_position_estimate 会产出无降级标记的产物并在 deploy 链覆盖 collector 的标注。
+    from .collector.public_fund import compute_position_estimate_for_publish, get_conn
     conn = get_conn()
     try:
-        return _compute_position_estimate(conn)
+        return compute_position_estimate_for_publish(conn)
     finally:
         conn.close()
 

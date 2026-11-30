@@ -44,7 +44,7 @@ size_spread + s06_grid_selection_freeze.py 冻结值逐位对齐, 报告=docs/ke
   CONFIRM_DAYS    = 15                   # A 前提连续破坏确认期(q20-q60×cd 敏感性全部胜静态 NEW14)
   MIN_HOLD_DAYS   = 10                   # A 最短持有交易日
   PRE_OFF         = "new14"              # 方案2 前段种子(2026-09-02 用户拍板; 同 OFF_BASE)
-【复现命令】python3 scripts/gen_kelly_mode_s06_state.py            # 默认 REPO=/Users/linhuichen/code/trade-data
+【复现命令】python3 scripts/gen_kelly_mode_s06_state.py            # 默认 --repo/--git-repo = pick_repo 两根
            python3 scripts/gen_kelly_mode_s06_state.py --repo /path/to/trade-data [--git-repo /path/to/trade]
 【确定性声明】状态机只依赖收盘历史序列, 同输入同输出; 新交易日只 append, 重跑不改变历史 daily 数组
   (指数历史 K 线若被数据源复权修正则整段重算——诚实标注: 属数据源修正而非算法变化; 方案2 前段 prepend
@@ -64,6 +64,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from util_atomic import atomic_write_text  # noqa: E402  (原子写公共模块, 2026-09-21 signal_kelly 链路同类错误面根治)
+from pick_repo import data_root, code_root  # noqa: E402  (#384 批5: 两根唯一权威入口)
 
 # ── 关键参数种子(S06 单一事实源; 前端禁第二份硬编码, 公示文案数值须与本处逐位一致) ──
 THRESHOLD = -3.524224785046781   # 2016-2020 选段 q30 冻结值(codex s06_grid_selection_freeze.py)
@@ -154,10 +155,10 @@ def current_block(daily: list[dict]) -> dict:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="S06 降亏动态模式快照生成器(单源)")
-    ap.add_argument("--repo", default="/Users/linhuichen/code/trade-data",
-                    help="数据仓库根(static-site/data/index 输入与输出所在, 默认实时主库 trade-data)")
-    ap.add_argument("--git-repo", default="/Users/linhuichen/code/trade",
-                    help="git 仓库根(镜像输出 static-site/data/, 与 deploy.sh rsync 渠道一致)")
+    ap.add_argument("--repo", default=str(data_root()),
+                    help="数据仓库根(static-site/data/index 输入与输出所在, 默认 pick_repo.data_root())")
+    ap.add_argument("--git-repo", default=str(code_root()),
+                    help="git 仓库根(镜像输出 static-site/data/, 与 deploy.sh rsync 渠道一致, 默认 pick_repo.code_root())")
     args = ap.parse_args()
 
     csi = load_closes(args.repo, "csi1000")

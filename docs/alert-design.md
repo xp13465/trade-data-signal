@@ -1,5 +1,8 @@
 # 综合AI风险预警算法设计
 
+> **注记(2026-11-30)**:文中提及的 `app/compute/alert_score.py`、`app/compute/alert_reason.py` 已迁移到仓库内
+> `app/alert_score.py`、`app/alert_reason.py`(原 `app/compute/` 路径不存在);正文保留当时路径不改,按现路径查阅。
+
 > 调研+设计落档文档。只调研+设计,不写实现代码。基于全站现有数据/指标设计高位预警(过热/顶)+低位预警(冰点/底)综合算法。落档于 NOTES.md §43。
 
 ---

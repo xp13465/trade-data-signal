@@ -95,8 +95,7 @@ def layer2_predicates():
     mining_feat_dates = {name: set(series) for name, series in feats_mining.items()}
     # trades 路径: env TRADES_JSON 显式指定(worktree 隔离) → ROOT/static-site/data/(生产)
     trades_path = os.environ.get("TRADES_JSON") or os.path.join(ROOT, "static-site", "data", "signal_kelly_trades.json")
-    if not os.path.exists(trades_path):
-        trades_path = "/Users/linhuichen/code/trade/static-site/data/signal_kelly_trades.json"
+    # #384 批5: 原第二条 mac 硬编码回退与上一条(代码仓同路径)完全重复 ⇒ 删除, 不写死机器路径
     rows, fIdx = R.prepare_rows(trades_path)  # mode A + 8键基座(与生产 trades 同源)
     mD = len(fIdx)
 

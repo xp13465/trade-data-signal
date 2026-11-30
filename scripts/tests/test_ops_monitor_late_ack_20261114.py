@@ -257,5 +257,79 @@ class ExternalAlertTemplateTests(unittest.TestCase):
         self.assertIn("env.OPS_ALERT_ENABLED !== 'true'", worker)
 
 
+class SameRoundLateConfirmTests(unittest.TestCase):
+    """2026-11-30 P3-2: 客户端超时但服务端已入库 ⇒ 同轮 ACK 确认后判成功(不再假 exit=2)。"""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='ops-same-round-')
+        self.addCleanup(self.temp.cleanup)
+        self.secret = Path(self.temp.name) / 'token'
+        self.secret.write_text('fixture-token-0123456789')
+        self.secret.chmod(0o600)
+
+    def _snapshot(self):
+        return {'schema_version': 1, 'snapshot_id': str(uuid.uuid4()), 'collector_id': 'same-round-fixture',
+                'collected_at': m.utc_now(), 'code_ref': 'unknown', 'duration_ms': 1,
+                'coverage': {'counts': {'checks': 1}, 'limitations': []},
+                'checks': [{'id': 'service:test', 'name': 'Fixture', 'category': 'service',
+                            'status': 'ok', 'observed_at': m.utc_now(), 'summary': 'Fixture', 'evidence': {}}]}
+
+    def test_storethenhang_confirmed_by_same_round_ack(self):
+        # 真 socket: POST 处理完并入库, 但不回响应 ⇒ 客户端 TimeoutError; ACK 查得到 received=True。
+        with server('storethenhang') as port:
+            ingest = f'http://127.0.0.1:{port}/api/ops/ingest'
+            cfg = m.Settings(output_dir=str(Path(self.temp.name) / 'out'), secret_file=str(self.secret),
+                             ingest_url=ingest)
+            snap = self._snapshot()
+            result = m.network_bounded(m.Budget(4), ingest, m.validate_snapshot(snap), str(self.secret), test_local=True)
+            self.assertFalse(result['ok'])
+            self.assertEqual(result['error_kind'], 'TimeoutError')
+            confirm = m.confirm_delivery_late(cfg, snap['snapshot_id'], test_local=True)
+            self.assertTrue(confirm['ok'])
+            self.assertTrue(confirm['received'])
+
+    def test_run_once_timeout_but_confirmed_returns_zero(self):
+        # 单测: 投递超时 + ACK 确认已收 ⇒ run_once 退出码 0, delivery.ok=True/confirmed_by_ack。
+        snap = self._snapshot()
+        cfg = m.Settings(output_dir=str(Path(self.temp.name) / 'out2'), secret_file=str(self.secret),
+                         ingest_url='https://ss.fx8.store/api/ops/ingest')
+        with patch.object(m.Collector, 'collect', return_value=snap), \
+                patch.object(m, 'network_bounded', return_value={'ok': False, 'error_kind': 'TimeoutError', 'attempts': 3}), \
+                patch.object(m, 'confirm_delivery_late', return_value={'ok': True, 'received': True,
+                                                                       'received_at': '2026-11-30T06:15:00Z'}) as confirm, \
+                patch.object(m, 'reconcile_late_ack', return_value=None):
+            report, code = m.run_once(cfg, test_local_http=False)
+        confirm.assert_called_once()
+        self.assertEqual(code, 0)
+        self.assertTrue(report['delivery']['ok'])
+        self.assertTrue(report['delivery']['confirmed_by_ack'])
+
+    def test_ack_wrong_snapshot_id_is_not_received(self):
+        # 审查 F5①: ACK 返回 received=true 但 snapshot_id 不匹配 ⇒ ProtocolError, 不得判成功。
+        snap = self._snapshot()
+        with server('wrongidack') as port:
+            cfg = m.Settings(output_dir=str(Path(self.temp.name) / 'out-wrong'),
+                             secret_file=str(self.secret),
+                             ingest_url=f'http://127.0.0.1:{port}/api/ops/ingest')
+            confirm = m.confirm_delivery_late(cfg, snap['snapshot_id'], test_local=True)
+        self.assertFalse(confirm['ok'])
+        self.assertNotEqual(confirm.get('received'), True)
+        self.assertEqual(confirm.get('error_kind'), 'ProtocolError')
+
+    def test_run_once_timeout_and_ack_lost_still_fails(self):
+        # 负面控制: ACK 明确 received=False ⇒ 仍 exit 2, 不把真失联吞掉。
+        snap = self._snapshot()
+        cfg = m.Settings(output_dir=str(Path(self.temp.name) / 'out3'), secret_file=str(self.secret),
+                         ingest_url='https://ss.fx8.store/api/ops/ingest')
+        with patch.object(m.Collector, 'collect', return_value=snap), \
+                patch.object(m, 'network_bounded', return_value={'ok': False, 'error_kind': 'TimeoutError', 'attempts': 3}), \
+                patch.object(m, 'confirm_delivery_late', return_value={'ok': True, 'received': False}), \
+                patch.object(m, 'reconcile_late_ack', return_value=None):
+            report, code = m.run_once(cfg, test_local_http=False)
+        self.assertEqual(code, 2)
+        self.assertFalse(report['delivery']['ok'])
+        self.assertNotIn('confirmed_by_ack', report['delivery'])
+
+
 if __name__ == '__main__':
     unittest.main()

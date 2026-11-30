@@ -421,8 +421,8 @@
   <script>__tdsAsset.js('i18n.js');</script>
   <script>__tdsAsset.js('app.min.js');</script>
   <!-- B5: lab.min.js 不再预加载，切到 lab tab/#lab 直链时由 app.js dynamic 注入 -->
-  <meta name="lab-asset-url" content="./lab.min.js?v=20261130-a672">
-  <!-- P2-5: echarts.min.js 不再预加载（省 615KB 首屏 JS），renderTab 触发时由 app.js dynamic 注入 -->
+<meta name="lab-asset-url" content="./lab.min.js?v=20261130-a672">
+  <!-- P2-5/P2-1: echarts.min.js 不再预加载；market/sentiment/fund/lab 各自按需加载，overview 默认轻量 SVG 不加载 -->
   <meta name="echarts-asset-url" content="./vendor/echarts.min.js?v=20261130-a672">
 <!-- zz.bdstatic 百度站长已移到 inline-init.js（defer 统一外部化） -->
 <!-- A6 PWA: 注册 service worker, 移动端可安装+离线缓存关键资源

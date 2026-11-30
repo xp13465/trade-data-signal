@@ -279,8 +279,11 @@ def test_pair_backs_up_both_before_first_commit(client):
         f.put('public', key, b'{"generated_at":"old"}')
     assert m._upload_glob(d, ['overfit_monitor.json'], 'data')[:2] == (2, 2)
     first = next(i for i, c in enumerate(f.calls) if c in public_writes(f))
-    backups = [c for c in f.calls[:first] if c[1] == 'backup' and c[0] == 'GET']
-    assert len(backups) == 3  # 两个旧对象及恢复配对清单均已回读。
+    # 2026-11-30: 小对象备份读回改 HEAD ETag 快路径(免整包 GET 5.7/18MB), 三个备份
+    # (两个旧对象 + 配对清单)各一次 HEAD 确认, 不再有 backup GET。
+    heads = [c for c in f.calls[:first] if c[1] == 'backup' and c[0] == 'HEAD']
+    assert len(heads) == 3
+    assert not [c for c in f.calls[:first] if c[1] == 'backup' and c[0] == 'GET']
     rows = [m.SafeWriter(m.__dict__).load(k) for k in m._OVERFIT_PAIR]
     assert rows[0]['pair_id'] == rows[1]['pair_id']
 
@@ -904,3 +907,190 @@ def test_nav_purge_proxy_failure_retained_until_both_routes_confirm(client, monk
     monkeypatch.setattr(m, 'purge_cache', lambda *a, **k: True)
     assert upload(m, key='nav_bucket/00.json')[0] == 1
     assert len(public_writes(f)) == count
+
+
+# ---- 2026-11-30 overfit R2 发布解耦: 主文件成功即成功, 旧版备份降级 deferred + 独立补传 ----
+
+def _pair_payloads(m):
+    d = m.STATIC_DIR / 'data'
+    d.mkdir(exist_ok=True)
+    new = {
+        'data/overfit_monitor.json': b'{"generated_at":"new","publication_run_id":"new-run","x":1}',
+        'data/overfit_monitor_ext.json': b'{"generated_at":"new","publication_run_id":"new-run","y":2}',
+    }
+    for key, body in new.items():
+        (m.STATIC_DIR / key).write_bytes(body)
+    return d, new
+
+
+def _empty_backup_readback(f, monkeypatch):
+    original = f.request
+    def empty(method, uri, body, headers):
+        if method in ('GET', 'HEAD') and uri.startswith('/backup/'):
+            return 404, b'<Error><Code>NoSuchKey</Code></Error>', {}
+        return original(method, uri, body, headers)
+    monkeypatch.setattr(f, 'request', empty)
+    return original
+
+
+def _fake_notify(monkeypatch):
+    alerts = []
+    monkeypatch.setitem(sys.modules, 'notify', types.SimpleNamespace(
+        send=lambda *a, **k: alerts.append((a, k)),
+        check_dedup=lambda *a: False,
+        update_dedup=lambda *a: None))
+    return alerts
+
+
+def test_pair_backup_readback_empty_defers_and_main_publishes(client, monkeypatch):
+    """故障注入: 备份 PUT 落地但回读空(404) ⇒ 主文件仍发布成功, 旧版备份记 deferred。"""
+    m, f = client
+    d, new = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    safe = m.SafeWriter(m.__dict__)
+    for key in m._OVERFIT_PAIR:
+        row = safe.load(key)
+        assert row['state'] == 'confirmed'
+        assert row['backup_state'] == 'deferred'
+        assert row.get('pair_manifest_backup_state') == 'deferred'
+        assert f.objects['public', key][0] == new[key]
+        assert (safe.root / 'payloads' / row['old_sha256']).is_file()
+
+
+def test_cmd_upload_data_files_exits_zero_on_pair_backup_deferral(client, monkeypatch):
+    """命令级证据: 备份回读空时 cmd_upload_data_files 正常返回(不 sys.exit(1)), 主文件已上线。"""
+    m, f = client
+    _, new = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    m.cmd_upload_data_files(['overfit_monitor.json'])   # 不应抛 SystemExit
+    for key in m._OVERFIT_PAIR:
+        assert f.objects['public', key][0] == new[key]
+
+
+def test_pair_backup_transport_exception_defers_instead_of_blocking(client, monkeypatch):
+    """审查 F1: 备份读回 GET 抛 OSError/HTTPException(R2 connection 抖动族)也必须降级,
+    不得穿透 prepare_pair 阻断主发布。"""
+    m, f = client
+    _, new = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    original = f.request
+    def flaky(method, uri, body, headers):
+        if uri.startswith('/backup/') and method == 'HEAD':
+            return 500, b'', {}
+        if uri.startswith('/backup/') and method == 'GET':
+            raise OSError('connection reset by peer')
+        return original(method, uri, body, headers)
+    monkeypatch.setattr(f, 'request', flaky)
+    assert m._upload_glob(m.STATIC_DIR / 'data', ['overfit*.json'], 'data')[:2] == (2, 2)
+    safe = m.SafeWriter(m.__dict__)
+    for key in m._OVERFIT_PAIR:
+        row = safe.load(key)
+        assert row['state'] == 'confirmed'
+        assert row['backup_state'] == 'deferred'
+        assert f.objects['public', key][0] == new[key]
+
+
+def test_backup_catchup_heals_deferred_without_alert(client, monkeypatch):
+    """恢复回读后独立补传阶段把 deferred 备份补齐, 不产生告警。"""
+    m, f = client
+    d, new = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    original = _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    monkeypatch.setattr(f, 'request', original)
+    alerts = _fake_notify(monkeypatch)
+    summary = m.backup_catchup()
+    assert summary['failed'] == 0
+    assert summary['succeeded'] >= 3   # 两个旧对象 + 配对清单
+    safe = m.SafeWriter(m.__dict__)
+    for key in m._OVERFIT_PAIR:
+        row = safe.load(key)
+        assert row['backup_state'] == 'ok'
+        assert row.get('pair_manifest_backup_state') == 'ok'
+        assert f.objects['backup', row['backup_key']][0] == b'{"generated_at":"old"}'
+    assert not alerts
+
+
+def test_backup_catchup_failure_alerts_and_does_not_raise(client, monkeypatch):
+    """补传仍失败 ⇒ 告警(不静默), 但函数正常返回(调用方 rc 不受影响)。"""
+    m, f = client
+    d, _ = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    alerts = _fake_notify(monkeypatch)
+    summary = m.backup_catchup()
+    assert summary['failed'] >= 1
+    assert alerts, '备份补传失败必须有告警'
+    assert '备份补传失败' in alerts[0][0][0]
+
+
+def test_backup_catchup_all_channels_false_does_not_occupy_dedup_window(client, monkeypatch):
+    """审查 F2: notify.send 全渠道 False ⇒ 不得 update_dedup, 否则下轮告警被 24h 窗吞掉。"""
+    m, f = client
+    d, _ = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    calls = {'send': 0, 'dedup': 0}
+    monkeypatch.setitem(sys.modules, 'notify', types.SimpleNamespace(
+        send=lambda *a, **k: calls.__setitem__('send', calls['send'] + 1) or {
+            'email': False, 'telegram': False, 'feishu': False},
+        check_dedup=lambda *a: False,
+        update_dedup=lambda *a: calls.__setitem__('dedup', calls['dedup'] + 1)))
+    summary = m.backup_catchup()
+    assert summary['failed'] >= 1
+    assert calls == {'send': 1, 'dedup': 0}
+
+
+def test_backup_catchup_delivered_alert_occupies_dedup_window(client, monkeypatch):
+    """送达(任一渠道 True)才占窗, 防止重复轰炸。"""
+    m, f = client
+    d, _ = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    calls = {'dedup': 0}
+    monkeypatch.setitem(sys.modules, 'notify', types.SimpleNamespace(
+        send=lambda *a, **k: {'email': False, 'telegram': False, 'feishu': True},
+        check_dedup=lambda *a: False,
+        update_dedup=lambda *a: calls.__setitem__('dedup', calls['dedup'] + 1)))
+    assert m.backup_catchup()['failed'] >= 1
+    assert calls['dedup'] == 1
+
+
+def test_backup_catchup_deadline_bounds_work(client, monkeypatch):
+    """独立补传预算到期 ⇒ 立即跳过, 不计失败、不再发网络请求。"""
+    import time
+    m, f = client
+    d, _ = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    _empty_backup_readback(f, monkeypatch)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    summary = m.backup_catchup(deadline=time.monotonic() - 1)
+    assert summary['attempted'] == 0
+    assert summary['skipped'] >= 2
+    assert summary['failed'] == 0
+
+
+def test_old_read_uses_local_journal_head_hit_not_full_get(client):
+    """旧版字节快路径: 上一版 journal + HEAD ETag 命中即用本地副本, 不再整包 GET 主对象。"""
+    m, f = client
+    assert upload(m, b'new')[0] == 1
+    call_start = len(f.calls)
+    assert upload(m, b'newer')[0] == 1
+    gets = [c for c in f.calls[call_start:] if c[0] == 'GET' and c[2] == KEY]
+    assert len(gets) == 1   # 只剩 confirm 的读回; old_read 走本地 journal
+    row = m.SafeWriter(m.__dict__).load(KEY)
+    assert row['old_sha256'] == hashlib.sha256(b'new').hexdigest()

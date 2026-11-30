@@ -68,6 +68,30 @@ def code_root() -> Path:
     return CODE_ROOT.resolve()
 
 
+def invoked_root(caller_file: str | os.PathLike) -> Path:
+    """调用侧字面根(#384 批5): caller 传 `__file__` → `Path(caller_file).absolute().parent.parent`。
+
+    语义 = 「当前被调用的那棵树」, **不折叠 symlink 名**(绝不 resolve)。经 <数据根>/scripts
+    symlink 调用时返回数据根字面路径, 与 #321 尺子硬约束一致(alert_noise_count 的台账必须落在
+    调用侧数据树, 穿透 symlink 会去另一棵树找台账 → pass=null 假通过)。
+    只用于「必须跟随调用路径」的少量读者; 常规数据根读者用 data_root()。
+    """
+    return Path(caller_file).absolute().parent.parent
+
+
+def staticdata_root() -> Path:
+    """staticdata 独立备份仓根(第三语义, 非数据根/代码根; #384 批5)。
+
+    env `STATICDATA_REPO` 优先; 否则 = 代码根兄弟目录 `trade-data-signal-staticdata`
+    (与 scripts/staticdata_sync.sh:32 的 `$(dirname "$GIT_REPO")/trade-data-signal-staticdata`
+    严格同构, mac/云上布局一致)。禁止写死机器路径。
+    """
+    env_sd = os.environ.get("STATICDATA_REPO", "").strip()
+    if env_sd:
+        return Path(env_sd)
+    return code_root().parent / "trade-data-signal-staticdata"
+
+
 _DERIVED_DATA_ROOT = _derive_data_root(CODE_ROOT, INVOKED_ROOT)
 
 # 部署源树(上传源树, 非 git 仓): launchd/update_all 写主数据的位置。

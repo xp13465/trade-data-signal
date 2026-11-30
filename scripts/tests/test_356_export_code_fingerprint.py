@@ -37,7 +37,28 @@ def _load_export(path: Path):
     spec = importlib.util.spec_from_file_location(
         "export_356_" + str(abs(hash(str(path)))), str(path))
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    # #384 批5: export.py 现 import pick_repo 求数据根。若 sys.modules 里已有(从真实仓导入的)
+    # pick_repo, 替身树会复用真实根 → 指纹扫生产树(本用例 8 项红)。隔离: 载入前临时摘掉,
+    # 让替身树 scripts/pick_repo.py 生效, 载入后恢复原模块, 不污染其他用例。
+    _saved = sys.modules.pop("pick_repo", None)
+    # #384 批5: conftest 统一 setdefault REPO=仓库根; export.py 的 ROOT 现由 pick_repo.data_root()
+    # 认 env REPO 最高优先 ⇒ 不覆盖的话替身树仍解析到真实仓(指纹自然不随替身文件变)。
+    # 载入期把 REPO/GIT_REPO 指到替身根(单仓形态), 载入后恢复, 不污染其他用例。
+    _saved_env = {k: os.environ.get(k) for k in ("REPO", "GIT_REPO")}
+    _tree_root = path.parent.parent
+    os.environ["REPO"] = str(_tree_root)
+    os.environ["GIT_REPO"] = str(_tree_root)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop("pick_repo", None)  # 丢掉替身树的临时模块
+        if _saved is not None:
+            sys.modules["pick_repo"] = _saved
+        for k, v in _saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     return mod
 
 
@@ -47,7 +68,9 @@ def _make_tree(tmp_path: Path) -> Path:
     shutil.copytree(ROOT / "app", root / "app",
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     (root / "scripts").mkdir()
-    for module in ("util_atomic.py", "r2_export_proof.py"):
+    # #384 批5: export.py 现委托 pick_repo.data_root()(数据根单源), 替身树必须带上 pick_repo,
+    # 否则会从 sys.path 里真实的 scripts/ 导入 → 根指到生产树, 指纹扫错树(本用例 8 项红)。
+    for module in ("util_atomic.py", "r2_export_proof.py", "pick_repo.py"):
         shutil.copy2(ROOT / "scripts" / module, root / "scripts" / module)
     shutil.copytree(ROOT / "config", root / "config",
                     ignore=shutil.ignore_patterns("__pycache__"))

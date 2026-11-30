@@ -16,7 +16,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .base import em_get, safe_call
+from .base import em_get, log_collect, safe_call
 from ..db import get_conn
 
 # stock_daily.db（baostock_daily_raw 换手率聚合原料库）
@@ -489,7 +489,6 @@ def collect_industry_extras(verbose=True):
     成交额已在 index_daily.amount（F1），不重复采。
     """
     from ..calendar import last_trading_day
-    from .base import log_collect
 
     today = last_trading_day()
     ok = fail = 0
@@ -524,6 +523,33 @@ def collect_industry_extras(verbose=True):
                     f"同花顺资金流采集失败: {msg}")
 
     # ── 换手率：baostock 全A日线 + 申万成分聚合（2026-09-15 换源，东财 kline 封 IP）──
+    turn_ok, turn_fail, turn_details = collect_ind_turn(items=items, verbose=verbose)
+    ok += turn_ok
+    fail += turn_fail
+    details.extend(turn_details)
+
+    if verbose:
+        print(f"=== 行业资金流/换手率采集完成: ok={ok} fail={fail} ===")
+    return {"ok": ok, "fail": fail, "details": details}
+
+
+def collect_ind_turn(items=None, verbose=True):
+    """只重算 31 申万一级行业换手率 ind_turn_*（写 daily_metric）。
+
+    2026-11-30 体检 P2-1: 17:50 core 采集时 baostock 当日日线尚未回补, ind_turn 永久落后
+    最新交易日 1 天; 21:10 turnover_backfill 补齐 baostock 后由本函数重算当日值, 与其余
+    指标日期对齐。拆出独立入口 = 只做换手率, 不重复 THS 资金流请求。
+
+    返回 (ok, fail, details), 与 collect_industry_extras 聚合口径一致。
+    """
+    from ..calendar import last_trading_day
+
+    today = last_trading_day()
+    if items is None:
+        items = list(SW_EM_MAP.items())
+    ok = fail = 0
+    details = []
+
     consec_fail = 0
     ABORT_THRESHOLD = 3
     for i, (sw_id, _em_code) in enumerate(items):
@@ -559,11 +585,18 @@ def collect_industry_extras(verbose=True):
                 break
         else:
             consec_fail = 0
-
-    if verbose:
-        print(f"=== 行业资金流/换手率采集完成: ok={ok} fail={fail} ===")
-    return {"ok": ok, "fail": fail, "details": details}
+    return ok, fail, details
 
 
 if __name__ == "__main__":
+    import argparse
+
+    _parser = argparse.ArgumentParser(description="行业资金流/换手率采集")
+    _parser.add_argument("--turnover-only", action="store_true",
+                         help="只重算 31 行业换手率 ind_turn_*(21:10 turnover_backfill 补齐 baostock 后调用)")
+    _args = _parser.parse_args()
+    if _args.turnover_only:
+        _ok, _fail, _details = collect_ind_turn()
+        print(f"=== ind_turn 重算完成: ok={_ok} fail={_fail} ===")
+        raise SystemExit(0 if _fail == 0 else 1)
     collect_industry_extras()

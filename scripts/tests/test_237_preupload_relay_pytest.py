@@ -40,19 +40,23 @@ class FakeR2:
     """极简 R2 桩: src/tgt 两个 key->(etag, size) 表 + GET/PUT 行为注入。"""
 
     def __init__(self, src, tgt, *, get_truncate=None, put_status=200,
-                 put_not_landed=False, head_len_mismatch=False):
+                 put_not_landed=False, head_len_mismatch=False, head_status=None):
         self.src = dict(src)
         self.tgt = dict(tgt)
         self.get_truncate = get_truncate or {}   # {key: 截断后长度}
         self.put_status = put_status
         self.put_not_landed = put_not_landed   # True: PUT 200 但目标桶不落地(平台静默失败形态)
         self.head_len_mismatch = head_len_mismatch
+        # head_status: 强制目标桶 HEAD 返回该状态码(模拟重试耗尽后的限流/5xx, 审查低危② 2026-11-30)
+        self.head_status = head_status
         self.gets = []
         self.puts = []
 
     # --- 桩实现 ---
     def s3_head(self, key, bucket=None, keep_alive=False, with_len=False):
         store = self.src if (bucket or SRC_BKT) == SRC_BKT else self.tgt
+        if self.head_status is not None and store is self.tgt:
+            return (self.head_status, None, None) if with_len else (self.head_status, None)
         v = store.get(key)
         if v is None:
             return (404, None, None) if with_len else (404, None)
@@ -167,6 +171,19 @@ def test_scenario_d3_200_but_not_landed(patch_env):
     copied, skipped, failed, samples = ur._backup_overwritten_keys({key: "deadbeef"}, "t")
     assert copied == 0 and failed == 1
     assert samples[0]["stage"] == "回读" and "不存在" in samples[0]["detail"]
+
+
+# ── ① 场景 (d3b): 回读 429(重试耗尽)⇒ 限流文案, 不得误称「不存在」 ──────────────
+def test_scenario_d3b_head_429_not_misreported_missing(patch_env):
+    key = "nav_bucket/04b.json"
+    body = _body(key)
+    fake = FakeR2(src={key: (_md5_b(body), len(body))}, tgt={}, head_status=429)
+    _install(patch_env, fake)
+    copied, skipped, failed, samples = ur._backup_overwritten_keys({key: "deadbeef"}, "t")
+    assert copied == 0 and failed == 1
+    assert samples[0]["stage"] == "回读"
+    assert "不存在" not in samples[0]["detail"], "429 限流不得误述为目标缺失"
+    assert "429" in samples[0]["detail"] and "限流" in samples[0]["detail"]
 
 
 # ── ① 场景 (d4): 源 md5 与 ETag 不一致 ⇒ failed(源读不一致) ─────────────────────

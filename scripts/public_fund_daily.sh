@@ -23,6 +23,12 @@
 #
 # 非交易日: 默认跳过。force 可绕过。
 #
+# 退出码约定(2026-11-30 P2-2):
+#   daily 0=全部成功 / 3=净值成功+指数降级(本脚本发 warning 告警后照常 export+deploy) /
+#   2 或 124=主数据(净值)失败 → 跳过 export+deploy(避免推旧数据上线)。
+#   指数失败不阻断: 净值才是主数据; 指数降级事实由告警 + data/e3_index_daily_status.json
+#   + 产物 public_fund_position_estimate.json 的 meta.index_degraded 承载。
+#
 # 用法: bash scripts/public_fund_daily.sh [force]
 # 日志: data/logs/public_fund_daily_YYYYMMDD_HHMM.log
 set -uo pipefail
@@ -99,9 +105,38 @@ echo "-> 采集公募基金日更净值（预算 300s）..." | tee -a "$LOG"
 run_to 300 "$PY" -m app.collector.public_fund daily 2>&1 | tee -a "$LOG"
 COLLECT_RC=${PIPESTATUS[0]}
 echo "公募基金日更采集退出码=$COLLECT_RC" | tee -a "$LOG"
-if [ "$COLLECT_RC" -ne 0 ]; then
+if [ "$COLLECT_RC" -ne 0 ] && [ "$COLLECT_RC" -ne 3 ]; then
   echo "[public_fund_daily] daily 失败 exit=$COLLECT_RC" | tee -a "$LOG"
 fi
+
+# ── E3 指数降级解耦(2026-11-30 P2-2, 11-30 16:20 事故: 净值已入库但因指数 baostock 超时
+#    exit=124 整链跳过 export+deploy)。Python daily 约定: 0=全部成功 / 3=净值成功+指数降级 /
+#    2 或 124=主数据(净值)失败仍阻断。指数是反推算法基准不是主数据 ⇒ 降级只告警, 照常发布。
+#    告警四元组: tier=warning / dedup-window=72000(20h, 非 24h) / 聚合域=collect / 首报入聚合
+#    (登记见 docs/ops/alert-checker-registry-20261015.md)。
+#    ⚠️ 窗取 72000 不取 86400(2026-11-30 审查 F2): dedup 是按「首报时刻起算的浮动窗」,
+#    次日只要比前一日早到(流水线抖动常态)age<86400 就被 suppress 吞掉一天; 20h 窗保证
+#    同日 16:20/17:00 两轮只发一次, 次日任意时点到达(>20h)必发。
+# >>> PF_E3_DEGRADE_BEGIN
+if [ "$COLLECT_RC" -eq 3 ]; then
+  E3_DETAIL=$("$PY" -c 'import json,sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("状态文件不可读")
+    raise SystemExit(0)
+f = d.get("failed") or {}
+print("；".join(f"{k}: {v}" for k, v in sorted(f.items())) or "未知")' "$REPO/data/e3_index_daily_status.json" 2>/dev/null || true)
+  echo "[public_fund_daily] E3 指数降级(净值成功): $E3_DETAIL — 继续 export+deploy, 产物 meta.index_degraded=true" | tee -a "$LOG"
+  "$PY" "$REPO/scripts/notify.py" \
+    "[告警] 公募日更指数采集降级(净值照常发布)" \
+    "公募日更 [E3] 基准指数采集失败, 已降级为告警: 净值采集/导出/发布照常执行, 未被阻断。<br>失败: ${E3_DETAIL}<br>影响: 反推算法基准 fund_index_daily 停在最后成功日期 ⇒ 前端指数可能显示上一交易日旧值(以产物 current.date 为准), 不伪造今日值。发布产物 public_fund_position_estimate.json 由 collector 与 deploy 重导出共用同一入口(compute_position_estimate_for_publish), 带 meta.index_degraded=true + current.index_stale=true(2026-11-30 审查 F1 修正: 标注落在真实发布链)。<br>持续 >3 交易日由 check_data_integrity fund_index_daily 检查升级 WARN/FAIL(alert-only, 不阻断 deploy)。<br>日志: ${LOG}<br>状态: ${REPO}/data/e3_index_daily_status.json" \
+    --tier warning --from-prefix "[告警]" \
+    --dedup-key pf_daily_index_fail --dedup-window 72000 2>&1 | tee -a "$LOG" || true
+  # 指数降级不阻断后续: 退出码归一为 0(净值主数据已成功); 降级事实由告警+状态文件+产物标记承载。
+  COLLECT_RC=0
+fi
+# <<< PF_E3_DEGRADE_END
 
 # 2) 导出 5 类 JSON + 3) deploy 推送
 # 修复a(2026-08-03): daily 撞锁(python sys.exit(2))或其他失败时, 不 export+deploy,

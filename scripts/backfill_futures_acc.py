@@ -15,8 +15,10 @@ from pathlib import Path
 # 必须从 trade-data 侧 import app（trade-data/app 是指向 trade/app 的 symlink），
 # 这样 app/db.py 的 __file__ 解析为 trade-data/app/db.py，
 # DB_PATH = trade-data/data/sentiment.db (主库)。
-TRADE_DATA = Path("/Users/linhuichen/code/trade-data")
-sys.path.insert(0, str(TRADE_DATA))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pick_repo import data_root, code_root  # noqa: E402  (#384 批5: 两根唯一权威入口)
+TRADE_DATA = data_root()  # #384 批5: 数据根(env REPO → 布局派生), 不写死机器路径
+sys.path.insert(0, str(code_root()))
 
 from app.db import get_conn  # noqa: E402
 from app.compute.futures_position import compute_role_ih_detail, record_ih_detail_acc  # noqa: E402

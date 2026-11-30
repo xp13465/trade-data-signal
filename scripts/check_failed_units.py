@@ -538,6 +538,40 @@ def _read_sig_state(path):
         return {}
 
 
+def _prune_alerted_sigs(prev_state, observed_sig, now_str, *, sent, reason):
+    """维护 7 天「已直发集合」有界历史(2026-11-30 批次2)。
+
+    只保留 FAILED_UNITS_REPEAT_DIGEST_WINDOW_SECONDS 内的记录(按 now_str 相对时间剪枝),
+    新直发轮(added/changed/daily-first)追加当前签名; 同签名同秒去重; 最多 20 条防膨胀。
+    """
+    now_dt = None
+    try:
+        now_dt = datetime.strptime(now_str, "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        pass
+    hist = prev_state.get("alerted_sigs") if isinstance(prev_state, dict) else None
+    keep = []
+    if isinstance(hist, list):
+        for e in hist:
+            if not isinstance(e, dict):
+                continue
+            sig, at = str(e.get("sig") or ""), str(e.get("at") or "")
+            if not sig or not at:
+                continue
+            if now_dt is not None:
+                try:
+                    age = (now_dt - datetime.strptime(at, "%Y-%m-%d %H:%M:%S")).total_seconds()
+                except (ValueError, TypeError):
+                    continue
+                if not (0 <= age < adr.FAILED_UNITS_REPEAT_DIGEST_WINDOW_SECONDS):
+                    continue
+            keep.append({"sig": sig, "at": at})
+    if sent and reason in ("added", "changed", "daily-first") and observed_sig:
+        if not any(x["sig"] == observed_sig and x["at"] == now_str for x in keep):
+            keep.append({"sig": observed_sig, "at": now_str})
+    return keep[-20:]
+
+
 def _write_sig_state(path, prev_state, *, sent, reason, observed_sig, observed_items,
                      today_str, now_str):
     """原子落盘集合状态(与 consecutive_days_escalate 同款 tmp+replace)。失败仅告警不阻断。
@@ -561,6 +595,11 @@ def _write_sig_state(path, prev_state, *, sent, reason, observed_sig, observed_i
         "last_alert_date": today_str if sent else str(prev_state.get("last_alert_date") or ""),
         "last_added_signature": str(prev_state.get("last_added_signature") or ""),
         "last_added_at": str(prev_state.get("last_added_at") or ""),
+        # 2026-11-30 批次2: 7 天内「已直发过」的集合签名(有界, ≤20 条) ——
+        # 供 failed_units_daily_judge 把同一集合的振荡/复现转摘要(repeat-set-digest)。
+        # 只记录**直发**轮(added/changed/daily-first); 摘要吸收轮不重复记录。
+        "alerted_sigs": _prune_alerted_sigs(prev_state, observed_sig, now_str,
+                                           sent=sent, reason=reason),
         "updated_at": now_str,
     }
     if sent and reason in ("added", "changed"):
@@ -1031,15 +1070,17 @@ def _main_impl() -> int:
             print(f"[failed-units] 降噪: 本轮不重发(reason={_reason}; "
                   f"仅「新增 failed unit」/「次日首报」才发)", file=sys.stderr)
             return _merge_d1_rc(1, _d1_rc)
-        if _reason == "same-set-prev-day":
+        if _reason in ("same-set-prev-day", "repeat-set-digest"):
             # ★2 批次2(2026-10-28): 跨日且集合与上次真发出的完全一致 ⇒ **不直发**。
+            # 2026-11-30 批次2(体检 b.md P1-1): 同一集合 7 天内已直发过、因振荡/复现再次待报
+            #   (repeat-set-digest)同样不直发: 「首报直发 + 后续并入摘要」。
             # ① 只跑 #196 升级档(持续 3 天仍异常 → critical 照发, 升级不被杀)
             # ② 并入当日摘要(23:25 摘要交付, 可见性不丢)
             # ③ 写 state(一天只做一次; 下轮 same-set-same-day 静默)
             # ④ rc 合并(1=按设计处置完毕, 由 schedule_monitor 记日志)
             _esc_sent, _esc_detail = _send_notify(repo, subject, body, escalation_only=True)
             _abs_ok, _abs_detail = _defer_digest(repo, subject, body)
-            print(f"[failed-units] 跨日同集合: 不直发(升级档 sent={_esc_sent}; "
+            print(f"[failed-units] {_reason}: 不直发(升级档 sent={_esc_sent}; "
                   f"摘要吸收={_abs_ok}); {_esc_detail} | {_abs_detail}", file=sys.stderr)
             if not _abs_ok:
                 # fail-open(回滚/写失败): 摘要没接住 ⇒ 这条会彻底消失, 退回直发, 宁多勿吞。

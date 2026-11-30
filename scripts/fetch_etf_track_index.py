@@ -30,7 +30,9 @@ import urllib.request
 from datetime import date
 from pathlib import Path
 
-ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根
 sys.path.insert(0, str(ROOT / "scripts"))
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 from _etf_spot_fallback import fund_etf_spot_df  # noqa: E402  (东财主源+新浪/腾讯兜底, 2026-09-24)

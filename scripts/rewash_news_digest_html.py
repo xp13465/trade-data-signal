@@ -22,7 +22,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fetch_news import _clean_html
 
-REPO = Path(__file__).resolve().parent.parent
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口, scripts/ 已在上行入 sys.path)
+REPO = data_root()  # #384 批5: 布局派生数据根(原 resolve 会落代码树读旧 news_digest)
 
 
 def _has_html(v):

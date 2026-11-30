@@ -33,6 +33,7 @@ akshare fund_etf_spot_em() 直挂 → board_etf_map 连续断档)。本模块提
   - app/collector/overlap_fetcher.py (仅 __main__ 测试入口用 fund_etf_spot_em,生产路径
     df 由 build_board_etf_map.py 预计算传入)
 """
+import sys
 import time
 from pathlib import Path
 from typing import Dict, Any, List
@@ -41,7 +42,9 @@ import akshare as ak
 import pandas as pd
 import requests
 
-ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根(原 __file__ 自解)
 
 # 本次进程内最后一次 fund_etf_spot_df() 用的源(供 build_board_etf_map 写 _meta.source 标注,
 # 纯调试信息字段, 前端/机检不消费, 2026-09-24 核对; 2026-11-13 由 bool 升级为三源枚举)

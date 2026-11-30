@@ -64,6 +64,9 @@ def _isolate_repo_env():
     d = Path(tempfile.mkdtemp(prefix="legacy-repo-isolate-"))
     os.environ["REPO"] = str(d)
     os.environ["GIT_REPO"] = str(d)
+    # #384 批5: 模块改用 pick_repo.data_root() 后, 单仓判定还要看 MAIN_REPO(替身树不是真实部署树,
+    # 若不指到同一临时树, 读侧守卫会把 REPO==GIT_REPO 误判成「写 git 仓」而 SystemExit)。
+    os.environ["MAIN_REPO"] = str(d)
     return d
 
 

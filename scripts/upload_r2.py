@@ -39,7 +39,7 @@ from pathlib import Path
 from urllib.parse import urlparse, quote, unquote
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
-from pick_repo import code_root, data_root  # noqa: E402  (#384 批4: 两根唯一权威入口)
+from pick_repo import code_root, data_root, staticdata_root  # noqa: E402  (#384 批4/批5: 三个根唯一权威入口)
 
 try:  # C 方案(2026-10-23): 等锁超时时只读探测「持锁进程」, 写进 fail-closed 提示。
     # 辅助模块缺失/异常也不得影响上传主流程(fail-safe): 退化为「探测不到」空串。
@@ -447,6 +447,24 @@ def _work_sleep(wait):
         wait = max(0.0, min(wait, rem))
     if wait > 0:
         time.sleep(wait)
+
+
+def _work_budget_reopen(seconds, label="reopen"):
+    """主发布完成后为独立补传阶段重开一段有界工作预算(2026-11-30 overfit 脱钩)。
+
+    只由 overfit delivery worker 在主对象发布+公开核验成功后调用: 该阶段失败不改变主
+    rc, 因此重开预算不得越过外层 subprocess 墙钟 —— 调用方用 `min(补传上限, 剩余+90s)`,
+    其中 90s < publish_overfit 留给父进程的 120s 余量。未启用预算(deadline=None)时 no-op。
+    """
+    global _WORK_DEADLINE, _WORK_BUDGET_S, _WORK_EXPIRED
+    seconds = int(seconds)
+    if _WORK_DEADLINE is None or seconds <= 0:
+        return False
+    _WORK_DEADLINE = time.monotonic() + seconds
+    _WORK_BUDGET_S += seconds
+    _WORK_EXPIRED = False
+    print(f"[{_WORK_LABEL}] 独立补传预算 {seconds}s(主发布已完成, 补传失败不改变 rc)", flush=True)
+    return True
 
 # TLS 证书 CA 束按序探测(2026-11-15 F3 生产 P1 根治):
 #   原实现只认 macOS 的 /etc/ssl/cert.pem, 云上 Ubuntu 22.04 无该文件 ⇒ 退
@@ -879,9 +897,11 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
             # HTTP 5xx / 429 / 408 重试(R2 S3 API 偶发 InternalError,与网络异常重试对称)。
             # R2 侧偶发 500 InternalError 自愈,重试 1-2 次通常即成功,避免单文件 5xx
             # 致整批 ok!=total -> intraday 告警邮件轰炸(2026-07-30 修复)。
-            # 429(TooManyRequests, R2 同 key 并发写限速~1 写/秒)/408(RequestTimeout) 是瞬时限流,
-            # 与同文件 _classify_transfer_error 的 408/425/429→network 可重试口径对齐(2026-11-30 P1,
-            # 依据: 10-21 589050-all.json [PUT] 429 无重试直接落 failed / 11-12 thsc_301079 回读 429)。
+            # 429(TooManyRequests, R2 同 key 并发写限速~1 写/秒)/408(RequestTimeout) 是瞬时限流/超时,
+            # 本层单请求重试; 与同文件 _classify_transfer_error 的 408/429→network 可重试口径对齐。
+            # 425(TooEarly) 该函数也归 network(上层下一轮续传), 但本层**不重试**——R2 从未观测到
+            # 该码, 不为未证实的码改生产重试语义(2026-11-30 审查低危①: 原注释误称 425 已对齐, 已订正)。
+            # 依据: 10-21 589050-all.json [PUT] 429 无重试直接落 failed / 11-12 thsc_301079 回读 429。
             # attempt 0-3 重试(sleep 1s/2s/4s/8s),attempt 4(最后一次)return 让调用方记失败。
             if (resp.status in (408, 429) or resp.status >= 500) and attempt < attempts - 1:
                 import time
@@ -971,7 +991,8 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
             resp.read()
             if not keep_alive:
                 conn.close()
-            # 429/408 同 s3_request(P1, 2026-11-30): HEAD 回读 429 曾被误判为「对象不存在」。
+            # 429/408 同 s3_request(P1, 2026-11-30): HEAD 回读 429 曾被误判为「对象不存在」;
+            # 425 归 network 但本层不重试(同 s3_request 注释, 审查低危① 订正口径)。
             if (status in (408, 429) or status >= 500) and attempt < 4:
                 wait = 2 ** attempt
                 if keep_alive:
@@ -2224,7 +2245,14 @@ def _backup_overwritten_keys(r2_keys, label, md5_map=None):
             _fail(key, "回读", f"异常 {_e}")
             return
         if t_st != 200:
-            _fail(key, "回读", f"目标对象不存在 status={t_st}")
+            # 审查低危②(2026-11-30): 重试耗尽后不能一律写「不存在」——429/408/425/5xx 是限流/服务异常,
+            # 只有 404 才是目标缺失; 仍记失败(不静默), 但告警正文要能一眼分清查网络还是查数据。
+            if t_st == 404:
+                _fail(key, "回读", "目标对象不存在 status=404")
+            elif t_st in (408, 425, 429) or t_st >= 500:
+                _fail(key, "回读", f"回读限流/服务异常 status={t_st}(重试耗尽, 非目标缺失)")
+            else:
+                _fail(key, "回读", f"回读失败 status={t_st}")
             return
         if tgt_multipart or src_multipart:
             ok = (t_len is not None and int(t_len) == len(body))
@@ -2350,12 +2378,26 @@ def _read_checkpoint(ckpt_path):
         return {}, False
 
 
+def _prioritize_changed(changed, local_dir, priority_rels):
+    """把上次失败的桶排到待传清单最前(2026-11-30 批次2;纯函数, 便于单测)。
+
+    只影响**上传启动顺序**(8 线程 worker 按清单顺序取任务), 不改变增量判定/状态语义;
+    priority_rels 为空或全部命中不到时返回原清单(零行为变化)。
+    """
+    prio = {str(r) for r in (priority_rels or []) if str(r)}
+    if not prio:
+        return list(changed)
+    return sorted(changed, key=lambda p: (str(p.relative_to(local_dir)) not in prio,
+                                          str(p.relative_to(local_dir))))
+
+
 def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
                         fingerprint=None, exclude_fn=None, checkpoint_every=0,
                         resume_on_stale_marker=False,
                         dry_run=None, label=None, on_fail=None, payload_validator=None,
-                        force_verify_fn=None, confirmed_out=None,
-                        partial_state_advance=False):
+force_verify_fn=None, confirmed_out=None,
+                        partial_state_advance=False,
+                        priority_rels=None, only_rels=None):
     """通用增量上传引擎(2026-09-15 R2 上传增量化, 12 通道复用; 参数化 etf-hist 先例全套机制)。
 
     一次实现, 12 通道共用; 机制逐条继承 cmd_upload_etf_hist(scripts/upload_r2.py 先例):
@@ -2391,13 +2433,19 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         的失败分支、sys.exit(1) 之前调用一次 —— 给增量通道预留「失败 loud」发声点(此前引擎
         自身 exit 1 让调用方拿不到返回值, 无法在 cmd 层接 _notify_channel_upload_fail)。
         默认 None = 零行为变化(其余 11 个增量通道不传即维持原样); etf-score 传入 notify 回调。
-      - partial_state_advance(可选, 2026-11-30, 默认 False=原行为逐字不变): 部分失败时把
+- partial_state_advance(可选, 2026-11-30, 默认 False=原行为逐字不变): 部分失败时把
         **本轮 PUT+HEAD(ETag)已确认**的 rel 前进到状态清单, 并清掉 marker, 让下一轮只重试
         「本地已变但未确认」的那几个键。根因(2026-11-27 fund-nav 实测): 旧口径「任一失败整轮
         不写 state」+ marker 残留强制全量 ⇒ 3 个瞬时失败让 243 个已确认键次日重复全传, 且
         state 长期落后于 R2(243/256 md5 不一致)。安全边界: 只记录本轮校验通过的指纹;
         失败项本地指纹≠旧状态时从清单剔除(=下轮必重传), 本地指纹==旧状态时保留旧条目
         (=内容没变, R2 上是上一轮已确认的同一内容) —— 绝不把未确认内容记为已上传。
+      - priority_rels/only_rels(2026-11-30 批次2, 默认 None = 其余通道逐字不变):
+        - priority_rels: 正常轮把这些 rel 排到待传清单最前(只影响启动顺序)。
+        - only_rels: **定向重传**, 待传清单收窄为这些 rel(在 marker/周日/夜间延后等所有
+          「changed 可能被撑回全集」分支之后收窄); 空集早退; 成功**不推进全量状态清单**
+          (下一轮正常增量复核, 宁多传不漏传)。用于 nav_bucket 这类全受保护对象(其
+          checkpoint 会被 protected 整体排除, 无法靠续传只补失败桶)。
     返回 (ok, total, failed_rels, uploaded_keys) —— 与 _upload_glob 同签名, 调用方照旧拿
     uploaded_keys 调 purge_cache(引擎不负责 purge, 各通道 purge 口径不同由通道函数自理)。"""
     from r2_safe_write import SafeWriter, UnsafeWrite, protected as _protected_key, PAIR as _OVERFIT_PAIR
@@ -2472,6 +2520,13 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
 
     if any(f"{r2_prefix}/{p.relative_to(local_dir)}" in _OVERFIT_PAIR for p in changed):
         changed = sorted(set(changed) | {p for p in all_json if f"{r2_prefix}/{p.relative_to(local_dir)}" in _OVERFIT_PAIR})
+    # 2026-11-30 批次2: 上次失败桶优先补传(默认 None = 其余通道零行为变化)。
+    if only_rels is None and priority_rels and changed:
+        _prio = {str(r) for r in priority_rels if str(r)}
+        _hits = sum(1 for p in changed if str(p.relative_to(local_dir)) in _prio)
+        if _hits:
+            changed = _prioritize_changed(changed, local_dir, _prio)
+            print(f"[{label}] 失败桶优先补传: {_hits} 个排在待传清单最前")
     now = _now()                                      # 可注入冻结的运行时刻(§18 L51)
     today_weekday = now.weekday()                     # Monday=0 ... Sunday=6
     # 进度文件提前读一次(§4 复用同一份, 不再二次读盘): marker 判定必须先知道「有没有可用进度」。
@@ -2550,6 +2605,22 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         force_full = False
         changed = incr_changed
         mode = f"增量(周日白天 full 延后到夜间/凌晨轮)"
+
+    # 批次2 返修(P1-1): only_rels = **真·只传指定失败桶**。
+    # 位置必须在 marker/周日/夜间延后等所有「changed 可能被覆盖成全集」分支**之后**
+    # (否则残留 marker 的 fail-closed 全量会把收窄结果重新撑回全集), 且在
+    # `if not changed`/导出守卫/dry-run 之前(空集要早退, 不能写状态或落 marker)。
+    # 背景: nav_bucket 全部是 SafeWriter 受保护对象, checkpoint 的 resumed_rels 会把受保护
+    # 对象整体排除(r2_safe_write.protected), 所以「重试靠 checkpoint 只补失败桶」不成立。
+    # 受保护语义不变(每个桶仍走 SafeWriter 覆盖前备份/逐键门), 只是本轮不重新 PUT 已成功桶。
+    # 本轮成功**不推进全量状态清单**(见成功分支), 下轮正常增量再复核一次(宁多传不漏传不变)。
+    if only_rels is not None:
+        _only = {str(r) for r in only_rels if str(r)}
+        changed = [p for p in changed if str(p.relative_to(local_dir)) in _only]
+        print(f"[{label}] 仅重传指定失败桶: 待传 {len(changed)} 个(指定 {len(_only)} 个)")
+        if not changed:
+            print(f"[{label}] ✓ 指定失败桶均无需重传(已是最新或已不存在)")
+            return 0, 0, [], []
 
     _n_progress = sum(1 for p in changed if str(p.relative_to(local_dir)) in resumed_rels)
     # 只有**真正按进度续传**(marker 残留 + 可用进度 ⇒ marker_resume 为真)时才点名「跳过」
@@ -2823,7 +2894,13 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         sigs.update(confirmed_signatures)
     sigs.update({rel: value for rel, value in confirmed_signatures.items()
                  if _protected_key(f"{r2_prefix}/{rel}")})
-    _save_state(sigs, mode, changed_rels)
+    if only_rels is None:
+        _save_state(sigs, mode, changed_rels)
+    else:
+        # 失败桶补传成功: 本轮只复核/补传了失败桶, **不把未复核的其他桶一并记为最新**
+        # (引擎的全量 state 写只属于「整轮成功」)。下一轮正常增量会再复核一次
+        # (宁多传不漏传语义不变); 避免把「只在第一轮成功、本轮未复核」的桶误标成最新。
+        print(f"[{label}] 失败桶重传成功; 状态清单本轮不推进(下轮正常增量复核)")
     try:
         marker_path.unlink(missing_ok=True)   # 全量成功 → 上传标记使命结束
     except OSError:
@@ -3005,6 +3082,39 @@ def cmd_upload_etf_hist():
     purge_cache(uploaded_keys, cache_prefix="/r2/")
 
 
+def _fund_nav_failed_list_path() -> Path:
+    """fund-nav 上次失败桶清单(由 fund_nav_upload_async.sh 落盘; 2026-11-30 批次2)。
+
+    优先读 `FUND_NAV_FAILED_LIST_PATH`(异步脚本显式传入 = 与它写盘同一路径, 防
+    REPO 未 export 时 STATIC_DIR 根与 shell 的 $REPO 不是同一棵树); 缺省按数据根推导。
+    """
+    override = os.environ.get("FUND_NAV_FAILED_LIST_PATH")
+    if override:
+        return Path(override)
+    return STATIC_DIR.parent / "data" / "alerts" / "fund_nav_upload_failed.json"
+
+
+def _load_fund_nav_priority():
+    """读上次失败桶清单 → 待优先补传的桶文件名列表; 缺失/损坏一律返回 [](fail-open)。"""
+    p = _fund_nav_failed_list_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list):
+        return []
+    return [str(f) for f in files if isinstance(f, str) and f and "/" not in f and "\\" not in f]
+
+
+def _clear_fund_nav_failed_list() -> None:
+    """上传全成功后清除失败清单(只有本函数调用方 = 全成功返回路径)。"""
+    try:
+        _fund_nav_failed_list_path().unlink(missing_ok=True)
+    except OSError as e:  # noqa: BLE001
+        print(f"[fund-nav] ⚠ 失败清单清理失败(下次仍是优先清单, 无害): {e}", file=sys.stderr)
+
+
 def cmd_upload_fund_nav():
     """上传 static-site/data/nav_bucket/*.json 到 R2 nav_bucket/ 前缀(#11 基金弹窗净值走势, 2026-08-25)。
 
@@ -3041,10 +3151,27 @@ def cmd_upload_fund_nav():
     nav_dir = STATIC_DIR / "data/nav_bucket"
     if not any(f.exists() for f in nav_dir.glob("*.json")):
         sys.exit(f"无 nav_bucket json: {nav_dir} (先跑 scripts/export_fund_nav.py 生成)")
+    # 2026-11-30 批次2: 上次失败桶优先补传(清单由异步脚本失败轮落盘; 读不到=空清单零行为变化)。
+    # 只有全成功才会从 _incremental_upload 正常返回 → 返回后清清单; 失败走引擎内 sys.exit(1),
+    # 清单保留给下一轮(异步脚本失败轮会刷新内容)。宁多传不漏传语义不变。
+    priority = _load_fund_nav_priority()
+    if priority:
+        print(f"[fund-nav] 读取上次失败桶清单 {len(priority)} 个, 本轮优先补传: "
+              f"{', '.join(priority[:10])}{' …' if len(priority) > 10 else ''}")
+    # 2026-11-30 批次2 返修(P1-1): 并轮重试由 fund-nav 异步脚本传 `FUND_NAV_RETRY_ONLY_FILES`
+    # (首轮最后一条 FAILED_FILES) ⇒ 引擎只传这些桶(protected 语义保留, 逐桶仍走覆盖前备份);
+    # 不再依赖 checkpoint——nav_bucket 全为受保护对象, resumed_rels 会整体排除 checkpoint。
+    _only_raw = os.environ.get("FUND_NAV_RETRY_ONLY_FILES") or ""
+    only_rels = {s.strip() for s in _only_raw.split(",") if s.strip()} or None
+    if only_rels:
+        print(f"[fund-nav] 失败桶定向重传: {len(only_rels)} 个({', '.join(sorted(only_rels)[:10])}"
+              f"{' …' if len(only_rels) > 10 else ''})")
     # 失败时引擎内部已 print FAILED_FILES + exit 1(宁多传不漏传, checkpoint 续传语义在引擎内)
     _incremental_upload(
         nav_dir, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json",
-        checkpoint_every=500, label="fund-nav", partial_state_advance=True)
+checkpoint_every=500, label="fund-nav", partial_state_advance=True,
+        priority_rels=priority, only_rels=only_rels)
+    _clear_fund_nav_failed_list()
     # 不调 purge_cache(F3): 见 docstring。
 
 
@@ -4155,6 +4282,58 @@ def cmd_upload_data_files(filenames):
     purge_cache(purge_keys)
 
 
+def _notify_protected_backup_deferred(summary):
+    """旧版受保护备份补传仍失败 → 告警(§25: 备份失败不能静默)。
+
+    主数据已发布, 此处只告警不改变发布 rc; 旧字节仍在本地 journal(次日发布自动重试)。
+    24h 去重, 非 severe(走 [告警] 路由 alert 群), 不占用 critical 预算。
+    ⚠️ 自测涉及本路径必须先打桩 notify(§18 L48 / memory notify-script-selftest-must-stub)。
+    """
+    try:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import notify  # noqa: E402
+        dk = "r2_protected_backup_deferred"
+        if notify.check_dedup(dk, 86400):
+            return
+        detail = "\n".join(summary.get("errors") or [])[:1500] or "无明细"
+        result = notify.send(
+            "[告警] R2 受保护旧版备份补传失败(主数据已发布)",
+            f"主对象发布已完成、rc 不受影响; 但 protected-versions 旧版备份仍有 "
+            f"{summary.get('failed', 0)} 个失败(本轮尝试 {summary.get('attempted', 0)} 个)。\n"
+            f"影响: 旧版回滚副本尚未落到备份桶; 旧字节已保留本地 journal。\n"
+            f"失败明细: {detail}\n"
+            f"处置: 查备份桶凭据/网络后立即手动 "
+            f"python scripts/overfit_monitor.py --publish-only 触发补传(可重复执行)",
+            severe=False, from_prefix="[告警]",
+        )
+        # 审查 F2: 只有真实送达(任一渠道 True)或成功入摘要才占 24h 窗; 全渠道 False
+        # 不得 update_dedup, 否则下一轮告警会被吞(与 verify-r2 同一判据 helper)。
+        if _verify_r2_notification_handled(result):
+            notify.update_dedup(dk)
+        else:
+            print("⚠ 备份补传告警未送达任何渠道(不占 24h 窗, 下轮继续尝试)", file=sys.stderr)
+    except Exception as _exc:
+        print(f"⚠ 备份补传告警发送失败(不阻塞): {_exc}", file=sys.stderr)
+
+
+def backup_catchup(deadline=None):
+    """主发布成功后的旧版受保护备份补传(2026-11-30 overfit 发布解耦)。
+
+    独立预算/重试阶段: 只处理 journal 里 backup_state/pair_manifest_backup_state=deferred
+    的 overfit pair 行; 失败只告警不抛(调用方 rc 不变)。normal 运行无 deferred 行时零 I/O。
+    """
+    try:
+        safe = SafeWriter(globals())
+        summary = safe.retry_deferred_backups(deadline)
+    except (Exception, SystemExit) as exc:
+        summary = {'attempted': 0, 'succeeded': 0, 'failed': 1, 'skipped': 0,
+                   'errors': [f'{type(exc).__name__}: {exc}']}
+    print('R2_BACKUP_CATCHUP: ' + json.dumps(summary, ensure_ascii=False), flush=True)
+    if summary.get('failed'):
+        _notify_protected_backup_deferred(summary)
+    return summary
+
+
 # ---- deploy 末尾统一 purge 低频文件(决策清单项5+项8, 2026-08-18) ----
 # 背景: worker dataRewriteHandler 分层 TTL, 低频文件落 LOW_FREQ(3600s) 档。
 #   CF 会把 3600s 实际拉长成 max-age=14400(4h) edge 残留, 上传时 purge 若失败/漏跑,
@@ -4170,6 +4349,11 @@ def _data_cache_ttl(pathname):
     """镜像 worker/headers.js dataCacheTtl 判定 /data/<name>.json 的 edge cache TTL 秒数。
 
     返回 0(no-cache)/60/600/3600(秒)。与 worker/headers.js dataCacheTtl 逐行对应。
+
+    P3-1(2026-11-30) 补: worker 对首屏合同 boot/overview/signals_today 增加「收盘后窗口」TTL=300s
+    (北京时间周末全天或 17:00-次日 08:30), 盘中仍 0。300 不落本函数的低频 3600 档 ⇒ 不靠本函数 purge;
+    这三个文件每次重传时由各上传通道(upload-all-data / upload-turnover)对本次实际上传 key 调
+    purge_cache(prefix="/") 清 /data/ rewrite 路由边缘缓存, 无旧版残留窗口。
     """
     import re as _re
     if _re.search(r'^/data/(?:overview|intraday_snapshot|board_etf_map|daily_brief|'
@@ -5265,9 +5449,9 @@ def cmd_download_latest_db(name, out_dir=None):
 
 
 def _large_json_staticdata_repo():
-    """解析 staticdata 备份 git 仓库路径(env STATICDATA_REPO > 默认), 云上单仓回退(同
+    """解析 staticdata 备份 git 仓库路径(env STATICDATA_REPO > pick_repo.staticdata_root()), 云上单仓回退(同
     staticdata_backup_async.sh L50-52 / large_json_excludes.py)。"""
-    repo = Path(os.environ.get("STATICDATA_REPO", "/Users/linhuichen/code/trade-data-signal-staticdata"))
+    repo = Path(os.environ.get("STATICDATA_REPO", "").strip() or staticdata_root())
     if not (repo / ".git").is_dir():
         git_repo = os.environ.get("GIT_REPO", "")
         if git_repo and Path(f"{git_repo}-staticdata/.git").is_dir():

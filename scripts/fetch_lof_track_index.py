@@ -42,7 +42,9 @@ from pathlib import Path
 
 import akshare as ak
 
-ROOT = Path(__file__).absolute().parent.parent  # absolute() 保持 symlink 路径 → 运行侧数据目录 data(权威)；resolve() 会解析到代码仓(下游副本)
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根(语义同原 absolute, 不解析到代码仓下游副本)
 sys.path.insert(0, str(ROOT / "scripts"))
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 OUT = ROOT / "data" / "lof_track_index.json"

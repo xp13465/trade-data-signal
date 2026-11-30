@@ -3267,6 +3267,31 @@ else:
 #   -> 指标回落（未 seen）时由主循环统一发恢复邮件（同 staticdata 心跳块的模式，不另写 inline）。
 RESOURCE_WARN_PCT = 85.0
 RESOURCE_SEVERE_PCT = 90.0
+# 2026-11-30 体检 P3-4: 75% 预清理线。85/90 才发声时已偏晚(09-30 到 92% 全靠人眼);
+# 磁盘 used% >=75 先做**可逆**的旧日志轮转(14 天未写的 *.log → .log.gz, 内容不丢可 gunzip),
+# 给 85% 预警线腾缓冲。只在云上 Linux 执行(mac 开发机 statvfs 口径不可比, 且本机不跑生产定时)。
+DISK_PRECLEAN_PCT = 75.0
+_disk_preclean_done = False
+
+
+def _disk_preclean():
+    """磁盘 >=75% 时轮转旧日志(只压缩不删除; 失败只记录, 不影响本轮其它检查)。"""
+    global _disk_preclean_done
+    if _disk_preclean_done:
+        return
+    _disk_preclean_done = True
+    if not sys.platform.startswith("linux"):
+        return
+    _script = REPO / "scripts" / "log_rotate_precheck.py"
+    if not _script.exists():
+        print("[warn] log_rotate_precheck.py 缺失, 跳过 75% 预清理", file=sys.stderr)
+        return
+    try:
+        _p = subprocess.run([sys.executable, str(_script), "--log-dir", str(LOG_DIR)],
+                            capture_output=True, text=True, timeout=180, check=False)
+        print(f"[disk-preclean] rc={_p.returncode} {(_p.stdout or '').strip()[:300]}")
+    except Exception as _e:  # noqa: BLE001  预清理失败不阻断资源告警
+        print(f"[warn] disk-preclean 失败: {_e}", file=sys.stderr)
 
 
 def _df_pct_ceil(_pct):
@@ -3423,7 +3448,10 @@ for _p in (str(REPO), "/"):
     if _dev not in [_d for _d, _ in _res_targets]:
         _res_targets.append((_dev, _p))
 for _dev, _p in _res_targets:
-    _check_resource("主机磁盘", _p, _df_used_pct(_p))
+    _disk_pct = _df_used_pct(_p)
+    if _disk_pct is not None and _disk_pct >= DISK_PRECLEAN_PCT:
+        _disk_preclean()
+    _check_resource("主机磁盘", _p, _disk_pct)
     _check_resource("主机inode", _p, _inode_used_pct(_p))
 _check_resource("主机内存", "host", _mem_used_pct())
 _check_resource("主机swap", "host", _swap_used_pct())
@@ -5274,6 +5302,29 @@ try:
                   f"{_fe_err_stderr[:200]}", file=sys.stderr)
 except Exception as e:
     print(f"[warn] fe-err check 失败(不阻塞): {e}", file=sys.stderr)
+
+# ============================================================
+# 2026-11-30 批次2(体检 b.md P2-3): 值守事件「超期无新观测」自动关闭 + 已下线功能残留键清理。
+#   · 必须在**所有 save_alert_state 之后**跑: producer 归属键由该步用 notify 共享状态锁收口,
+#     否则本轮快照会把 producer 键按磁盘旧值原样写回(见 save_alert_state 的 producer 分支)。
+#   · 只动状态层 + 当日摘要留痕(不即时外发); 失败只 warn, 不阻塞监控主流程。
+#   · ALERT_STALE_SWEEP_DRY_RUN=1 演练; ALERT_STALE_SWEEP_DISABLE=1 在子脚本内总停用。
+# ============================================================
+try:
+    _ss_args = [sys.executable, str(REPO / "scripts" / "alert_stale_sweep.py"),
+                "--repo", str(REPO)]
+    if os.environ.get("ALERT_STALE_SWEEP_DRY_RUN", "0") == "1":
+        _ss_args.append("--dry-run")
+    _r_ss = subprocess.run(_ss_args, capture_output=True, text=True, timeout=180, check=False)
+    if _r_ss.stdout:
+        print(_r_ss.stdout.strip()[:800])
+    _ss_stderr = (_r_ss.stderr or "").strip()
+    if _ss_stderr:
+        print(f"[stale-sweep][stderr] {_ss_stderr[:400]}")
+    if _r_ss.returncode != 0:
+        print(f"[warn] stale-sweep rc={_r_ss.returncode}: {_ss_stderr[:200]}", file=sys.stderr)
+except Exception as e:
+    print(f"[warn] stale-sweep 失败(不阻塞): {e}", file=sys.stderr)
 PYEOF
 
 # 总是 exit 0：告警已发邮件，避免 launchd 因非0退出重试

@@ -28,7 +28,7 @@ tester 可直接读。
 | `verify_fade_mode_ttl.mjs` | 模式记忆 TTL 验收:18 小时滑动过期+四区域独立记忆体(T1-T4) |
 | `verify_fade_mode_ui.mjs` | 模式下拉 UI 交互+性能专项验收(T3-1 修复批四件修复+硬指标) |
 | `verify_sim_modal_fade_cb.js` | sim 弹窗「AI降亏过滤」总开关行为自验:feat vs main 默认态逐位一致+开关联动(2026-08-24 第4轮) |
-| `verify_sim_modal_layout.js` | sim 弹窗顶部筛选条单行排布自验(四控件组合 1 行横排) |
+| `verify_sim_modal_layout.js` | sim 弹窗顶部筛选条布局自验(2026-11-30 同步现行: 7 筛选块+1 费率块=8 块, 820px 内自动折行, 默认降亏=s06; ⚠️ 需完整 static-site/data + 本地 http.server, 只挂 CI 语法检查 `node --check`) |
 | `kelly-layout-check.js` | 凯利参数区排版验收(2026-08-26 feat/kelly-longmode-layout):PC1280/平板768/手机375 三视口布局断言 + G档/开关/对比表/费率交互回归 |
 | `kelly-overflow-probe.js` | 辅助:375px 全页横向溢出元素定位探针(基线对照用,定位超宽元素路径) |
 | `lab_review_table_scroll_check.js` | lab 手机横溢出修复验收(feat/lab-review-table-scroll):三视口+参数区展开 docScrollWidth 断言 + AI 表格横滑/折叠交互/PC hover 气泡弹收;⚠️ kelly-overflow-probe 的 offender 榜会把关闭 details 子树 stale rect(如 table w=1616)排前、挤掉真凶(真凶=参数栏 [data-tip]::after visibility:hidden absolute 气泡),页面级溢出以 docScrollWidth 为准、元凶用二分隐藏法定位 |

@@ -182,7 +182,7 @@
 | cov | `cov_count` | 可转债数量 | 只 |
 | cov | `cov_premium_median` | 转股溢价率中位数 | % |
 
-> `a_width_zb_count`/`a_width_seal_rate`/`a_turnover_*` 由 [`app/collector/width_history.py`](../app/collector/width_history.py) 与 [`app/collector/cleanup_d3d2.py`](../app/collector/cleanup_d3d2.py) 从 mootdx/BaoStock 全 A 股日线聚合回填（10 年历史），scheduler 当日不采，仅查历史。其余指标每日 17:50 采。
+> `a_width_zb_count`/`a_width_seal_rate`/`a_turnover_*` 由 [`app/collector/width_history.py`](../app/collector/width_history.py) 与 [`app/collector/cleanup_d3d2.py`](../app/collector/cleanup_d3d2.py) 从 mootdx/BaoStock 全 A 股日线聚合回填（10 年历史），scheduler 当日不采，仅查历史。其余指标每日 17:50 采。mootdx 停服日由腾讯兜底链补采的行同样进 `mootdx_daily_raw`（见 [data-sources.md](data-sources.md) §2 fallback）。
 
 ### 3.2 indices（12 个 A 股宽基）
 

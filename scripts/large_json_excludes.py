@@ -32,7 +32,7 @@ signal-backup large-json/ 每日备份」。
   python large_json_excludes.py --print --repo <staticdata仓库>    # 输出待上传清单
   python large_json_excludes.py --check --repo <staticdata仓库>    # 机检 tracked 大文件(非零=FAIL)
   python large_json_excludes.py --check-staged --repo <仓库>       # 判定待提交变更是否超阈值(rc 0/1/2)
-  # --repo 缺省用 env STATICDATA_REPO, 再缺省用 /Users/linhuichen/code/trade-data-signal-staticdata,
+  # --repo 缺省用 env STATICDATA_REPO, 再缺省用代码根兄弟目录 trade-data-signal-staticdata,
   # 末尾带云上单仓回退(与 staticdata_backup_async.sh L50-52 同款)。
 
 测试(严禁写生产 staticdata 仓库): STATICDATA_REPO=/tmp/xxx(git clone 克隆)或 --repo 指向克隆。
@@ -42,6 +42,7 @@ import sys
 import tempfile
 import argparse
 import subprocess
+from pathlib import Path
 
 THRESHOLD = 20_000_000  # 冻结接口: 20MB(完整文件大小, 非 diff 大小)
 # 积压(backlog)阈值单一源(2026-09-26, feat/large-json-guard-sync):
@@ -81,7 +82,10 @@ DIR_EXCLUDES = (
 BLOCK_BEGIN = "# >>> large-json auto-generated >>>"
 BLOCK_END = "# <<< large-json auto-generated <<<"
 
-_DEFAULT_STATICDATA = "/Users/linhuichen/code/trade-data-signal-staticdata"
+# #384 批5: 默认 = 代码根兄弟目录 trade-data-signal-staticdata(与 pick_repo.staticdata_root()
+# 同一语义、与 staticdata_sync.sh `$(dirname "$GIT_REPO")/trade-data-signal-staticdata` 同构)。
+# 本模块会被单文件复制/桩树独立执行(stdlib-only 契约, test_249), 故这里内联派生而不 import pick_repo。
+_DEFAULT_STATICDATA = str(Path(__file__).resolve().parent.parent.parent / "trade-data-signal-staticdata")
 
 
 def staticdata_repo(repo_arg):

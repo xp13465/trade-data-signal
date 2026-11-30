@@ -45,13 +45,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-DB = Path("/Users/linhuichen/code/trade/data/sentiment.db")
-OUT_JSON = Path("/Users/linhuichen/code/trade/static-site/data/buy_aux_backtest.json")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pick_repo import data_root, sentiment_db  # noqa: E402  (#384 批5: 数据根单源)
+DB = sentiment_db()  # #384 批5: 主库单源(原写死 mac 路径)
+OUT_JSON = data_root() / "static-site" / "data" / "buy_aux_backtest.json"
 
 # ---------- 序列分组（与 backtest_metrics.py / signal_stats.py 对齐） ----------
 METRIC_IDS = [
@@ -268,7 +271,7 @@ def main():
     print(f"加载 {len(all_series)} 个序列：{list(all_series.keys())}")
 
     # 生产 signal_stats 对比基线
-    ss_path = Path("/Users/linhuichen/code/trade/data/signal_stats.json")
+    ss_path = data_root() / "data" / "signal_stats.json"  # #384 批5: 数据根派生
     signal_stats = json.loads(ss_path.read_text()) if ss_path.exists() else {}
 
     results = {}

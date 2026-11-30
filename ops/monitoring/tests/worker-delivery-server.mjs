@@ -35,6 +35,12 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ attempts, runs: count('ops_runs'), events: count('ops_events'), outbox: count('ops_outbox') })); return;
   }
   if (req.method === 'GET' && req.url.startsWith('/api/ops/ack')) {
+    // 2026-11-30 审查 F5①: ACK 回错 snapshot_id —— 客户端必须判 ProtocolError, 不得当已收。
+    if (mode === 'wrongidack') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ received: true, snapshot_id: '00000000-0000-0000-0000-000000000000' }));
+      return;
+    }
     const response = await handler(new Request('https://fixture.invalid' + req.url, {
       method: 'GET', headers: { Authorization: req.headers.authorization || '' } }),
       { OPS_DB: binding, OPS_INGEST_TOKEN: 'fixture-token-0123456789', OPS_ALERT_ENABLED: 'false' }, {});
@@ -57,6 +63,8 @@ const server = http.createServer(async (req, res) => {
   const response = await handler(new Request('https://fixture.invalid/api/ops/ingest', {
     method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: req.headers.authorization || '' }, body: raw,
   }), { OPS_DB: binding, OPS_INGEST_TOKEN: 'fixture-token-0123456789', OPS_ALERT_ENABLED: 'false' }, {});
+  // 2026-11-30: handler 已提交入库, 但不回响应(fixture) —— 真实病灶「客户端超时但服务端已收」。
+  if (mode === 'storethenhang') return;
   if (mode === 'dropfirst' && attempts.length === 1) { req.socket.destroy(); return; }
   res.statusCode = response.status;
   res.end(mode === 'badack' ? JSON.stringify({ accepted: true, snapshot_id: 'wrong-id' })

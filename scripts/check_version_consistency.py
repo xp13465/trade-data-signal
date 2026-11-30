@@ -314,7 +314,7 @@ def check3(site_dir: Path) -> tuple[bool, str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="部署版本一致性校验(§24⑤, #48, 适配 #46 日期+批次版本串)")
-    ap.add_argument("--site-dir", required=True, help="static-site 目录路径(如 /Users/linhuichen/code/trade/static-site)")
+    ap.add_argument("--site-dir", required=True, help="static-site 目录路径(如 <代码根>/static-site)")
     ap.add_argument("--deploy-mode", action="store_true", help="deploy 接入模式(任一 FAIL 以非0退出阻断上线)")
     ap.add_argument("--checks", default="1,2,3",
                     help="只跑指定校验(逗号分隔, 取值 1/2/3; 默认 1,2,3)。CI 拆步用 1,2 / 3")

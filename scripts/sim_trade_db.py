@@ -6,11 +6,14 @@
 
 核心约定:
   - 独立库 data/sim_trade.db, 不碰 sentiment.db / etf_national_team.db 任何一行。
-  - 4 张表只允许 INSERT OR IGNORE; 状态流转/纠错一律追加 sim_trade_event 或
-    supersedes_* 新行, 绝不 UPDATE/DELETE。
-  - BEFORE UPDATE / BEFORE DELETE × 4 表 = 8 条 RAISE(ABORT) 触发器兜底。
+  - 5 张表只允许 INSERT OR IGNORE; 状态流转/纠错一律追加 sim_trade_event /
+    sim_trade_trigger 或 supersedes_* 新行, 绝不 UPDATE/DELETE。
+  - BEFORE UPDATE / BEFORE DELETE × 5 表 = 10 条 RAISE(ABORT) 触发器兜底。
     (禁用 INSERT OR REPLACE: REPLACE 命中冲突会先 DELETE 旧行 → 被 DELETE 触发器 ABORT。)
   - 确定性 ID = sha1(业务键拼接)[:32], 重跑幂等。
+  - sim_trade_trigger = 逐笔「决策→执行」触发器日志(2026-11-30 新增; 设计
+    docs/auto-trade/sim-trade-trigger-log-design-20261130.md); sim_trade_fill.trigger_id
+    是同事务写入的反向指针, trigger.fill_id 为权威反向键。
 
 用法:
   python3 scripts/sim_trade_db.py --init --db data/sim_trade.db
@@ -26,7 +29,28 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+
+# 触发器表自身版本(与 SCHEMA_VERSION 独立: 触发器 schema 演进不改账本 4 表口径)
+TRIGGER_SCHEMA_VERSION = 1
+EXECUTOR_SIM = "sim"
+TRIGGER_STATUSES = ("submitted", "filled", "partial", "rejected", "skipped", "error")
+# reason code 全集(页面分组/机检共用; 未来真实客户端只追加不改旧值)
+TRIGGER_REASONS = frozenset({
+    # submitted
+    "signal_frozen",
+    # filled
+    "buy_fill_ok", "buy_backfilled", "buy_confirmed", "sell_intraday_ok", "sell_settled_close",
+    # rejected
+    "plan_item_invalid", "broker_rejected", "risk_blocked", "limit_up_unbuyable",
+    "limit_down_unsellable", "insufficient_funds",
+    # skipped
+    "already_confirmed", "no_valid_buy_fill", "duplicate_fill", "duplicate_gen",
+    "truncated", "dry_run",
+    # error
+    "fetch_error", "no_price", "no_etf_daily_open", "no_etf_daily_close", "no_1455_price",
+    "price_unavailable", "db_error",
+})
 
 TABLE_DDL = [
     # 3.1 触发定格: 一笔信号一行
@@ -109,6 +133,7 @@ CREATE TABLE IF NOT EXISTS sim_trade_order (
 CREATE TABLE IF NOT EXISTS sim_trade_fill (
   fill_id            TEXT PRIMARY KEY,          -- sha1(order_id|fill_date|source|price_raw|shares_real)[:32]
   order_id           TEXT NOT NULL,
+  trigger_id         TEXT,                      -- 产生本成交的触发器(同事务写入; 历史行 NULL=legacy)
   side               TEXT NOT NULL CHECK(side IN ('buy','sell')),
   fill_date          TEXT NOT NULL,
   fill_time          TEXT,                      -- 09:30/14:55/22:45
@@ -155,6 +180,60 @@ CREATE TABLE IF NOT EXISTS sim_trade_event (
 """,
     "CREATE INDEX IF NOT EXISTS idx_sim_event_order ON sim_trade_event(order_id)",
     "CREATE INDEX IF NOT EXISTS idx_sim_event_type ON sim_trade_event(event_type)",
+    # 3.5 逐笔触发器日志(2026-11-30 新增): 一次「决策→执行」尝试一行, append-only。
+    # 与 sim_trade_fill.trigger_id 同事务互指: trigger.fill_id 是权威反向键。
+    """
+CREATE TABLE IF NOT EXISTS sim_trade_trigger (
+  trigger_id          TEXT PRIMARY KEY,          -- 确定性 sha1(见 trigger_id_for)
+  schema_version      INTEGER NOT NULL DEFAULT 1, -- 触发器表自身版本 TRIGGER_SCHEMA_VERSION
+  strategy            TEXT NOT NULL DEFAULT 'A',
+  business_date       TEXT NOT NULL,             -- 触发运行业务日 YYYYMMDD(按日筛选/对账)
+  stage               TEXT NOT NULL,             -- signal/buy_fill/sell_order/settle
+  action              TEXT NOT NULL,             -- freeze_signal/buy/buy_backfill/buy_confirm/sell/sell_settle
+  executor            TEXT NOT NULL DEFAULT 'sim', -- sim/real/dryrun
+  signal_id           TEXT,
+  order_id            TEXT,
+  fill_id             TEXT,                      -- 成交侧权威反向键
+  etf_code            TEXT,
+  etf_name            TEXT,
+  side                TEXT,                      -- buy/sell
+  action_time         TEXT,                      -- 业务动作理论时点 ISO
+  intended_at         TEXT NOT NULL,             -- 定时器计划时点 ISO
+  triggered_at        TEXT NOT NULL,             -- 实际开始处理 ISO
+  finished_at         TEXT NOT NULL,             -- 处理完成 ISO
+  latency_ms          INTEGER,                   -- finished - triggered
+  delay_ms            INTEGER,                   -- triggered - intended(正=晚)
+  qty                 REAL,
+  qty_unit            TEXT NOT NULL DEFAULT 'share',
+  price_ref           REAL,
+  price_kind          TEXT,                      -- open/intraday/close/plan_prev_close
+  amount              REAL,
+  status              TEXT NOT NULL CHECK(status IN
+                        ('submitted','filled','partial','rejected','skipped','error')),
+  reason              TEXT NOT NULL,             -- 结构化 code
+  error_detail        TEXT,                      -- 系统/数据异常原文
+  signal_source       TEXT,
+  signal_type         TEXT,
+  track_score         REAL,
+  decision_json       TEXT,                      -- 决策快照 JSON
+  snapshot_json       TEXT,                      -- 执行后摘要 JSON
+  executor_order_id   TEXT,                      -- 未来真实客户端单号(本阶段 NULL)
+  executor_fill_id    TEXT,                      -- 未来真实客户端成交号(本阶段 NULL)
+  client_status       TEXT,                      -- 客户端原始状态字符串(本阶段 NULL)
+  reconcile_status    TEXT,                      -- pending/matched/mismatch(本阶段 NULL)
+  request_payload     TEXT,                      -- 未来发给客户端的原始指令(不进公开导出)
+  response_payload    TEXT,                      -- 未来客户端回执(不进公开导出)
+  supersedes_trigger_id TEXT,                    -- 追加式状态推进指向上一行
+  note                TEXT,
+  created_at          TEXT NOT NULL
+)
+""",
+    "CREATE INDEX IF NOT EXISTS idx_sim_trigger_date ON sim_trade_trigger(business_date)",
+    "CREATE INDEX IF NOT EXISTS idx_sim_trigger_status ON sim_trade_trigger(status)",
+    "CREATE INDEX IF NOT EXISTS idx_sim_trigger_signal ON sim_trade_trigger(signal_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sim_trigger_order ON sim_trade_trigger(order_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sim_trigger_fill ON sim_trade_trigger(fill_id)",
+    "CREATE INDEX IF NOT EXISTS idx_sim_trigger_exec ON sim_trade_trigger(executor, business_date)",
 ]
 
 VIEW_DDL = [
@@ -180,9 +259,10 @@ SELECT s.signal_id, s.strategy, s.signal_date, s.exec_date, s.sell_due_date,
        ob.fill_id AS buy_fill_id, ob.fill_date AS buy_fill_date, ob.price_kind AS buy_fill_kind,
        ob.price_raw AS buy_price_raw, ob.price_equiv AS buy_price_equiv,
        ob.shares_real AS buy_shares_real, ob.shares_calc AS buy_shares_calc, ob.net AS buy_cost,
+       ob.trigger_id AS buy_trigger_id,
        os.fill_id AS sell_fill_id, os.fill_date AS sell_fill_date, os.price_kind AS sell_fill_kind,
        os.price_raw AS sell_price_raw, os.price_equiv AS sell_price_equiv,
-       os.net AS sell_proceeds,
+       os.net AS sell_proceeds, os.trigger_id AS sell_trigger_id,
        -- 估值标记(price_kind='mark')不是真实卖出: 不计已平仓/已实现盈亏, 只作对账参考
        CASE WHEN os.fill_id IS NOT NULL AND os.price_kind <> 'mark'
             THEN os.price_raw - ob.price_raw END AS price_diff,
@@ -215,7 +295,8 @@ LEFT JOIN v_sim_fill_effective os ON os.fill_id = (
 """,
 ]
 
-TRIGGER_TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill", "sim_trade_event")
+TRIGGER_TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill", "sim_trade_event",
+                  "sim_trade_trigger")
 
 
 def build_trigger_ddl(table: str) -> list[str]:
@@ -279,10 +360,27 @@ def drop_views_ddl() -> list[str]:
     return out
 
 
+def _migrate_fill_trigger_id(cur: sqlite3.Cursor) -> None:
+    """存量库一次性加 sim_trade_fill.trigger_id(存量行保持 NULL=legacy, 不伪造)。
+
+    append-only 表的 BEFORE UPDATE/DELETE 触发器不拦 ALTER TABLE ADD COLUMN(实测);
+    并发竞态由 PRAGMA table_info 预检 + duplicate column 容错覆盖。
+    """
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(sim_trade_fill)").fetchall()}
+    if "trigger_id" in cols:
+        return
+    try:
+        cur.execute("ALTER TABLE sim_trade_fill ADD COLUMN trigger_id TEXT")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
+
 def ensure_schema(con: sqlite3.Connection) -> None:
     cur = con.cursor()
     for sql in TABLE_DDL:
         cur.execute(sql)
+    _migrate_fill_trigger_id(cur)
     for sql in TRIGGER_DDL:
         cur.execute(sql)
     for sql in drop_views_ddl():
@@ -310,6 +408,65 @@ def insert_or_ignore(con: sqlite3.Connection, table: str, row: dict) -> bool:
     sql = f"INSERT OR IGNORE INTO {table} ({','.join(cols)}) VALUES ({placeholders})"
     cur = con.execute(sql, [row[c] for c in cols])
     return cur.rowcount == 1
+
+
+def trigger_id_for(*, stage: str, business_date: str, action: str, signal_id=None,
+                   order_id=None, attempt_key: str = "",
+                   executor: str = EXECUTOR_SIM) -> str:
+    """确定性触发器 ID = sha1("trigger",版本,executor,stage,业务日,signal,order,action,attempt)[:32]。
+
+    attempt_key 取值: 成功成交=fill_id; 信号定格=plan_hash; 失败/跳过=reason:expect_date:etf_code;
+    真实客户端=客户端单号。同结果重跑 → 同 ID → INSERT OR IGNORE 忽略(幂等)。
+    """
+    return stable_id("trigger", TRIGGER_SCHEMA_VERSION, executor, stage, business_date,
+                     signal_id or "", order_id or "", action, attempt_key)
+
+
+def _iso_ms_delta(later: str, earlier: str) -> int | None:
+    try:
+        d = (datetime.fromisoformat(later) - datetime.fromisoformat(earlier)).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    return int(round(d * 1000))
+
+
+def record_trigger(con: sqlite3.Connection, *, trigger_id: str, stage: str, business_date: str,
+                   action: str, intended_at: str, triggered_at: str, finished_at: str,
+                   status: str, reason: str, decision=None, snapshot=None, **fields) -> bool:
+    """追加一条触发器日志(append-only, INSERT OR IGNORE 幂等)。返回是否真的插入。
+
+    decision/snapshot 接受 dict(落 JSON 文本)或已是 JSON 文本; 时间派生 latency_ms/delay_ms。
+    """
+    if status not in TRIGGER_STATUSES:
+        raise ValueError(f"非法 trigger status: {status!r}")
+    if not reason:
+        raise ValueError("trigger reason 不能为空")
+    row = {
+        "trigger_id": trigger_id,
+        "schema_version": TRIGGER_SCHEMA_VERSION,
+        "strategy": "A",
+        "business_date": business_date,
+        "stage": stage,
+        "action": action,
+        "executor": EXECUTOR_SIM,
+        "intended_at": intended_at,
+        "triggered_at": triggered_at,
+        "finished_at": finished_at,
+        "latency_ms": _iso_ms_delta(finished_at, triggered_at),
+        "delay_ms": _iso_ms_delta(triggered_at, intended_at),
+        "qty_unit": "share",
+        "status": status,
+        "reason": reason,
+        "created_at": now_iso(),
+    }
+    if decision is not None:
+        row["decision_json"] = (decision if isinstance(decision, str)
+                                else json.dumps(decision, ensure_ascii=False, sort_keys=True))
+    if snapshot is not None:
+        row["snapshot_json"] = (snapshot if isinstance(snapshot, str)
+                                else json.dumps(snapshot, ensure_ascii=False, sort_keys=True))
+    row.update(fields)
+    return insert_or_ignore(con, "sim_trade_trigger", row)
 
 
 def record_event(con: sqlite3.Connection, event_type: str, *, order_id=None,
@@ -340,7 +497,7 @@ def trigger_names(con: sqlite3.Connection) -> list[str]:
 
 
 def check_db(con: sqlite3.Connection) -> dict:
-    """只读自检: 触发器数=8 / integrity_check / 表与视图齐全。"""
+    """只读自检: 5 表 / 3 视图 / 10 触发器 / integrity_check。"""
     tables = {r[0] for r in con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sim_trade_%'").fetchall()}
     views = {r[0] for r in con.execute(
@@ -353,7 +510,7 @@ def check_db(con: sqlite3.Connection) -> dict:
         "triggers": trigs,
         "trigger_count": len(trigs),
         "integrity_check": integrity,
-        "ok": len(tables) == 4 and len(views) == 3 and len(trigs) == 8 and integrity == "ok",
+        "ok": len(tables) == 5 and len(views) == 3 and len(trigs) == 10 and integrity == "ok",
     }
 
 
