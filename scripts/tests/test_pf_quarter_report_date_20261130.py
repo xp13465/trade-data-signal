@@ -215,7 +215,8 @@ def test_portfolio_hold_progress_isolated_by_report_date(tmp_path, monkeypatch):
       report_date TEXT, fund_code TEXT, stock_code TEXT, stock_name TEXT,
       weight_pct REAL, hold_share REAL, hold_value REAL, quarter_label TEXT
     );
-    INSERT INTO fund_industry_alloc(report_date, fund_code) VALUES ('20260630','000001');
+    INSERT INTO fund_industry_alloc(report_date, fund_code) VALUES ('20260930','000001');
+    INSERT INTO fund_industry_alloc(report_date, fund_code) VALUES ('20261231','000001');
     """)
     conn.commit()
     conn.close()

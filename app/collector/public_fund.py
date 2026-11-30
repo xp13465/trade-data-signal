@@ -1876,7 +1876,8 @@ def fetch_fund_portfolio_hold(code: str, year: str | None = None, retries: int =
     return []
 
 
-def collect_portfolio_hold(report_date: str | None = None) -> dict:
+def collect_portfolio_hold(report_date: str | None = None,
+                           top_n: int = QUARTERLY_TOP_N) -> dict:
     """采集头部主动权益基金的重仓股明细, 用于申万一级口径行业配置 + 制造业拆分子行业(方案C Step1)。
 
     流程:
@@ -1892,7 +1893,8 @@ def collect_portfolio_hold(report_date: str | None = None) -> dict:
     只补采新增基金(不重置丢已有进度)。
 
     Args:
-      report_date: YYYYMMDD 报告期(如 '20260630'), 默认最近半年报
+      report_date: YYYYMMDD 报告期(如 '20260630'), 默认最近季末
+      top_n: 该期行业数据缺失时的回退基金池大小(与 quarterly 头部基金同规模)
     Returns: {ok, fail, total, rows_written, fail_list}
     """
     if report_date is None:
@@ -1901,16 +1903,21 @@ def collect_portfolio_hold(report_date: str | None = None) -> dict:
     target_label = _report_date_to_quarter_label(report_date)
     print(f"[I-collect] report_date={report_date} year={year} target_label={target_label}", flush=True)
 
-    # 从 DB 取头部基金清单(去制造业硬编码, 采全市场头部主动权益基金)
+    # 基金池: 取本期已有行业配置的基金(即本季度链路刚采的头部基金, 与 asset/industry 子页同一批)。
+    # 2026-11-30 修: 原用「fund_industry_alloc 全历史 DISTINCT」, backfill-industry 回填 8 年后
+    # 膨胀到 8300+ 只 -> 每期全采 2.5h+; 绑定本期名单后与季度链路同规模(~1000 只, ~20min)。
     conn = get_conn()
     try:
         rows = conn.execute(
-            "SELECT DISTINCT fund_code FROM fund_industry_alloc "
-            "ORDER BY fund_code"
+            "SELECT DISTINCT fund_code FROM fund_industry_alloc WHERE report_date=? "
+            "ORDER BY fund_code",
+            (report_date,),
         ).fetchall()
     finally:
         conn.close()
     fund_codes = [r[0] for r in rows]
+    if not fund_codes:
+        fund_codes = [c for c, _n, _t in universe_top_funds(n=top_n)]
     total = len(fund_codes)
     print(f"[I-collect] 头部基金 {total} 只", flush=True)
     if total == 0:
