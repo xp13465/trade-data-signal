@@ -4,7 +4,8 @@
 被测(app/collector/public_fund.py, 2026-11-13 /tmp/pf-1700-exit2-rca-20261113.md 方案②a):
   · _e3_round_label / _e3_read_marker / _e3_skip_check / _e3_write_marker — 标记判据
   · pipeline_daily 三指数段 — 有条件跳过编排(零 baostock 调用 + stats['index_*'] 标记)
-  · main 'daily' 分支 — 跳过路径 exit 0; 调用路径 RuntimeError→2 / TimeoutError→124 逐位不变
+  · main 'daily' 分支 — 跳过路径 exit 0; 主数据(净值)RuntimeError→2 / TimeoutError→124 逐位不变;
+    E3 指数失败自 2026-11-30 P2-2 起降级为 exit 3(净值成功+指数降级, 不阻断导出/发布)
 
 判据口径(任务书 /tmp/task-pf-e3-skip-20261113.md):
   跳过必须同时满足: ①wall-clock>=16:50(17:00 补档) ②标记 round=='16:20'
@@ -62,7 +63,9 @@ def pf(tmp_path, monkeypatch):
     spec.loader.exec_module(module)
     marker = tmp_path / 'e3_index_daily_success.json'
     monkeypatch.setattr(module, 'E3_SKIP_MARKER_PATH', marker)
-    return SimpleNamespace(m=module, marker=marker)
+    status = tmp_path / 'e3_index_daily_status.json'
+    monkeypatch.setattr(module, 'E3_STATUS_PATH', status)
+    return SimpleNamespace(m=module, marker=marker, status=status)
 
 
 def _run_pipeline(pf, monkeypatch, now, fetch=None):
@@ -169,19 +172,19 @@ def test_two_round_flow_1620_success_then_1700_skips(pf, monkeypatch):
     assert calls2 == [] and stats['index_hs300'] == 'skipped(8)'
 
 
-def test_partial_index_failure_writes_no_marker(pf, monkeypatch):
-    # 16:20 轮第二指数失败 ⇒ 无标记 ⇒ (次日)17:00 照跑; 失败异常原样抛给 main 映射 exit 2
+def test_partial_index_failure_degrades_without_raising(pf, monkeypatch):
+    # 2026-11-30 P2-2: 16:20 轮第二指数失败 ⇒ 不抛异常(只降级)、不写成功标记(17:00 照跑)、
+    # 失败明细落 e3_index_daily_status.json; 净值主链不受影响。
     def fetch(iid):
         return 8 if iid == 'hs300' else (_ for _ in ()).throw(RuntimeError('查询失败'))
-    monkeypatch.setattr(pf.m, '_e3_now', lambda: MAIN)
-    monkeypatch.setattr(pf.m, 'fetch_daily_nav', lambda: 0)
-    monkeypatch.setattr(pf.m, 'fetch_estimation', lambda: 0)
-    monkeypatch.setattr(pf.m, 'fetch_index_daily', lambda **kw: fetch(kw['index_id']))
-    monkeypatch.setattr(pf.m, 'get_conn', lambda **kw: SimpleNamespace(
-        execute=lambda *a: SimpleNamespace(fetchall=lambda: []), close=lambda: None))
-    with pytest.raises(RuntimeError, match='查询失败'):
-        pf.m.pipeline_daily()
-    assert not pf.marker.exists()
+    stats, calls, marker = _run_pipeline(pf, monkeypatch, MAIN, fetch)
+    assert calls == ['hs300', 'csi500', 'gem']
+    assert stats['index_hs300'] == 8
+    assert stats['index_csi500'] == 'failed(RuntimeError)'
+    assert stats['index_degraded'] is True
+    assert marker is None  # 无成功标记 ⇒ 17:00 补档照跑 E3
+    status = json.loads(pf.status.read_text(encoding='utf-8'))
+    assert status['success'] is False and set(status['failed']) == {'csi500', 'gem'}
 
 
 # ── main 'daily' 分支 exit 码(证据用例 5) ─────────────────────────────────────
@@ -207,20 +210,32 @@ def test_cli_skip_path_exits_zero(pf, monkeypatch, capsys):
     assert '[E3] skipped:' in capsys.readouterr().out
 
 
-@pytest.mark.parametrize('exc,expected', [(RuntimeError, 2), (TimeoutError, 124)])
-def test_cli_call_path_exit_mapping_unchanged(pf, monkeypatch, exc, expected):
-    _run_daily_cli(pf, monkeypatch, LATE,
+@pytest.mark.parametrize('round_now', [LATE, MAIN])
+@pytest.mark.parametrize('exc', [RuntimeError, TimeoutError])
+def test_cli_index_failure_exits_3_degrades(pf, monkeypatch, exc, round_now):
+    # 2026-11-30 P2-2: 指数失败(含超时)不再映射 2/124 阻断整链, 改为 exit 3(净值成功+指数降级)
+    _run_daily_cli(pf, monkeypatch, round_now,
                    lambda iid: (_ for _ in ()).throw(exc('baostock 挂了')))
     with pytest.raises(SystemExit) as e:
         pf.m.main()
-    assert e.value.code == expected  # 与改动前逐位一致, 不被 skip 逻辑掩盖
+    assert e.value.code == 3
 
 
 @pytest.mark.parametrize('exc,expected', [(RuntimeError, 2), (TimeoutError, 124)])
-def test_cli_main_round_exit_mapping_unchanged(pf, monkeypatch, exc, expected):
-    # 主档(16:20)同口径回归
-    _run_daily_cli(pf, monkeypatch, MAIN,
-                   lambda iid: (_ for _ in ()).throw(exc('baostock 挂了')))
+def test_cli_nav_failure_exit_mapping_unchanged(pf, monkeypatch, exc, expected):
+    # 主数据(净值)失败仍是 2/124, 且不得进入 E3/导出 —— 与 2026-11-13 口径逐位一致
+    def boom():
+        raise exc('净值源挂了')
+
+    def forbidden(**kw):
+        pytest.fail('净值失败时不得继续 E3')
+    monkeypatch.setattr(sys, 'argv', ['public_fund', 'daily'])
+    monkeypatch.setattr(pf.m, '_acquire_lock', lambda **kw: True)
+    monkeypatch.setattr(pf.m, 'init_db', lambda: None)
+    monkeypatch.setattr(pf.m, '_e3_now', lambda: MAIN)
+    monkeypatch.setattr(pf.m, 'fetch_daily_nav', boom)
+    monkeypatch.setattr(pf.m, 'fetch_estimation', forbidden)
+    monkeypatch.setattr(pf.m, 'fetch_index_daily', forbidden)
     with pytest.raises(SystemExit) as e:
         pf.m.main()
     assert e.value.code == expected

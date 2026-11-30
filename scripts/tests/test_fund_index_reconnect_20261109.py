@@ -445,12 +445,13 @@ def _entrypoints(isolated):
     # 2026-11-13 E3 有条件跳过: pipeline_daily 新引用 _e3_* 模块级函数, 一并从源码 AST 提取;
     # 标记路径指向本用例 tmp(_ROOT), atomic_write_json 给桩 —— 既有用例零真实写、隔天仍绿(时间全冻结/标记恒缺)。
     names = ('pipeline_daily', 'main', '_e3_now', '_e3_round_label',
-             '_e3_read_marker', '_e3_skip_check', '_e3_write_marker')
+             '_e3_read_marker', '_e3_skip_check', '_e3_write_marker', '_e3_write_status')
     nodes = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
     ns = dict(isolated.fetch.__globals__)
     ns.update(init_db=lambda: None, _acquire_lock=lambda **kw: True,
               fetch_daily_nav=lambda: 0, fetch_estimation=lambda: 0,
               E3_SKIP_MARKER_PATH=isolated.fetch.__globals__['_ROOT'] / 'e3_index_daily_success.json',
+              E3_STATUS_PATH=isolated.fetch.__globals__['_ROOT'] / 'e3_index_daily_status.json',
               atomic_write_json=lambda path, data, **kw: path.write_text(
                   json.dumps(data, ensure_ascii=False), encoding='utf-8'))
     exec(compile(ast.Module(body=nodes, type_ignores=[]), '<entrypoints>', 'exec'), ns)
@@ -480,8 +481,10 @@ def test_pipeline_carries_one_deadline_after_prior_stages(isolated):
     assert seen == [('hs300', 390, 50), ('csi500', 390, 40), ('gem', 390, 30)]
 
 
-@pytest.mark.parametrize('scenario,exit_code', [('empty', None), ('query_always', 2), ('slow_login', 124)])
+@pytest.mark.parametrize('scenario,exit_code', [('empty', None), ('query_always', 3), ('slow_login', 3)])
 def test_daily_cli_distinguishes_empty_error_timeout(isolated, monkeypatch, scenario, exit_code):
+    # 2026-11-30 P2-2: 指数查询失败(RuntimeError/TimeoutError)一律 exit 3(净值成功+指数降级),
+    # 合法空响应仍是 0(None); 错误类型区分保留在日志/状态文件里。
     ns = _entrypoints(isolated)
     monkeypatch.setattr(sys, 'argv', ['public_fund', 'daily'])
     monkeypatch.setenv('INDEX_TEST_SCENARIO', scenario)
@@ -500,20 +503,25 @@ def test_daily_cli_distinguishes_empty_error_timeout(isolated, monkeypatch, scen
     assert isolated.batches == []
 
 
-def test_later_index_failure_keeps_prior_complete_commit_but_fails_batch(isolated, monkeypatch, tmp_path):
+def test_later_index_failure_keeps_prior_commit_and_degrades(isolated, monkeypatch, tmp_path):
+    # 2026-11-30 P2-2: 第二指数失败不再抛整批(前面已提交的完整指数保留), 只降级。
     import sqlite3
     db = tmp_path / 'indices.db'
     with sqlite3.connect(db) as conn:
         conn.execute('CREATE TABLE fund_index_daily(date TEXT, index_id TEXT, close REAL, pct_change REAL, '
                      'PRIMARY KEY(date,index_id))')
+        conn.execute('CREATE TABLE fund_position_history(report_date TEXT, position_pct REAL, source TEXT)')
     monkeypatch.setitem(isolated.fetch.__globals__, 'get_conn', lambda **kw: sqlite3.connect(db))
     ns = _entrypoints(isolated)
     def fetch(**kw):
         monkeypatch.setenv('INDEX_TEST_SCENARIO', 'ok' if kw['index_id'] == 'hs300' else 'query_always')
         return isolated.fetch('20261102', '20261109', **kw)
     ns['fetch_index_daily'] = fetch
-    with pytest.raises(RuntimeError, match='查询失败'):
-        ns['pipeline_daily']()
+    stats = ns['pipeline_daily']()
+    assert stats['index_degraded'] is True
+    assert stats['index_hs300'] == 6 and stats['index_csi500'].startswith('failed(')
+    status = json.loads(ns['E3_STATUS_PATH'].read_text(encoding='utf-8'))
+    assert status['success'] is False and 'csi500' in status['failed']
     with sqlite3.connect(db) as conn:
         assert conn.execute('SELECT DISTINCT index_id FROM fund_index_daily').fetchall() == [('hs300',)]
         assert conn.execute('SELECT COUNT(*) FROM fund_index_daily').fetchone()[0] == 6
@@ -601,16 +609,18 @@ def test_connection_setup_lock_obeys_remaining_budget_and_closes(tmp_path):
         holder.close()
 
 
-@pytest.mark.parametrize('scenario,expected_exit', [('slow_login', 124), ('login_always', 2)])
+@pytest.mark.parametrize('scenario,error_type', [('slow_login', 'TimeoutError'), ('login_always', 'RuntimeError')])
 def test_reconnect_exhaustion_keeps_timeout_type_with_budget_left(
-        isolated, monkeypatch, capsys, scenario, expected_exit):
+        isolated, monkeypatch, capsys, scenario, error_type):
     # 使用真实2秒退避；20秒总预算足够跑完初次登录+三次重连，
-    # 必须由错误类型而非整轮deadline决定124/2。
+    # 错误类型必须保留在降级日志里(2026-11-30 P2-2 起指数失败统一 exit 3, 不再用 2/124 区分)。
     helper = isolated.fetch.__globals__['_ROOT'] / 'app/collector/baostock_daily.py'
     helper.write_text(helper.read_text().replace('time = SimpleNamespace(sleep=lambda _: None)', 'import time'))
     monkeypatch.setenv('INDEX_TEST_SCENARIO', scenario)
     monkeypatch.setattr(sys, 'argv', ['public_fund', 'daily'])
     ns = _entrypoints(isolated)
+    ns['get_conn'] = lambda **kw: SimpleNamespace(
+        execute=lambda *a: SimpleNamespace(fetchall=lambda: []), close=lambda: None)
     started = time.monotonic()
     deadline = started + 20
     ns['fetch_index_daily'] = lambda **kw: isolated.fetch(
@@ -621,11 +631,13 @@ def test_reconnect_exhaustion_keeps_timeout_type_with_budget_left(
     output = capsys.readouterr()
     print(f'RECONNECT_CLASSIFICATION scenario={scenario} exit={exc.value.code} '
           f'elapsed={elapsed:.3f} remaining={deadline-time.monotonic():.3f}')
-    assert elapsed < 18  # 总预算未耗尽，不能靠父run超时把错误凑成124。
-    assert output.out.count('AUDIT login') == 4
-    assert output.out.count('[baostock reconnect] attempt') == 3
+    assert elapsed < 25  # 三指数共享同一 deadline(20s), 失败仍按各自子进程类型记录而非父进程硬杀。
+    # 指数失败不再中断整条 pipeline: 三个指数都会尝试, 登录/重连次数按各自子进程累加 ⇒ 只断言下界。
+    assert output.out.count('AUDIT login') >= 4
+    assert output.out.count('[baostock reconnect] attempt') >= 3
     assert isolated.batches == []
-    assert exc.value.code == expected_exit
+    assert exc.value.code == 3
+    assert error_type in output.out, f'降级日志必须保留错误类型 {error_type}:\n{output.out[-2000:]}'
 
 
 @pytest.mark.parametrize('scenario', ['slow_login_once', 'slow_then_error'])
