@@ -219,6 +219,138 @@ def jsonl_log(log_dir: str | Path, date: str, payload: dict) -> None:
         f.write(json.dumps({"at": db.now_iso(), **payload}, ensure_ascii=False) + "\n")
 
 
+# ---------------------------------------------------------------------------
+# 触发器日志(2026-11-30): DB 权威 + 按日 JSONL 镜像
+# ---------------------------------------------------------------------------
+STAGE_INTENDED = {"signal": "22:45", "buy_fill": "09:50", "sell_order": "14:55", "settle": "22:50"}
+STAGE_ACTION_TIME = {"signal": None, "buy_fill": "09:30", "sell_order": "14:55", "settle": "15:00"}
+
+
+def iso_at(business_date: str, hhmm: str) -> str:
+    d = str(business_date)
+    return f"{d[:4]}-{d[4:6]}-{d[6:]}T{hhmm}:00+08:00"
+
+
+def _decision_snapshot(s) -> dict:
+    """从 signal 行组装决策快照(执行侧只经 signal_id 间接关联, 这里把依据写进触发器行)。"""
+    k_cap = s["k_cap"] if "k_cap" in s.keys() else 1
+    k_rank = s["k_rank"] if "k_rank" in s.keys() else 1
+    return {
+        "mode": s["s06_effective_mode"] if "s06_effective_mode" in s.keys() else None,
+        "decision_date": s["s06_decision_date"] if "s06_decision_date" in s.keys() else None,
+        "k_cap": k_cap, "k_rank": k_rank,
+        "universe_pass": s["universe_pass"] if "universe_pass" in s.keys() else None,
+        "fade_pass": s["fade_pass"] if "fade_pass" in s.keys() else None,
+        "plan_hash": s["plan_hash"] if "plan_hash" in s.keys() else None,
+        "fade_keyset_hash": s["fade_keyset_hash"] if "fade_keyset_hash" in s.keys() else None,
+        "plan_prev_close": s["plan_prev_close"] if "plan_prev_close" in s.keys() else None,
+        "rule": f"A/K{k_cap or 1}/top{k_rank or 1}",
+    }
+
+
+def _position_snapshot(con: sqlite3.Connection) -> dict:
+    row = con.execute(
+        "SELECT COUNT(*) AS n, COALESCE(SUM(buy_cost), 0) AS c FROM v_sim_trade_position"
+        " WHERE buy_fill_id IS NOT NULL AND closed=0").fetchone()
+    return {"open_positions": int(row[0] or 0), "open_cost": round(float(row[1] or 0), 2),
+            "as_of": db.now_iso()}
+
+
+def make_trigger_emitter(con: sqlite3.Connection, stage: str, business_date: str, buffer: list):
+    """返回 emit(triggered_at, **fields): 写一条触发器行; 新插入的行进 buffer 供 JSONL 镜像。
+
+    fields 必带 action/status/reason/attempt_key; attempt_key 决定确定性 ID(幂等)。
+    """
+    intended_at = iso_at(business_date, STAGE_INTENDED[stage])
+
+    def emit(triggered_at: str, **fields):
+        attempt = fields.pop("attempt_key")
+        finished_at = db.now_iso()
+        tid = db.trigger_id_for(stage=stage, business_date=business_date, action=fields["action"],
+                                signal_id=fields.get("signal_id"), order_id=fields.get("order_id"),
+                                attempt_key=attempt)
+        inserted = db.record_trigger(con, trigger_id=tid, stage=stage,
+                                     business_date=business_date, intended_at=intended_at,
+                                     triggered_at=triggered_at, finished_at=finished_at, **fields)
+        if inserted:
+            buffer.append(con.execute("SELECT * FROM sim_trade_trigger WHERE trigger_id=?",
+                                      (tid,)).fetchone())
+        return tid, inserted
+
+    return emit
+
+
+def flush_trigger_jsonl(log_dir: str | Path, business_date: str, rows: list) -> int:
+    """把本阶段新插入的触发器行追加到 data/logs/sim_trade_trigger_YYYYMMDD.jsonl。
+
+    DB 已提交是权威; 镜像失败不阻断交易(调用方只打 stderr)。按 trigger_id 去重,
+    保证「commit 后崩溃再重跑」不会写出重复行(DB 行数 == JSONL 行数)。
+    """
+    if not rows:
+        return 0
+    d = Path(log_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    fp = d / f"sim_trade_trigger_{business_date}.jsonl"
+    existing = set()
+    if fp.exists():
+        for line in fp.read_text(encoding="utf-8").splitlines():
+            try:
+                tid = json.loads(line).get("trigger_id")
+            except ValueError:
+                continue
+            if tid:
+                existing.add(tid)
+    written = 0
+    with open(fp, "a", encoding="utf-8") as f:
+        for row in rows:
+            rec = dict(row)
+            if rec.get("trigger_id") in existing:
+                continue
+            for src, dst in (("decision_json", "decision"), ("snapshot_json", "snapshot")):
+                raw = rec.pop(src, None)
+                value = {}
+                if raw:
+                    try:
+                        value = json.loads(raw)
+                    except ValueError:
+                        value = {"raw": raw}
+                rec[dst] = value
+            f.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+            existing.add(rec["trigger_id"])
+            written += 1
+        f.flush()
+        os.fsync(f.fileno())
+    return written
+
+
+def existing_fill_trigger_id(con: sqlite3.Connection, fill_id: str | None) -> str | None:
+    """成交行已有的 trigger_id(无=legacy)。重复/跳过类触发器只在成交已有触发器时才带 fill_id,
+    否则会出现「trigger.fill_id → fill.trigger_id=NULL」的单边链, 违反双向一致机检。"""
+    if not fill_id:
+        return None
+    row = con.execute("SELECT trigger_id FROM sim_trade_fill WHERE fill_id=?",
+                      (fill_id,)).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def previous_trigger_id(con: sqlite3.Connection, *, order_id=None, signal_id=None,
+                        action=None) -> str | None:
+    """同 order(+可选 action)最近一条触发器的 trigger_id(追加式状态机 supersedes 链)。"""
+    if order_id:
+        sql = ("SELECT trigger_id FROM sim_trade_trigger WHERE order_id=?"
+               + (" AND action=?" if action else "")
+               + " ORDER BY created_at DESC, trigger_id DESC LIMIT 1")
+        params = (order_id, action) if action else (order_id,)
+    elif signal_id:
+        sql = ("SELECT trigger_id FROM sim_trade_trigger WHERE signal_id=? AND action='freeze_signal'"
+               " ORDER BY created_at DESC, trigger_id DESC LIMIT 1")
+        params = (signal_id,)
+    else:
+        return None
+    row = con.execute(sql, params).fetchone()
+    return row[0] if row else None
+
+
 def _require_enabled(args) -> bool:
     if getattr(args, "force", False) or getattr(args, "dry_run", False):
         return True
@@ -248,18 +380,41 @@ def run_signal(args) -> dict:
 
     con = _open_db(args)
     stats = {"stage": "signal", "date": signal_date, "rows": len(plan_items),
-             "inserted": 0, "ignored": 0, "skipped": 0, "superseded": 0}
+             "inserted": 0, "ignored": 0, "skipped": 0, "superseded": 0, "triggers": 0}
+    trigger_buffer: list = []
+    emit = make_trigger_emitter(con, "signal", signal_date, trigger_buffer)
     etf_db = open_etf_ro(args.etf_db)
     try:
         for item in plan_items:
+            t0 = db.now_iso()
             code = str(item.get("etf_code") or "")
             sig_date = str(item.get("signal_date") or signal_date)
             exec_date = str(item.get("buy_date") or "") or next_trading_day(dates, sig_date) or ""
             if not code or not exec_date:
                 stats["skipped"] += 1
+                if not args.dry_run:
+                    _, ins = emit(t0, action="freeze_signal", status="rejected",
+                                  reason="plan_item_invalid",
+                                  attempt_key="plan_item_invalid:" + db.stable_id(
+                                      json.dumps(item, ensure_ascii=False, sort_keys=True)),
+                                  etf_code=code or None, etf_name=item.get("etf_name"), side="buy",
+                                  action_time=iso_at(sig_date, STAGE_INTENDED["signal"]),
+                                  signal_type=item.get("signal"),
+                                  track_score=item.get("track_score"),
+                                  note="计划项缺 etf_code 或买入日")
+                    stats["triggers"] += int(ins)
                 continue
             if args.truncate_to and (sig_date > args.truncate_to or exec_date > args.truncate_to):
                 stats["skipped"] += 1
+                if not args.dry_run:
+                    _, ins = emit(t0, action="freeze_signal", status="skipped", reason="truncated",
+                                  attempt_key=f"truncated:{sig_date}:{exec_date}:{code}",
+                                  etf_code=code, etf_name=item.get("etf_name"), side="buy",
+                                  action_time=iso_at(sig_date, STAGE_INTENDED["signal"]),
+                                  signal_type=item.get("signal"),
+                                  track_score=item.get("track_score"),
+                                  note="--truncate-to 防前视截断(仅测试模式)")
+                    stats["triggers"] += int(ins)
                 continue
             if exec_date <= sig_date:
                 raise SystemExit(f"防前视: exec_date({exec_date}) 必须晚于 signal_date({sig_date})")
@@ -315,10 +470,36 @@ def run_signal(args) -> dict:
                 stats["superseded"] += 1 if supersedes else 0
             else:
                 stats["ignored"] += 1
+            prev_trigger = previous_trigger_id(con, signal_id=supersedes) if supersedes else None
+            decision = {
+                "mode": mode_info["mode"], "decision_date": mode_info["decision_date"],
+                "k_cap": 1, "k_rank": 1, "universe_pass": 1, "fade_pass": 1,
+                "plan_hash": plan_hash, "fade_keyset_hash": fade_hash,
+                "plan_prev_close": item.get("prev_close"), "rule": "A/K1/top1",
+            }
+            _, trig_inserted = emit(
+                t0, action="freeze_signal",
+                status="submitted" if inserted else "skipped",
+                reason="signal_frozen" if inserted else "duplicate_gen",
+                attempt_key=plan_hash, signal_id=signal_id, etf_code=code,
+                etf_name=item.get("etf_name"), side="buy",
+                action_time=iso_at(sig_date, STAGE_INTENDED["signal"]),
+                price_ref=item.get("prev_close"), price_kind="plan_prev_close",
+                amount=float(item.get("amount") or 10000), signal_source="nextday_plan.json",
+                signal_type=item.get("signal"), track_score=item.get("track_score"),
+                decision=decision, snapshot=_position_snapshot(con),
+                supersedes_trigger_id=prev_trigger,
+                note=None if inserted else "同一信号重跑, 幂等忽略",
+            )
+            stats["triggers"] += int(trig_inserted)
         if not args.dry_run:
             db.record_event(con, "trigger_run", payload={"stage": "signal", **stats},
                             source="sim_trade_trigger")
             con.commit()
+            try:
+                flush_trigger_jsonl(args.log_dir, signal_date, trigger_buffer)
+            except OSError as exc:
+                print(f"trigger JSONL 镜像失败(DB 已提交): {exc}", file=sys.stderr)
     finally:
         if etf_db:
             etf_db.close()
@@ -395,11 +576,14 @@ def run_buy_fill(args) -> dict:
     con = _open_db(args)
     stats = {"stage": "buy_fill", "date": date, "signals": 0, "orders": 0,
              "fills": 0, "fill_failed": 0, "confirmed_existing": 0, "skipped": 0,
-             "superseded": 0}
+             "superseded": 0, "triggers": 0}
+    trigger_buffer: list = []
+    emit = make_trigger_emitter(con, "buy_fill", date, trigger_buffer)
     signals = con.execute(
         "SELECT * FROM v_sim_signal_effective WHERE exec_date=? AND signal_date<?", (date, date)).fetchall()
     stats["signals"] = len(signals)
     prices = _price_overrides(args.prices_json)
+    fetch_error = None
     try:
         if signals and not prices:
             codes = sorted({s["etf_code"] for s in signals})
@@ -407,20 +591,33 @@ def run_buy_fill(args) -> dict:
                 out, _zv, _meta = fetch_buy_open_prices(codes, expect_date=date)
                 prices.update(out or {})
             except Exception as e:  # noqa: BLE001
+                fetch_error = f"{type(e).__name__}: {e}"
                 db.record_event(con, "fill_failed", signal_id=None,
                                 payload={"stage": "buy_fill", "date": date, "reason": "fetch_error",
-                                         "error": f"{type(e).__name__}: {e}"},
+                                         "error": fetch_error},
                                 source="sim_trade_trigger")
         for s in signals:
+            t0 = db.now_iso()
             code = s["etf_code"]
             order_id = db.stable_id(s["signal_id"], "buy", "0930", s["amount"],
                                     "market", s["plan_prev_close"])
             confirmed = con.execute(
-                "SELECT 1 FROM sim_trade_order o JOIN sim_trade_fill f ON f.order_id=o.order_id "
+                "SELECT f.fill_id FROM sim_trade_order o JOIN sim_trade_fill f ON f.order_id=o.order_id "
                 "WHERE o.signal_id=? AND o.side='buy' AND f.status='confirmed' LIMIT 1",
                 (s["signal_id"],)).fetchone()
             if confirmed:
                 stats["confirmed_existing"] += 1
+                _, ins = emit(t0, action="buy", status="skipped", reason="already_confirmed",
+                              attempt_key=confirmed[0], signal_id=s["signal_id"], order_id=order_id,
+                              fill_id=existing_fill_trigger_id(con, confirmed[0]),
+                              etf_code=code, etf_name=s["etf_name"], side="buy",
+                              action_time=iso_at(date, STAGE_ACTION_TIME["buy_fill"]),
+                              qty=s["amount"] and float(int((s["amount"] or 10000) / (s["plan_prev_close"] or 1) / 100) * 100),
+                              amount=s["amount"], signal_source=s["trigger_source"],
+                              signal_type=s["signal"], track_score=s["track_score"],
+                              decision=_decision_snapshot(s), snapshot=_position_snapshot(con),
+                              note="已有 confirmed 买入成交, 重跑跳过")
+                stats["triggers"] += int(ins)
                 continue
             if args.dry_run:
                 stats["orders"] += 1
@@ -443,6 +640,19 @@ def run_buy_fill(args) -> dict:
                                 payload={"stage": "buy_fill", "date": date, "reason": "no_price",
                                          "expect_date": date, "etf_code": code},
                                 source="sim_trade_trigger")
+                _, ins = emit(t0, action="buy", status="error",
+                              reason="fetch_error" if fetch_error else "no_price",
+                              attempt_key=f"no_price:{date}:{code}",
+                              signal_id=s["signal_id"], order_id=order_id, etf_code=code,
+                              etf_name=s["etf_name"], side="buy",
+                              action_time=iso_at(date, STAGE_ACTION_TIME["buy_fill"]),
+                              qty=float(int((s["amount"] or 10000) / (s["plan_prev_close"] or 1) / 100) * 100),
+                              amount=s["amount"], error_detail=fetch_error or "expect_date 当日开盘价缺失",
+                              signal_source=s["trigger_source"], signal_type=s["signal"],
+                              track_score=s["track_score"], decision=_decision_snapshot(s),
+                              snapshot=_position_snapshot(con),
+                              note="09:50 实时开盘价取不到; 等 22:50 settle 用 etf_daily 补写")
+                stats["triggers"] += int(ins)
                 stats["fill_failed"] += 1
                 continue
             accum_ref, close_ref = s["signal_accum_nav"], s["signal_close_raw"]
@@ -459,8 +669,13 @@ def run_buy_fill(args) -> dict:
                 (order_id,)).fetchone()
             fill_id = db.stable_id(order_id, date, "realtime", round(px, 6), round(real["shares"], 6))
             supersedes = prev[0] if (prev and prev[0] != fill_id) else None
+            trigger_id = db.trigger_id_for(stage="buy_fill", business_date=date, action="buy",
+                                           signal_id=s["signal_id"], order_id=order_id,
+                                           attempt_key=fill_id)
+            prev_trigger = previous_trigger_id(con, order_id=order_id)
             fill = {
-                "fill_id": fill_id, "order_id": order_id, "side": "buy", "fill_date": date,
+                "fill_id": fill_id, "order_id": order_id, "trigger_id": trigger_id,
+                "side": "buy", "fill_date": date,
                 "fill_time": "09:30", "price_kind": "open", "price_raw": px,
                 "price_equiv": equiv, "accum_nav_ref": accum_ref, "raw_close_ref": close_ref,
                 "raw_ref_date": s["signal_date"],
@@ -474,7 +689,8 @@ def run_buy_fill(args) -> dict:
                 "correction_reason": "同日异价重跑: 新 provisional 取代旧 provisional" if supersedes else None,
                 "created_at": db.now_iso(),
             }
-            if db.insert_or_ignore(con, "sim_trade_fill", fill):
+            fill_inserted = db.insert_or_ignore(con, "sim_trade_fill", fill)
+            if fill_inserted:
                 stats["fills"] += 1
                 if supersedes:
                     stats["superseded"] += 1
@@ -487,9 +703,26 @@ def run_buy_fill(args) -> dict:
                                     source="sim_trade_trigger")
             else:
                 stats["skipped"] += 1
+            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            _, trig_inserted = emit(
+                t0, action="buy", status="filled" if fill_inserted else "skipped",
+                reason="buy_fill_ok" if fill_inserted else "duplicate_fill",
+                attempt_key=fill_id, signal_id=s["signal_id"], order_id=order_id,
+                fill_id=link_fill, etf_code=code, etf_name=s["etf_name"], side="buy",
+                action_time=iso_at(date, STAGE_ACTION_TIME["buy_fill"]),
+                qty=real["shares"], price_ref=px, price_kind="open", amount=s["amount"],
+                signal_source=s["trigger_source"], signal_type=s["signal"],
+                track_score=s["track_score"], decision=_decision_snapshot(s),
+                snapshot=_position_snapshot(con), supersedes_trigger_id=prev_trigger,
+                note="09:50 实时开盘价买入" if fill_inserted else "同一成交重跑, 幂等忽略")
+            stats["triggers"] += int(trig_inserted)
         if not args.dry_run:
             db.record_event(con, "trigger_run", payload=stats, source="sim_trade_trigger")
             con.commit()
+            try:
+                flush_trigger_jsonl(args.log_dir, date, trigger_buffer)
+            except OSError as exc:
+                print(f"trigger JSONL 镜像失败(DB 已提交): {exc}", file=sys.stderr)
     finally:
         con.close()
     jsonl_log(args.log_dir, date, stats)
@@ -503,7 +736,9 @@ def run_sell_order(args) -> dict:
     date = args.date
     con = _open_db(args)
     stats = {"stage": "sell_order", "date": date, "positions": 0, "orders": 0,
-             "fills": 0, "no_price": 0, "skipped": 0}
+             "fills": 0, "no_price": 0, "skipped": 0, "triggers": 0}
+    trigger_buffer: list = []
+    emit = make_trigger_emitter(con, "sell_order", date, trigger_buffer)
     rows = con.execute(
         "SELECT * FROM v_sim_trade_position WHERE sell_due_date=? AND closed=0", (date,)).fetchall()
     stats["positions"] = len(rows)
@@ -514,6 +749,7 @@ def run_sell_order(args) -> dict:
             codes = sorted({r["etf_code"] for r in rows})
             prices.update(fetch_last_prices(codes, expect_date=date))
         for p in rows:
+            t0 = db.now_iso()
             code = p["etf_code"]
             qty = p["buy_shares_real"] or 0
             # 2026-11-21 F2: 没有有效买入成交就没有可卖的东西。只记事件, 不写卖出指令/0 份额假成交。
@@ -525,6 +761,16 @@ def run_sell_order(args) -> dict:
                                              "buy_fill_id": p["buy_fill_id"],
                                              "buy_shares_real": p["buy_shares_real"]},
                                     source="sim_trade_trigger")
+                    _, ins = emit(t0, action="sell", status="skipped",
+                                  reason="no_valid_buy_fill",
+                                  attempt_key=f"no_valid_buy_fill:{date}:{code}",
+                                  signal_id=p["signal_id"], etf_code=code, etf_name=p["etf_name"],
+                                  side="sell", action_time=iso_at(date, STAGE_ACTION_TIME["sell_order"]),
+                                  amount=p["amount"], signal_source=p["signal_source"],
+                                  signal_type=p["signal"], track_score=p["track_score"],
+                                  decision=_decision_snapshot(p), snapshot=_position_snapshot(con),
+                                  note="没有有效买入成交, 不写卖出指令")
+                    stats["triggers"] += int(ins)
                 stats["skipped"] += 1
                 continue
             order_id = db.stable_id(p["signal_id"], "sell", "1455", qty, "market", None)
@@ -547,6 +793,17 @@ def run_sell_order(args) -> dict:
                 db.record_event(con, "price_unavailable", order_id=order_id, signal_id=p["signal_id"],
                                 payload={"stage": "sell_order", "date": date, "reason": "no_1455_price",
                                          "expect_date": date}, source="sim_trade_trigger")
+                _, ins = emit(t0, action="sell", status="error", reason="no_1455_price",
+                              attempt_key=f"no_1455_price:{date}:{code}",
+                              signal_id=p["signal_id"], order_id=order_id, etf_code=code,
+                              etf_name=p["etf_name"], side="sell",
+                              action_time=iso_at(date, STAGE_ACTION_TIME["sell_order"]),
+                              qty=qty, amount=p["amount"], error_detail="14:55 实时价缺失",
+                              signal_source=p["signal_source"], signal_type=p["signal"],
+                              track_score=p["track_score"], decision=_decision_snapshot(p),
+                              snapshot=_position_snapshot(con),
+                              note="卖出指令已建但取不到 14:55 价; 等 22:50 收盘结算")
+                stats["triggers"] += int(ins)
                 stats["no_price"] += 1
                 continue
             bar = etf_bar(etf, code, date) if etf else None
@@ -556,11 +813,16 @@ def run_sell_order(args) -> dict:
             calc = calc_sell(p["buy_shares_calc"] or qty, equiv, code, FEE_PRESETS[CALC_FEE_PRESET]) if equiv else None
             real = real_sell(qty, px, code, FEE_PRESETS[REAL_FEE_PRESET])
             fill_id = db.stable_id(order_id, date, "realtime", round(px, 6), round(qty, 6))
+            trigger_id = db.trigger_id_for(stage="sell_order", business_date=date, action="sell",
+                                           signal_id=p["signal_id"], order_id=order_id,
+                                           attempt_key=fill_id)
+            prev_trigger = previous_trigger_id(con, order_id=order_id)
             # 同日重跑的 F4 同类面在卖出侧天然不成立: 第一笔 provisional 卖出就让
             # v_sim_trade_position.closed=1, 重跑扫不到该持仓(positions=0), 不会产生第二条有效卖出。
             # 结算复核用 prev_fill_id supersede 最新有效卖出(见 run_settle 阶段 2)。
             fill = {
-                "fill_id": fill_id, "order_id": order_id, "side": "sell", "fill_date": date,
+                "fill_id": fill_id, "order_id": order_id, "trigger_id": trigger_id,
+                "side": "sell", "fill_date": date,
                 "fill_time": "14:55", "price_kind": "intraday", "price_raw": px,
                 "price_equiv": equiv, "accum_nav_ref": (bar or {}).get("accum_nav"),
                 "raw_close_ref": (bar or {}).get("close"), "raw_ref_date": date,
@@ -575,13 +837,31 @@ def run_sell_order(args) -> dict:
                 "status": "provisional", "supersedes_fill_id": None,
                 "correction_reason": None, "created_at": db.now_iso(),
             }
-            if db.insert_or_ignore(con, "sim_trade_fill", fill):
+            fill_inserted = db.insert_or_ignore(con, "sim_trade_fill", fill)
+            if fill_inserted:
                 stats["fills"] += 1
             else:
                 stats["skipped"] += 1
+            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            _, ins = emit(
+                t0, action="sell", status="filled" if fill_inserted else "skipped",
+                reason="sell_intraday_ok" if fill_inserted else "duplicate_fill",
+                attempt_key=fill_id, signal_id=p["signal_id"], order_id=order_id, fill_id=link_fill,
+                etf_code=code, etf_name=p["etf_name"], side="sell",
+                action_time=iso_at(date, STAGE_ACTION_TIME["sell_order"]),
+                qty=qty, price_ref=px, price_kind="intraday", amount=p["amount"],
+                signal_source=p["signal_source"], signal_type=p["signal"],
+                track_score=p["track_score"], decision=_decision_snapshot(p),
+                snapshot=_position_snapshot(con), supersedes_trigger_id=prev_trigger,
+                note="14:55 实时价 provisional 卖出" if fill_inserted else "同一成交重跑, 幂等忽略")
+            stats["triggers"] += int(ins)
         if not args.dry_run:
             db.record_event(con, "trigger_run", payload=stats, source="sim_trade_trigger")
             con.commit()
+            try:
+                flush_trigger_jsonl(args.log_dir, date, trigger_buffer)
+            except OSError as exc:
+                print(f"trigger JSONL 镜像失败(DB 已提交): {exc}", file=sys.stderr)
     finally:
         if etf:
             etf.close()
@@ -597,7 +877,10 @@ def run_settle(args) -> dict:
     date = args.date
     con = _open_db(args)
     stats = {"stage": "settle", "date": date, "buy_confirmed": 0, "buy_backfilled": 0,
-             "buy_backfill_failed": 0, "sell_settled": 0, "no_bar": 0, "skipped": 0}
+             "buy_backfill_failed": 0, "sell_settled": 0, "no_bar": 0, "skipped": 0,
+             "triggers": 0}
+    trigger_buffer: list = []
+    emit = make_trigger_emitter(con, "settle", date, trigger_buffer)
     etf = open_etf_ro(args.etf_db)
     if etf is None:
         raise SystemExit(f"etf_daily DB 不存在: {args.etf_db}")
@@ -613,6 +896,7 @@ def run_settle(args) -> dict:
             "  WHERE o.signal_id=s.signal_id AND o.side='buy') "
             "ORDER BY s.exec_date, s.signal_id", (date,)).fetchall()
         for s in missing:
+            t0 = db.now_iso()
             exec_date = s["exec_date"]
             order_id = db.stable_id(s["signal_id"], "buy", "0930", s["amount"],
                                     "market", s["plan_prev_close"])
@@ -623,6 +907,18 @@ def run_settle(args) -> dict:
                                     payload={"stage": "settle_backfill", "reason": "no_etf_daily_open",
                                              "date": exec_date, "etf_code": s["etf_code"]},
                                     source="sim_trade_trigger")
+                    _, ins = emit(t0, action="buy_backfill", status="error",
+                                  reason="no_etf_daily_open",
+                                  attempt_key=f"no_etf_daily_open:{exec_date}:{s['etf_code']}",
+                                  signal_id=s["signal_id"], order_id=order_id,
+                                  etf_code=s["etf_code"], etf_name=s["etf_name"], side="buy",
+                                  action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
+                                  amount=s["amount"], error_detail="etf_daily 缺该执行日开盘价",
+                                  signal_source=s["trigger_source"], signal_type=s["signal"],
+                                  track_score=s["track_score"], decision=_decision_snapshot(s),
+                                  snapshot=_position_snapshot(con),
+                                  note="settle 漏跑补写失败: etf_daily 无 open")
+                    stats["triggers"] += int(ins)
                 stats["buy_backfill_failed"] += 1
                 continue
             px = float(bar["open"])
@@ -644,8 +940,13 @@ def run_settle(args) -> dict:
                 "initial_status": "submitted", "created_at": db.now_iso(),
             })
             fill_id = db.stable_id(order_id, exec_date, "etf_daily", round(px, 6), round(real["shares"], 6))
+            trigger_id = db.trigger_id_for(stage="settle", business_date=date, action="buy_backfill",
+                                           signal_id=s["signal_id"], order_id=order_id,
+                                           attempt_key=fill_id)
+            prev_trigger = previous_trigger_id(con, order_id=order_id)
             fill = {
-                "fill_id": fill_id, "order_id": order_id, "side": "buy", "fill_date": exec_date,
+                "fill_id": fill_id, "order_id": order_id, "trigger_id": trigger_id,
+                "side": "buy", "fill_date": exec_date,
                 "fill_time": "22:45", "price_kind": "open", "price_raw": px,
                 "price_equiv": equiv, "accum_nav_ref": accum_ref, "raw_close_ref": close_ref,
                 "raw_ref_date": s["signal_date"],
@@ -659,7 +960,8 @@ def run_settle(args) -> dict:
                 "status": "confirmed", "supersedes_fill_id": None,
                 "correction_reason": "settle 漏跑补写: etf_daily 开盘价", "created_at": db.now_iso(),
             }
-            if db.insert_or_ignore(con, "sim_trade_fill", fill):
+            fill_inserted = db.insert_or_ignore(con, "sim_trade_fill", fill)
+            if fill_inserted:
                 stats["buy_backfilled"] += 1
                 db.record_event(con, "settle_backfill", order_id=order_id, signal_id=s["signal_id"],
                                 payload={"stage": "settle_backfill", "date": exec_date,
@@ -667,6 +969,19 @@ def run_settle(args) -> dict:
                                 source="sim_trade_trigger")
             else:
                 stats["skipped"] += 1
+            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            _, ins = emit(
+                t0, action="buy_backfill", status="filled" if fill_inserted else "skipped",
+                reason="buy_backfilled" if fill_inserted else "duplicate_fill",
+                attempt_key=fill_id, signal_id=s["signal_id"], order_id=order_id, fill_id=link_fill,
+                etf_code=s["etf_code"], etf_name=s["etf_name"], side="buy",
+                action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
+                qty=real["shares"], price_ref=px, price_kind="open", amount=s["amount"],
+                signal_source=s["trigger_source"], signal_type=s["signal"],
+                track_score=s["track_score"], decision=_decision_snapshot(s),
+                snapshot=_position_snapshot(con), supersedes_trigger_id=prev_trigger,
+                note="settle 漏跑补写: etf_daily 开盘价" if fill_inserted else "同一成交重跑, 幂等忽略")
+            stats["triggers"] += int(ins)
         # 1b) 买入复核: 每个买入 order 取最新一条「有效 provisional」, 用 etf_daily 该执行日开盘价
         #     追加 confirmed 并 supersede 它(过期未复核的也补)。用 v_sim_fill_effective 取,
         #     已被 supersede 的旧 provisional 不会重复复核(2026-11-21 F1/F7 联动)。
@@ -681,6 +996,7 @@ def run_settle(args) -> dict:
             "WHERE s.exec_date<=? AND s.trigger_source<>'backfill' "
             "ORDER BY s.exec_date, s.signal_id", (date,)).fetchall()
         for s in rows:
+            t0 = db.now_iso()
             exec_date = s["exec_date"]
             bar = etf_bar(etf, s["etf_code"], exec_date)
             if not bar or not bar.get("open"):
@@ -689,6 +1005,19 @@ def run_settle(args) -> dict:
                                     payload={"stage": "settle", "reason": "no_etf_daily_open",
                                              "date": exec_date, "etf_code": s["etf_code"]},
                                     source="sim_trade_trigger")
+                    _, ins = emit(t0, action="buy_confirm", status="error",
+                                  reason="no_etf_daily_open",
+                                  attempt_key=f"no_etf_daily_open:{exec_date}:{s['etf_code']}",
+                                  signal_id=s["signal_id"], order_id=s["order_id"],
+                                  fill_id=s["prev_fill_id"], etf_code=s["etf_code"],
+                                  etf_name=s["etf_name"], side="buy",
+                                  action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
+                                  amount=s["amount"], error_detail="etf_daily 缺该执行日开盘价",
+                                  signal_source=s["trigger_source"], signal_type=s["signal"],
+                                  track_score=s["track_score"], decision=_decision_snapshot(s),
+                                  snapshot=_position_snapshot(con),
+                                  note="复核 provisional 失败: etf_daily 无 open")
+                    stats["triggers"] += int(ins)
                 stats["no_bar"] += 1
                 continue
             px = float(bar["open"])
@@ -700,8 +1029,13 @@ def run_settle(args) -> dict:
             if args.dry_run:
                 stats["buy_confirmed"] += 1
                 continue
+            trigger_id = db.trigger_id_for(stage="settle", business_date=date, action="buy_confirm",
+                                           signal_id=s["signal_id"], order_id=s["order_id"],
+                                           attempt_key=fill_id)
+            prev_trigger = previous_trigger_id(con, order_id=s["order_id"])
             fill = {
-                "fill_id": fill_id, "order_id": s["order_id"], "side": "buy", "fill_date": exec_date,
+                "fill_id": fill_id, "order_id": s["order_id"], "trigger_id": trigger_id,
+                "side": "buy", "fill_date": exec_date,
                 "fill_time": "22:45", "price_kind": "open", "price_raw": px,
                 "price_equiv": equiv, "accum_nav_ref": accum_ref, "raw_close_ref": close_ref,
                 "raw_ref_date": s["signal_date"],
@@ -715,10 +1049,25 @@ def run_settle(args) -> dict:
                 "status": "confirmed", "supersedes_fill_id": s["prev_fill_id"],
                 "correction_reason": "etf_daily 开盘价复核", "created_at": db.now_iso(),
             }
-            if db.insert_or_ignore(con, "sim_trade_fill", fill):
+            fill_inserted = db.insert_or_ignore(con, "sim_trade_fill", fill)
+            if fill_inserted:
                 stats["buy_confirmed"] += 1
             else:
                 stats["skipped"] += 1
+            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            _, ins = emit(
+                t0, action="buy_confirm", status="filled" if fill_inserted else "skipped",
+                reason="buy_confirmed" if fill_inserted else "duplicate_fill",
+                attempt_key=fill_id, signal_id=s["signal_id"], order_id=s["order_id"],
+                fill_id=link_fill, etf_code=s["etf_code"], etf_name=s["etf_name"], side="buy",
+                action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
+                qty=real["shares"], price_ref=px, price_kind="open", amount=s["amount"],
+                signal_source=s["trigger_source"], signal_type=s["signal"],
+                track_score=s["track_score"], decision=_decision_snapshot(s),
+                snapshot=_position_snapshot(con), supersedes_trigger_id=prev_trigger,
+                note=("复核 provisional → confirmed: etf_daily 开盘价" if fill_inserted
+                      else "同一成交重跑, 幂等忽略"))
+            stats["triggers"] += int(ins)
         # 2) 到期卖出结算: etf_daily close → confirmed(close 口径, 与 A 模式回测同源)
         # ⚠️ 不能用 p.closed=0 筛选: sell_order 阶段写过的 provisional 14:55 成交也会让 closed=1,
         # 用 closed=0 会永久跳过结算(provisional 永远升不了 confirmed)。正确判据 = 尚无 confirmed 卖出。
@@ -731,6 +1080,7 @@ def run_settle(args) -> dict:
             "  SELECT 1 FROM sim_trade_fill f WHERE f.order_id=o.order_id AND f.side='sell'"
             "  AND f.status='confirmed')", (date,)).fetchall()
         for p in sells:
+            t0 = db.now_iso()
             # 2026-11-21 F2: 无有效买入成交(或 0 份额)时拒绝结算卖出, 只记事件。
             if p["buy_fill_id"] is None or not p["buy_shares_real"] or p["buy_shares_real"] <= 0:
                 if not args.dry_run:
@@ -741,6 +1091,17 @@ def run_settle(args) -> dict:
                                              "buy_fill_id": p["buy_fill_id"],
                                              "buy_shares_real": p["buy_shares_real"]},
                                     source="sim_trade_trigger")
+                    _, ins = emit(t0, action="sell_settle", status="skipped",
+                                  reason="no_valid_buy_fill",
+                                  attempt_key=f"no_valid_buy_fill:{date}:{p['etf_code']}",
+                                  signal_id=p["signal_id"], order_id=p["order_id"],
+                                  etf_code=p["etf_code"], etf_name=p["etf_name"], side="sell",
+                                  action_time=iso_at(date, "15:00"), amount=p["amount"],
+                                  signal_source=p["signal_source"], signal_type=p["signal"],
+                                  track_score=p["track_score"], decision=_decision_snapshot(p),
+                                  snapshot=_position_snapshot(con),
+                                  note="没有有效买入成交, 拒绝结算卖出")
+                    stats["triggers"] += int(ins)
                 stats["skipped"] += 1
                 continue
             bar = etf_bar(etf, p["etf_code"], date)
@@ -750,6 +1111,18 @@ def run_settle(args) -> dict:
                                     payload={"stage": "settle", "reason": "no_etf_daily_close",
                                              "date": date, "etf_code": p["etf_code"]},
                                     source="sim_trade_trigger")
+                    _, ins = emit(t0, action="sell_settle", status="error",
+                                  reason="no_etf_daily_close",
+                                  attempt_key=f"no_etf_daily_close:{date}:{p['etf_code']}",
+                                  signal_id=p["signal_id"], order_id=p["order_id"],
+                                  etf_code=p["etf_code"], etf_name=p["etf_name"], side="sell",
+                                  action_time=iso_at(date, "15:00"), qty=p["buy_shares_real"],
+                                  amount=p["amount"], error_detail="etf_daily 缺该日收盘价",
+                                  signal_source=p["signal_source"], signal_type=p["signal"],
+                                  track_score=p["track_score"], decision=_decision_snapshot(p),
+                                  snapshot=_position_snapshot(con),
+                                  note="D+10 收盘结算缺 close")
+                    stats["triggers"] += int(ins)
                 stats["no_bar"] += 1
                 continue
             px = float(bar["close"])
@@ -763,8 +1136,13 @@ def run_settle(args) -> dict:
             if args.dry_run:
                 stats["sell_settled"] += 1
                 continue
+            trigger_id = db.trigger_id_for(stage="settle", business_date=date, action="sell_settle",
+                                           signal_id=p["signal_id"], order_id=p["order_id"],
+                                           attempt_key=fill_id)
+            prev_trigger = previous_trigger_id(con, order_id=p["order_id"])
             fill = {
-                "fill_id": fill_id, "order_id": p["order_id"], "side": "sell", "fill_date": date,
+                "fill_id": fill_id, "order_id": p["order_id"], "trigger_id": trigger_id,
+                "side": "sell", "fill_date": date,
                 "fill_time": "22:45", "price_kind": "close", "price_raw": px,
                 "price_equiv": equiv, "accum_nav_ref": accum_ref, "raw_close_ref": px,
                 "raw_ref_date": date,
@@ -779,16 +1157,34 @@ def run_settle(args) -> dict:
                 "status": "confirmed", "supersedes_fill_id": p["prev_fill_id"],
                 "correction_reason": "D+10 收盘价结算", "created_at": db.now_iso(),
             }
-            if db.insert_or_ignore(con, "sim_trade_fill", fill):
+            fill_inserted = db.insert_or_ignore(con, "sim_trade_fill", fill)
+            if fill_inserted:
                 stats["sell_settled"] += 1
                 db.record_event(con, "settle", order_id=p["order_id"], signal_id=p["signal_id"],
                                 payload={"stage": "settle", "date": date, "price_raw": px,
                                          "price_equiv": equiv}, source="sim_trade_trigger")
             else:
                 stats["skipped"] += 1
+            link_fill = fill_id if fill_inserted else existing_fill_trigger_id(con, fill_id)
+            _, ins = emit(
+                t0, action="sell_settle", status="filled" if fill_inserted else "skipped",
+                reason="sell_settled_close" if fill_inserted else "duplicate_fill",
+                attempt_key=fill_id, signal_id=p["signal_id"], order_id=p["order_id"],
+                fill_id=link_fill, etf_code=p["etf_code"], etf_name=p["etf_name"], side="sell",
+                action_time=iso_at(date, "15:00"), qty=p["buy_shares_real"], price_ref=px,
+                price_kind="close", amount=p["amount"], signal_source=p["signal_source"],
+                signal_type=p["signal"], track_score=p["track_score"],
+                decision=_decision_snapshot(p), snapshot=_position_snapshot(con),
+                supersedes_trigger_id=prev_trigger,
+                note="D+10 收盘价结算卖出" if fill_inserted else "同一成交重跑, 幂等忽略")
+            stats["triggers"] += int(ins)
         if not args.dry_run:
             db.record_event(con, "trigger_run", payload=stats, source="sim_trade_trigger")
             con.commit()
+            try:
+                flush_trigger_jsonl(args.log_dir, date, trigger_buffer)
+            except OSError as exc:
+                print(f"trigger JSONL 镜像失败(DB 已提交): {exc}", file=sys.stderr)
     finally:
         etf.close()
         con.close()

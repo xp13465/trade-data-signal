@@ -8,11 +8,17 @@
 
 输出区块:
   1. positions  当前持仓(有有效买入、未平仓): 标的/买入日/成本价/份额/最新价/浮动盈亏
+                + buy_trigger_id/sell_trigger_id(双向链接触发器日志; 历史 NULL=legacy)
   2. trades     成交流水(近 N 条, 买/卖/价格/份额/费用/滑点估算)
+                + trigger_id/trigger_status/trigger_origin/trigger_count(+legacy_events)
   3. summary    累计指标, calc(回测等价)与 real(真实可执行)双口径分开,
                 算法直接复用 sim_trade_review.review(不重写指标实现)
   4. backfill   可选「回填全史对照」(--backfill-db 指定, 未配置则 available=false)
   5. runs       最近 3 个业务日四阶段运行状态(账本事件 + 每日 JSONL 日志)
+  6. triggers   逐笔触发器日志(近 N 条, --trigger-recent, 默认 200) + trigger_meta/trigger_stats
+
+公开面白名单: 触发器行的 request_payload/response_payload/broker_account 等未来真实客户端
+原始报文一律不导出(simtrade.json 是公开静态产物)。
 
 空库/账本尚未建立也必须产出合法 JSON(空数组 + 状态说明), 前端不白屏。
 所有账本读取走 sim_trade_db.connect(), 不裸连(保证 recursive_triggers=ON 的同一路径)。
@@ -27,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from datetime import datetime
@@ -41,9 +48,44 @@ for p in (str(SCRIPT_DIR), str(ROOT / "static-site")):
 import sim_trade_db as db  # noqa: E402
 import sim_trade_review as review_mod  # noqa: E402
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 STAGES = ("signal", "buy_fill", "sell_order", "settle")
 MAX_RUN_DAYS = 3
+MAX_LEGACY_EVENTS = 10
+
+
+def _has_table(con, name: str) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                       (name,)).fetchone() is not None
+
+
+def _has_column(con, table: str, column: str) -> bool:
+    try:
+        return column in {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return False
+
+
+_ABS_PATH_RE = re.compile(r"(?<![\w.-])/(?:home|Users|tmp|private|var|etc|root)/[^\s\"',;]*")
+
+
+def _scrub(value):
+    """公开 JSON 不泄服务器绝对路径(C9): 递归替换字符串里的绝对路径。"""
+    if isinstance(value, str):
+        return _ABS_PATH_RE.sub("<path>", value)
+    if isinstance(value, list):
+        return [_scrub(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _scrub(v) for k, v in value.items()}
+    return value
+
+
+def _get(row, key, default=None):
+    """sqlite3.Row 安全取值: 旧库视图/列尚未迁移时返回默认值(向后兼容旧缓存库)。"""
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return default
 
 
 def _json_loads(raw):
@@ -116,16 +158,26 @@ def export_positions(con, etf_con=None) -> list[dict]:
             "market_value": market_value, "profit": profit, "profit_pct": profit_pct,
             "price_source": "etf_daily" if latest else ("mark" if r["sell_fill_kind"] == "mark" else "unavailable"),
             "mark_profit": r["profit_mark"],
+            # 双向关联(2026-11-30): 触发器日志上线前的历史成交 trigger 为 NULL → legacy
+            "buy_trigger_id": _get(r, "buy_trigger_id"),
+            "buy_trigger_origin": "trigger" if _get(r, "buy_trigger_id") else "legacy",
+            "sell_trigger_id": _get(r, "sell_trigger_id"),
+            "sell_trigger_origin": (None if not r["sell_fill_id"]
+                                    else ("trigger" if _get(r, "sell_trigger_id") else "legacy")),
         })
     return out
 
 
 def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
+    has_fill_trigger = _has_column(con, "sim_trade_fill", "trigger_id")
+    has_trigger = _has_table(con, "sim_trade_trigger")
+    trigger_col = "f.trigger_id" if has_fill_trigger else "NULL AS trigger_id"
     rows = con.execute(
-        """
+        f"""
         SELECT f.fill_id, f.side, f.fill_date, f.price_kind, f.price_raw,
                f.shares_real, f.status, f.fee_config, f.source, f.created_at,
-               o.signal_id, s.etf_code, s.etf_name, s.signal_date, s.sell_due_date
+               {trigger_col},
+               o.order_id, o.signal_id, s.etf_code, s.etf_name, s.signal_date, s.sell_due_date
         FROM v_sim_fill_effective f
         JOIN sim_trade_order o ON o.order_id = f.order_id
         JOIN v_sim_signal_effective s ON s.signal_id = o.signal_id
@@ -133,21 +185,86 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
         ORDER BY f.fill_date DESC, f.created_at DESC
         LIMIT ?
         """, (recent,)).fetchall()
+    trigger_ids = sorted({r["trigger_id"] for r in rows if r["trigger_id"]})
+    order_ids = sorted({r["order_id"] for r in rows})
+    trig_status: dict[str, str] = {}
+    trig_counts: dict[str, int] = {}
+    legacy_events: dict[str, list[dict]] = {}
+    if has_trigger and trigger_ids:
+        q = ("SELECT trigger_id, status FROM sim_trade_trigger WHERE trigger_id IN ("
+             + ",".join("?" * len(trigger_ids)) + ")")
+        trig_status = {r[0]: r[1] for r in con.execute(q, trigger_ids).fetchall()}
+    if has_trigger and order_ids:
+        q = ("SELECT order_id, COUNT(*) FROM sim_trade_trigger WHERE order_id IN ("
+             + ",".join("?" * len(order_ids)) + ") GROUP BY order_id")
+        trig_counts = {r[0]: int(r[1]) for r in con.execute(q, order_ids).fetchall()}
+    legacy_order_ids = sorted({r["order_id"] for r in rows
+                               if not r["trigger_id"] and r["order_id"]})
+    if legacy_order_ids and _has_table(con, "sim_trade_event"):
+        q = ("SELECT order_id, event_type, event_at, payload, note FROM sim_trade_event"
+             " WHERE order_id IN (" + ",".join("?" * len(legacy_order_ids)) + ")"
+             " ORDER BY event_at DESC")
+        for ev in con.execute(q, legacy_order_ids).fetchall():
+            bucket = legacy_events.setdefault(ev["order_id"], [])
+            if len(bucket) < MAX_LEGACY_EVENTS:
+                bucket.append({"event_type": ev["event_type"], "event_at": ev["event_at"],
+                               "payload": _scrub(_json_loads(ev["payload"])),
+                               "note": _scrub(ev["note"])})
     out = []
     for r in rows:
         fee, slip, slip_rate = _fee_of(r)
-        out.append({
-            "fill_id": r["fill_id"], "side": r["side"], "fill_date": r["fill_date"],
+        tid = r["trigger_id"]
+        item = {
+            "fill_id": r["fill_id"], "order_id": r["order_id"],
+            "side": r["side"], "fill_date": r["fill_date"],
             "price_kind": r["price_kind"], "price": r["price_raw"],
             "shares": r["shares_real"], "status": r["status"], "source": r["source"],
             "fee": fee, "slippage_est": slip, "slippage_rate": slip_rate,
             "etf_code": r["etf_code"], "etf_name": r["etf_name"],
             "signal_date": r["signal_date"], "sell_due_date": r["sell_due_date"],
             "created_at": r["created_at"],
-        })
+            # 交易记录 ↔ 触发器双向关联(历史成交 trigger_id=NULL=legacy, 不伪造)
+            "trigger_id": tid,
+            "trigger_status": trig_status.get(tid) if tid else None,
+            "trigger_origin": "trigger" if tid else "legacy",
+            "trigger_count": trig_counts.get(r["order_id"], 0),
+        }
+        if not tid:
+            item["legacy_events"] = legacy_events.get(r["order_id"], [])
+        out.append(item)
     total = con.execute(
         "SELECT COUNT(*) FROM v_sim_fill_effective WHERE price_kind <> 'mark'").fetchone()[0]
     return out, {"shown": len(out), "total": total, "limit": recent}
+
+
+def export_triggers(con, recent: int = 200) -> tuple[list[dict], dict, dict]:
+    """触发器日志(近 N 条) + 元信息 + 统计; 旧库无表时返回空态(不报错)。"""
+    empty_meta = {"shown": 0, "total": 0, "limit": recent}
+    if not _has_table(con, "sim_trade_trigger"):
+        return [], empty_meta, {"by_status": {}, "by_executor": {}}
+    rows = con.execute(
+        "SELECT * FROM sim_trade_trigger ORDER BY triggered_at DESC, trigger_id DESC LIMIT ?",
+        (recent,)).fetchall()
+    # 公开白名单: 排除未来真实客户端原始报文
+    skip = {"request_payload", "response_payload"}
+    out = []
+    for r in rows:
+        item = {k: r[k] for k in r.keys() if k not in skip}
+        item["decision"] = _json_loads(r["decision_json"])
+        item["snapshot"] = _json_loads(r["snapshot_json"])
+        item.pop("decision_json", None)
+        item.pop("snapshot_json", None)
+        item["error_detail"] = _scrub(item.get("error_detail"))
+        item["note"] = _scrub(item.get("note"))
+        item["legacy"] = False
+        out.append(item)
+    total = con.execute("SELECT COUNT(*) FROM sim_trade_trigger").fetchone()[0]
+    by_status = {r[0]: int(r[1]) for r in con.execute(
+        "SELECT status, COUNT(*) FROM sim_trade_trigger GROUP BY status").fetchall()}
+    by_executor = {r[0]: int(r[1]) for r in con.execute(
+        "SELECT executor, COUNT(*) FROM sim_trade_trigger GROUP BY executor").fetchall()}
+    return out, {"shown": len(out), "total": total, "limit": recent}, {
+        "by_status": by_status, "by_executor": by_executor}
 
 
 def export_summary(con, etf_con=None) -> dict:
@@ -254,7 +371,8 @@ def export_runs(con, log_dir: str | Path | None) -> list[dict]:
 
 
 def build_payload(db_path: str, out_path: str, backfill_db=None,
-                  log_dir=None, etf_db=None, recent: int = 200) -> dict:
+                  log_dir=None, etf_db=None, recent: int = 200,
+                  trigger_recent: int = 200) -> dict:
     payload = {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -262,6 +380,8 @@ def build_payload(db_path: str, out_path: str, backfill_db=None,
         "source": {"db": Path(db_path).name, "db_exists": Path(db_path).exists(),
                    "status": "ok", "note": None},
         "positions": [], "trades": [], "trade_meta": {"shown": 0, "total": 0, "limit": recent},
+        "triggers": [], "trigger_meta": {"shown": 0, "total": 0, "limit": trigger_recent},
+        "trigger_stats": {"by_status": {}, "by_executor": {}},
         "summary": None, "backfill": {"available": False, "reason": "未配置"},
         "runs": [],
     }
@@ -285,6 +405,8 @@ def build_payload(db_path: str, out_path: str, backfill_db=None,
         try:
             payload["positions"] = export_positions(con, etf_con)
             payload["trades"], payload["trade_meta"] = export_trades(con, recent)
+            payload["triggers"], payload["trigger_meta"], payload["trigger_stats"] = \
+                export_triggers(con, trigger_recent)
             payload["summary"] = export_summary(con, etf_con)
             payload["runs"] = export_runs(con, log_dir)
         except sqlite3.Error as exc:
@@ -311,10 +433,12 @@ def main(argv=None) -> int:
                     help="etf_daily 库(取未平仓最新价); 不传则不取价(最新价为空), 不做隐式路径回退")
     ap.add_argument("--log-dir", default=str(ROOT / "data" / "logs"))
     ap.add_argument("--recent", type=int, default=200)
+    ap.add_argument("--trigger-recent", type=int, default=200,
+                    help="触发器日志导出条数(默认 200; 公开 JSON 体积上限)")
     args = ap.parse_args(argv)
 
     payload = build_payload(args.db, args.out, args.backfill_db,
-                            args.log_dir, args.etf_db, args.recent)
+                            args.log_dir, args.etf_db, args.recent, args.trigger_recent)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     from util_atomic import atomic_write_json  # 与 export.py 同一原子写实现(同目录 fsync+replace)
@@ -322,7 +446,7 @@ def main(argv=None) -> int:
     print(json.dumps({
         "out": str(out_path), "status": payload["source"]["status"],
         "positions": len(payload["positions"]), "trades": payload["trade_meta"]["shown"],
-        "runs": len(payload["runs"]),
+        "triggers": payload["trigger_meta"]["shown"], "runs": len(payload["runs"]),
     }, ensure_ascii=False))
     # 退出码语义(审查缺陷 D5): 只有 error(账本损坏/读取失败)非零, 让发布脚本/systemd
     # 记 failed 并触发告警; missing(库还没建, 首跑前正常)与 empty(库已建未初始化)

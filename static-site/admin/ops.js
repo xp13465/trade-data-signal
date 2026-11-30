@@ -72,7 +72,8 @@
     data: {}, errors: {}, records: [], recordMap: new Map(), incidents: [], revisions: [],
     graphFocus: null, selectedRecord: null, edit: null, saving: false, exporting: false, trendDays: 30,
     serverOffset: 0, lastUpdated: null, hasStateError: false, toastTimer: null, exportURLs: new Set(),
-    simtrade: null, simtradeError: ''
+    simtrade: null, simtradeError: '',
+    triggerDay: 'all', triggerStatus: 'all', triggerExecutor: 'all'
   };
 
   function node(tag, className, text) {
@@ -744,6 +745,130 @@
     renderGraph();
   }
 
+  // 触发器日志(2026-11-30): 交易记录 ↔ 触发器双向关联; 历史成交 legacy 不伪造。
+  const TRIGGER_STAGE = { signal: '信号', buy_fill: '买入执行', sell_order: '卖出下单', settle: '结算' };
+  const TRIGGER_ACTION = {
+    freeze_signal: '信号定格', buy: '买入', buy_backfill: '补写买入', buy_confirm: '复核买入',
+    sell: '卖出', sell_settle: '结算卖出'
+  };
+  const TRIGGER_BADGE = {
+    submitted: ['unknown', '已提交'], filled: ['ok', '已成交'], partial: ['warning', '部分成交'],
+    rejected: ['critical', '被拒'], skipped: ['warning', '跳过'], error: ['critical', '异常']
+  };
+  function triggerStatusBadge(status) {
+    const [cls, label] = TRIGGER_BADGE[status] || ['unknown', text(status)];
+    return node('span', 'badge ' + cls, label);
+  }
+  function triggerLink(id) {
+    return known(id) ? button('查看', () => showTriggerById(id)) : badge('unknown', '无日志');
+  }
+  function beijingTodayYmd() {
+    return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()).replace(/-/g, '');
+  }
+  function shiftYmd(ymd, delta) {
+    const [y, m, d] = String(ymd).split('-').join('').match(/^(\d{4})(\d{2})(\d{2})$/).slice(1).map(Number);
+    return new Date(Date.UTC(y, m - 1, d + delta)).toISOString().slice(0, 10).replace(/-/g, '');
+  }
+  function showTriggerById(id) {
+    const all = list(object(state.simtrade) ? state.simtrade.triggers : []);
+    const t = all.find(x => x.trigger_id === id);
+    if (t) showTrigger(t);
+    else { const host = openDetail('触发器详情', '触发器 ' + text(id)); host.append(notice('该触发器不在最近导出的 200 条内，暂无法展示详情。', 'warning')); }
+  }
+  function showTriggerChain(trade) {
+    const all = list(object(state.simtrade) ? state.simtrade.triggers : []);
+    const chain = all.filter(t => (known(trade.order_id) && t.order_id === trade.order_id) || (known(trade.fill_id) && t.fill_id === trade.fill_id))
+      .sort((a, b) => String(a.triggered_at || '').localeCompare(String(b.triggered_at || '')));
+    const host = openDetail('成交触发器链 · ' + text(trade.etf_code) + ' ' + text(trade.etf_name),
+      '成交 ' + text(trade.fill_id) + (known(trade.order_id) ? ' / 指令 ' + text(trade.order_id) : ''));
+    if (trade.trigger_origin === 'legacy' || !known(trade.trigger_id)) {
+      host.append(notice('该笔成交早于触发器日志上线，无触发器记录（legacy）。以下为账本真实历史审计事件，不是触发器日志。', 'warning'));
+      const evs = list(trade.legacy_events);
+      if (evs.length) host.append(table(['事件', '时间', '原因 / 详情'],
+        evs.map(e => [text(e.event_type), fullTime(e.event_at), text(object(e.payload) ? (e.payload.reason || e.payload) : e.payload)]),
+        '没有历史审计事件'));
+      else host.append(empty('没有可展示的历史审计事件', '该成交没有对应的失败/补写事件记录。'));
+      return;
+    }
+    if (!chain.length) { host.append(notice('该成交的触发器不在最近导出的 200 条内，可稍后刷新或查账本 DB。', 'warning')); return; }
+    host.append(table(['触发时间', '阶段', '动作', '状态', '原因', '数量', '依据价', '详情'],
+      chain.map(t => [time(t.triggered_at), TRIGGER_STAGE[t.stage] || text(t.stage), TRIGGER_ACTION[t.action] || text(t.action),
+        triggerStatusBadge(t.status), text(t.reason), t.qty === null || t.qty === undefined ? '—' : text(t.qty),
+        t.price_ref === null || t.price_ref === undefined ? '—' : text(t.price_ref), button('详情', () => showTrigger(t))])));
+    const raw = node('details'); append(raw, node('summary', '', '该链原始 JSON'), node('pre', '', JSON.stringify(chain, null, 2)));
+    host.append(raw);
+  }
+  function showTrigger(t) {
+    const host = openDetail('触发器详情 · ' + (TRIGGER_ACTION[t.action] || text(t.action)), '触发器 ' + text(t.trigger_id));
+    const ms = v => v === null || v === undefined ? '—' : text(v) + ' 毫秒';
+    host.append(pairs([
+      ['业务日', text(t.business_date)],
+      ['阶段 / 动作', text(t.stage) + ' / ' + text(t.action)],
+      ['执行器', text(t.executor)],
+      ['状态 / 原因', append(node('span'), triggerStatusBadge(t.status), node('span', 'small muted', ' · ' + text(t.reason)))],
+      ['系统异常原文', text(t.error_detail)],
+      ['业务动作时点', fullTime(t.action_time)],
+      ['计划时点(定时器)', fullTime(t.intended_at)],
+      ['实际触发', fullTime(t.triggered_at)],
+      ['处理完成', fullTime(t.finished_at)],
+      ['处理耗时 / 定时器延迟', ms(t.latency_ms) + ' / ' + ms(t.delay_ms)],
+      ['标的 / 方向', text(t.etf_code) + ' ' + text(t.etf_name) + ' / ' + (t.side === 'buy' ? '买入' : t.side === 'sell' ? '卖出' : text(t.side))],
+      ['数量 / 依据价', text(t.qty) + ' ' + text(t.qty_unit) + ' / ' + text(t.price_ref) + '（' + text(t.price_kind) + '）'],
+      ['金额', text(t.amount)],
+      ['signal_id / order_id / fill_id', text(t.signal_id) + ' / ' + text(t.order_id) + ' / ' + text(t.fill_id)],
+      ['客户端单号(未来)', text(t.executor_order_id) + ' / ' + text(t.executor_fill_id)],
+      ['客户端状态 / 对账', text(t.client_status) + ' / ' + text(t.reconcile_status)],
+      ['上一状态行', text(t.supersedes_trigger_id)],
+      ['备注', text(t.note)],
+    ]));
+    const decision = object(t.decision) ? t.decision : {};
+    if (Object.keys(decision).length) host.append(node('h3', '', '决策依据'), pairs(Object.entries(decision).map(([k, v]) => [k, text(v)])));
+    const snapshot = object(t.snapshot) ? t.snapshot : {};
+    if (Object.keys(snapshot).length) host.append(node('h3', '', '执行后持仓摘要'), pairs(Object.entries(snapshot).map(([k, v]) => [k, text(v)])));
+    if (known(t.fill_id)) {
+      const trade = list(object(state.simtrade) ? state.simtrade.trades : []).find(x => x.fill_id === t.fill_id);
+      host.append(node('p', 'small muted', '该触发器产生成交 ' + text(t.fill_id)));
+      if (trade) host.append(button('查看该成交的触发器链', () => showTriggerChain(trade)));
+    }
+    const raw = node('details'); append(raw, node('summary', '', '原始 JSON'), node('pre', '', JSON.stringify(t, null, 2)));
+    host.append(raw);
+  }
+  function renderTriggers(d) {
+    const host = $('simtrade-triggers');
+    const all = list(d.triggers);
+    const meta = object(d.trigger_meta) ? d.trigger_meta : {};
+    if (!all.length) {
+      host.replaceChildren(empty('账本运行中，暂无触发器记录', '触发器日志从代码上线后第一次真实动作开始写；历史成交标 legacy，不补造。'));
+      return;
+    }
+    const day = state.triggerDay, st = state.triggerStatus, ex = state.triggerExecutor;
+    const today = beijingTodayYmd();
+    const cutoff = day === '3' ? shiftYmd(today, -2) : day === '7' ? shiftYmd(today, -6) : null;
+    const rows = all.filter(t => {
+      if (day === 'today' && String(t.business_date) !== today) return false;
+      if (cutoff && !(String(t.business_date) >= cutoff)) return false;
+      if (ex !== 'all' && t.executor !== ex) return false;
+      if (st === 'ok' && !['submitted', 'filled', 'partial'].includes(t.status)) return false;
+      if (st === 'bad' && !['error', 'rejected'].includes(t.status)) return false;
+      if (st === 'skipped' && t.status !== 'skipped') return false;
+      return true;
+    });
+    const tableRows = rows.map(t => {
+      const name = append(node('div', 'inline-pair'), node('span', 'mono', t.etf_code || 'unknown'),
+        node('span', 'num-sep', '·'), node('span', 'small muted', t.etf_name || ''));
+      const trade = known(t.fill_id)
+        ? list(d.trades).find(x => x.fill_id === t.fill_id) : null;
+      return [time(t.triggered_at), TRIGGER_STAGE[t.stage] || text(t.stage),
+        TRIGGER_ACTION[t.action] || text(t.action), name,
+        t.side === 'buy' ? '买入' : t.side === 'sell' ? '卖出' : '—', triggerStatusBadge(t.status),
+        text(t.reason), trade ? button('成交', () => showTriggerChain(trade)) : node('span', 'muted', known(t.fill_id) ? '不在最近流水' : '—'),
+        button('详情', () => showTrigger(t))];
+    });
+    host.replaceChildren(
+      node('p', 'count-note', '筛选显示 ' + rows.length + ' 条 · 本次导出 ' + text(meta.shown) + ' 条 · 账本共 ' + text(meta.total) + ' 条'),
+      table(['触发时间', '阶段', '动作', '标的', '方向', '状态', '原因', '关联成交', '详情'], tableRows, '当前筛选下没有触发器'));
+  }
+
   function renderSimTrade() {
     const d = state.simtrade;
     const money = value => value !== null && value !== undefined && Number.isFinite(Number(value)) ? Number(value).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '—';
@@ -752,7 +877,7 @@
     const meta = $('simtrade-meta');
     if (!d) {
       meta.replaceChildren(empty('账本运行中，暂无记录', state.simtradeError || '等待首次导出'));
-      ['positions', 'trades', 'summary', 'runs', 'backfill'].forEach(key => $('simtrade-' + key).replaceChildren());
+      ['positions', 'trades', 'triggers', 'summary', 'runs', 'backfill'].forEach(key => $('simtrade-' + key).replaceChildren());
       return;
     }
     const src = object(d.source) ? d.source : {};
@@ -775,17 +900,23 @@
           node('span', (p.profit < 0 ? 'error-text ' : 'success-text ') + 'num-amount', signed(p.profit) + ' 元'),
           node('span', 'num-sep', '·'),
           node('span', 'num-pct', pct(p.profit_pct)));
-      return [name, p.buy_date || 'unknown', money(p.buy_price), money(p.shares), price, money(p.market_value), profit, p.sell_due_date || 'unknown'];
+      return [name, p.buy_date || 'unknown', money(p.buy_price), money(p.shares), price, money(p.market_value), profit, p.sell_due_date || 'unknown', triggerLink(p.buy_trigger_id)];
     });
-    $('simtrade-positions').replaceChildren(table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6]));
+    $('simtrade-positions').replaceChildren(table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日', '触发器'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6]));
 
     const tradeRows = list(d.trades).map(t => {
       const name = append(node('div', 'inline-pair'), node('span', 'mono', t.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', t.etf_name || ''));
       const statusCell = t.status === 'confirmed' ? badge('ok', '已确认') : badge('warning', '临时待复核');
       const slip = t.slippage_est === null || t.slippage_est === undefined ? '—' : money(t.slippage_est) + '（按费率档估算）';
-      return [t.fill_date || 'unknown', t.side === 'buy' ? '买入' : '卖出', name, money(t.price), money(t.shares), money(t.fee), slip, statusCell];
+      const trigCell = known(t.trigger_id)
+        ? button('查看链', () => showTriggerChain(t))
+        : append(node('div', 'inline-pair'), badge('unknown', '无日志(历史)'),
+          button('历史', () => showTriggerChain(t)));
+      return [t.fill_date || 'unknown', t.side === 'buy' ? '买入' : '卖出', name, money(t.price), money(t.shares), money(t.fee), slip, statusCell, trigCell];
     });
-    $('simtrade-trades').replaceChildren(table(['成交日', '方向', '标的', '价格', '份额', '费用', '滑点估算', '状态'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6]));
+    $('simtrade-trades').replaceChildren(table(['成交日', '方向', '标的', '价格', '份额', '费用', '滑点估算', '状态', '触发器'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6]));
+
+    renderTriggers(d);
 
     const summaryHost = $('simtrade-summary');
     summaryHost.replaceChildren();
@@ -1067,6 +1198,12 @@
   let searchTimer;
   $('search-input').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.query = $('search-input').value.trim().toLocaleLowerCase(); renderAll(); }, 130); });
   ['status-filter', 'data-category', 'knowledge-kind', 'incident-group', 'delivery-filter'].forEach(id => $(id).addEventListener('change', () => { state.status = $('status-filter').value; renderAll(); }));
+  // 触发器筛选只重渲染模拟交易区块, 不整页刷新。
+  [['simtrade-trigger-day', 'triggerDay'], ['simtrade-trigger-status', 'triggerStatus'],
+    ['simtrade-trigger-executor', 'triggerExecutor']].forEach(([id, key]) => $(id).addEventListener('change', () => {
+    state[key] = $(id).value;
+    if (state.authorized && state.simtrade) renderTriggers(state.simtrade);
+  }));
   // 时间窗切换只重拉走势接口，不触发整页刷新（避免无谓的全量请求）。
   $('trend-range').addEventListener('change', async () => {
     if (!state.authorized) return;

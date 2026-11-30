@@ -6,8 +6,8 @@
      INSERT OR REPLACE / REPLACE INTO(唯一例外: 触发器 DDL 自身的 RAISE 文案)。
      ⚠️ 扫描范围只认 `sim_trade_*.py`; 目录里 0 个目标文件 ⇒ 直接 FAIL(fail-closed,
      防 `--scripts-dir` 指错目录时静态层空转假绿, 2026-11-21 F3)。
-  ② 结构: 临时库 --init 后 4 表 / 3 视图 / 8 触发器 / integrity_check=ok。
-  ③ 实测: 向 4 张表各插 1 行, 逐表尝试 UPDATE 与 DELETE, 必须全部 IntegrityError(ABORT);
+  ② 结构: 临时库 --init 后 5 表 / 3 视图 / 10 触发器 / integrity_check=ok。
+  ③ 实测: 向 5 张表各插 1 行, 逐表尝试 UPDATE 与 DELETE, 必须全部 IntegrityError(ABORT);
      再试 INSERT OR REPLACE 命中主键冲突, 必须同样 ABORT(REPLACE 先 DELETE 被拦)。
 
 退出码: 0=全 PASS, 1=任一层 FAIL(打印失败项)。
@@ -96,12 +96,18 @@ def _seed_rows(con: sqlite3.Connection) -> dict:
     con.execute(
         "INSERT INTO sim_trade_event (event_id, order_id, signal_id, event_type, event_at, created_at)"
         " VALUES ('evt_test','ord_test','sig_test','trigger_run',?,?)", (now, now))
+    con.execute(
+        "INSERT INTO sim_trade_trigger (trigger_id, business_date, stage, action, intended_at,"
+        " triggered_at, finished_at, status, reason, created_at)"
+        " VALUES ('trg_test','20260102','buy_fill','buy',?,?,?,'filled','buy_fill_ok',?)",
+        (now, now, now, now))
     con.commit()
     return {
         "sim_trade_signal": ("signal_id", "sig_test"),
         "sim_trade_order": ("order_id", "ord_test"),
         "sim_trade_fill": ("fill_id", "fill_test"),
         "sim_trade_event": ("event_id", "evt_test"),
+        "sim_trade_trigger": ("trigger_id", "trg_test"),
     }
 
 

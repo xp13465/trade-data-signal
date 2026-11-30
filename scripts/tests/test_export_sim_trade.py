@@ -47,7 +47,7 @@ def _order(con, oid, sid, side, code="510300"):
 
 
 def _fill(con, fid, oid, side, date, price, shares, kind="open", status="confirmed",
-          net=10043.0, real_net=None, real_gross=None, fee_config=None):
+          net=10043.0, real_net=None, real_gross=None, fee_config=None, trigger_id=None):
     """种子成交。net = 表内 calc 费率净额; real_net/real_gross = fee_config.real 段。
 
     两张口径必须给**可分辨**的不同值(D4): 否则 review(calc)==review(real),
@@ -61,10 +61,10 @@ def _fill(con, fid, oid, side, date, price, shares, kind="open", status="confirm
             cfg["real"]["gross"] = real_gross
         fee_config = json.dumps(cfg, ensure_ascii=False, sort_keys=True)
     con.execute(
-        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, price_kind,"
+        "INSERT INTO sim_trade_fill (fill_id, order_id, trigger_id, side, fill_date, price_kind,"
         " price_raw, shares_real, net, fee_config, source, status, created_at)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-        (fid, oid, side, date, kind, price, shares, net, fee_config,
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (fid, oid, trigger_id, side, date, kind, price, shares, net, fee_config,
          "etf_daily", status, date + "T09:50:00+08:00"))
     con.commit()
 
@@ -160,6 +160,12 @@ def test_seeded_ledger_sections_and_review_consistency(tmp_path):
     sides = sorted(t["side"] for t in payload["trades"])
     assert sides == ["buy", "buy", "sell"]
     assert all("fee" in t and "slippage_est" in t for t in payload["trades"])
+    # 触发器日志: 老数据(无 trigger 行/无 fill.trigger_id) 全部 legacy, 不伪造
+    assert payload["triggers"] == []
+    assert payload["trigger_meta"] == {"shown": 0, "total": 0, "limit": 200}
+    assert all(t["trigger_id"] is None and t["trigger_origin"] == "legacy"
+               for t in payload["trades"])
+    assert payload["positions"][0]["buy_trigger_origin"] == "legacy"
     # 累计双口径与 sim_trade_review 同构(直接复用同一实现), 且**逐口径**逐字段对账。
     # D4 判别力: 两口径种子不同(calc 557 / real 552) ⇒ 若导出误把 real 面板填 calc 数,
     # calc 断言仍绿但 real 断言必红。
@@ -287,6 +293,60 @@ def test_open_position_mark_branch_uses_estimated_profit(tmp_path):
     # mark 行不是真实成交, 不进流水
     assert all(t["status"] != "mark" for t in payload["trades"])
     assert payload["trade_meta"]["total"] == 1
+
+
+def test_triggers_export_and_bidirectional_links(tmp_path):
+    """新成交带 trigger_id; 触发器区块导出(白名单排除原始报文); 历史行仍 legacy。"""
+    ledger = tmp_path / "sim.db"
+    con = db.init_db(ledger)
+    _signal(con, "s_new", code="510300")
+    _signal(con, "s_old", code="510500", sig="20260106", exe="20260107", due="20260120")
+    _order(con, "o_new", "s_new", "buy", "510300")
+    _order(con, "o_old", "s_old", "buy", "510500")
+    tid = "trg_new_1"
+    _fill(con, "f_new", "o_new", "buy", "20260106", 4.02, 2400.0, trigger_id=tid)
+    _fill(con, "f_old", "o_old", "buy", "20260107", 5.00, 2000.0)
+    db.record_trigger(
+        con, trigger_id=tid, stage="buy_fill", business_date="20260106", action="buy",
+        intended_at="2026-01-06T09:50:00+08:00", triggered_at="2026-01-06T09:50:00+08:00",
+        finished_at="2026-01-06T09:50:01+08:00", status="filled", reason="buy_fill_ok",
+        signal_id="s_new", order_id="o_new", fill_id="f_new", etf_code="510300", side="buy",
+        qty=2400.0, price_ref=4.02, price_kind="open", amount=10000.0,
+        error_detail="FileNotFoundError: /home/ubuntu/code/trade-data/data/x 不存在",
+        decision={"mode": "a9", "plan_hash": "abc"}, snapshot={"open_positions": 1},
+        request_payload='{"secret": "do-not-export"}',
+        response_payload='{"ack": "do-not-export"}')
+    db.record_event(con, "fill_failed", order_id="o_old", signal_id="s_old",
+                    payload={"reason": "no_price"}, event_at="2026-01-07T09:50:00+08:00")
+    con.commit()
+    con.close()
+    out = tmp_path / "simtrade.json"
+    exp.main(["--db", str(ledger), "--out", str(out), "--etf-db", str(tmp_path / "no-etf.db"),
+              "--log-dir", str(tmp_path / "logs")])
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == 2
+    assert payload["trigger_meta"]["shown"] == 1 and payload["trigger_meta"]["total"] == 1
+    assert payload["trigger_stats"]["by_status"] == {"filled": 1}
+    trig = payload["triggers"][0]
+    assert trig["trigger_id"] == tid and trig["decision"]["mode"] == "a9"
+    assert trig["snapshot"]["open_positions"] == 1 and trig["legacy"] is False
+    # 公开面白名单: 原始报文绝不导出
+    raw = out.read_text(encoding="utf-8")
+    assert "request_payload" not in raw and "response_payload" not in raw
+    assert "do-not-export" not in raw
+    # 公开面不得泄服务器绝对路径(C9): error_detail 里的 /home/... 被替换
+    assert "/home/" not in raw and "<path>" in trig["error_detail"]
+    trades = {t["fill_id"]: t for t in payload["trades"]}
+    assert trades["f_new"]["trigger_id"] == tid
+    assert trades["f_new"]["trigger_status"] == "filled"
+    assert trades["f_new"]["trigger_origin"] == "trigger"
+    assert trades["f_new"]["trigger_count"] == 1
+    assert trades["f_old"]["trigger_id"] is None
+    assert trades["f_old"]["trigger_origin"] == "legacy"
+    assert trades["f_old"]["trigger_count"] == 0
+    assert [e["event_type"] for e in trades["f_old"]["legacy_events"]] == ["fill_failed"]
+    pos = next(p for p in payload["positions"] if p["etf_code"] == "510300")
+    assert pos["buy_trigger_id"] == tid and pos["buy_trigger_origin"] == "trigger"
 
 
 def test_output_has_no_absolute_server_path(tmp_path):
