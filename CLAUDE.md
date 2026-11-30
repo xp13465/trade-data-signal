@@ -29,6 +29,14 @@
 - **机械强制(机检三项,2026-09-29 收敛为参数可验证项 + 2026-10-07 增第 ③ 项)**:`.claude/settings.json` PostToolUse(Agent) hook(scripts/agent_dispatch_cron_reminder.py)读 Agent **实际调用参数**机检:①prompt 是否含进度文件路径 `/tmp/agent-progress-` ②implementer/mech-runner 是否 `isolation="worktree"` ③prompt 是否含 `timeout` 约束(①②③ 均按参数直给确定性判定;③ 对**所有** subagent_type 生效,不只 implementer)。只在该补的没补时才发声(带观测值+exit 2),全过静默 exit 0;每次调用落一行日志到 `/tmp/agent-hook-dispatch.log` 便于反查。「后台派单」「巡检兜底」因**结构性不可机检**(②平台不转发该字段;④cron 与派单同批、检查时刻早于写入,且任意遗留 job 恒绿)不由本 hook 机检——**仍是人工纪律照旧要求**(见上面两条 bullet),措辞勿把纪律写没;「为什么删」全文见脚本 docstring。⚠️ ③ 局限(诚实标注):只保证「派单 prompt 写了 timeout 要求」,**不保证**子 agent 每条 Bash 真传 timeout——那是子 agent 执行层纪律;`禁 find /`、`禁裸跑 pip/npm` 等同属执行层约束,同样不可机检,仍是人工纪律。**子 agent 收工纪律(2026-10-07 冒烟实测补)**:①命令尽量短,>60s 走 nohup 化+短轮询(转后台阈值=**生效的 timeout** ⇒ 调大 timeout 并不防后台化);②交报告前自查,本次若出现过 `moved to the background (ID:` ⇒ 在报告**首行**声明「残留后台任务:ID+命令+预期退出」,**由主控 TaskStop**——role agent **拿不到 TaskStop**(harness 策略性硬禁,frontmatter `tools:` 声明也投不进去,2026-10-07 实测)⇒ 自清这条路堵死,只留预防+上报(证据 `docs/ops/selfclean-smoke-20261007.md`)
 - **续跑同一任务派单必延续原 feat 分支(2026-09-23 用户定,防分支身份漂移+废弃分支)**:同一任务后续改动落同一分支,不新开分支 cherry-pick。派单前主控先 `git worktree list | grep <原分支>` 查占用,被已完成的 agent 残留 worktree 占死→先 `git worktree remove --force <路径>` 释放;prompt 写全延续指令(`git checkout <原分支>` + `git branch --show-current` 确认)。根因=isolation worktree 有 commit 不自动清理占死原分支,续跑 agent checkout 报 `fatal: already checked out` 只能 cherry-pick 致废弃分支+hash 漂移(详见 memory [[resume-same-task-reuse-branch]],implementer 侧操作见 role-implementer skill §3)
 
+## 0.3 主控异步调度纪律:不亲自等、不亲自查、巡检驱动(2026-11-30 用户定,台账 L63 根治)
+> **用户原话**:「怎么你一直卡着。主会话平时不是不干活么」——主控在主会话里 sleep 等 CI/merge、反复亲自查 CI API/云上状态,既让会话看起来卡死,又违反「只调度」定位。
+- **长任务一律异步等**:merge/CI 轮询/全量 pytest/云上任务等**禁止在主会话内用 sleep 同步等待**;等待全部由**巡检 cron 驱动**,主控收到巡检或 agent 通知才做「验收→下一步调度」。
+- **只读核验不亲自反复查**:CI 结论/云上状态/curl 核验派 tester/researcher,或写进巡检步骤;主控单次只读确认可以(如合并入口前的分支/时点核),但不做成轮询。
+- **主控亲自白名单**(其余一律派单):启动 main-merge、建/改巡检 cron、验收 agent 报告出结论、治理文档(台账/状态表/索引)、向用户汇报与拍板请求。
+- **输出纪律**:巡检每拍只在**有进展/需拍板/需决策**时输出一行;无进展零输出,不刷屏;同一件事不重复汇报。
+- **机检=否**(行为纪律,不可机检);复审期限:永久(方法论类)。关联 L63、memory `main-controller-async-dispatch`。
+
 ## 1. 开工先读
 每次会话开始/恢复上下文/接新任务,第一件事:主控先 Read docs/main-governance.md,子 agent 已由 agent 定义注入角色 skill,再读本共享核心(或对应 memory),不是想读才读。这是和"杜绝 token 浪费"并列的硬准则。
 
@@ -138,6 +146,7 @@
   - **① 审查关新增「边界完整性独立复核」**(reviewer skill §10.8):reviewer **先不看**实施方的边界清单,**自己再推一份**「这次改动可能踩到哪些边界」,再对账;**差集非空必须报主控**、逐条给处置(补测 / 显式声明不测 + 理由)。**根因**:实施方自己列清单、自己判自己没漏 = 自出自证(旧流程的洞 ②③)。
   - **② 上线关把「CI 必须真绿」写死**:本机 mac 自测绿 **≠** CI 绿(CI 环境差异致假绿);凡新增/改测试,**禁写死"本机有/无某命令"**这类环境判断(旧流程的洞 ①)。
 - **验收口径**:派单/审查/测试任务自验须对照本流程点名「本次过哪几关、每关的证据是什么」;**画得出关、说不出证据 = 没走流程**。
+- **修复批次清单编号对齐(2026-11-30 定,根治「体检清单漏派」)**:体检/审计报告给出一批修复项时,主控派单**必须按报告编号逐项对照**(N 项 → 派了哪 N 项/哪几项不派+理由),禁止「挑着派」;完成后再对一遍编号全闭合。**案例**:体检 A 域 P2-2(公募日更指数耦合)在整理批次时被漏派,当天 16:20 公募日更就因该缺陷真实失败(净值成功被指数超时阻断发布)——「漏派 = 等真实事故上门」。机检=否,靠派单清单对账+收尾对账。
 
 ### 5.9 实施前必须先验证·拿到可修复的真实依据(2026-10-15 用户定,告警降噪 RCA 复盘固化)
 > **用户原话**:"以后实施方案之前 必须先验证结果。拿到可修复的真实依据。不能为了修而修 不保证结果。这要落入规范 属于为了达到根治的目的必须要确认的"
@@ -165,13 +174,15 @@
 - **④ 与 §5.2 关系**:§5.2 模型参数层省 token,本条价格档位层省钱;都属"遇成本问题先查参数/配置层"
 
 ## 18. 防重犯索引表(2026-08-08 起,每次犯错追加;原文全量已归档)
-用户定:慢慢积累经验迭代完美。每次犯错记录于此 + 防重犯条款,不重犯同类。**明细原文全量已归档 `docs/archive/CLAUDE-errors-2026-08.md`(62 过错+31 经验+5 token 段+每日归纳,可 git show 溯源)。本节只保留滚动窗口:最近 15 过错 + 10 经验;全量 62L+31E 锚点见归档文件末尾「防重犯锚点索引」块(线性列表,分「过错锚点」「经验锚点」两节,`grep 锚点id` 可反向追原文;计数与锚点集一致性 + 每条锚点的「机检=」字段 + 四份归属清单「零丢失校验」等式,均由 `scripts/check_ledger.py` 机检)。**
+用户定:慢慢积累经验迭代完美。每次犯错记录于此 + 防重犯条款,不重犯同类。**明细原文全量已归档 `docs/archive/CLAUDE-errors-2026-08.md`(64 过错+31 经验+5 token 段+每日归纳,可 git show 溯源)。本节只保留滚动窗口:最近 15 过错 + 10 经验;全量 64L+31E 锚点见归档文件末尾「防重犯锚点索引」块(线性列表,分「过错锚点」「经验锚点」两节,`grep 锚点id` 可反向追原文;计数与锚点集一致性 + 每条锚点的「机检=」字段 + 四份归属清单「零丢失校验」等式,均由 `scripts/check_ledger.py` 机检)。**
 
 **教训单一事实源(2026-10-18 定,评鉴 P9)**:台账(本节 + 归档锚点块)是教训的**发布源**——新教训**先入台账、先取锚点号**,再被别人引用;**角色 skill / memory 只放「锚点 id + 一句话」引用,不复制全文**(防同一教训分叉成多处同体副本、改一处漏一处);漏网教训补录标「**补录(事故日期 YYYY-MM-DD)**」,落在归档锚点块(**不占按日期倒序的滚动窗口**,故按事故日期归位);每条锚点行尾带「**机检=是(闸门:<名>)/否**」字段(判据见归档块头)。**验收口径**:教训类改动自验须含「台账锚点行(含机检字段)+ 引用处只写锚点 id」两项,缺=验收不过。
 
 ### 最近 15 条过错(按日期倒序)
 | 锚点 | 日期 | 主题 | 一句话防重犯 | 归档 |
 |---|---|---|---|---|
+| L64 | 11-30 | 体检修复清单「挑着派」漏项 → 当天真实事故上门(体检 A 域 P2-2「公募日更把指数源与净值发布绑死」在整理批次时被漏派;16:20 公募日更实测:净值采集成功 24475 行、baostock 指数超时 reconnect 3/3 失败 → 整链 exit=124 跳过 export+deploy,净值发布被指数故障阻断。用户原话「历史遗留 不管是否着急 只要属于该修的 都修」) | 收到 N 项修复清单必须按编号逐项对照派单(N→N 映射:派了哪几项/哪几项不派+理由),禁止挑着派;收尾再对一遍编号全闭合;「漏派 = 等真实事故上门」(§5.8 修复批次清单编号对齐) | archive:锚点块本条(L64) |
+| L63 | 11-30 | 主控在主会话同步 sleep 等 CI/merge、亲自反复查 CI API/云上状态(用户点破「怎么你一直卡着。主会话平时不是不干活么」;主控半小时内多次 sleep 300-600s 等合并轮询,违反只调度定位) | 长任务禁止主会话同步等待——等待交巡检 cron 驱动(收到巡检/通知才验收+调度);只读核验派 tester/researcher 或写进巡检步骤;主控亲自白名单=启动 merge/建改巡检/验收报告/治理文档/汇报拍板;无进展零输出(§0.3) | archive:锚点块本条(L63) |
 | L62 | 11-30 | 拍板建议用「风险预估」对抗「更正确的方案」被用户打回(FX 历史范围 A vs B:主控建议 A「改写十年历史、连锁重算、工作量大」——全是预估;用户要「修正前账单」,实测账单显示影响面远小于预估——凯利/HOT 回测链零影响、必重跑回测仅 2 个、约 25 个代码点。用户原话:「你只是预估 不足以和 b 是更完整更正确的逻辑相对抗」) | 凡「改历史/改口径/改已发布数据」类拍板,必须先用**实测**出影响面账单(错误史+变更逐项+消费方盘点+重跑清单+工作量)再给建议;纯预估只能作风险提示,不得作为「选保守方案」的推荐依据;用户偏好「严格正确 > 省事」(→memory decide-impact-bill-over-estimate) | archive:锚点块本条(L62) |
 | L61 | 11-30 | 子 agent 在云上跑未合并分支 `git checkout -f FETCH_HEAD` 切 detached,导致主控两次 main-merge「云上同步失败」(公募补采 agent 为跑新代码把云上仓切到 feat FETCH_HEAD;主控当时正合 HOT/csi,push 后云上 `git pull` 报 divergent branches;main 已上、云上滞后,手动补同步) | ①派单凡让 agent 在云上运行未合并代码,任务书必须写「收工前 `git checkout main && git pull --ff-only`,报告写明 branch=main 且 HEAD==origin/main」②主控每次 main-merge 前 ssh 只读核云上 `git branch --show-current`=main ③main-merge 报「云上同步失败」= 已知分支:push 已成、仅云上滞后,手动补 pull 并记录,不重复合(→memory cloud-detached-by-agent-restore-main) | archive:锚点块本条(L61) |
 | L60 | 11-18 | 看门狗「无法判定」分支无去重键,异常态每 15 分钟一条 critical 邮件(11-18 17:2x 用户收到断档邮件;根因=`scripts/check_fof_backfill.py:104-106` 进度文件旧格式缺 `last_runs` 键 → `judge()` raise ValueError → 调用方 `:184-196` 以 refs=None 走 `dispatch(...)` → critical 无 dedup key 每 15 分钟一条;21:00 新代码首跑写入 last_runs 后自愈) | 所有「无法判定/数据缺失/格式不符」类守护分支:①告警必须带稳定 dedup key(对象标识入键),不许因取值失败退化成无键 ②正文写明缺失字段名与期望格式 ③解析前先兼容旧格式(缺字段降级为一次格式告警+可自愈判定),不让每轮轮询重复炸 ④新增/改看门狗必用「喂旧格式进度文件」用例验证不轰炸 | archive:锚点块本条(L60,2026-11-18) |
@@ -185,8 +196,6 @@
 | L51 | 10-15 | CI 假绿·时敏测试跨天红(#252 包用例把数据日期写死成"出生当天",被测代码取真实 `date.today()` ⇒ 引入当天 CI 绿、**次日必红**;10-14 引入、10-15 才暴露,期间无人察觉) | 凡**被测代码内部**取 `today()`/`now()`,用例**必须注入/冻结运行日**,禁写死日期字面量;交测试类改动前必验「隔天仍绿」(冻结运行日平移一天跑全量,**别替换标准库 `date`/`datetime` 类**⇒ 假失败)+ 过判别力关(改坏生产逻辑看会不会真红)(→memory `tests-freeze-today-must-inject` + role-tester skill §5.3.1 第三条硬约束) | archive:锚点块本条(L51,2026-10-18 补归档;memory `tests-freeze-today-must-inject`) |
 | L50 | 10-06 | 审查 harness 误执行生产脚本(#195 批4 独立审 reviewer 首版 probe harness 的 DEBUG trap 门控写成「REPO 与 GIT_REPO 同时非空才拦」,而 main 版脚本**只设 REPO 不设 GIT_REPO** ⇒ 门永假 ⇒ `fapi_daily_syn.sh` 被真跑 ~2 分 16 秒;独立取证判**零外发/零落库**,唯一副作用 = dev 树 `data/daily-k.parquet` 被覆盖 181MB) | 审查/测试的探针**一律 static-only**:验 resolve 类只需 source 目标 **lib**(经 stdin 管道喂 `bash -s`),**绝不 source/exec 业务脚本主体**;harness 门控禁用「环境变量是否齐」这类**可被真实形态绕过**的条件,必须正面白名单(只许执行显式声明的文件);派单把「禁跑业务脚本」写成**可核验项**(输出文件时间戳/`pgrep`)+ 事故后必有**独立取证**(不采信自述)(→memory `probe-harness-must-not-exec-prod-scripts`) | archive:锚点块本条(L50) |
 | L49 | 10-06 | 假样本养绿:机制层生产空转被 reviewer 判 PASS(#196 新增 `check_failed_units.py` ②b「脚本存在性」层 —— `WATCHMAN_UNITS` 全是 `.timer` 而 timer **无 `ExecStart` 属性** ⇒ 生产恒空;测试全绿是因注入样本给 timer 喂了现实中不存在的 `ExecStart`;§0 生产实跑才逮到) | 断言输入必须取**真实生产实测样本**(禁人工构造"看起来合理"的样本);reviewer 复算要核「真实对象**有没有**该字段」而非「解析器能否解析出值」;新增守卫/可见性机制 §0 必含「生产侧实跑实证」一条(→#203 + memory `mechanism-scope-verify-in-code`) | archive:锚点块本条(L49) |
-| L48 | 10-05 | 通知类脚本自测打出真告警(#194 reviewer 在非云上跑变异测试,老脚本忽略沙箱环境变量、把"路径对不上"判成真漂移,真发出邮件+飞书告警 21:24:34,一次测试变成用户手机可见的真事故) | 具备真实发送链路的脚本(告警/邮件/飞书)自测前必须先打桩(dry-run/monkeypatch 通知目标/沙箱,并**先证沙箱判定生效**),派单验收点=「本次自测未产生真实外发」证据;真外发后如实上报+留痕不删已发记录(→memory notify-script-selftest-must-stub) | archive:锚点块本条(L48) |
-| L47 | 09-01 | 外部系统先查社区(闭门11组实验自我证伪,用户提醒"规范里就有不要闭门造车"才补查社区,一轮就找到同源官方issue印证+注入合法值验证有效) | 排查跨厂商/网关/API参数未知行为,第一动作上网查社区+官方文档,不闭门实验堆到最后;自己推演的方案用社区先例佐证,不等用户提醒(→CLAUDE.md §5.1强化款) | archive:锚点块本条(L47) |
 ### 最近 10 条经验(按 E 编号倒序=最新;全量 31 条见归档锚点索引块)
 | 锚点 | 经验 | 适用 | 归档 |
 |---|---|---|---|
@@ -219,6 +228,7 @@
 - 线上 curl 验证任一域名到新版即算上线 OK,不卡单域名 404(ss.fx8.store CF 主站优先 / sss.sugas.site / s.sugas.site)
 - ⚠️ **push main 后必自查 CI 结论(2026-10-07 用户定,自查 + 自动修正规范)**:每次 push main **自动**拉最新 run 结论——`curl -s --max-time 20 "https://api.github.com/repos/xp13465/trade-data-signal/actions/runs?per_page=3"`(public 仓免鉴权;**禁 -v/-i**),看 `conclusion`;**FAIL ⇒ 立即派修,不等用户发现**(=自动修正);**本机 mac 自测/pytest 通过 ≠ CI 绿**(CI=Ubuntu 环境差异致假绿;实例 2026-10-07 #223④ 测试写死「本机无 systemctl」⇒ CI 自合 main `2e1a564d5` 起红 2 轮无人察觉)。**机制已内建**:`scripts/main-merge.sh` push 后自动轮询 CI 并在 FAIL 时醒目告警+非零退出(细节见 implementer skill §3)
 - ⚠️ **不 force**:force-with-lease / force push 是最后手段;non-fast-forward 优先 `git fetch + rebase origin/main + 重试 push`(deploy.sh L141-160 内置),rebase 失败 abort 等人工。agent 不得擅自强推,尤其 main
+- **批量合并模式(集成分支,2026-11-30 定,治「合并串行瓶颈」)**:多个**已各自审查 PASS** 的分支待合时,可建 `feat/integration-<日期>` 从 origin/main 逐个 `git merge --no-ff` 打包,**一次全量+一次 CI+一次 main-merge**(N×30 分钟 → ~1×30 分钟)。硬性条件:①每支内审 PASS 证据在位(打包不跳审查)②集成后全量 pytest 0 failed ③冲突逐个解决并记录,解不了停上报(§23.11)④main-merge 后 CI 全绿才收口。禁止把「审查未过/返修中」的分支混进集成。关联 L63/memory `integration-branch-batch-merge`。
 - ⚠️ **"功能 done"三查清单(唯一权威,2026-08-11 AI 预测前端漏上线教训补)**:验收"已上线/done"必须三查齐:①main 链含 commit(git log origin/main 含 hash)②数据层生效(curl 线上 JSON 字段有值/无旧字段残留)③**前端展示层上线(curl 线上 app.min.js/lab.js 含新功能 class/中文字符串)**。只验①②不验③=前端代码写了但从未 commit main+上线,用户看不到。**reviewer 验本地 min ≠ 前端上线**,reviewer PASS 后主控 §0 必须补验③
 
 ## 8.1 派单 prompt 必带定位锚点(2026-08-15 优化 P0-4 加;操作细节全文见 docs/main-governance.md §16 之「派单锚点规范」子节)
