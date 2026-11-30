@@ -85,3 +85,46 @@
 
 - 每项修复走 §5.7 三件套(依据+预期+证据用例)与 §5.8 六道关;改代码的派 implementer+reviewer,合并走 main-merge.sh。
 - 本文件状态列由主控在每项收口时更新(完成/失败/降级),与 implementer 报告一一对应。
+
+## 六、收尾状态(2026-12-01 03:00,主控收口)
+
+> §三/§四 表格是 11-30 12:10 的快照;**最终状态以本段为准**。每条都带可复核依据。
+
+### 6.1 三批修复全部合入 main
+
+证据来源:`git log --first-parent origin/main`(11-30 深夜 ~ 12-01 凌晨连续合并记录)。
+
+| 批次 | 覆盖项 | 合并证据 |
+|---|---|---|
+| 第一批 #1-#7 | fe-err 注入/日检恢复、引导文档基准、公募 Q3 补采、备份销账 P1-P4、critical 恢复闭环、摘要分片标注 | 告警三合一 batch1 分支 + `e5ead0ca7` + `90f9bdbd9` |
+| 第二批 #8-#20 | overfit R2 解耦、fund-nav 重试、s 站压缩、requirements 补全、ci-gate、.py 棘轮、告警量治理、首屏 echarts、95MB 回退、季报检测、mootdx 切源、公募日更解耦、stale 超时 | 集成分支 `feat/integration-20261130`(`4a60b4214`)逐支合并 |
+| 第三批(部分) | O-2 文档闸门扩基准、D P3-1/P3-2/P3-3/P3-4、E P3-5/P3-6、A P3 告警噪声、B P2-2 verify 口径、C P3-3 R2 净值账目 | 组 B/C/D/E/F1/F2 + `a02c138ae` |
+| 专项 | FX B-120 全史修正激活、模拟交易触发器日志、staticdata 瘦身 | `13ab31a78`、`5d036d5f3`、staticdata 操作记录 |
+
+产物在位抽查(本轮实测 `test -f`):`scripts/sim_trade_trigger.py`、`app/collector/db_common.py`、`scripts/check_fx_activation.py`、`scripts/check_requirements_imports.py`、`app/fx_contract.py`、`scripts/lib/verify_evidence.py` —— 全部 OK。
+
+### 6.2 收口时新发现并修复:CI 真红(台账计数断言漂移)
+
+- **现象**:11-30 23:42 合并后 CI `quality-gate-static` 第⑧步失败,4 个参数化用例全红:`scripts/tests/test_hc21_main_merge_push_gate.py::test_three_real_failures_continue_under_errexit`。
+- **根因**:测试硬编码断言 `全量 60L+31E`,而台账本批新增 L61-L64 后已是 `全量 64L+31E` —— 同一事实的第二份数字漂移(L59 家族:改登记类计数后未同步独立断言面)。
+- **真红判别**(L56):60L 的 `f825d7dbd` 上 4 passed;64L 的 `5dd0a474b` 上 4 failed;单独跑同样 4 failed ⇒ 非顺序依赖、非 flaky。
+- **修复**(`b570c1a17`):断言改为运行期用与 `check_ledger.py` 同款正则解析台账声称数,再制造确定失配,不再复制任何具体数字。
+- **审查 PASS**(reviewer 独立复跑,未采信自述):修复前 4 failed / 修复后 14 passed;变异①删 L64 锚点 → `check_ledger` FAIL + 2 failed,复绿;变异②格式改坏 → 4 参数化全红并显式报"夹具前置不成立";全量 `6033 passed, 6 skipped` 末行与实施方一致;`check_ledger` 15 项 PASS。
+- **收口**:main-merge 完成,CI #1145 `success`,main 已 push、云上已同步。
+
+### 6.3 夜间生产核验(只读,5/5 PASS)
+
+| 项 | 实测值 |
+|---|---|
+| FX 四值未被回退 | cross 72.08 / fear 73.04 / high 41.4526 / low 66.1828,全 available、`_fx_activation=active`、date=20261130,与基线逐位一致 |
+| 公募报告期 | `/r2/public_fund/public_fund_summary.json` report_date=20260930 |
+| 8 JSON 报告期一致 | summary/holdings/industry/top20/asset_alloc/industry_fund_map/manuf_subind/sw_industry_alloc 全 = 20260930,且线上与云上源 md5 8/8 全等 |
+| 三站版本串 | build_id=20261130-a675,三站逐位一致 |
+| 公募导出产物 | 8 JSON 生成于 02:32(晚于 full 结束 02:13);DB MAX=20260930 |
+
+附带发现(待核,非缺陷结论):legacy `/data/public_fund_summary.json` 仍是 20260630 旧对象;前端公募视图走 `/r2/public_fund/` 不受影响,需另核是否还有其它消费者读 `/data/` 路径。
+
+### 6.4 剩余未做(诚实清单,不在本次收口范围)
+
+- O-1 CI 提速(pytest 拆 shard)、O-4 云上 unit env 覆盖率机检、C P2-1 ind_turn 时序。
+- 第四波杂项:collector 重复脚手架残余、旧文档死链注记、sim 弹窗陈旧断言、冻结缺失专项、告警残余恢复等(见 `docs/ops/session-20261130-summary.md` §四)。
