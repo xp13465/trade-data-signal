@@ -194,8 +194,17 @@ def test_three_real_failures_continue_under_errexit(sandbox, dry, skip, expected
     repo, env = sandbox
     p = repo / "CLAUDE.md"
     text = p.read_text()
-    assert "全量 60L+31E" in text
-    p.write_text(text.replace("全量 60L+31E", "全量 999L+31E", 1))
+    # 夹具目的:让 check_ledger.py 的「L 计数三方一致」真正失配。历史此处硬编码
+    # 「全量 60L+31E」= 同一计数的第二份副本,台账锚点增至 64 条后本用例 4 个参数化
+    # 全红(2026-12-01 CI 真红根治)。改为按 check_ledger.py 同款正则
+    # (`_RE_MD_CLAIM_SLIM`)运行期解析 CLAUDE.md 的声称数,再把 L 数 +1000 制造
+    # 确定失配(远超任何真实锚点数,不会撞上别的合法计数),不再复制任何具体数字。
+    claim = re.compile(r"全量 (\d+)L\+(\d+)E")
+    m = claim.search(text)
+    assert m, "CLAUDE.md 缺少 check_ledger.py 依赖的「全量 nL+mE」声称(夹具前置不成立)"
+    mutated = claim.sub(f"全量 {int(m.group(1)) + 1000}L+{m.group(2)}E", text, count=1)
+    assert mutated != text  # 替换真的发生,防正则匹配到却未替换的空转
+    p.write_text(mutated)
     p = repo / "docs/ops/machine-check-registry.md"
     lines = p.read_text().splitlines(True)
     victims = [line for line in lines if line.startswith("|") and "scripts/main-merge.sh 3.5 四态对账" in line]
