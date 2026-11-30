@@ -334,5 +334,11 @@
   ],
   "20261130-a672": [
     "docs(ops): s \u7ad9\u538b\u7f29\u5b9e\u6d4b\u6570\u5b57\u8ba2\u6b63(482,385B/526,945B/-69.4%,index \u542b loader 44,560B)"
+  ],
+  "20261130-a673": [
+    "fix(registry): public_fund_daily.sh \u884c\u7f16\u53f7 52\u203b\u219253\u203b \u6d88\u9664\u540c\u8868\u7f16\u53f7\u649e\u8f66"
+  ],
+  "20261130-a674": [
+    "fix(test_356): _load_export \u8f7d\u5165\u671f\u540c\u65f6\u9694\u79bb MAIN_REPO \u6d88\u9664\u53cc\u4ed3\u68c0\u67e5\u8bef\u89e6"
   ]
 }
