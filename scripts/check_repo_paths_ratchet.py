@@ -22,8 +22,9 @@ mac 默认值(#195 分批迁移到 scripts/lib 的单点 resolve_repo)。本脚�
       (`/Users/linhuichen`,注释/docstring 豁免)必须落在「按文件计数的基线 PY_PENDING_BASELINE」内;
       新文件出现或已知文件**计数增加** = 回潮 → FAIL。计数减少 = INFO(建议把基线调小,棘轮只收紧)。
       基线快照 = 2026-11-30 体检 e:27 个文件 / 48 行(scripts 内、非 tests、AST 剔除注释与 docstring)。
-      代码行判定:tokenize 找 COMMENT 行 + AST 找模块/类/函数首条 docstring 的字符串行 ⇒ 这两类豁免;
-      其余含 needle 的行算命中(函数参数默认值、常量字符串等**真实会影响运行**的写法必须拦)。
+      代码行判定**按 needle 出现位置**(2026-11-30 独立审 P1 返修):仅当该行所有 needle 都落在
+      注释区间 / docstring 区间内才豁免;`P = "/Users/linhuichen/x"  # local default` 这种
+      「代码 + 行尾注释」算命中(旧版整行豁免会吞真代码行,已由恒在自检混合样本钉死)。
 
 判定用**代码行**(行首 `#` 视为注释跳过):lib 自身头注释里对病灶的举例提及不算命中。
 
@@ -203,34 +204,78 @@ def _iter_py():
         yield rel, p
 
 
-def _py_docstring_lines(tree: ast.AST) -> set[int]:
-    """模块/类/函数的首条字符串表达式 = docstring ⇒ 其覆盖行豁免。"""
-    lines: set[int] = set()
+def _char_col(line: str, byte_col: int) -> int:
+    """AST 的 col_offset 是 UTF-8 **字节**偏移;转成字符下标(与 tokenize/字符串下标同口径)。"""
+    if byte_col <= 0:
+        return 0
+    return len(line.encode("utf-8")[:byte_col].decode("utf-8", "replace"))
+
+
+def _py_exempt_spans(tree: ast.AST, lines: list[str]) -> dict[int, list[tuple[int, int]]]:
+    """→ {行号: [(起始列, 结束列), ...]}(字符下标、半开区间)。
+
+    只豁免两类「提及 mac 路径不算代码」的**字符区间**:
+      ① docstring(模块/类/函数首条字符串表达式)覆盖的区间(多行时中间整行);
+      ② 注释 token 本身(行尾注释只豁免注释那段,**不豁免同一行的代码部分**)。
+    """
+    spans: dict[int, list[tuple[int, int]]] = {}
+
+    def _add(row: int, c0: int, c1: int) -> None:
+        spans.setdefault(row, []).append((c0, c1))
+
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            body = getattr(node, "body", [])
-            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) \
-                    and isinstance(body[0].value.value, str):
-                c = body[0].value
-                lines.update(range(c.lineno, (c.end_lineno or c.lineno) + 1))
-    return lines
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = getattr(node, "body", [])
+        if not (body and isinstance(body[0], ast.Expr)
+                and isinstance(body[0].value, ast.Constant)
+                and isinstance(body[0].value.value, str)):
+            continue
+        c = body[0].value
+        r0, r1 = c.lineno, c.end_lineno or c.lineno
+        if not (1 <= r0 <= len(lines) and 1 <= r1 <= len(lines)):
+            continue
+        c0 = _char_col(lines[r0 - 1], c.col_offset)
+        c1 = _char_col(lines[r1 - 1], c.end_col_offset or 0)
+        if r0 == r1:
+            _add(r0, c0, c1)
+        else:
+            _add(r0, c0, len(lines[r0 - 1]))
+            for r in range(r0 + 1, r1):
+                _add(r, 0, len(lines[r - 1]))
+            _add(r1, 0, c1)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO("\n".join(lines)).readline):
+            if tok.type == tokenize.COMMENT:
+                _add(tok.start[0], tok.start[1], tok.end[1])
+    except tokenize.TokenError:
+        pass
+    return spans
 
 
 def _py_code_hit_lines(text: str) -> list[int] | None:
-    """→ 含 mac 路径的**代码行**行号(注释行 / docstring 行豁免);无法解析 → None。"""
+    """→ 含 mac 路径的**代码行**行号;无法解析 → None。
+
+    ⚠️ 按 needle **出现位置**判豁免(2026-11-30 独立审 P1):仅当该行**所有** needle 出现位置都落在
+    注释区间 / docstring 区间内才跳过整行;`P = "/Users/linhuichen/x"  # local default` 这种
+    「代码 + 行尾注释」必须算命中(旧版整行豁免会吞掉真代码行)。
+    """
     try:
         tree = ast.parse(text)
     except SyntaxError:
         return None
-    exempt = _py_docstring_lines(tree)
-    try:
-        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
-            if tok.type == tokenize.COMMENT:
-                exempt.update(range(tok.start[0], tok.end[0] + 1))
-    except tokenize.TokenError:
-        pass
-    return [i for i, ln in enumerate(text.splitlines(), 1)
-            if PY_NEEDLE in ln and i not in exempt]
+    lines = text.splitlines()
+    spans = _py_exempt_spans(tree, lines)
+    hits: list[int] = []
+    for i, line in enumerate(lines, 1):
+        if PY_NEEDLE not in line:
+            continue
+        segs = spans.get(i, ())
+        for m in re.finditer(re.escape(PY_NEEDLE), line):
+            if not any(a <= m.start() < b for a, b in segs):
+                hits.append(i)
+                break
+    return hits
 
 
 def main() -> int:
@@ -285,10 +330,12 @@ def main() -> int:
     # ── R5 恒在自检(防空转):代码行判定必须「代码样本命中 / docstring + 注释样本豁免」──
     _probe_ok = (_py_code_hit_lines("X = " + repr(PY_NEEDLE)) == [1]
                  and _py_code_hit_lines('"""' + PY_NEEDLE + '"""') == []
-                 and _py_code_hit_lines("# " + PY_NEEDLE) == [])
+                 and _py_code_hit_lines("# " + PY_NEEDLE) == []
+                 # 2026-11-30 独立审 P1:代码 + 行尾注释混合行必须照算命中(不许整行豁免)
+                 and _py_code_hit_lines("P = " + repr(PY_NEEDLE + "/x") + "  # local default") == [1])
     if not _probe_ok:
         fails.append("R5 空转自检: .py 代码行判定失效"
-                     "(代码样本应命中 / docstring+注释样本应豁免)")
+                     "(代码样本与「代码+行尾注释」混合样本应命中 / docstring+纯注释样本应豁免)")
 
     # ── R5:scripts/**/*.py 代码行 mac 路径计数不得超基线 ─────────────────────────
     py_hits: dict[str, int] = {}
@@ -423,6 +470,18 @@ def selftest() -> int:
             ok = False
             print(f"  FAIL: .py 回潮变异样本竟 rc={rc3}(应 FAIL)⇒ R5 空转, tail={out3.strip().splitlines()[-4:]}")
         (t / "scripts" / "new_script.py").unlink()
+
+        # ⑤ 变异(2026-11-30 独立审 P1 回归):「代码 + 行尾注释」混合行 → 必须 R5 FAIL
+        #    (旧版按整行豁免会漏报;本用例钉死「豁免只按 needle 位置,不按行有没有注释」)
+        (t / "scripts" / "new_script_mixed.py").write_text(
+            "P = " + repr(PY_NEEDLE + "/x") + "  # local default\n", encoding="utf-8")
+        rc4, out4 = _run(t)
+        if rc4 != 0 and "R5 回潮" in out4 and "new_script_mixed.py" in out4 and "RESULT=FAIL" in out4:
+            print("  PASS: 代码+行尾注释混合样本 → RESULT=FAIL(R5 不吞真代码行)")
+        else:
+            ok = False
+            print(f"  FAIL: 混合行样本竟 rc={rc4}(应 FAIL)⇒ R5 吞真代码行, tail={out4.strip().splitlines()[-4:]}")
+        (t / "scripts" / "new_script_mixed.py").unlink()
 
     print(f"[ratchet-selftest] {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1

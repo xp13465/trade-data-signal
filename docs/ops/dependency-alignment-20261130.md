@@ -36,7 +36,7 @@
 | pillow | 12.3.0 | ✅ | PIL |
 | pyarrow | 25.0.1 | ✅ | pyarrow |
 | pydantic | 2.13.5 | ✅ | pydantic |
-| python-dateutil | 2.9.0.post0 | ✅ | dateutil |
+| python-dateutil | 2.9.0.post0 | ✅ | dateutil(传递依赖;扫描根内无直接 import,若将来直接 import 须补 MODULE_TO_DIST) |
 | PyYAML | 6.0.3 | ✅ | yaml |
 | qrcode | 8.2 | ✅ | qrcode |
 | rcssmin | 1.2.2 | ✅ | rcssmin |
@@ -52,7 +52,7 @@
 | 环境 | 状态 | 说明 |
 |---|---|---|
 | 云上生产 venv | **权威源** | 上表 = 钉死取值 |
-| CI | 部分安装(符合设计) | 只装 pytest + pyyaml + certifi + numpy/pandas/pyarrow(算法测试需要真数值库);其余保持 stub。CI pin 已与 requirements 同名同版本,由 ⑬ 步机检 |
+| CI | 部分安装(符合设计) | 只装 pytest + pyyaml + certifi + rcssmin(CSS 压缩)+ numpy/pandas/pyarrow(算法测试需要真数值库);其余保持 stub。CI pin 已与 requirements 同名同版本,由 ⑬ 步机检 |
 | 本机 dev venv(trade / trade-data) | **存在漂移,本任务不复原** | 任务书明确「不改本机 venv」。已知:pandas 本机 3.0.3 vs 云上 3.0.5;baostock 本机 0.9.2 vs 云上 0.9.3。本机按 README `pip install -r requirements.txt` 重建即可对齐(需在明确窗口做,且先跑采集回归) |
 
 「本机绿 ≠ CI 绿」的依赖面差异依旧存在(见 §8 已知先例);重建本机 venv 属独立动作,
