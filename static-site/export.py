@@ -785,17 +785,20 @@ def _json_default(o):
 _EXPORT_RUN_OUTPUTS = None
 
 
-_FX_MARKER_NAMES = re.compile(
-    r"^(boot|overview|signals_today|signal_stats|signal_freq|global(?:-.*)?|sentiment(?:-.*)?|summary(?:_history)?|alert|notifications)\.json$")
-
-
 def write_json(path: Path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     # FX 激活标记(F3/F8, 2026-11-30 审查): 只加在受 _guardFxPayload 管的 JSON 上, 与后端开关同源;
     # 关闭开关后重新 export 会把所有相关产物写成 "inactive" ⇒ 前端整体屏蔽静态缓存里的旧 verified 值。
-    if isinstance(data, dict) and _FX_MARKER_NAMES.match(path.name):
-        from app.fx_contract import activation_marker
-        data["fx_activation"] = activation_marker()
+    # 名单判定保持**自包含**(外部测试会抽本函数源码单独执行, 不依赖模块级常量)。
+    name = path.name
+    managed = name.endswith(".json") and (
+        name in ("boot.json", "overview.json", "signals_today.json", "signal_stats.json",
+                 "signal_freq.json", "alert.json", "notifications.json")
+        or name.startswith(("global-", "sentiment-", "summary")))
+    if isinstance(data, dict) and managed:
+        # 自包含读同一 env(不依赖 app 包, 外部抽函数执行的测试也能跑);与 fx_contract.activation_marker 同义。
+        _raw = __import__("os").environ.get("FX_ACTIVATION_ENABLED", "")
+        data["fx_activation"] = "active" if str(_raw).strip().lower() in ("1", "true", "yes", "on") else "inactive"
     # 紧凑输出（separators 无空白）--industry-all.json 全历史约 26MB，
     # 默认 ', '/': ' 分隔会让其超 Cloudflare Pages 25MB 单文件限制。
     text = json.dumps(data, ensure_ascii=False, default=_json_default,
