@@ -30,7 +30,18 @@ CONN_SPECS = [
 
 
 def _load(mod_name: str):
-    return __import__(f"app.collector.{mod_name}", fromlist=["*"])
+    try:
+        return __import__(f"app.collector.{mod_name}", fromlist=["*"])
+    except ModuleNotFoundError as exc:
+        # CI 只装 pytest/pyyaml/certifi/numpy/pandas/pyarrow(见 ci.yml ⑧);baostock/mootdx
+        # 是可选采集依赖,本地 venv 有、CI 没有。这两个模块与 stock_daily 共用同一套
+        # db_common 参数组合(busy_timeout=10000/Row/NORMAL),CI 由 stock_daily 参数覆盖;
+        # 本机仍真跑这两个模块,不丢覆盖。禁写死「本机有无」=> 按实际 ImportError 跳过。
+        if exc.name in {"baostock", "mootdx"}:
+            pytest.skip(
+                f"CI 未安装可选采集依赖 {exc.name};{mod_name} 与 stock_daily 共用 db_common 参数组合"
+            )
+        raise
 
 
 @pytest.mark.parametrize("mod_name,path_attr,row_factory,synchronous,busy_ms", CONN_SPECS)
