@@ -66,7 +66,10 @@ LAUNCHD_RE = re.compile(r"launchd")
 # 钉成了现行基准, 派单时会被子 agent 照抄(§5.4③ 派单钉基准 / §5.4② 非基准口径须声明)。
 # 判据刻意用「同一行同时命中」而非全文共现: 报告正文引用历史基准但同段另有版本链说明时不误伤。
 BASELINE_KEYWORDS = ("基准", "基线")
-BASELINE_VERSION_RE = re.compile(r"\bv1\.1\.\d+\b")
+# 边界用 lookaround 而非 \b: Python re 的 \w 含中文, 「基准v1.1.0」「v1.1.7版」里
+# 中文与 v/数字都算 word char ⇒ \b 不成立 ⇒ 中文紧邻写法漏拦(2026-11-30 审查差集)。
+# 只把 ASCII 字母/数字视为相邻词字符, 中文字符不再阻断命中。
+BASELINE_VERSION_RE = re.compile(r"(?<![A-Za-z0-9])v1\.1\.\d+(?![A-Za-z0-9])")
 # 行内历史上下文豁免(命中任一即认为该行是「版本演进/历史对照/指针到 memory」而非现行基准断言)
 BASELINE_HISTORY_EXEMPT_WORDS = [
     "历史", "当时", "曾", "原先", "旧版", "老版本", "版本链", "先例", "升级",
@@ -74,11 +77,14 @@ BASELINE_HISTORY_EXEMPT_WORDS = [
     "memory", "为准", "不复制", "非基准", "供对照", "保留在", "口径差异",
 ]
 # 历史回测/调研报告目录(研究产物 = 当时的真实记录, 内含「测试基准 v1.1.0」属历史陈述,
-# 按 §6「历史不追改」不拦)。活规范/指导性文档(docs 其他目录 + .claude + claude-work-mode +
-# 根 README/CLAUDE.md)仍在扫描面内。
+# 按 §6「历史不追改」不拦)+ 退役资产目录 claude-work-mode/(2026-11-30 主控拍板)。
+# 活规范/指导性文档(docs 其他目录 + .claude + 根 README/CLAUDE.md)仍在扫描面内。
 BASELINE_REPORT_SKIP_PREFIXES = [
     "docs/archive/",
     "docs/ops/",
+    # claude-work-mode = 退役资产目录(2026-11-30 主控拍板): 21 文件已下沉/退役, 内容为历史
+    # 模板与版本链对照, 不算活文档, 不参与「基准字面量」护栏(其口径权威已迁 memory/现行 skill)。
+    "claude-work-mode/",
     "docs/market-state/",
     "docs/kelly/backtest-ai/",
     "docs/kelly/position/",

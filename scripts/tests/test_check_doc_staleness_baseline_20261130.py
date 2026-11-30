@@ -59,6 +59,9 @@ def test_report_dirs_are_out_of_scope():
     assert m._is_baseline_scope("docs/kelly/analysis/x.md") is False
     assert m._is_baseline_scope("docs/kelly/backtest-ai/x/y.md") is False
     assert m._is_baseline_scope("docs/ops/x.md") is False
+    # claude-work-mode = 退役资产目录(2026-11-30 主控拍板), 整目录豁免
+    assert m._is_baseline_scope("claude-work-mode/README.md") is False
+    assert m._is_baseline_scope("claude-work-mode/PROJECT-SPECIFIC.md") is False
     assert m._is_baseline_scope("docs/agent-quickstart.md") is True
     assert m._is_baseline_scope("CLAUDE.md") is True
 
@@ -67,14 +70,38 @@ def test_report_dir_file_not_checked(tmp_path):
     m = _mod()
     _write(tmp_path, "docs/market-state/r.md", "测试基准 = v1.1.0 推荐最优组合\n")
     assert m._check_file(str(tmp_path), "docs/market-state/r.md") == []
+    # 退役目录 claude-work-mode: 同样的坏行也不红(退役资产不算活文档)
+    _write(tmp_path, "claude-work-mode/README.md", "测试基准 = v1.1.0 推荐最优组合\n")
+    assert m._check_file(str(tmp_path), "claude-work-mode/README.md") == []
 
 
 def test_version_regex_boundaries():
     m = _mod()
     assert m.BASELINE_VERSION_RE.search("v1.1.0")
     assert m.BASELINE_VERSION_RE.search("v1.1.10")
+    # 中文紧邻必须命中(旧 \b 写法在 Python 里因中文算 \w 而漏拦)
+    assert m.BASELINE_VERSION_RE.search("基准v1.1.0")
+    assert m.BASELINE_VERSION_RE.search("v1.1.7版")
     assert not m.BASELINE_VERSION_RE.search("v1.20.0")
     assert not m.BASELINE_VERSION_RE.search("v1.1 基准")
+    assert not m.BASELINE_VERSION_RE.search("av1.1.0")
+    assert not m.BASELINE_VERSION_RE.search("v1.1.0a")
+
+
+def test_chinese_adjacent_version_is_hit(tmp_path):
+    """中文紧邻写法必须红(2026-11-30 审查差集)。"""
+    m = _mod()
+    for text in ("当前基准v1.1.0(8键+1类)\n", "回测默认基准 v1.1.7版\n"):
+        _write(tmp_path, "CLAUDE.md", text)
+        hits = m._check_file(str(tmp_path), "CLAUDE.md")
+        assert len(hits) == 1, text
+
+
+def test_normal_sentence_is_green(tmp_path):
+    """无版本字面量的正常句子不误伤。"""
+    m = _mod()
+    _write(tmp_path, "docs/note.md", "本节讲回测基准的选择思路, 不在此写死版本号。\n")
+    assert m._check_file(str(tmp_path), "docs/note.md") == []
 
 
 def test_launchd_rule_still_works(tmp_path):
