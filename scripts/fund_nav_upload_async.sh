@@ -42,7 +42,10 @@ BIZ_DATE=$(date +%F)
 # 2026-11-30 批次2(体检 P1-2): 失败自动并轮重试一次 + 失败桶清单落盘次日优先补传。
 #   病灶: 11-23/25/26/27 R2 端点间歇性 readback_empty/connection, 每轮 256 桶里偶发 7 个失败,
 #   恢复原因多为瞬时网络; 旧逻辑首轮失败即 critical(连续 4 天), 而同日 18:21 下一轮就成功。
-#   处置: 同轮失败后等待 FUND_NAV_RETRY_DELAY(默认 90s, 走 checkpoint 续传只补失败桶)重试一次;
+#   处置: 同轮失败后等待 FUND_NAV_RETRY_DELAY(默认 90s)重试一次, 且**只重传首轮 FAILED_FILES
+#   里的失败桶**(nav_bucket 全为 SafeWriter 受保护对象, checkpoint 会被整体排除, 不能靠它缩小范围;
+#   引擎 only_rels 收窄清单, 受保护语义/覆盖前备份逐桶保留); 若日志无 FAILED_FILES(锁/路径类失败)
+#   则按正常增量整轮重试;
 #   仍失败才告警, 并把 FAILED_FILES 清单落盘 data/alerts/fund_nav_upload_failed.json,
 #   下一轮(upload_r2.cmd_upload_fund_nav)读该清单**优先补传**; 全成功后自动清除。
 #   测试/演练开关(生产不设): FUND_NAV_UPLOAD_CMD 覆盖上传命令; FUND_NAV_UPLOAD_RETRY=0 关重试;
@@ -54,13 +57,14 @@ case "$RETRY_DELAY" in ''|*[!0-9]*) RETRY_DELAY=90 ;; esac
 NOTIFY_DRY_ARGS=()
 [ "${FUND_NAV_NOTIFY_DRY_RUN:-0}" = "1" ] && NOTIFY_DRY_ARGS=(--dry-run)
 
-run_upload() {
+run_upload() {  # $1(可选) = 定向重传桶(逗号分隔; 空=正常整轮增量)
+  local only="${1:-}"
   if [ -n "${FUND_NAV_UPLOAD_CMD:-}" ]; then
-    bash -c "$FUND_NAV_UPLOAD_CMD" >> "$LOG" 2>&1
+    FUND_NAV_RETRY_ONLY_FILES="$only" bash -c "$FUND_NAV_UPLOAD_CMD" >> "$LOG" 2>&1
   else
     env R2_UPLOAD_LOCK_DOMAIN=fund_nav R2_UPLOAD_LOCK_TIMEOUT=1800 \
       R2_BUSINESS_DATE="$BIZ_DATE" R2_SOURCE_CHANNEL=fund_nav_upload_async \
-      FUND_NAV_FAILED_LIST_PATH="$FAILED_LIST" \
+      FUND_NAV_FAILED_LIST_PATH="$FAILED_LIST" FUND_NAV_RETRY_ONLY_FILES="$only" \
       "$PY" "$REPO/scripts/upload_r2.py" upload-fund-nav >> "$LOG" 2>&1
   fi
 }
@@ -72,6 +76,11 @@ last_failed_files() {
 write_failed_list() {  # $1 = 退出码; 取本次日志最后一条 FAILED_FILES 落盘(空则 files=[])
   local _rc="$1" _files
   _files="$(last_failed_files)"
+  if [ -z "$_files" ] && [ -f "$FAILED_LIST" ]; then
+    # 无 FAILED_FILES(锁/路径类失败): 不拿空清单覆盖旧的「次日优先补传」清单(仅影响排序)。
+    echo "  (本轮无 FAILED_FILES, 保留既有失败桶清单不做覆盖)" >> "$LOG"
+    return 0
+  fi
   "$PY" - "$FAILED_LIST" "$_rc" "$_files" >> "$LOG" 2>&1 <<'PYEOF'
 import datetime, json, os, sys
 path, rc, names = sys.argv[1], int(sys.argv[2]), [s.strip() for s in sys.argv[3].split(",") if s.strip()]
@@ -91,10 +100,15 @@ PYEOF
 run_upload
 rc=$?
 if [ "$rc" -ne 0 ] && [ "${FUND_NAV_UPLOAD_RETRY:-1}" != "0" ]; then
-  echo "↻ upload-fund-nav 首轮失败 rc=$rc, ${RETRY_DELAY}s 后并轮重试一次(checkpoint 续传只补失败桶)" | tee -a "$LOG"
   write_failed_list "$rc"
+  RETRY_ONLY="$(last_failed_files)"
+  if [ -n "$RETRY_ONLY" ]; then
+    echo "↻ upload-fund-nav 首轮失败 rc=$rc, ${RETRY_DELAY}s 后只重传失败桶: $RETRY_ONLY" | tee -a "$LOG"
+  else
+    echo "↻ upload-fund-nav 首轮失败 rc=$rc 且日志无 FAILED_FILES(如锁/路径类失败), ${RETRY_DELAY}s 后按正常增量重试一次" | tee -a "$LOG"
+  fi
   sleep "$RETRY_DELAY"
-  run_upload
+  run_upload "$RETRY_ONLY"
   rc=$?
   if [ "$rc" -eq 0 ]; then
     echo "✓ 并轮重试成功(首轮失败为瞬时故障, 本轮不告警); 失败桶清单已清除" | tee -a "$LOG"
@@ -109,8 +123,13 @@ if [ "$rc" -ne 0 ]; then
   write_failed_list "$rc"
   FAILED_NOW="$(last_failed_files)"
   MM_DD_HM=$(date '+%m-%d %H:%M')
+  if [ "${FUND_NAV_UPLOAD_RETRY:-1}" = "0" ]; then
+    RETRY_NOTE="本轮未并轮重试(FUND_NAV_UPLOAD_RETRY=0)"
+  else
+    RETRY_NOTE="已并轮重试一次仍失败"
+  fi
   "$PY" "$REPO/scripts/notify.py" "[告警] fund-nav R2 异步上传失败 ${MM_DD_HM}" \
-    "fund_nav 异步上传失败(退出码 $rc; 已并轮重试一次仍失败)。R2 nav_bucket/ 前缀可能停留旧版, 前端「净值走势」懒加载读 R2 会拿到过期数据。<br>失败桶: ${FAILED_NOW:-未知(见日志 FAILED_FILES)}<br>失败清单已落盘, 下一轮将优先补传: $FAILED_LIST<br>建议手动重试: cd $REPO && python scripts/upload_r2.py upload-fund-nav<br>日志: $LOG" \
+    "fund_nav 异步上传失败(退出码 $rc; ${RETRY_NOTE})。R2 nav_bucket/ 前缀可能停留旧版, 前端「净值走势」懒加载读 R2 会拿到过期数据。<br>失败桶: ${FAILED_NOW:-未知(见日志 FAILED_FILES)}<br>失败清单已落盘, 下一轮将优先补传: $FAILED_LIST<br>建议手动重试: cd $REPO && python scripts/upload_r2.py upload-fund-nav<br>日志: $LOG" \
     --severe --from-prefix "[告警]" --alert-issue "fund-nav异步上传失败" --alert-log "$LOG" \
     --dedup-key "fund_nav_async_upload_fail" --dedup-window 3600 \
     ${NOTIFY_DRY_ARGS[@]+"${NOTIFY_DRY_ARGS[@]}"} 2>&1 | tee -a "$LOG" || true

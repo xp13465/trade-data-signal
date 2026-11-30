@@ -24,7 +24,10 @@
   - 共享 alert_state.json 的一切读写都在 notify._ops_state_lock() 内完成(与
     schedule_monitor / ACK / receipt 同一把锁), 写用 notify._ops_write_state 原子写。
   - **绝不关闭** status != active 的键、非 producer 非 conclusion 的普通告警键、
-    缺时间戳无法判龄的键(fail-open: 宁可不关, 不误关真故障)。
+    缺时间戳无法判龄的键(fail-open: 宁可不关, 不误关真故障);`observed_at` 非空但格式坏
+    同样不关闭(不得退回很旧的 first_seen 提前误关)。
+  - 摘要链路停用(`ALERT_DIGEST_DISABLE`/`ALERT_BUDGET_DISABLE`=1)⇒ 留痕只落审计 + 显著
+    stderr(`notice-unreachable`);每次 run 留痕总预算 90s/单事件 45s(外层 180s 有梯度)。
   - 回滚: `ALERT_STALE_SWEEP_DISABLE=1` ⇒ 直接 noop exit 0(不读不写不发)。
   - 测试: `--dry-run` 只打印计划, 不写状态/不写审计/不发摘要; `--no-notify` 只写状态+审计。
 
@@ -36,11 +39,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -56,6 +59,18 @@ CONCLUSION_STATUS_EMAIL_ENV = "MONITOR_CONCLUSION_STATUS_EMAIL"
 DISABLE_ENV = "ALERT_STALE_SWEEP_DISABLE"
 DEFAULT_PRODUCER_DAYS = 3
 _AUDIT_NAME = "stale_sweep.jsonl"
+# 2026-11-30 返修(P2-3): 摘要链路被关停时, 关闭留痕只剩审计; 必须显式告警「留痕不可见」。
+DIGEST_DISABLE_ENV = "ALERT_DIGEST_DISABLE"
+BUDGET_DISABLE_ENV = "ALERT_BUDGET_DISABLE"
+# 2026-11-30 返修(P2-4): 每次 run 的摘要留痕总预算。schedule_monitor 外层 180s,
+# 单事件 notify 超时 45s; 总预算 90s ⇒ 最坏「预算末尾起一次 + 45s」= 135s < 180s(留 45s 余量)。
+NOTICE_TOTAL_BUDGET_SECONDS = 90
+NOTICE_SINGLE_TIMEOUT_SECONDS = 45
+
+
+def _digest_chain_disabled() -> bool:
+    return (os.environ.get(DIGEST_DISABLE_ENV) == "1"
+            or os.environ.get(BUDGET_DISABLE_ENV) == "1")
 
 
 def _truthy_env(name: str, env=None) -> bool:
@@ -101,9 +116,20 @@ def sweep_state(state: dict, now: datetime, *, producer_days: int = DEFAULT_PROD
         if str(entry.get("status")) != "active":
             continue
         if ole.owns_event_key(key):
-            last = _parse_ts(entry.get("observed_at")) or _parse_ts(entry.get("first_seen"))
-            if last is None:
-                continue  # 缺时间戳=无法判龄, 不关(宁可漏关, 不误关真故障)
+            raw_obs = entry.get("observed_at")
+            if isinstance(raw_obs, str) and raw_obs.strip():
+                # 2026-11-30 返修(P2-2): observed_at **非空但解析失败** ⇒ 不关闭(fail-open),
+                # 绝不能退回很旧的 first_seen 判龄(那会提前误关真故障)。
+                last = _parse_ts(raw_obs)
+                if last is None:
+                    print(f"[stale-sweep] ⚠ {key} observed_at 非法({raw_obs!r}), 本轮不判龄/不关闭",
+                          file=sys.stderr)
+                    continue
+            else:
+                # 旧格式无 observed_at: 退回 first_seen(仅当它能解析; 否则不判龄)。
+                last = _parse_ts(entry.get("first_seen"))
+                if last is None:
+                    continue  # 缺可用时间戳=无法判龄, 不关(宁可漏关, 不误关真故障)
             age = now - last
             if age < threshold:
                 continue
@@ -112,7 +138,8 @@ def sweep_state(state: dict, now: datetime, *, producer_days: int = DEFAULT_PROD
             closed.append({"key": key, "kind": "producer_stale",
                            "age_days": round(age.total_seconds() / 86400.0, 2),
                            "last_observed": last.strftime("%Y-%m-%d %H:%M:%S"),
-                           "event_id": entry.get("event_id")})
+                           "event_id": entry.get("event_id"),
+                           "run_result": entry.get("run_result")})
             continue
         if key.startswith(CONCLUSION_KEY_PREFIX) and not conclusion_enabled:
             last = (_parse_ts(entry.get("last_alerted")) or _parse_ts(entry.get("first_seen"))
@@ -145,26 +172,39 @@ def _append_audit(repo: Path, records: list[dict]) -> None:
 
 
 def _digest_notice(repo: Path, rec: dict, dry_run: bool) -> str:
-    """把一次关闭并入当日摘要(不即时外发); 返回 ok/failed。"""
+    """把一次关闭并入当日摘要(不即时外发); 返回 ok/failed/digest_disabled。"""
+    if not dry_run and _digest_chain_disabled():
+        # P2-3: 摘要关停时 notify --defer-digest 会 rc=0 但不写/不 flush ⇒ 用户看不到留痕。
+        # 显式打显著 stderr(进 monitor 日志), 审计 jsonl 仍是唯一可追记录。
+        print(f"[stale-sweep][notice-unreachable] 摘要链路停用({DIGEST_DISABLE_ENV}/"
+              f"{BUDGET_DISABLE_ENV}=1), 关闭留痕不对外可见; 仅审计: {_audit_path(repo)} "
+              f"key={rec['key']}", file=sys.stderr)
+        return "digest_disabled"
     if rec["kind"] == "feature_disabled":
         subject = f"[告警] 已下线功能残留事件清理: {rec['key']}"
         body = (f"功能「状态说明」已默认关闭(如需重开显式设 {CONCLUSION_STATUS_EMAIL_ENV}=1), "
                 f"键 {rec['key']} 为孤儿残留, 已标记 stale_closed(留痕)并从活动事件中移除。")
     else:
         subject = f"[告警] 值守事件超期自动关闭(无新观测): {rec['key']}"
-        body = (f"该事件自 {rec['last_observed']} 后 {rec['age_days']} 天无新观测, "
-                f"已标记 stale_closed(requires_action=False)并留痕。"
-                f"这不代表故障已修复, 只说明生产者已停止观测; 若同一故障再现, "
-                f"生产者会新建事件重新告警。")
-    dedup_key = "stale_close:" + hashlib.sha1(
-        f"{rec['key']}|{rec.get('event_id') or ''}".encode("utf-8")).hexdigest()[:12]
+        # 2026-11-30 返修(P2-1): 生产者「在跑但成功轮不刷新 observed_at」(如 nextday_plan
+        # operation 未验证成功轮) 会触发本关闭 —— 文案必须陈述事实, 不能断言「已停止观测」。
+        _rr = rec.get("run_result")
+        body = (f"该事件自 {rec['last_observed']} 后 {rec['age_days']} 天无新的观测"
+                f"(最后一次观测 {rec['last_observed']}"
+                + (f", run_result={_rr}" if _rr else "")
+                + "), 已标记 stale_closed(requires_action=False)并留痕。"
+                "这不代表故障已修复; 成功轮可能不刷新观测点, 也可能生产者已停止上报。"
+                "若同一故障再现, 生产者会新建事件重新告警。")
+    # 一次性由状态迁移保证(同 key+event_id 只会关闭一次), 不走 notify dedup 参数
+    # (defer-digest 分支本就不消费 dedup, 传 0 反而误导成「关死抑制」)。
     cmd = [sys.executable, str(SCRIPT_DIR / "notify.py"), subject, body,
            "--defer-digest", "--digest-category", "monitor",
-           "--from-prefix", "[告警]", "--dedup-key", dedup_key, "--dedup-window", "0"]
+           "--from-prefix", "[告警]"]
     if dry_run:
         cmd.append("--dry-run")
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False,
+        proc = subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=NOTICE_SINGLE_TIMEOUT_SECONDS, check=False,
                               env={**os.environ, "REPO": str(Path(repo).absolute())})
     except Exception as e:  # noqa: BLE001
         print(f"[stale-sweep] ⚠ 摘要留痕调用失败(状态已关闭, 不阻断): {e}", file=sys.stderr)
@@ -175,7 +215,8 @@ def _digest_notice(repo: Path, rec: dict, dry_run: bool) -> str:
 
 
 def run(repo: Path, *, now: datetime, producer_days: int, conclusion_enabled: bool,
-        dry_run: bool = False, send_notice: bool = True) -> list[dict]:
+        dry_run: bool = False, send_notice: bool = True,
+        notice_budget_seconds: float = NOTICE_TOTAL_BUDGET_SECONDS) -> list[dict]:
     """读共享状态 → 关闭 → 原子写 → 审计 → 摘要留痕。返回关闭列表(测试直调)。"""
     repo = Path(repo)
     notify.REPO = repo  # 共享状态 API 的数据根(与 ops_legacy_events 同做法)
@@ -199,11 +240,18 @@ def run(repo: Path, *, now: datetime, producer_days: int, conclusion_enabled: bo
             print(f"[stale-sweep][dry-run] 将关闭: {r['key']} kind={r['kind']} "
                   f"age_days={r['age_days']} last_observed={r['last_observed']}", file=sys.stderr)
         return closed
+    notice_deadline = time.monotonic() + max(0.0, float(notice_budget_seconds))
     for r in closed:
         print(f"[stale-sweep] 已关闭: {r['key']} kind={r['kind']} age_days={r['age_days']}",
               file=sys.stderr)
-        if send_notice:
-            _digest_notice(repo, r, dry_run=False)
+        if not send_notice:
+            continue
+        if time.monotonic() >= notice_deadline:
+            # P2-4: 摘要留痕总预算用尽(状态/审计已在锁内写完) —— 跳过留痕但不静默。
+            print(f"[stale-sweep][notice-budget] 摘要留痕预算 {notice_budget_seconds:.0f}s 用尽, "
+                  f"跳过 {r['key']} 的摘要留痕(状态已关闭, 审计已落盘)", file=sys.stderr)
+            continue
+        _digest_notice(repo, r, dry_run=False)
     return closed
 
 

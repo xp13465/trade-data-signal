@@ -96,7 +96,7 @@ def _write_fake_upload(repo: Path) -> Path:
     f.write_text(
         "#!/usr/bin/env bash\n"
         "n=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"$COUNT_FILE\"\n"
-        "echo \"[fake-upload] attempt $n\"\n"
+        "echo \"[fake-upload] attempt $n only=${FUND_NAV_RETRY_ONLY_FILES:-}\"\n"
         "if [ \"$n\" -le \"$FAIL_TIMES\" ]; then echo \"FAILED_FILES: $FAIL_FILES\"; exit 1; fi\n"
         "exit 0\n",
         encoding="utf-8")
@@ -139,6 +139,8 @@ def test_a1_retry_then_success_no_alarm(tmp_path):
     _chk((repo / "attempts.txt").read_text().strip() == "2", "应恰尝试 2 次(首轮失败+并轮重试)")
     log = _last_log(repo)
     _chk("并轮重试成功" in log, "日志应记录并轮重试成功")
+    _chk("attempt 2 only=12.json, 3.json" in log,
+         "P1-1 返修: 第二轮必须只带首轮失败桶(定向重传), 不是整轮")
     _chk("fund-nav R2 异步上传失败" not in log, "重试成功不得发告警(§18 L48 外发面为零)")
     _chk(not (repo / "data" / "alerts" / "fund_nav_upload_failed.json").exists(),
          "成功后失败清单应被清除")
@@ -185,6 +187,7 @@ def test_b1_prioritize_changed_pure(tmp_path):
 
 def test_b2_cmd_fund_nav_passes_priority_and_clears(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path)
+    monkeypatch.delenv("FUND_NAV_RETRY_ONLY_FILES", raising=False)
     (repo / "static-site" / "data" / "nav_bucket" / "00.json").write_text("{}", encoding="utf-8")
     fp = repo / "data" / "alerts" / "fund_nav_upload_failed.json"
     fp.write_text(json.dumps({"files": ["00.json"]}), encoding="utf-8")
@@ -198,7 +201,58 @@ def test_b2_cmd_fund_nav_passes_priority_and_clears(tmp_path, monkeypatch):
     monkeypatch.setattr(upload_r2, "_incremental_upload", fake_inc)
     upload_r2.cmd_upload_fund_nav()
     _chk(seen.get("priority_rels") == ["00.json"], f"应把失败清单传入引擎: {seen}")
+    _chk(seen.get("only_rels") is None, "正常轮不得开启定向重传")
     _chk(not fp.exists(), "全成功后应删除失败清单")
+
+
+def test_b4_engine_retry_only_failed_buckets(tmp_path, monkeypatch):
+    """P1-1 引擎级用例: 真引擎下第二轮 only_files 只含首轮失败桶, 且不推进全量状态。"""
+    import r2_safe_write
+    repo = _make_repo(tmp_path)
+    nav = repo / "static-site" / "data" / "nav_bucket"
+    names = ["00.json", "12.json", "3.json", "aa.json", "ff.json"]
+    for n in names:
+        (nav / n).write_text(json.dumps({"code": n}), encoding="utf-8")
+    monkeypatch.setattr(upload_r2, "STATIC_DIR", repo / "static-site")
+    monkeypatch.setenv("ALLOW_FULL_UPLOAD", "1")   # 无状态首轮会被 export-guard L3 拦, 测试放行
+
+    class _SW:
+        def __init__(self, *a, **k):
+            pass
+
+        def load(self, key):
+            return None
+
+    monkeypatch.setattr(r2_safe_write, "SafeWriter", _SW)
+    monkeypatch.setattr(r2_safe_write, "protected", lambda key: key.startswith("nav_bucket/"))
+    monkeypatch.setattr(upload_r2, "_backup_overwritten_keys", lambda *a, **k: (0, 0, 0, []))
+    rounds = []
+
+    def fake_upload_glob(local_dir, glob_patterns, r2_prefix, **opts):
+        only = sorted(p.relative_to(local_dir).as_posix() for p in opts["only_files"])
+        rounds.append(only)
+        if len(rounds) == 1:
+            return 3, 5, ["12.json", "3.json"], []     # 首轮 3 成 2 败
+        return len(only), len(only), [], []            # 第二轮应只含 2 个失败桶并全成功
+
+    monkeypatch.setattr(upload_r2, "_upload_glob", fake_upload_glob)
+    kw = dict(checkpoint_every=500, label="fund-nav")
+    with pytest.raises(SystemExit):
+        upload_r2._incremental_upload(nav, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json", **kw)
+    _chk(rounds[0] == sorted(names), f"首轮应整轮 5 个: {rounds}")
+    ret = upload_r2._incremental_upload(
+        nav, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json",
+        only_rels={"12.json", "3.json"}, **kw)
+    _chk(rounds[1] == ["12.json", "3.json"], f"P1-1: 第二轮只传失败桶, 实际 {rounds[1]}")
+    _chk(ret[0] == 2 and ret[1] == 2, "第二轮应完成 2/2")
+    _chk(not (repo / "data" / ".r2_fund_nav_state.json").exists(),
+         "失败桶重传不得推进全量状态清单(下轮正常增量复核)")
+    # 指定桶无需重传(已不存在) → 早退, 不再调上传
+    before = len(rounds)
+    ret2 = upload_r2._incremental_upload(
+        nav, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json",
+        only_rels={"nope.json"}, **kw)
+    _chk(ret2 == (0, 0, [], []) and len(rounds) == before, "指定桶无待传应早退, 不产生空轮上传")
 
 
 def test_b3_bad_failed_list_fails_open(tmp_path, monkeypatch):
@@ -236,6 +290,9 @@ def test_c1_sweep_state_producer_rules():
             "status": "recovered", "requires_action": False, "event_id": "producer:cc",
             "observed_at": "2026-11-01 00:00:00"},
         "producer_s06|no_ts": {"status": "active", "requires_action": True, "event_id": "producer:dd"},
+        # P2-2: observed_at 非空但格式坏 → 不得退回很旧的 first_seen 判龄(fail-open 不关闭)
+        "producer_s06|bad_obs": {"status": "active", "requires_action": True, "event_id": "producer:ee",
+                                 "first_seen": "2026-11-01 00:00:00", "observed_at": "2026-11-16"},
         "overfit_monitor|unit_exit!=0|1": {
             "status": "active", "requires_action": True, "event_id": "schedule:x",
             "first_seen": "2026-11-23 22:00:00"},
@@ -252,6 +309,8 @@ def test_c1_sweep_state_producer_rules():
     _chk(state["producer_s06|fresh"]["status"] == "active", "未超期不动")
     _chk(state["producer_s06|recovered"]["status"] == "recovered", "已恢复不动")
     _chk(state["producer_s06|no_ts"]["status"] == "active", "无时间戳 fail-open 不关")
+    _chk(state["producer_s06|bad_obs"]["status"] == "active",
+         "P2-2: observed_at 非空坏值不得 fallback first_seen 提前关闭")
     _chk(state["overfit_monitor|unit_exit!=0|1"]["status"] == "active", "非 producer/非 conclusion 键不动")
     _chk(state["notify|feishu_config_missing"]["status"] == "active", "notify 自有健康键不动")
 
@@ -330,7 +389,43 @@ def test_c4_digest_notice_uses_defer_digest(tmp_path, monkeypatch):
     _chk("--defer-digest" in cmd, "留痕必须并入当日摘要, 不即时外发")
     _chk("--digest-category" in cmd and "monitor" in cmd, "摘要类别=monitor")
     _chk(not any(a == "--severe" for a in cmd), "不得升级为 critical")
-    _chk(any(a.startswith("stale_close:") for a in cmd), "应带稳定 dedup key(防重复占摘要)")
+    _chk("--dedup-key" not in cmd and "0" not in cmd[cmd.index("--defer-digest"):],
+         "defer-digest 不消费 dedup; 不得再传误导性的 window 0(一次性由状态迁移保证)")
+    _body = cmd[3]
+    _chk("生产者已停止观测" not in _body, "P2-1: 不得断言生产者已停止观测(成功轮可能不刷观测点)")
+    _chk("无新的观测" in _body and "最后一次观测" in _body, "P2-1: 文案只陈述「N 天无新观测」事实")
+
+
+def test_c4b_digest_disabled_is_loud(tmp_path, monkeypatch, capsys):
+    """P2-3: 摘要链路停用 ⇒ 关闭留痕不可见必须显著 stderr, 不静默。"""
+    repo = _make_repo(tmp_path)
+    calls = []
+    monkeypatch.setattr(ass.subprocess, "run", lambda *a, **k: calls.append(a) or type(
+        "R", (), {"returncode": 0, "stdout": "", "stderr": ""})())
+    monkeypatch.setenv("ALERT_DIGEST_DISABLE", "1")
+    r = ass._digest_notice(repo, {"key": "k", "kind": "producer_stale", "age_days": 9,
+                                  "last_observed": "2026-11-16 22:30:00", "event_id": "e"}, dry_run=False)
+    _chk(r == "digest_disabled" and calls == [], "摘要停用时不调 notify, 返回 digest_disabled")
+    _chk("notice-unreachable" in capsys.readouterr().err, "必须打显著 stderr(留痕不可见)")
+
+
+def test_c6_notice_budget_skips_without_silence(tmp_path, monkeypatch, capsys):
+    """P2-4: 摘要留痕总预算用尽 ⇒ 跳过留痕但不静默(状态/审计已落盘)。"""
+    repo = _make_repo(tmp_path)
+    _write_state(repo, {
+        "producer_s06|a": {"status": "active", "requires_action": True, "event_id": "p:a",
+                           "observed_at": "2026-11-16 22:30:00"},
+        "producer_heartbeat|b": {"status": "active", "requires_action": True, "event_id": "p:b",
+                                 "observed_at": "2026-11-16 22:30:00"},
+    })
+    notified = []
+    monkeypatch.setattr(ass, "_digest_notice", lambda *a, **k: notified.append(a[1]["key"]) or "ok")
+    closed = ass.run(repo, now=NOW, producer_days=3, conclusion_enabled=False,
+                     notice_budget_seconds=0)
+    _chk(len(closed) == 2 and notified == [], "预算 0 时不得发送摘要留痕")
+    _chk("notice-budget" in capsys.readouterr().err, "预算跳过必须显式 stderr, 不静默")
+    _chk(_read_state(repo)["producer_s06|a"]["status"] == "stale_closed", "状态仍应关闭")
+    _chk((repo / "data" / "alerts" / "stale_sweep.jsonl").exists(), "审计仍应落盘")
 
 
 def test_c5_disable_env_noop(tmp_path, monkeypatch):

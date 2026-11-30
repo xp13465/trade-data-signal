@@ -2357,7 +2357,8 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
                         fingerprint=None, exclude_fn=None, checkpoint_every=0,
                         resume_on_stale_marker=False,
                         dry_run=None, label=None, on_fail=None, payload_validator=None,
-                        force_verify_fn=None, confirmed_out=None, priority_rels=None):
+                        force_verify_fn=None, confirmed_out=None, priority_rels=None,
+                        only_rels=None):
     """通用增量上传引擎(2026-09-15 R2 上传增量化, 12 通道复用; 参数化 etf-hist 先例全套机制)。
 
     一次实现, 12 通道共用; 机制逐条继承 cmd_upload_etf_hist(scripts/upload_r2.py 先例):
@@ -2393,6 +2394,12 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         的失败分支、sys.exit(1) 之前调用一次 —— 给增量通道预留「失败 loud」发声点(此前引擎
         自身 exit 1 让调用方拿不到返回值, 无法在 cmd 层接 _notify_channel_upload_fail)。
         默认 None = 零行为变化(其余 11 个增量通道不传即维持原样); etf-score 传入 notify 回调。
+    priority_rels/only_rels(2026-11-30 批次2, 默认 None = 其余通道逐字不变):
+      - priority_rels: 正常轮把这些 rel 排到待传清单最前(只影响启动顺序)。
+      - only_rels: **定向重传**, 待传清单收窄为这些 rel(在 marker/周日/夜间延后等所有
+        「changed 可能被撑回全集」分支之后收窄); 空集早退; 成功**不推进全量状态清单**
+        (下一轮正常增量复核, 宁多传不漏传)。用于 nav_bucket 这类全受保护对象(其
+        checkpoint 会被 protected 整体排除, 无法靠续传只补失败桶)。
     返回 (ok, total, failed_rels, uploaded_keys) —— 与 _upload_glob 同签名, 调用方照旧拿
     uploaded_keys 调 purge_cache(引擎不负责 purge, 各通道 purge 口径不同由通道函数自理)。"""
     from r2_safe_write import SafeWriter, UnsafeWrite, protected as _protected_key, PAIR as _OVERFIT_PAIR
@@ -2468,7 +2475,7 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
     if any(f"{r2_prefix}/{p.relative_to(local_dir)}" in _OVERFIT_PAIR for p in changed):
         changed = sorted(set(changed) | {p for p in all_json if f"{r2_prefix}/{p.relative_to(local_dir)}" in _OVERFIT_PAIR})
     # 2026-11-30 批次2: 上次失败桶优先补传(默认 None = 其余通道零行为变化)。
-    if priority_rels and changed:
+    if only_rels is None and priority_rels and changed:
         _prio = {str(r) for r in priority_rels if str(r)}
         _hits = sum(1 for p in changed if str(p.relative_to(local_dir)) in _prio)
         if _hits:
@@ -2552,6 +2559,22 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         force_full = False
         changed = incr_changed
         mode = f"增量(周日白天 full 延后到夜间/凌晨轮)"
+
+    # 批次2 返修(P1-1): only_rels = **真·只传指定失败桶**。
+    # 位置必须在 marker/周日/夜间延后等所有「changed 可能被覆盖成全集」分支**之后**
+    # (否则残留 marker 的 fail-closed 全量会把收窄结果重新撑回全集), 且在
+    # `if not changed`/导出守卫/dry-run 之前(空集要早退, 不能写状态或落 marker)。
+    # 背景: nav_bucket 全部是 SafeWriter 受保护对象, checkpoint 的 resumed_rels 会把受保护
+    # 对象整体排除(r2_safe_write.protected), 所以「重试靠 checkpoint 只补失败桶」不成立。
+    # 受保护语义不变(每个桶仍走 SafeWriter 覆盖前备份/逐键门), 只是本轮不重新 PUT 已成功桶。
+    # 本轮成功**不推进全量状态清单**(见成功分支), 下轮正常增量再复核一次(宁多传不漏传不变)。
+    if only_rels is not None:
+        _only = {str(r) for r in only_rels if str(r)}
+        changed = [p for p in changed if str(p.relative_to(local_dir)) in _only]
+        print(f"[{label}] 仅重传指定失败桶: 待传 {len(changed)} 个(指定 {len(_only)} 个)")
+        if not changed:
+            print(f"[{label}] ✓ 指定失败桶均无需重传(已是最新或已不存在)")
+            return 0, 0, [], []
 
     _n_progress = sum(1 for p in changed if str(p.relative_to(local_dir)) in resumed_rels)
     # 只有**真正按进度续传**(marker 残留 + 可用进度 ⇒ marker_resume 为真)时才点名「跳过」
@@ -2797,7 +2820,13 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         sigs.update(confirmed_signatures)
     sigs.update({rel: value for rel, value in confirmed_signatures.items()
                  if _protected_key(f"{r2_prefix}/{rel}")})
-    _save_state(sigs, mode, changed_rels)
+    if only_rels is None:
+        _save_state(sigs, mode, changed_rels)
+    else:
+        # 失败桶补传成功: 本轮只复核/补传了失败桶, **不把未复核的其他桶一并记为最新**
+        # (引擎的全量 state 写只属于「整轮成功」)。下一轮正常增量会再复核一次
+        # (宁多传不漏传语义不变); 避免把「只在第一轮成功、本轮未复核」的桶误标成最新。
+        print(f"[{label}] 失败桶重传成功; 状态清单本轮不推进(下轮正常增量复核)")
     try:
         marker_path.unlink(missing_ok=True)   # 全量成功 → 上传标记使命结束
     except OSError:
@@ -2993,10 +3022,19 @@ def cmd_upload_fund_nav():
     if priority:
         print(f"[fund-nav] 读取上次失败桶清单 {len(priority)} 个, 本轮优先补传: "
               f"{', '.join(priority[:10])}{' …' if len(priority) > 10 else ''}")
+    # 2026-11-30 批次2 返修(P1-1): 并轮重试由 fund-nav 异步脚本传 `FUND_NAV_RETRY_ONLY_FILES`
+    # (首轮最后一条 FAILED_FILES) ⇒ 引擎只传这些桶(protected 语义保留, 逐桶仍走覆盖前备份);
+    # 不再依赖 checkpoint——nav_bucket 全为受保护对象, resumed_rels 会整体排除 checkpoint。
+    _only_raw = os.environ.get("FUND_NAV_RETRY_ONLY_FILES") or ""
+    only_rels = {s.strip() for s in _only_raw.split(",") if s.strip()} or None
+    if only_rels:
+        print(f"[fund-nav] 失败桶定向重传: {len(only_rels)} 个({', '.join(sorted(only_rels)[:10])}"
+              f"{' …' if len(only_rels) > 10 else ''})")
     # 失败时引擎内部已 print FAILED_FILES + exit 1(宁多传不漏传, checkpoint 续传语义在引擎内)
     _incremental_upload(
         nav_dir, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json",
-        checkpoint_every=500, label="fund-nav", priority_rels=priority)
+        checkpoint_every=500, label="fund-nav", priority_rels=priority,
+        only_rels=only_rels)
     _clear_fund_nav_failed_list()
     # 不调 purge_cache(F3): 见 docstring。
 
