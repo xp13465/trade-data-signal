@@ -34,6 +34,14 @@ if ! "$PY" "$CODE/scripts/export_sim_trade.py" \
   exit 1
 fi
 
+# 触发器日志一致性闸门(2026-11-30): DB 权威 ↔ 按日 JSONL 镜像 ↔ 成交双向关联。
+# FAIL ⇒ 不上传(R2 保留上一份可信 JSON), 由 systemd 记 failed 告警。
+if ! "$PY" "$CODE/scripts/check_sim_trade_trigger_consistency.py" \
+    --db "$REPO/data/sim_trade.db" --log-dir "$REPO/data/logs" >> "$LOG" 2>&1; then
+  echo "[$(date '+%F %T')] trigger consistency FAILED (simtrade.json 未上传)" >> "$LOG"
+  exit 1
+fi
+
 if ! env REPO="$REPO" R2_UPLOAD_LOCK_DOMAIN=data R2_UPLOAD_LOCK_TIMEOUT=180 \
     "$PY" "$CODE/scripts/upload_r2.py" upload-data-files simtrade.json >> "$LOG" 2>&1; then
   echo "[$(date '+%F %T')] R2 upload FAILED" >> "$LOG"

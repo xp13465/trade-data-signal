@@ -101,8 +101,15 @@
           <div id="simtrade-meta" class="private-content"></div>
           <div class="section-heading"><h2>当前持仓</h2><span class="small muted">有有效买入、尚未平仓；最新价来自 etf_daily</span></div>
           <div id="simtrade-positions" class="private-content"></div>
-          <div class="section-heading"><h2>成交流水</h2><span class="small muted">近 200 条有效买卖成交；不含未平仓估值标记</span></div>
+          <div class="section-heading"><h2>成交流水</h2><span class="small muted">近 200 条有效买卖成交；不含未平仓估值标记；点「查看链」看逐笔触发器日志</span></div>
           <div id="simtrade-trades" class="private-content"></div>
+          <div class="section-heading"><h2>触发器日志</h2><span class="small muted">逐笔「决策→执行」记录；点开看完整 JSON 与该笔成交链；上线前的历史成交标 legacy，不伪造</span></div>
+          <div class="filterbar">
+            <label class="select-label">业务日<select id="simtrade-trigger-day" aria-label="触发器业务日"><option value="all">全部</option><option value="today">今天</option><option value="3">最近 3 日</option><option value="7">最近 7 日</option></select></label>
+            <label class="select-label">状态<select id="simtrade-trigger-status" aria-label="触发器状态"><option value="all">全部</option><option value="ok">成功</option><option value="bad">失败</option><option value="skipped">跳过</option></select></label>
+            <label class="select-label">执行器<select id="simtrade-trigger-executor" aria-label="触发器执行器"><option value="all">全部</option><option value="sim">sim</option><option value="real">real</option><option value="dryrun">dryrun</option></select></label>
+          </div>
+          <div id="simtrade-triggers" class="private-content"></div>
           <div class="section-heading"><h2>累计指标 · 双口径</h2><span class="small muted">回测等价口径与真实可执行口径分开，不混算</span></div>
           <div id="simtrade-summary" class="private-content"></div>
           <div class="section-heading"><h2>每日运行状态</h2><span class="small muted">最近 3 个业务日的四阶段：信号 / 买入 / 卖出 / 结算</span></div>

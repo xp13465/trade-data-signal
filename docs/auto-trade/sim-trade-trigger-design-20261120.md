@@ -240,3 +240,7 @@ data/sim_trade.db(append-only 账本)
   review 逐字段一致/运行状态合并);前端 `node --check static-site/admin/ops.js` + 浏览器冒烟。
 - **回滚**:删 `trade-simtrade-export.timer/service` + daemon-reload 即停止每日导出;
   已生成的 `simtrade.json` 可删(公开产物,不影响账本),前端 tab 退化为空态。
+
+## 后续阶段(2026-11-30)
+
+触发器日志(逐笔「决策→执行」记录、成交↔触发器双向关联)已按 `sim-trade-trigger-log-design-20261130.md` 实施:账本扩为 5 表 / 10 触发器,`sim_trade_fill.trigger_id` 为同事务反向指针。

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""模拟交易账本 append-only 硬约束(4 表 × UPDATE/DELETE/REPLACE 全拦截 + 闸门自检)。"""
+"""模拟交易账本 append-only 硬约束(5 表 × UPDATE/DELETE/REPLACE 全拦截 + 闸门自检)。"""
 import sqlite3
 import sys
 from pathlib import Path
@@ -13,7 +13,8 @@ if str(SCRIPTS) not in sys.path:
 import sim_trade_db as db  # noqa: E402
 import check_sim_trade_append_only as gate  # noqa: E402
 
-TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill", "sim_trade_event")
+TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill", "sim_trade_event",
+          "sim_trade_trigger")
 
 
 def _seed(con):
@@ -32,6 +33,11 @@ def _seed(con):
     con.execute(
         "INSERT INTO sim_trade_event (event_id, order_id, signal_id, event_type, event_at, created_at)"
         " VALUES ('e1','o1','s1','trigger_run',?,?)", (now, now))
+    con.execute(
+        "INSERT INTO sim_trade_trigger (trigger_id, business_date, stage, action, intended_at,"
+        " triggered_at, finished_at, status, reason, created_at)"
+        " VALUES ('t1','20260106','buy_fill','buy',?,?,?,'filled','buy_fill_ok',?)",
+        (now, now, now, now))
     con.commit()
 
 
@@ -48,7 +54,7 @@ def test_structure_ok(tmp_path):
     try:
         info = db.check_db(c)
         assert info["ok"] is True
-        assert info["trigger_count"] == 8
+        assert info["trigger_count"] == 10
         assert info["integrity_check"] == "ok"
     finally:
         c.close()
@@ -56,7 +62,8 @@ def test_structure_ok(tmp_path):
 
 def test_update_delete_replace_abort(con):
     pks = {"sim_trade_signal": "signal_id", "sim_trade_order": "order_id",
-           "sim_trade_fill": "fill_id", "sim_trade_event": "event_id"}
+           "sim_trade_fill": "fill_id", "sim_trade_event": "event_id",
+           "sim_trade_trigger": "trigger_id"}
     for table, pk in pks.items():
         with pytest.raises(sqlite3.IntegrityError):
             con.execute(f"UPDATE {table} SET {pk}={pk} WHERE {pk} IS NOT NULL")
@@ -79,6 +86,6 @@ def test_commit_runs_no_rollback():
     out = gate.run(SCRIPTS)
     assert out["static_forbidden_hits"] == []
     assert out["structure_ok"] is True
-    assert out["trigger_count"] == 8
+    assert out["trigger_count"] == 10
     assert out["pass"] is True
     assert all(v == "ABORT" for v in out["aborts"].values()), out["aborts"]

@@ -104,6 +104,8 @@ def test_four_stage_twice(tmp_path):
     assert counts["sim_trade_signal"] == 1
     assert counts["sim_trade_order"] == 2
     assert counts["sim_trade_fill"] == 4
+    # 触发器日志: 重跑已在上面的两次调用里验证幂等, 这里行数必须稳定且双向互指
+    assert counts["sim_trade_trigger"] == 5, counts  # signal + buy + sell + buy_confirm + sell_settle
     con = sqlite3.connect(a.db)
     con.row_factory = sqlite3.Row
     try:
@@ -111,8 +113,14 @@ def test_four_stage_twice(tmp_path):
         assert pos["closed"] == 1
         assert pos["sell_fill_kind"] == "close"  # 有效成交取 confirmed(close), 不是 14:55 intraday
         assert pos["sell_price_raw"] == 4.30
-        # 追加审计: 8 条触发器仍有, 无 UPDATE/DELETE 痕迹
-        assert len(db.trigger_names(con)) == 8
+        assert pos["buy_trigger_id"] and pos["sell_trigger_id"]
+        # 双向一致: fill.trigger_id ↔ trigger.fill_id 一一对应
+        rows = con.execute(
+            "SELECT f.fill_id, f.trigger_id, t.fill_id AS t_fill FROM sim_trade_fill f"
+            " LEFT JOIN sim_trade_trigger t ON t.trigger_id=f.trigger_id").fetchall()
+        assert rows and all(r["trigger_id"] and r["t_fill"] == r["fill_id"] for r in rows)
+        # 追加审计: 10 条触发器仍有, 无 UPDATE/DELETE 痕迹
+        assert len(db.trigger_names(con)) == 10
     finally:
         con.close()
 
