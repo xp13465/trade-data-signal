@@ -935,7 +935,7 @@ def check_fund_nav_freshness(repo: Path, today: datetime) -> list[Finding]:
         f"影响: 前端基金净值走势/月频/风险指标读到旧值, nav_bucket 停滞。<br>"
         f"与 checker 12 关系(#251 must-fix-2): 修复后撞窗口不再写全 NULL 当日行, checker 12 的"
         f"「全 NULL 日」形态不再产生, 本条为前进式补位(checker 12 原判定保留不动)。<br>"
-        f"建议: 查 public_fund_daily 16:30/17:00 运行日志与数据源发布状态; "
+        f"建议: 查 public_fund_daily 16:20/17:00 运行日志与数据源发布状态; "
         f"日志: {repo}/data/logs/public_fund_daily_YYYYMMDD_HHMM.log。<br>"
         f"口径来源: 站点「T+1 入图」承诺(README/产物 source 文案)。")]
 

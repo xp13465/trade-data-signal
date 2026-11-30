@@ -5438,6 +5438,22 @@ def _compute_position_estimate(conn: sqlite3.Connection) -> dict | None:
     }
 
 
+def compute_position_estimate_for_publish(conn: sqlite3.Connection) -> dict | None:
+    """发布口径的预估仓位 = 反推结果 + 当日 E3 降级标记(单一入口)。
+
+    ⚠️ 两个写者必须共用本函数(2026-11-30 审查 F1):
+      · `export_json_files`(collector 日更内先导出一次);
+      · `static-site/export.py` → `app/queries.public_fund_position_estimate()`
+        (deploy 链 export.py --incremental 会**重算并整体覆盖**同一产物)。
+    若只在 collector 侧标注, deploy 重导出会把标记覆盖掉 ⇒ 发布产物无标记而告警/文档宣称有(§22)。
+    故把「标注」下沉到这一处, 两个写者都经过它; queries 侧 import 本函数(不再直接调 _compute)。
+    """
+    pe = _compute_position_estimate(conn)
+    if pe:
+        _annotate_position_estimate_degraded(pe, _e3_degraded_for_export())
+    return pe
+
+
 def _compute_position_backtest(conn: sqlite3.Connection) -> dict | None:
     """G功能: 88 魔咒历史回测 + 极值标注。
 
@@ -6076,7 +6092,8 @@ def export_json_files() -> None:
         scale_change_ts = _compute_scale_change_ts(conn)
         industry_rotation_ts = _compute_industry_rotation_ts(conn)
         # 方案A: 今日预估仓位 (复用 conn, 必须在 close 前算, 2026-08-02 修 latent bug)
-        position_estimate = _compute_position_estimate(conn)
+        # 2026-11-30 F1: 走发布口径单一入口(含 E3 降级标注), 与 deploy 链重导出同源。
+        position_estimate = compute_position_estimate_for_publish(conn)
     finally:
         conn.close()
     if backtest:
@@ -6098,8 +6115,8 @@ def export_json_files() -> None:
     # 方案A: 今日预估仓位 + 历史预估时序 (净值回归反推 + lg 校准, 独立计算非 7 元组)
     # position_estimate 已在 try 块内算好 (复用 conn)
     if position_estimate:
-        # 2026-11-30 P2-2: 当日 E3 降级时明确标注, 不伪造也不删除指数值(值仍是最后成功日)
-        _annotate_position_estimate_degraded(position_estimate, _e3_degraded_for_export())
+        # 2026-11-30 P2-2/F1: 降级标注已在 compute_position_estimate_for_publish 内完成
+        # (与 deploy 链 queries 重导出共用同一入口, 不会被覆盖)。
         atomic_write_json(STATIC_DATA_DIR / "public_fund_position_estimate.json", position_estimate, separators=(",", ":"))
         size = (STATIC_DATA_DIR / "public_fund_position_estimate.json").stat().st_size
         print(f"  [export] public_fund_position_estimate.json ({size} bytes)", flush=True)

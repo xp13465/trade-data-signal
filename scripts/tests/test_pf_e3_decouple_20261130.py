@@ -12,9 +12,10 @@
   · 净值(fetch_daily_nav)失败 → 原样抛出 → main exit 2/124, 仍阻断(不变);
   · main daily: 指数降级 → exit 3(净值成功), 供 shell 区分;
   · export: 当日降级时 public_fund_position_estimate.json 增加 meta.index_degraded +
-    current.index_stale, 不改写任何指数数值(不伪造);
-  · shell: rc=3 → warning 告警(dedup 86400)一次 + COLLECT_RC 归一 0 继续 export/deploy;
-    rc=2/124 仍跳过 export/deploy。
+    current.index_stale, 不改写任何指数数值(不伪造); 标注在发布口径单一入口
+    (`compute_position_estimate_for_publish`)落地, deploy 链 queries 重导出同样带标记(F1);
+  · shell: rc=3 → warning 告警(dedup 72000=20h, 防次日早到被浮动窗吞, F2)一次 +
+    COLLECT_RC 归一 0 继续 export/deploy; rc=2/124 仍跳过 export/deploy。
 
 隔离手法(仿 test_pf_e3_conditional_skip_20261113 / §18 L50 static-only):
   · Python 侧: 桩 base/akshare 后从源文件加载真实模块, 标记路径指向 tmp, 时间冻结(L51);
@@ -169,6 +170,61 @@ def test_annotate_noop_without_degraded_status(pf):
     assert 'index_degraded' not in pe['meta']
 
 
+def test_annotate_keeps_long_failure_detail(pf):
+    # 极端值: 失败明细超长(如带完整 SDK 报错)也要完整入产物/状态, 不截断不炸
+    long_err = 'TimeoutError: ' + ('baostock reconnect failed; ' * 200)
+    pe = {'current': {'date': '2026-11-27'}, 'meta': {}}
+    pf.m._annotate_position_estimate_degraded(pe, {'date': '20261130',
+                                                   'failed': {'hs300': long_err}})
+    assert pe['meta']['index_degraded_reason'] == f'hs300: {long_err}'
+    pf.status.write_text(json.dumps({"date": "20261130", "success": False,
+                                     "rows": {"hs300": 0},
+                                     "failed": {"hs300": long_err}}), encoding='utf-8')
+    assert pf.m._e3_degraded_for_export()['failed']['hs300'] == long_err
+
+
+def test_publish_wrapper_annotates_for_both_writers(pf, monkeypatch):
+    """F1 端到端口径: collector export 与 deploy 链(queries)共用同一发布入口 ⇒ 标注不被覆盖。"""
+    base = {'current': {'date': '2026-11-27', 'r_hs300': 0.42}, 'meta': {'method': 'x'}}
+    monkeypatch.setattr(pf.m, '_compute_position_estimate', lambda conn: dict(base))
+    pf.status.write_text(json.dumps({"date": "20261130", "success": False,
+                                     "rows": {"hs300": 0},
+                                     "failed": {"hs300": "TimeoutError: 超时"}}), encoding='utf-8')
+    out = pf.m.compute_position_estimate_for_publish(None)
+    assert out['meta']['index_degraded'] is True and out['current']['index_stale'] is True
+    # 成功状态 ⇒ 不标注(逐位保持原结构)
+    pf.status.write_text(json.dumps({"date": "20261130", "success": True,
+                                     "rows": {"hs300": 8}, "failed": {}}), encoding='utf-8')
+    out2 = pf.m.compute_position_estimate_for_publish(None)
+    assert out2 == base
+
+
+def test_publish_chain_source_guard():
+    """F1 防回归: deploy 链(queries)与 collector export 都必须走发布口径单一入口。"""
+    queries_src = (ROOT / 'app/queries.py').read_text(encoding='utf-8')
+    pf_src = (ROOT / 'app/collector/public_fund.py').read_text(encoding='utf-8')
+    assert 'from .collector.public_fund import compute_position_estimate_for_publish, get_conn' in queries_src
+    assert 'return compute_position_estimate_for_publish(conn)' in queries_src
+    assert 'position_estimate = compute_position_estimate_for_publish(conn)' in pf_src
+    assert 'def compute_position_estimate_for_publish(' in pf_src
+
+
+def test_dedup_window_survives_next_day_early_arrival(tmp_path, monkeypatch):
+    """F2: dedup 是浮动窗; 次日早到(age=86387s)不得被 20h 窗吞, 同日 1h 内仍抑制。"""
+    from scripts import notify
+    monkeypatch.setattr(notify, 'DEDUP_FILE', tmp_path / 'notify_dedup.json')
+    key = 'pf_daily_index_fail'
+    last = (dt.datetime.now() - dt.timedelta(seconds=86387)).strftime("%Y-%m-%d %H:%M:%S")
+    (tmp_path / 'notify_dedup.json').write_text(
+        json.dumps({key: {'last_alerted': last}}), encoding='utf-8')
+    assert notify.check_dedup(key, 86400) is True, '旧 24h 浮动窗在次日早到时会吞(反例)'
+    assert notify.check_dedup(key, 72000) is False, '20h 窗: 次日早到必须重新发'
+    same_day = (dt.datetime.now() - dt.timedelta(seconds=3600)).strftime("%Y-%m-%d %H:%M:%S")
+    (tmp_path / 'notify_dedup.json').write_text(
+        json.dumps({key: {'last_alerted': same_day}}), encoding='utf-8')
+    assert notify.check_dedup(key, 72000) is True, '同日 16:20/17:00 两轮仍只发一次'
+
+
 @pytest.mark.parametrize('payload', [
     None,  # 文件不存在
     '{bad json',
@@ -242,7 +298,8 @@ def test_shell_rc3_alerts_once_and_continues(tmp_path):
     assert '[告警]' in argv
     assert '--tier' in argv and argv[argv.index('--tier') + 1] == 'warning'
     assert argv[argv.index('--dedup-key') + 1] == 'pf_daily_index_fail'
-    assert argv[argv.index('--dedup-window') + 1] == '86400'
+    assert argv[argv.index('--dedup-window') + 1] == '72000', \
+        'F2: 必须用 20h 窗, 24h 浮动窗会吞次日早到的首报'
     assert '继续 export+deploy' in log
     assert 'FINAL_RC=0' in log, '指数降级必须归一退出码, 不阻断 export/deploy'
 

@@ -2941,10 +2941,12 @@ def public_fund_position_estimate():
     返回 {report_date, current{position_estimate,raw_slope,lg_latest_position,...},
     history:[{date,position,raw_slope}], vs_lg:[{date,estimate,lg,diff}], meta}。
     需先跑 `python -m app.collector.public_fund backfill-nav` 回填历史净值 + fetch_index_daily 沪深300。"""
-    from .collector.public_fund import _compute_position_estimate, get_conn
+    # 2026-11-30 F1: 必须走发布口径单一入口(含当日 E3 降级标记), 与 collector 侧 export 同源;
+    # 直接调 _compute_position_estimate 会产出无降级标记的产物并在 deploy 链覆盖 collector 的标注。
+    from .collector.public_fund import compute_position_estimate_for_publish, get_conn
     conn = get_conn()
     try:
-        return _compute_position_estimate(conn)
+        return compute_position_estimate_for_publish(conn)
     finally:
         conn.close()
 
