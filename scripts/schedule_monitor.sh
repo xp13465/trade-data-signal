@@ -4980,7 +4980,8 @@ except Exception as e:
 # 根因=护栏自 10-05 切桶起 100% 失败却无人察觉（失败只 print、不阻断、无观测点 ⇒ §25
 # 「备份先于覆盖」实际能力 0）。判定 = R2 只读 LIST 数 pre-upload/<今日>/ 对象数，与当日
 # 通道日志的结构化行对账；fail 时 check_preupload_backup.py 内部 defer_warning 入聚合队列
-# （--dedup-key preupload_backup_fail 6h 去重防 15min 周期轰炸），由本脚本尾部既有
+# （--dedup-key preupload_backup_fail[:未核销事件指纹] 6h 去重防 15min 周期轰炸；
+#   2026-11-30 P3 起历史事件按 data/preupload_backup_ack.json 核销 / 默认 14 天 TTL 降级），由本脚本尾部既有
 # --flush-warnings 统一批发。判据/边界见该脚本 docstring；监控层只看退出码。
 # 注: 备份段挂在上传通道内部（无独立 launchd 日志），漏跑由上方维度1/2 覆盖；本检查补
 # 「通道跑了但备份零落地」的语义盲区（10-05~10-09 病态形态）。
