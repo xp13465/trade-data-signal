@@ -1349,8 +1349,8 @@ def _backfill_concept_daily(concepts: list[dict]) -> int:
 # UPSERT 写 index_daily 当日行（与 _backfill_index_daily 同模式，写真实 OHLC）
 # → 9/7 affected 重导逻辑（index_daily 当日行 ∩ 历史信号宇宙）自动覆盖
 # → upload-index 传 R2 → 前端当日点。
-# 映射实测 2026-09-11（逐码请求 qt.gtimg.cn 验证）：本表 48 条可补，
-# 其余信号宇宙内指数腾讯无实时码；
+# 映射实测 2026-09-11（逐码请求 qt.gtimg.cn 验证）：本表 47 条可补，
+# 其余信号宇宙内指数腾讯无实时码；(2026-11-30 csi_000813 细分化工移出信号宇宙, 原 48 条→47 条)
 # 规则：csi_000xxx→sh、csi_399xxx→sz、csi_000330(深证100)→sz399330、
 # csi_000673(创业板50)→sz399673、csi_000102(创业板综)→sz399102、gz_399xxx→sz、
 # hk 3 个 r_hk 前缀、sz_div→sz399324、csi_div(中证红利)→sh000922、csi_970070→sz970070。
@@ -1360,7 +1360,7 @@ def _backfill_concept_daily(concepts: list[dict]) -> int:
 #   纠回(21:00/02:00 缺口补采是缺口驱动、跳过已有当日行,不会覆盖)。
 #   **新增/改动本表任一映射必须逐条对照 config/indicators.yaml 的
 #   id→symbol(scripts/tests/test_288_history_audit_nan_index_map_20261028.py 已把
-#   48 条做成「配置驱动」全量断言,别再靠人眼抽查)。**
+#   47 条做成「配置驱动」全量断言,别再靠人眼抽查)。**
 # 未纳入本表的：930/931/932/H 系列腾讯无码（r_hkCSHKLRE/r_hkCSHKLC 亦无码），
 # 外盘(us_*/cac40/dax/ftse100/kospi/nikkei225)按 global 源口径不强行补，
 # 商品/汇率(g.*)/情绪(s.*)非指数不补，cgb_10y_future 实时源不支持。
@@ -1373,7 +1373,6 @@ _SIGNAL_UNIVERSE_TENCENT_MAP = {
     "csi_000698": "sh000698",  # 科创100
     "csi_000699": "sh000699",  # 科创200
     "csi_000805": "sh000805",  # A股资源
-    "csi_000813": "sh000813",  # 细分化工
     "csi_000827": "sh000827",  # 中证环保
     "csi_000903": "sh000903",  # 中证A100
     "csi_000935": "sh000935",  # 中证信息

@@ -21,6 +21,12 @@
           absent      → 该 id 不应是 map key(或为 self_etf_exception 由 self 兜底);
           empty_array → 该 id 是 map key 且值为空数组 [];
           反向: 遍历 map 全部 key, 任何命中排除类别 pattern 却「应 absent 却带数据」的 key → FAIL。
+  断言5 - 结构性移出五面对称(2026-11-30 起, §23.6 ①③④): excluded_categories 里带
+          `structural_exit: true` 的类目, match 必须是单个字面 index_id, 且:
+            · indicators.yaml 该 id enabled 明确 false(停采/停产信号);
+            · 同时命中 mode=absent 排除类目 且 board_etf_map 不为该 id 带数据(不入样);
+            · disclosure_token 必填, purpose-notes.js / lab.js / app.js 三处公示文件都必须包含它。
+          任一不满足 → FAIL(把指数加回/漏公示都会红 = 公示↔配置对称校验)。
 
 数据源:
   - config/universe_rules.yaml  规则单一事实源(排除类别/白名单/self例外)
@@ -28,6 +34,8 @@
   - data/board_etf_map.json     map[key]=list(ETF)(入样依赖判定基准)
   - data/signal_kelly_trades.json 回测交易(嵌套 quadrants[quadrant][mode]=[trade,...], 行内 index 1=index_id, 2=signal)
   - static-site/data/overview.json 今日 overview(signals_today 每信号 _bt_in_universe + signal 类型)
+  - static-site/{purpose-notes,lab,app}.js  三处算法公示(断言5; 取 GIT_REPO 侧即将上线代码,
+    未设 GIT_REPO 时回退 --repo; REPO(trade-data) 侧 static-site 源码是陈旧工作副本)
 
 用法:
   python scripts/check_universe_alignment.py                          # 全量校验(默认路径相对脚本)
@@ -219,6 +227,66 @@ def assertion4(board_map, excluded_ids, self_etf_exception, excluded_categories)
     return (not problems, det)
 
 
+def assertion5(indicators, rules, board_map, frontend_texts) -> bool:
+    """断言5: 结构性移出信号宇宙的「配置/停采/宇宙声明/三处公示」五面对称(§23.6 ①③④)。
+
+    excluded_categories 里带 structural_exit: true 的类目 = 某个指数被用户拍板结构性移出
+    信号宇宙(不是「无 ETF 空数组」, 而是「有映射 ETF 但上市晚/低置信/不可交易」)。
+    本断言锁死: ①声明项 match 必须是单个字面 index_id(禁前缀/列表/正则, 防误伤别人);
+    ②indicators.yaml 该 id enabled 明确 false(停采/停产信号, 宇宙取数自然不含);
+    ③该 id 必须同时命中某个 mode=absent 类目且 board_etf_map 不为它带数据(不入样);
+    ④disclosure_token 必填, purpose-notes.js / lab.js / app.js 三处公示都必须含它
+      (前端算法公示 = 用户可读的宇宙口径, §23.6②)。任一项缺失 → FAIL。
+    frontend_texts: {文件名: 文本或 None(读不到)}。
+    """
+    problems = []
+    exits = [c for c in (rules.get("excluded_categories") or []) if c.get("structural_exit")]
+    if not exits:
+        return True, "universe_rules.yaml 未声明 structural_exit 类目(无需校验)"
+    ind_map = {i.get("id"): i for i in (indicators.get("indices") or []) if i.get("id")}
+    absent_patterns = []
+    for cat in (rules.get("excluded_categories") or []):
+        if cat.get("mode") != "absent":
+            continue
+        m = cat.get("match")
+        absent_patterns.extend([m] if isinstance(m, str) else list(m or []))
+    for cat in exits:
+        name = cat.get("name", "?")
+        iid = cat.get("match")
+        if not (isinstance(iid, str) and iid and not any(ch in iid for ch in "*?[")):
+            problems.append(f"structural_exit({name}) match 必须是单个字面 index_id: {iid!r}")
+            continue
+        ind = ind_map.get(iid)
+        if ind is None:
+            problems.append(f"structural_exit({name}) 的 {iid} 不在 indicators.yaml")
+        elif ind.get("enabled", True) is not False:
+            problems.append(f"structural_exit({name}) 的 {iid} 仍 enabled={ind.get('enabled', True)!r}"
+                            f"(结构性移出必须 enabled: false = 停采/停产信号)")
+        if not any(iid == p or iid.startswith(p) for p in absent_patterns):
+            problems.append(f"structural_exit({name}) 的 {iid} 未命中任何 mode=absent 排除类目")
+        data = board_map.get(iid) or []
+        if data:
+            problems.append(f"structural_exit({name}) 的 {iid} 在 board_etf_map 仍带 {len(data)} 个ETF"
+                            f"(须重跑 build_board_etf_map 使其 absent)")
+        token = cat.get("disclosure_token")
+        if not (isinstance(token, str) and token):
+            problems.append(f"structural_exit({name}) 缺 disclosure_token(公示锚点)")
+            continue
+        for label in ("purpose-notes.js", "lab.js", "app.js"):
+            text = frontend_texts.get(label)
+            if text is None:
+                problems.append(f"公示文件缺失/读不到: {label}(structural_exit({name}) 无法对称校验)")
+            elif token not in text:
+                problems.append(f"公示缺 {token!r}: {label}(§23.6② 强制公示, 须三处同步)")
+    if problems:
+        det = f"{len(problems)} 处结构性移出不对称:\n    " + "\n    ".join(problems[:30])
+        return False, det
+    detail = "结构性移出全部对称: " + ", ".join(
+        f"{c.get('match')}(enabled:false + absent + 三处公示 {c.get('disclosure_token')!r})"
+        for c in exits)
+    return True, detail
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="凯利回测/首页AI建议入样宇宙规则对称校验(§23.6)")
     ap.add_argument("--repo", default=str(DEFAULT_REPO), help="仓库根(相对解析所有输入)")
@@ -280,6 +348,26 @@ def main() -> int:
     passed4, det4 = assertion4(board_map, excluded_ids, self_etf_exception, excluded_categories)
     results.append(("assertion4", passed4, det4))
     ok = ok and passed4
+
+    # 断言5(2026-11-30): 结构性移出信号宇宙 = 配置/停采/宇宙声明/三处公示五面对称。
+    # 公示文件取「即将上线代码」= GIT_REPO/static-site 优先(deploy.sh 已 export GIT_REPO;
+    # REPO(trade-data) 侧 static-site 是陈旧工作副本, 源码 js 只在 git 仓更新, 见 deploy.sh
+    # L588/610/624 同口径); 未设 GIT_REPO(本机手工跑)或文件缺失时回退 --repo。
+    _fe_roots = [Path(os.environ["GIT_REPO"])] if os.environ.get("GIT_REPO") else []
+    _fe_roots.append(repo)
+    frontend_texts = {}
+    for label in ("purpose-notes.js", "lab.js", "app.js"):
+        text = None
+        for _root in _fe_roots:
+            try:
+                text = (_root / "static-site" / label).read_text(encoding="utf-8")
+                break
+            except OSError:
+                continue
+        frontend_texts[label] = text
+    passed5, det5 = assertion5(indicators, rules, board_map, frontend_texts)
+    results.append(("assertion5", passed5, det5))
+    ok = ok and passed5
 
     for name, passed, detail in results:
         print(_fmt_assert(name, passed, detail))

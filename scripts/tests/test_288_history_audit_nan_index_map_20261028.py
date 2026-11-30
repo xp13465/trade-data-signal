@@ -11,7 +11,8 @@
   A. `_values_changed` 判据逐条(缺失等价/值↔缺失仍算变/字段级容差/纠错红线)
   B. 端到端:`audit_index_rows_upsert` NULL↔NaN 不落表不告警;真纠错仍落表
   C. 端到端:`audit_index_row_partial` 只改 pct 的精度抖动不误报(局部列顺序对齐)
-  D. `_SIGNAL_UNIVERSE_TENCENT_MAP` 48 条 vs `config/indicators.yaml` **配置驱动**全量一致
+  D. `_SIGNAL_UNIVERSE_TENCENT_MAP` 47 条 vs `config/indicators.yaml` **配置驱动**全量一致
+     (2026-11-30 csi_000813 细分化工移出信号宇宙, 映射表 48→47 条, 见 universe_rules 结构性移出)
   §18 L48 零外发:所有审计用例 monkeypatch `history_audit.send_alert`,不触真实通知链。
 """
 from __future__ import annotations
@@ -230,9 +231,9 @@ def test_csi_000102_maps_to_chuangye_zong():
 
 
 def test_tencent_map_matches_indicators_config_all_entries():
-    """48 条逐条与 indicators.yaml 的 symbol 对齐(配置驱动, 新增条目自动纳入, 不写死)。"""
+    """47 条逐条与 indicators.yaml 的 symbol 对齐(配置驱动, 新增条目自动纳入, 不写死)。"""
     cfg = _indicator_symbols()
-    assert len(_SIGNAL_UNIVERSE_TENCENT_MAP) == 48, "映射表条数变化请同步复核并更新本断言"
+    assert len(_SIGNAL_UNIVERSE_TENCENT_MAP) == 47, "映射表条数变化请同步复核并更新本断言"
 
     not_in_cfg = sorted(set(_SIGNAL_UNIVERSE_TENCENT_MAP) - set(cfg))
     assert not not_in_cfg, f"映射表出现配置里没有的 id(需人工确认): {not_in_cfg}"

@@ -2,6 +2,10 @@
 # -*- coding: utf-8 -*-
 """冻结缺失降噪方案 B1 的端到端 dry 验证(不真发通知, 不落归档, 不写生产状态)。
 
+2026-11-30 注: csi_000813 已结构性移出信号宇宙(universe_rules.yaml structural_exit +
+indicators.yaml enabled:false), 本脚本仍复现 11-19 历史归档的降噪结果(历史事实不动);
+移出后其信号不再新增、冻结缺失事件在回测读侧直接跳过。
+
 做法: 读一份冻结缺失诊断归档(--archive), 喂给 signal_kelly_backtest._alert_frozen_missing,
 把「写归档」与「发告警」两处出口都打桩(monkeypatch), 只断言分类结果:
 - 已登记(有证据)的键进 accepted_hits → 只写日志、不告警
