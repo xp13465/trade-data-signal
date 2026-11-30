@@ -1018,18 +1018,25 @@ window._hotTierMeta = function (tier, key) {
   if (t && t[key]) return t[key];
   return m ? m[key] : null;
 };
+// 口径标注(基线版本 + 数据截止日, 全部取自 JSON, 不在这里写死日期)
+function _hotTierCaliberSuffix(tier) {
+  var ver = window._hotTierMeta(tier, "baseline_version");
+  var s = String(window._hotTierMeta(tier, "data_as_of") || "");
+  if (!ver || s.length !== 8) return "";
+  return "（" + ver + " 现网基准口径，数据到 " + s.slice(0, 4) + "-" + s.slice(4, 6) + "-" + s.slice(6, 8) + "）";
+}
 // 各档 hotTip 文案构造器: 数字全部来自上面的取数函数(改措辞只改这里)
 var _HOT_TIER_TIP_BUILDERS = {
   a9: function () {
     var net = window._hotTierNum("a9", "net_profit");
     var y1 = window._hotTierSigned("a9", "y1");
     if (!net || !y1) return "";
-    return "历史效果最好的档: 净利 " + net + "、近1年 " + y1 + " 老档双第一(数据验证)";
+    return "历史效果最好的档: 净利 " + net + "、近1年 " + y1 + " 老档双第一(数据验证)" + _hotTierCaliberSuffix("a9");
   },
   b9: function () {
     var mdd = window._hotTierNum("b9", "max_dd");
     if (!mdd) return "";
-    return "最大回撤 " + mdd + ",持仓更稳(数据验证)";
+    return "最大回撤 " + mdd + ",持仓更稳(数据验证)" + _hotTierCaliberSuffix("b9");
   }
 };
 var _HOT_TIER_TIP_FALLBACK = { a9: "历史效果最好的档(数据验证)", b9: "持仓更稳(数据验证)" };
