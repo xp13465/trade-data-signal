@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..db import get_conn
 from ..calendar import last_trading_day
+from .db_common import now_iso as _now
 from . import fetchers
 from .base import log_collect
 from .index_pct import PCT_CHANGE_PRESERVE_SQL, fill_first_pct
@@ -23,8 +24,6 @@ from .index_pct import PCT_CHANGE_PRESERVE_SQL, fill_first_pct
 _NOTIFY_PY = Path(__file__).absolute().parent.parent.parent / "scripts" / "notify.py"
 
 
-def _now():
-    return dt.datetime.now().isoformat()
 
 
 def _notify_fail_trace(subject: str, detail: str) -> None:

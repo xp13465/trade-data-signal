@@ -65,6 +65,7 @@ from pathlib import Path
 
 # 必须先 import base，应用 trust_env=False 全局补丁（绕 Clash 代理直连东财/雪球）
 from . import base  # noqa: F401
+from . import db_common
 import akshare as ak
 
 from .base import safe_call, throttle
@@ -562,25 +563,18 @@ _LOCK_FILE: list = [None]
 
 
 def get_conn(*, timeout: float = 30.0) -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=min(10.0, timeout))
-    try:
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout * 1000))};")
-        return conn
-    except Exception:
-        conn.close()
-        raise
+    # 原语义:连接超时封顶 10s,写锁等待按调用方 timeout 毫秒(默认 30s)。
+    return db_common.connect(
+        DB_PATH,
+        connect_timeout=min(10.0, timeout),
+        row_factory=True,
+        synchronous=False,
+        busy_timeout_ms=max(1, int(timeout * 1000)),
+    )
 
 
 def init_db() -> None:
-    conn = get_conn()
-    conn.executescript(SCHEMA)
-    conn.commit()
-    _migrate_fund_basic(conn)
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    conn.close()
+    db_common.init_schema(get_conn, SCHEMA, migrate=_migrate_fund_basic, checkpoint=True)
 
 
 # fund_basic 扩 15 列（11 任务要求 + 4 金矿补充, 覆盖 fund_overview_em 18 字段金矿）

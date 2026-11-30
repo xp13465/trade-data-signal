@@ -83,6 +83,7 @@ def case(tmp_path, monkeypatch):
 
     module(namespace, __path__=[])
     module(namespace + ".collector", __path__=[])
+    module(namespace + ".collector.db_common")  # etf_national_team 的 get_conn 脚手架(本用例不调用)
     module(namespace + ".collector.base",
            safe_call=lambda fn, *a, **kw: fn(*a, **{k: v for k, v in kw.items() if k != "skip_throttle"}),
            em_get=deny, throttle=lambda *a: None)
