@@ -134,9 +134,11 @@ def load_summary_item(date: str) -> dict | None:
     if not isinstance(items, list):
         log.warning("summary_history.json 无 items 列表")
         return None
+    from app.fx_contract import active_score_version
+    _expected_contract = active_score_version()
     for it in items:
         if isinstance(it, dict) and str(it.get("date", "")) == date:
-            if it.get("fx_contract") != "fx-excluded-v1":
+            if it.get("fx_contract") != _expected_contract:
                 log.warning("摘要含未验证FX，须先重算，暂停当前摘要通知:%s", date)
                 return None
             return it

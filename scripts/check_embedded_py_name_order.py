@@ -75,6 +75,7 @@ NON_PYTHON_ALLOWLIST: Dict[Tuple[str, str, int], str] = {
     ("scripts/tests/test_resolve_repo.sh", "EOS", 1): "造 t4_wrapper.sh(bash 三行包装), 测 resolve_repo fail-loud",
     ("scripts/tests/test_resolve_repo.sh", "EOS", 2): "造 t6.sh(bash 变量集合探针), 测无副作用",
     ("scripts/tests/test_resolve_repo.sh", "EOS", 3): "造 t6b.sh(bash export 语义探针), 测子 shell 可见性",
+    ("scripts/tests/test_resolve_repo.sh", "EOS", 4): "造 t8.sh(bash FX 激活 env 文件导出探针), 测开关 env 文件存在/删除两态",
 }
 
 # 键同 NON_PYTHON_ALLOWLIST; 覆盖 ① from x import * ② exec/eval/compile

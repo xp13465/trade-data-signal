@@ -213,7 +213,18 @@ def _collect_one_metric(m, date):
         return None, None  # 综合分/衍生指标由 compute 模块产出
     mid = m["id"]
     if mid == "usdcnh":
-        return None, "USD/CNH 历史合同待验证，通用采集停用"
+        from ..fx_contract import activation_enabled
+        if not activation_enabled():
+            return None, "USD/CNH 历史合同待验证，通用采集停用"
+        # 已激活: 只走专用 as-of 写库(纽约 17:00 收盘的上一完整日线), 通用 upsert 仍拒绝写 FX。
+        try:
+            from .fx_daily import collect_daily
+            n, msg = collect_daily()
+        except Exception as e:  # noqa: BLE001  采集失败不阻塞其它指标
+            log_collect(date, mid, "error", f"{type(e).__name__}: {e}")
+            return None, str(e)
+        log_collect(date, mid, "ok" if n else "error", msg)
+        return ("ok" if n else "error"), msg
     func = m.get("func", "")
     if not func or func == "TODO":
         return None, None  # 派生/专属采集器指标,主 pipeline 不采不记
@@ -301,9 +312,13 @@ def run(date=None, verbose=True, steps=None):
 
     # 1) 单值指标（ab-#38 提速：ThreadPool 并行，最大慢指标决定总时长；env METRICS_WORKERS 可调）
     if _want(steps, "metrics"):
+        from ..fx_contract import activation_enabled as _fx_on
         _m_list = [m for m in cfg.get("metrics", [])
                    if m.get("enabled") and m.get("type") != "derived"
-                   and m.get("func") and m.get("func") != "TODO"]
+                   # usdcnh 无通用 func, 由专用 as-of writer 采集; 仅在激活态纳入,
+                   # 未激活时完全不采(不计入失败, 避免把「合同待验证」当采集故障)。
+                   and ((m.get("func") and m.get("func") != "TODO")
+                        or (m.get("id") == "usdcnh" and _fx_on()))]
         from concurrent.futures import ThreadPoolExecutor, as_completed
         _m_workers = int(os.environ.get("METRICS_WORKERS", "4"))
         with ThreadPoolExecutor(max_workers=_m_workers) as _ex:

@@ -48,7 +48,7 @@
 - A 股情绪：QVIX（`index_option_300etf_qvix` / `index_option_50etf_qvix`）/ 成交额（`stock_zh_a_spot`）/ 股息率（`stock_a_gxl_lg`）
 - 龙虎榜 / 解禁 / IPO / 可转债（`stock_lhb_*` / `stock_restricted_*` / `stock_ipo_summary_cninfo` / `bond_zh_cov*`）
 - 全球商品：沪金 / INE 原油 / WTI / COMEX 白银 / 布伦特（`futures_main_sina` / `futures_foreign_hist`）
-- 汇率/债券：离岸人民币（`currency_boc_sina`）/ 中美国债收益率（`bond_china_yield` / `bond_zh_us_rate`）
+- 汇率/债券：离岸人民币 USD/CNH 日线（`sina:NewForexService.getDayKLine:fx_susdcnh`，每 1 USD，纽约 17:00 收盘随美国夏令时，评分 as-of 用上一完整日线；2026-11-30 起替代旧的 `currency_boc_sina` 央行中间价 CNY/百美元序列）/ 中美国债收益率（`bond_china_yield` / `bond_zh_us_rate`）
 
 ---
 
@@ -211,7 +211,7 @@ akshare 封装的同花顺接口。
 - 美股指数（func=`index_us_stock_sina`，symbol=`.DJI`/`.IXIC`/`.INX`/`.NDX`）：返 2004 起 ~5600 行全量历史，`trust_env=False` 直连可访问无需代理
 - 全球指数（func=`index_global_hist_sina`，日经/KOSPI/富时100/DAX/CAC40）
 - 商品期货（func=`futures_main_sina` 沪金 AU0 / INE 原油 sc0 / 国债期货 T0；func=`futures_foreign_hist` WTI CL / COMEX 白银 SI / 布伦特 OIL）
-- 汇率（func=`currency_boc_sina` 离岸人民币）
+- 汇率（func=`fx_susdcnh` 离岸人民币 USD/CNH 日线，专用 as-of writer `app/collector/fx_daily.py`；旧 `currency_boc_sina` 央行中间价序列 2026-11-30 起停用）
 - 美股期货 ES/NQ（[`us_futures.py`](../app/collector/us_futures.py)，URL `http://hq.sinajs.cn/list=hf_ES,hf_NQ`，需 Referer `https://finance.sina.com.cn` 头，GBK 解码）：A 股收盘时美股未开盘，ES 期货（标普500）↔ 标普500 收盘相关性 ≈ 0.95，NQ（纳指100）↔ 纳指100 同理。CME GLOBEX 电子盘亚盘仍在交易，ES/NQ 实时价反映美股当晚预期方向
 
 ---

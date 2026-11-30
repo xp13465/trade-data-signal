@@ -5,6 +5,12 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = path.resolve(__dirname, '../..');
 const src = fs.readFileSync(path.join(root,'static-site/app.js'),'utf8');
 const block = (a,b) => src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
+// FX 激活开关常量从生产源码原样提取; 本文件验证「关闭态」的旧隔离屏蔽行为(回退路径)。
+const fxConsts = [...src.matchAll(/^const (_FX_ACTIVATION_ENABLED|_FX_VERIFIED_SCORE_VERSION) = .*;$/gm)].map(m=>m[0]).join('\n');
+assert.ok(fxConsts.includes('_FX_ACTIVATION_ENABLED') && fxConsts.includes('_FX_VERIFIED_SCORE_VERSION'));
+const fxGuardOff = (fxConsts + '\n' + block('function _guardFxPayload(', '// P1-8(2026-08-05): boot.json'))
+  .replace('const _FX_ACTIVATION_ENABLED = true;', 'const _FX_ACTIVATION_ENABLED = false;');
+assert.ok(fxGuardOff.includes('const _FX_ACTIVATION_ENABLED = false;'), '必须成功切到关闭态');
 (async()=>{
   const browser=await chromium.launch({headless:true});
   let checks=0;
@@ -13,7 +19,7 @@ const block = (a,b) => src.slice(src.indexOf(a),src.indexOf(b,src.indexOf(a)));
     await page.route('**/*',route=>route.abort());
     await page.setContent('<main id="content"></main>');
     await page.addStyleTag({path:path.join(root,'static-site/style.css')});
-    await page.evaluate(code => { (0, eval)(code); }, block('function _guardFxPayload(', '// P1-8(2026-08-05): boot.json'));
+    await page.evaluate(code => { (0, eval)(code); }, fxGuardOff);
     const result=await page.evaluate(async()=>{
       const old={today:{scores:{cross_market:{value:99,is_overheat:1,components:{}},fear_greed:{value:99,components:{}}}},signals_today:[{index_id:'g.usdcnh',signal:'sell'},{index_id:'sh',signal:'buy'}]};
       old.recent_freeze=[{score_id:'cross_market',value:1},{score_id:'a_sentiment',value:10}];

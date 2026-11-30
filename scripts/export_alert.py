@@ -150,8 +150,8 @@ def _round4(v):
 def _store_score(conn, date: str, score_id: str, value, is_overheat: int, is_freeze: int, components: dict):
     if value is None or pd.isna(value):
         return  # unknown is not a replacement for historical scores/freeze flags
-    from app.fx_contract import SCORE_VERSION
-    components = {**components, "_fx_contract": SCORE_VERSION, "_fx_available": False}
+    from app.fx_contract import active_score_version, activation_enabled
+    components = {**components, "_fx_contract": active_score_version(), "_fx_available": activation_enabled()}
     conn.execute(
         "INSERT OR REPLACE INTO score_daily (date, score_id, value, is_freeze, is_overheat, components, updated_at) "
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -237,9 +237,9 @@ def export_for_date(date: str | None = None) -> dict:
     h_dims = _build_dims(row, hkeys, HIGH_DIM_NAMES, HIGH_WEIGHTS)
     l_dims = _build_dims(row, lkeys, LOW_DIM_NAMES, LOW_WEIGHTS)
 
-    from app.fx_contract import SCORE_VERSION
+    from app.fx_contract import active_score_version
     alert = {
-        "fx_contract": SCORE_VERSION,
+        "fx_contract": active_score_version(),
         "availability": "unavailable" if pd.isna(ha) or pd.isna(la) else "available",
         "date": actual_date,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

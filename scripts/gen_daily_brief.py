@@ -832,20 +832,22 @@ def _load_news_inject(root_data_dir: Path, date: str, last_brief_candidates: lis
 
 def load_data(static_dir: Path, db_path: Path, date: str) -> dict:
     """注入数据聚合(全部站点已有,JSON 结构化给模型)。"""
-    from app.fx_contract import DEPENDENT_SCORES, availability, filter_signals
+    from app.fx_contract import DEPENDENT_SCORES, availability, filter_signals, active_score_version
     d: dict = {"date": date, "fx_availability": availability()}
 
     # ── static-site/data/ JSON ──
     summary = _read_json(static_dir / "summary.json") or {}
-    if summary and summary.get("fx_contract") != "fx-excluded-v1":
+    if summary and summary.get("fx_contract") != active_score_version():
         raise ValueError("摘要含未验证FX：须先重建summary，不能以旧分数或中性补位生成日报")
+    from app.fx_contract import activation_enabled as _fx_active
     d["summary"] = {
         "summary_short": summary.get("summary_short"),
         "summary": summary.get("summary"),
         "sentiment_label": summary.get("sentiment_label"),
         "sentiment_score": summary.get("sentiment_score"),
-        "fear_greed_value": None,
-        "fear_greed_label": "不可用",
+        # FX 激活后摘要已由新口径重建(上面已校验契约), 恐贪值可注入; 未激活仍按不可用。
+        "fear_greed_value": summary.get("fear_greed_value") if _fx_active() else None,
+        "fear_greed_label": (summary.get("fear_greed_label") or "未知") if _fx_active() else "不可用",
         "sh_pct": summary.get("sh_pct"),
         "sh_close": summary.get("sh_close"),
         "up_count": summary.get("up_count"),
@@ -894,7 +896,8 @@ def load_data(static_dir: Path, db_path: Path, date: str) -> dict:
     # index_id -> 可读名 映射(供 watch_list/规则版展示;优先 signals_today.name)
     d["name_map"] = {s.get("index_id"): s.get("name") for s in current_signals if s.get("index_id") and s.get("name")}
     d["signals_today_count"] = len(current_signals)
-    d["recent_freeze"] = [f.get("date") for f in (ov.get("recent_freeze") or []) if f.get("score_id") not in DEPENDENT_SCORES][-5:]
+    d["recent_freeze"] = [f.get("date") for f in (ov.get("recent_freeze") or [])
+                          if f.get("score_id") not in DEPENDENT_SCORES or _fx_active()][-5:]
     # industry_heatmap_top: 附 sw_ index_id(申万行业,如 sw_801010),供 sector_ranges 板块名
     #   -> index_id 锚定(板块区间次日验证要用 index_daily.sw_xxx 的 pct_change)。
     d["industry_heatmap_top"] = [
@@ -903,18 +906,31 @@ def load_data(static_dir: Path, db_path: Path, date: str) -> dict:
         for h in (ov.get("industry_heatmap") or [])[:10]
     ]
 
-    # Neither summary's version nor an alert cache's own flag activates the four
-    # FX-dependent scores. Do not feed legacy thresholds/hit dimensions to AI.
-    d["alert"] = {
-        side: {"score": None, "level": "数据不足", "hit_dims": [], "availability": "unavailable"}
-        for side in ("high", "low")
-    }
+    # 未激活: 绝不把旧阈值/命中维度喂给 AI(缓存 flag 也不能解禁)。
+    # 已激活: 只认 alert.json 顶层为已核验契约的产物。
+    from app.fx_contract import active_score_version as _fx_score_version
+    _alert = _read_json(static_dir / "alert.json") or {}
+    if _fx_active() and _alert.get("fx_contract") == _fx_score_version():
+        d["alert"] = {
+            side: {"score": (_alert.get(side) or {}).get("score"),
+                   "level": (_alert.get(side) or {}).get("level"),
+                   "hit_dims": [x.get("name") for x in ((_alert.get(side) or {}).get("dims") or []) if x.get("hit")],
+                   "availability": _alert.get("availability", "available")}
+            for side in ("high", "low")
+        }
+    else:
+        d["alert"] = {
+            side: {"score": None, "level": "数据不足", "hit_dims": [], "availability": "unavailable"}
+            for side in ("high", "low")
+        }
 
     # 信号历史胜率:buy 系 20d 胜率 top(明日关注排序依据,P1-4 简化版)
     stats = _read_json(static_dir / "signal_stats.json") or {}
     buy_rank = []
+    from app.fx_contract import activation_enabled
+    _fx_active = activation_enabled()
     for iid, st in stats.items():
-        if iid in ("g.usdcnh", "s.cross_market", "s.fear_greed"):
+        if iid == "g.usdcnh" or (iid in ("s.cross_market", "s.fear_greed") and not _fx_active):
             continue
         for sig in ("buy", "buy_aux", "buy_special", "buy_backup"):
             s20 = (st.get(sig) or {}).get("20d") or {}
@@ -1260,10 +1276,17 @@ def load_data(static_dir: Path, db_path: Path, date: str) -> dict:
             "gold": _m("gold"), "wti_oil": _m("wti_oil"),
             "brent": _m("brent"), "comex_silver": _m("comex_silver"),
         }
+        from app.fx_contract import activation_enabled
+        if activation_enabled():
+            forex_com["usdcnh"] = _m("usdcnh")  # 已核验离岸 CNH(每 1 USD, 布伦特/黄金同层风险参考)
+            _fx_note = ("usdcnh=USD/CNH 离岸即期(每 1 USD,新浪日线,纽约 17:00 收盘随美国夏令时,"
+                        "评分按上一完整日线 as-of);")
+        else:
+            _fx_note = "usdcnh离岸人民币指标不可用：旧历史合同未验证，日线待重建；"
         if any(v is not None for v in forex_com.values()):
             d["forex_commodity"] = {
                 **{k: v for k, v in forex_com.items() if v is not None},
-                "note": ("usdcnh离岸人民币指标不可用：旧历史合同未验证，日线待重建；"
+                "note": (_fx_note +
                          "cn_us_spread=中美10年国债利差%(中cn10y-美us10y);us10y=美10年收益率%;"
                          "gold/wti_oil/brent/comex_silver=贵金属原油价格。跨市场风险参考。"),
             }
@@ -1625,7 +1648,7 @@ def build_prompt(date: str, data: dict, cfg: dict, known_bias: str = "") -> list
         "这些是机构/护盘资金态度的重要证据,应在 trend/risk 中引用具体数值。\n"
         "4d.【宏观/跨市场/估值/新闻面】可引用注入数据中的估值位置(positions 1y/3y百分位+label)、"
         "跨市场(cross_market 美股期货es/nq/ym/rty+欧亚期货,美股隔夜方向对A股开盘领先尤其跌时更强)、"
-        "商品利差(gold/oil/cn_us_spread；usdcnh不可用，禁止从旧值换算或以中性补位)、腾落线/宽度(ad_line/ma_cross)、"
+        "商品利差(gold/oil/cn_us_spread；usdcnh=USD/CNH离岸即期,仅在 forex_commodity 注入时引用,未注入=不可用,禁止从旧值换算或以中性补位)、腾落线/宽度(ad_line/ma_cross)、"
         "龙虎榜(lhb 机构净买)、行业资金流(ind_flow top5/bottom5)、解禁IPO(unlock_ipo 供给压力)、"
         "打板溢价(daban)。这些作**方向与风险参考**;positions 为中期位置参考不作次日方向主依据。"
         "若存在 news 字段则可用于当日政策/外围事件提示(事件驱动),upcoming 可提示「明日关键事件」"

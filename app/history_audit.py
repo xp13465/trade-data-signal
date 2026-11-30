@@ -117,6 +117,16 @@ def today_ymd() -> str:
     return dt.date.today().strftime("%Y%m%d")
 
 
+def _fx_rewrite_expected(run_date: str) -> bool:
+    """FX 激活一次性历史修订的「维护窗口」预登记。
+
+    环境变量 `FX_HISTORY_REWRITE_EXPECTED=YYYYMMDD` 指定的运行日, signal_daily
+    历史行改写降为提示(不单发 critical 邮件), 仍在审计表留痕。窗口外一律按原判据。
+    """
+    import os
+    return os.environ.get("FX_HISTORY_REWRITE_EXPECTED", "").strip() == run_date
+
+
 # ────────────────────────── signal_daily 重算 diff 审计(T1) ──────────────────────────
 
 def snapshot_signal_daily_history(conn, run_date: str) -> set:
@@ -190,6 +200,12 @@ def audit_signal_daily_store(conn, before: set, after: set, run_date: str | None
         # 2026-10-28 ★4: 严重度由「净变化 + 逐日覆盖率」无状态判据决定(不再看 pure_lost>0),
         # pure_lost 仍传下去只作正文信息(「纯丢失 N 条」)。
         _plan = plan_signal_daily_alert(changes, before, after)
+        if _fx_rewrite_expected(run_date):
+            # FX 激活一次性历史修订(2026-11-30 用户拍板): 已预登记为预期差异,
+            # 只降为提示(仍落审计表可查), 不按 critical 单发, 防告警风暴。
+            _plan["critical"] = False
+            _plan["note"] += ("\n本次变更属 **FX 激活一次性历史修订**(预登记): 情绪分改用已核验"
+                              "离岸 CNH + as-of 口径, s.cross_market/s.fear_greed 历史信号行按新分数重写。")
         _alert("signal_daily", changes, run_date, _SIGNAL_DEDUP_WINDOW,
                pure_lost=pure_lost, critical_override=_plan["critical"],
                extra_note=_plan["note"])

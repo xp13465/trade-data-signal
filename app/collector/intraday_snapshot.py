@@ -2036,11 +2036,11 @@ def _recompute_scores() -> None:
             _now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             _hcomps = {k: (None if pd.isna(_row.get(k)) else round(float(_row[k]), 2)) for k in _hkeys}
             _lcomps = {k: (None if pd.isna(_row.get(k)) else round(float(_row[k]), 2)) for k in _lkeys}
-            from ..fx_contract import SCORE_VERSION
-            _hcomps["_fx_contract"] = SCORE_VERSION
-            _lcomps["_fx_contract"] = SCORE_VERSION
-            _hcomps["_fx_available"] = False
-            _lcomps["_fx_available"] = False
+            from ..fx_contract import active_score_version, activation_enabled
+            _hcomps["_fx_contract"] = active_score_version()
+            _lcomps["_fx_contract"] = active_score_version()
+            _hcomps["_fx_available"] = activation_enabled()
+            _lcomps["_fx_available"] = activation_enabled()
             _conn = get_conn()
             _ha = _row.get("high_alert")
             _la = _row.get("low_alert")

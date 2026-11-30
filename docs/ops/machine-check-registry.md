@@ -58,6 +58,7 @@
 |---|---|
 | scripts/check-dual-src/check_dual_src_sync.py | 双树代码同步核对,临时/手动跑,未挂链 |
 | scripts/check_data_integrity.py | 数据完整性抽查,手动跑,未挂链 |
+| scripts/check_fx_activation.py | FX(v1.1.22,2026-11-30)激活后观察锚点只读机检:R11 汇率量纲/契约版本、D1 四类分数==B 重放、D2 as-of 严格早于+陈旧≤4 天、D3 alert 30 天历史与库一致、D4 summary_history 近 7 天契约、D5 sentiment-all 点数。**不是守门员**:只在段二一次性人工验收与激活后按需手跑;**未挂 CI/merge/deploy 链**(激活前跑必 FAIL,且依赖云上生产库/导出产物)。逻辑回归由 `scripts/tests/test_fx_activation_20261130.py`(开关两态/契约/R11 值域)覆盖 |
 | scripts/check_unit_repo_env.py | #384 批3 新增的 systemd unit env 只读审计(#384 批3 / 设计 `docs/ops/repo-unify-design-20261127.md` §2.3):检查 trade-*.service 是否成对带 REPO+GIT_REPO(或脚本自身 source `scripts/lib/repo_paths.sh` 推导)、别名 OPS_CODE_ROOT/CODE/TRADE_DIR 是否已有 canonical 映射、例外表 `trade-sim-trade@.service` 是否只减不增。**批3 只要求可手跑 + 云上改后核验(默认 `/etc/systemd/system`),未挂 CI/merge/云上 timer**;若后续纳入巡检(如接 `cloud_unit_patrol.sh` 第四段)必须移入上表闸门并补失效/误伤/接手三栏 |
 | scripts/check_doc_staleness.py | 文档陈旧度抽查,手动跑,未挂链 |
 | scripts/check_ds_resilience.py | 数据源韧性排查,手动跑,未挂链 |

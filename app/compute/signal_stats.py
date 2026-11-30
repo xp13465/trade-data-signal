@@ -252,8 +252,12 @@ def compute_global_freq(stats=None) -> dict:
         sig: {"year_count": 0, "total_count": 0, "year_months": set()}
         for sig in ("buy", "buy_aux", "buy_special", "buy_special_filtered", "buy_backup", "sell", "sell_stop_loss")
     }
+    from ..fx_contract import activation_enabled
+    _fx_active = activation_enabled()
     for iid, sigs in all_stats.items():
-        if iid.startswith("_") or iid in ("g.usdcnh", "s.cross_market", "s.fear_greed"):
+        # FX 激活后 s.cross_market/s.fear_greed 恢复计入全局频率; g.usdcnh 始终排除。
+        _blocked = {"g.usdcnh"} if _fx_active else {"g.usdcnh", "s.cross_market", "s.fear_greed"}
+        if iid.startswith("_") or iid in _blocked:
             continue
         for sig in ("buy", "buy_aux", "buy_special", "buy_special_filtered", "buy_backup", "sell", "sell_stop_loss"):
             f = sigs.get(sig, {}).get("frequency")

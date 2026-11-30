@@ -111,11 +111,15 @@ def range_for(rng: str):
 def metric_series(conn, metric_id, start, end, *, cache=None):
     """daily_metric 序列。cache 非空时优先读缓存（全量），按 start/end 字符串切片。
 
-    陈旧/脏键显式排除(2026-11-30 数据卫生批): usdcnh 旧历史合同未验证(专用合同写入器
-    另走 fx_contract), 以及 fetchers.STALE_METRIC_IDS(invalid_metric / 旧 a_bj_* 组)
+    陈旧/脏键显式排除(2026-11-30 数据卫生批): fetchers.STALE_METRIC_IDS(invalid_metric / 旧 a_bj_* 组)
     一律不返回 —— 与写入侧停写同一份清单, 防按前缀/全表取数读到陈旧口径。
+    FX(v1.1.22): `usdcnh.*`(实时报价/候选日线)永不进评分; 正式 `usdcnh` 仅激活态可读,
+    未激活时与旧合同同样不可用(专用合同写入器另走 fx_contract)。
     """
-    if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
+    import os
+    if metric_id.startswith("usdcnh.") or (
+            metric_id == "usdcnh" and os.environ.get("FX_ACTIVATION_ENABLED", "").strip().lower()
+            not in ("1", "true", "yes", "on")):
         return []
     if metric_id in STALE_METRIC_IDS:
         return []
@@ -693,9 +697,17 @@ def stats_all() -> dict:
 
 
 def stats_for(stats_all_dict: dict, index_id: str) -> dict:
-    """单品种 stats：{buy:{...}, buy_aux:{...}, sell:{...}}；无则空 dict。"""
-    if index_id in ("g.usdcnh", "s.cross_market", "s.fear_greed"):
-        return {}  # Historical stats lack a source-contract version.
+    """单品种 stats：{buy:{...}, buy_aux:{...}, sell:{...}}；无则空 dict。
+
+    FX 激活后 s.cross_market/s.fear_greed 恢复为真实情绪分信号, 统计按新分数序列重算;
+    g.usdcnh 不在本次恢复范围(信号口径未拍板)。
+    """
+    import os
+    if index_id == "g.usdcnh":
+        return {}
+    if index_id in ("s.cross_market", "s.fear_greed") and \
+            os.environ.get("FX_ACTIVATION_ENABLED", "").strip().lower() not in ("1", "true", "yes", "on"):
+        return {}  # 未激活: 历史统计缺源契约版本, 不展示。
     return stats_all_dict.get(index_id, {})
 
 
@@ -2211,7 +2223,13 @@ def global_market(conn, cfg, start, end, *, cache=None, stats_all_dict=None):
         extras[mid] = metric_series(conn, mid, start, end, cache=cache)
         extras_signals[mid] = signals(conn, f"g.{mid}", start, end, cache=cache)
         extras_stats[mid] = stats_for(sa, f"g.{mid}")
-        extras_strategy[mid] = fx_availability() if mid == "usdcnh" else strategy_desc(f"g.{mid}", cfg)
+        if mid == "usdcnh":
+            # 激活后恢复正常策略说明(卡片要渲染❓); 未激活时保留不可用说明。
+            import os as _os
+            _fx_on = _os.environ.get("FX_ACTIVATION_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+            extras_strategy[mid] = strategy_desc(f"g.{mid}", cfg) if _fx_on else fx_availability()
+        else:
+            extras_strategy[mid] = strategy_desc(f"g.{mid}", cfg)
     return {"indices": indices, "extras": extras, "extras_signals": extras_signals,
             "extras_stats": extras_stats, "extras_strategy": extras_strategy,
             "extras_availability": {"usdcnh": fx_availability()}}
@@ -2244,6 +2262,7 @@ def sentiment(conn, cfg, start, end, *, cache=None, stats_all_dict=None):
         "stats": {
             "a_sentiment": stats_for(sa, "s.a_sentiment"),
             "cross_market": stats_for(sa, "s.cross_market"),
+            "fear_greed": stats_for(sa, "s.fear_greed"),
             "sentiment_sz50": stats_for(sa, "s.sentiment_sz50"),
             "sentiment_hs300": stats_for(sa, "s.sentiment_hs300"),
             "sentiment_csi500": stats_for(sa, "s.sentiment_csi500"),
@@ -3126,8 +3145,8 @@ def signal_freq(stats_all_dict=None):
     if stats_all_dict is None:
         stats_all_dict = stats_all()
     result = sigstats.compute_global_freq(stats_all_dict)
-    from .fx_contract import SCORE_VERSION
-    result["_fx_contract"] = SCORE_VERSION
+    from .fx_contract import active_score_version
+    result["_fx_contract"] = active_score_version()
     return result
 
 

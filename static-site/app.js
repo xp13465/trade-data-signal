@@ -9968,6 +9968,10 @@ const _R2_FALLBACK_BASE = "https://ss.fx8.store/data/";
 function dataUrl(filename) {
   return _R2_LARGE_RANGE_RE.test(filename) ? _R2_DATA_BASE + filename : "./data/" + filename;
 }
+// FX 激活总开关(2026-11-30 用户拍板 v1.1.22): 与后端环境变量 FX_ACTIVATION_ENABLED 同源语义。
+// true=放行已核验 CNH 数据; 回退=改成 false 发版(后端开关关掉时数据侧全部 null, 页面自动 unknown)。
+const _FX_ACTIVATION_ENABLED = true;
+const _FX_VERIFIED_SCORE_VERSION = "fx-cnh-verified-v1";
 // HC18: apply at the shared JSON boundary, including boot and stale cached exports.
 // Trade/freeze/position archives and the independent CNH ticker are not rewritten.
 function _guardFxPayload(url, data) {
@@ -9975,7 +9979,44 @@ function _guardFxPayload(url, data) {
   const name = String(url).split("/").pop().split("?")[0];
   const allowed = /^(boot|overview|signals_today|signal_stats|signal_freq|global(?:-.*)?|sentiment(?:-.*)?|summary(?:_history)?|alert|notifications)\.json$/;
   if (!allowed.test(name)) return data;
-  const version = "fx-excluded-v1";
+  // 激活态: 只屏蔽「隔离期旧契约(fx-excluded-v1)」的分数行, 其余放行。
+  //   - 顶层带契约: 必须=已核验契约, 否则整包继续走下方旧屏蔽(防旧缓存解禁)。
+  //   - 分数行: 无 components(HC18 之前的历史已发布值, 按 B-120 只重算 2015-04-27 起)放行;
+  //     带旧契约或 _fx_available!=true 的隔离期行屏蔽。
+  if (_FX_ACTIVATION_ENABLED) {
+    const _contract = data.fx_contract || data._fx_contract;
+    if (!_contract || _contract === _FX_VERIFIED_SCORE_VERSION) {
+      if (name === "summary_history.json") {
+        const sub = item => _guardFxPayload("summary.json", item);
+        if (Array.isArray(data)) return data.map(sub);
+        if (Array.isArray(data.items)) data.items = data.items.map(sub);
+        return data;
+      }
+      const rowOK = r => {
+        if (!r) return true;
+        let comp = r.components;
+        if (comp == null) return true;              // 旧发布值(无契约标记), 保持原样展示
+        if (typeof comp === "string") { try { comp = JSON.parse(comp); } catch (e) { return false; } }
+        if (!comp || typeof comp !== "object") return false;   // 有 components 但非对象: fail-closed
+        if (!("_fx_contract" in comp)) return true;            // HC18 前旧发布值
+        return comp._fx_contract === _FX_VERIFIED_SCORE_VERSION && comp._fx_available === true;
+      };
+      const maskRow = r => rowOK(r) ? r
+        : { ...r, value: null, is_freeze: null, is_overheat: null, components: null, availability: "unavailable" };
+      if (data.alert) data.alert = _guardFxPayload("alert.json", data.alert);
+      if (data.summary && typeof data.summary === "object") _guardFxPayload("summary.json", data.summary);
+      if (data.overview) _guardFxPayload("overview.json", data.overview);
+      if (data.signal_stats) _guardFxPayload("signal_stats.json", data.signal_stats);
+      for (const sid of ["cross_market", "fear_greed", "high_alert", "low_alert"]) {
+        if (data.today && data.today.scores && data.today.scores[sid]) data.today.scores[sid] = maskRow(data.today.scores[sid]);
+        if (Array.isArray(data[sid])) data[sid] = data[sid].map(maskRow);
+        if (Array.isArray(data[sid + "_6m"])) data[sid + "_6m"] = data[sid + "_6m"].map(maskRow);
+      }
+      return data;
+    }
+  }
+  // 旧屏蔽逻辑只在「关闭态」或「激活态下遇到旧契约包」时执行; 期望契约随开关切换。
+  const version = _FX_ACTIVATION_ENABLED ? _FX_VERIFIED_SCORE_VERSION : "fx-excluded-v1";
   if (name === "summary_history.json") {
     const mask = item => _guardFxPayload("summary.json", item);
     if (Array.isArray(data)) return data.map(mask);
@@ -16558,7 +16599,7 @@ async function renderOverview() {
     content.innerHTML = "";
     _homeNewsReset(); // 2026-08-19:失败重建也重置首页新闻板块缓存+杀旧轮询,防旧轮询残留往死节点挂
     renderPurposeNote(content, PURPOSE_NOTES["overview"]);
-  _appendFxCoverageNotice(content);
+  if (!_FX_ACTIVATION_ENABLED) _appendFxCoverageNotice(content);
     renderErrorState(content, "overview 数据加载失败" + (r && r.error ? "（" + r.error + "）" : ""), () => renderOverview());
     return;
   }
@@ -16576,7 +16617,7 @@ async function renderOverview() {
   content.innerHTML = "";
   _homeNewsReset(); // 2026-08-19:清空内容重建后,重置首页新闻板块节点缓存+杀掉旧轮询,防轮询往旧 banner 后重挂死节点/重复堆积(根治"板块消失/不更新"反复复发)
   renderPurposeNote(content, PURPOSE_NOTES["overview"]);
-  _appendFxCoverageNotice(content);
+  if (!_FX_ACTIVATION_ENABLED) _appendFxCoverageNotice(content);
   // C6 综合风险预警条:high_alert>=72(高位红)/low_alert>=85(低位蓝)时顶部提示(异步,不阻塞渲染)
   renderAlertBar(content);
   // 数据时效栏已移入"数据更新规则"弹窗（ℹ️ 图标入口），首页不再展示健康横幅。
@@ -17379,8 +17420,8 @@ async function renderOverview() {
       a_bj_width_down_count: "北交所下跌家数(920xxx)。按涨跌幅<0计,独立看北交所。",
       a_bj_width_amount: "北交所成交额(sum(amount)/1e8,亿元)。FAPI(同花顺)日线源。量小=北交所交投清淡。",
       a_bj_width_ad_line: "北交所AD线(上涨-下跌家数累加)。上升=涨家持续占优,下降=跌家占优。独立于主宽度AD线。",
-      high_alert: "A股大盘高位预警(0-100,越高越危险)。8维加权:情绪过热(max恐贪/A股情绪/跨市场)26%+位置偏高(8宽基1年分位均值)20%+风险点密集13%+汪汪队离场(ETF份额缩减)10%+量价背离/动量衰退/均线转弱/全球走弱各7-8%。≥72触发高位红条预警(回测N10下跌占比56.4%),>75警示、>88高危。综合大盘非单一指数,历史统计参考非操作建议。",
-      low_alert: "A股大盘低位机会(0-100,越高越接近底)。8维加权:情绪冰点(100-min三情绪)20%+关注点密集18%+位置偏低(100-8宽基分位)15%+汪汪队入场(ETF份额激增)15%+量能异动10%+新低极端/波指飙升/价值显现各7-8%。≥85触发低位蓝条预警(回测N10上涨占比65.7%),>75机会、>88机遇。综合大盘非单一指数,历史统计参考非操作建议。",
+      high_alert: "A股大盘高位预警(0-100,越高越危险)。8维加权:情绪过热(max恐贪/A股情绪/跨市场)26%+位置偏高(8宽基1年分位均值)20%+风险点密集13%+汪汪队离场(ETF份额缩减)10%+量价背离/动量衰退/均线转弱/全球走弱各7-8%。≥72触发高位红条预警(2026-11-30 起按离岸CNH口径重算后回测: N10下跌占比50.0%、N20下跌占比60.5%,样本38次),>75警示、>88高危。综合大盘非单一指数,历史统计参考非操作建议。",
+      low_alert: "A股大盘低位机会(0-100,越高越接近底)。8维加权:情绪冰点(100-min三情绪)20%+关注点密集18%+位置偏低(100-8宽基分位)15%+汪汪队入场(ETF份额激增)15%+量能异动10%+新低极端/波指飙升/价值显现各7-8%。≥85触发低位蓝条预警(2026-11-30 起按离岸CNH口径重算后回测: N10上涨占比62.5%、N20上涨占比67.7%,样本32次),>75机会、>88机遇。综合大盘非单一指数,历史统计参考非操作建议。",
     };
     const _widthTip = _kpiTips[k.id] ? termTip(_kpiTips[k.id]) : (k.id === "a_width_up_count" || k.id === "a_width_down_count") ? termTip(_WIDTH_CALIBER_TIP) : "";
     const _hasHist = !!KPI_HISTORY_SOURCE[k.id];
@@ -21764,7 +21805,7 @@ async function renderGlobal(container = content) {
     us10y: "美国10年国债收益率,全球资产定价锚。上升常压制成长股/黄金,关注其拐点。T+1(常停T-3)。",
   };
   for (const [id, name] of Object.entries(extras)) {
-    if (id === "usdcnh") {
+    if (id === "usdcnh" && !_FX_ACTIVATION_ENABLED) {
       globalAnchorBar._observeIndexCard(_fxUnavailableCard(cardGrid));
       continue;
     }
