@@ -51,9 +51,9 @@ from pathlib import Path
 
 # 运行根(#384 批4): 两根单源 —— 数据侧 pick_repo.data_root(), 代码侧 pick_repo.code_root();
 # 不再自建 REPO/GIT_REPO env 解析(env 优先级与读侧守卫在 pick_repo 内统一)。
-ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 from pick_repo import code_root, data_root  # noqa: E402
+ROOT = code_root()  # #384 批5: 代码根委托 code_root()(原 __file__ resolve, 语义同)
 REPO = data_root()
 GIT_REPO = code_root()
 PY = os.environ.get("PY", str(code_root() / ".venv" / "bin" / "python"))

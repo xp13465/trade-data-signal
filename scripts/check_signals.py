@@ -37,7 +37,10 @@ import yaml
 # trade-data/data/sentiment.db（最新，update_all/intraday 写入处）。保留 symlink
 # 路径让 trade-data 版读 trade-data/data/，与 app/db.py 的 .absolute() 同口径。
 # trade-data/app 是 symlink 指向 trade/app，sys.path 仍可正常 import app 模块。
-REPO = Path(__file__).parent.parent
+# #384 批5: 收编 pick_repo.data_root()(env REPO → 布局派生), 不再自解 __file__ 相对路径。
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+REPO = data_root()
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))  # 供 import notify（多渠道通知统一出口）
 import notify  # noqa: E402

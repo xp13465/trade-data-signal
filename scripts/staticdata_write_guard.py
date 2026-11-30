@@ -52,9 +52,12 @@ import argparse
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 PRODUCTION_PATH_PREFIX = "/home/ubuntu/"  # 生产机(云上)路径特征
-DEFAULT_STATIC_REPO = "/Users/linhuichen/code/trade-data-signal-staticdata"
+# #384 批5: 默认 = 代码根兄弟目录 trade-data-signal-staticdata(同 pick_repo.staticdata_root() /
+# staticdata_sync.sh 派生), 不再写死机器路径。本模块可能被桩树独立执行, 故内联派生不 import。
+DEFAULT_STATIC_REPO = str(Path(__file__).resolve().parent.parent.parent / "trade-data-signal-staticdata")
 REMOTE_NAME = "origin"
 BRANCH_NAME = "main"
 

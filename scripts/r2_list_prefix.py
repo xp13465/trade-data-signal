@@ -11,7 +11,9 @@
 - 硬红线:仅 LIST,零写。"""
 import os, sys, json, time, re
 from urllib.parse import quote
-REPO = "/Users/linhuichen/code/trade"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from pick_repo import code_root  # noqa: E402  (#384 批5: 代码根唯一权威入口)
+REPO = str(code_root())  # #384 批5: 原写死 mac 代码仓路径
 os.chdir(REPO)
 for line in open(os.path.join(REPO, ".env")):
     line = line.strip()

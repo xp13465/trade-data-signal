@@ -73,10 +73,8 @@ OUT_FILE = DATA_DIR / "news_digest.json"
 ARCHIVE_DIR = DATA_DIR / "news_digest"  # 按日期归档累积: news_digest/<date>.json
 
 # launchd 主库/主数据 = 部署源树(trade-data),update_all/deploy.sh 从它 rsync 到 trade 上线
-# 云上单仓下用 MAIN_REPO env 覆盖(当前仅文档锚点, 本文件未使用, 实际 repo 解析统一走 pick_repo)。
-# #384 批4 判定: 不改逻辑。写入/上传路径已全走 pick_repo(force_env), 此常量非数据根解析入口;
-# 机器路径字面量留待批5统一收编(设计 §2.4 明列), 避免与批5同点两次改写。
-MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"))
+# 云上单仓下用 MAIN_REPO env 覆盖。实际 repo 解析统一走 pick_repo。
+# #384 批5: 默认 = data_root()(布局派生数据根), 不再写死机器路径(常量在 pick_repo import 之后定义)。
 
 
 # 统一部署源树/上传 helper(防再犯机制 E, 2026-08-18): pick_repo/pick_git_repo/force_env/guard
@@ -85,12 +83,15 @@ MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"
 # (2026-08-18 断点根因: fetch_news/项6 写错源树 → deploy rsync 反覆盖线上, §23.11 不静默)。
 try:
     from scripts.pick_repo import (  # noqa: E402  (REPO 在 sys.path 时)
-        candidate_repos, pick_repo, pick_git_repo, force_env, guard_deploy_source_tree,
+        candidate_repos, pick_repo, pick_git_repo, force_env, guard_deploy_source_tree, data_root,
     )
 except Exception:  # noqa: BLE001  (scripts/ 在 sys.path 时)
     from pick_repo import (  # noqa: E402
-        candidate_repos, pick_repo, pick_git_repo, force_env, guard_deploy_source_tree,
+        candidate_repos, pick_repo, pick_git_repo, force_env, guard_deploy_source_tree, data_root,
     )
+
+# #384 批5: MAIN_REPO 默认 = data_root()(env MAIN_REPO 仍最高优先); 不再写死 mac 路径。
+MAIN_REPO = Path(os.environ.get("MAIN_REPO", "").strip() or data_root())
 
 # 允许 app.calendar 被 import（同 daily_summary_email.py 做法）
 if str(REPO) not in sys.path:
@@ -787,7 +788,7 @@ def _load_dotenv(env: dict) -> None:
         REPO / ".env",
         Path(env.get("REPO", "")) / ".env" if env.get("REPO") else None,
         Path(env.get("GIT_REPO", "")) / ".env" if env.get("GIT_REPO") else None,
-        Path("/Users/linhuichen/code/trade/.env"),
+        pick_git_repo() / ".env",  # #384 批5: 代码根 .env(替掉写死 mac 路径)
     ]
     for c in cands:
         if not c or not c.exists():

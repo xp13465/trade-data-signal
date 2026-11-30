@@ -53,7 +53,9 @@ from pathlib import Path
 
 # 不用 .resolve(): trade-data/scripts 是 trade/scripts 的 hardlink (同 inode),
 # resolve() 会跳回 trade 致输出路径绕回 trade (同 export_etf_score_list.py L81 注释)
-ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根(不穿透 symlink)
 sys.path.insert(0, str(ROOT))
 
 from app.collector.etf_national_team import get_conn  # noqa: E402

@@ -93,7 +93,12 @@ RETRY = 3
 BACKOFF = [5, 15, 30]  # 秒
 
 _DB_TZ = dt.timezone(dt.timedelta(hours=8))
-_DATA_DIR = Path(__file__).absolute().parent.parent.parent / "data"
+# #384 批5: 数据根委托 pick_repo.data_root()(env REPO → 布局派生), 不再自解 __file__。
+_CODE_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root  # noqa: E402
+
+_DATA_DIR = data_root() / "data"
 DB_PATH = _DATA_DIR / "stock_daily.db"
 
 SCHEMA = """
@@ -115,12 +120,9 @@ CREATE INDEX IF NOT EXISTS idx_fapi_daily_date ON fapi_daily_raw(date);
 
 def load_key() -> str:
     """从 .env 读 HITHINK_FINANCE_API_KEY,绝不打印明文。"""
-    # 优先 __file__ 派生的仓根 .env(云上单仓 /home/ubuntu/code/trade-data-signal/.env),
-    # 再回退 macOS 本机 trade-data/trade 硬编码(向后兼容)。云上仅 mac 硬编码会读不到
-    # key → SystemExit(2026-09-13 迁移残留修)。
+    # #384 批5: 数据根 .env(pick_repo.data_root 派生) → 代码根 .env, 不再写死机器路径。
     for cand in (_DATA_DIR.parent / ".env",
-                 Path("/Users/linhuichen/code/trade-data/.env"),
-                 Path("/Users/linhuichen/code/trade/.env")):
+                 _CODE_ROOT / ".env"):
         if cand.exists():
             for line in cand.read_text(encoding="utf-8", errors="replace").splitlines():
                 if line.startswith("HITHINK_FINANCE_API_KEY="):

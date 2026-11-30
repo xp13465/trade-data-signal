@@ -47,6 +47,7 @@ from datetime import datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
+from pick_repo import code_root  # noqa: E402  (#384 批5: 代码根唯一权威入口)
 
 
 def parse_usage(line_obj):
@@ -117,7 +118,7 @@ ASCII_MIN = 0.70
 ASCII_PER = 0.01
 # trade 仓库根(用于查当日 claude-work-mode/CLAUDE.md 改动)
 # 支持 TRADE_REPO_ROOT 环境变量覆盖(worktree/演练用),默认主仓库(定时任务行为不变)
-TRADE_ROOT = os.environ.get("TRADE_REPO_ROOT", "/Users/linhuichen/code/trade")
+TRADE_ROOT = os.environ.get("TRADE_REPO_ROOT") or str(code_root())  # #384 批5: 代码根派生
 
 # 端点时段表(历史一次性硬编码,2026-09-19 researcher 查证;未来端点切换由每日快照自动跟随)
 # 过渡日多端点并存(08-19 上午方舟/10:39 后官方;09-01 前半 openrouter/01:55 后商汤)→ 标「混合」不强行单值

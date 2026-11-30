@@ -73,13 +73,17 @@ from .fund_pct import PrevNavCache, fill_row_prev_pct
 from scripts.ops_fund_evidence import capture as _fund_capture, observe as _fund_observe
 
 # ── 路径与常量 ──────────────────────────────────────────────────────────────────
-_ROOT = Path(__file__).absolute().parent.parent.parent
-sys.path.insert(0, str(_ROOT / "scripts"))  # util_atomic 原子写公共模块(2026-09-22 非 kelly 链路统一)
+# #384 批5: 数据根委托 pick_repo.data_root()(env REPO → 布局派生), 不再自解 __file__;
+# 代码根仅用于 import scripts/ 公共模块(scripts 目录恒在代码根)。
+_CODE_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
 from util_atomic import atomic_write_json  # noqa: E402
+_ROOT = data_root()
 _DATA_DIR = _ROOT / "data"
 DB_PATH = _DATA_DIR / "public_fund.db"
 LOCK_PATH = _DATA_DIR / "public_fund.lock"
-STATIC_DATA_DIR = Path(__file__).absolute().parent.parent.parent / "static-site" / "data"
+STATIC_DATA_DIR = _ROOT / "static-site" / "data"
 PROGRESS_PATH = Path("/tmp/fund-collect-progress.json")
 
 # 申万一级 31 行业 code -> 名称映射(与 industry_extras.py SW_EM_MAP 注释一致, 申万 2021 标准)
@@ -112,9 +116,9 @@ def _load_stock_industry_map() -> dict[str, str]:
     映射率实测 100%(top100 全命中, 5210 成分股覆盖全 A 股)。
     文件不存在或读失败返回空 dict(holdings.stock_industry 留空字符串, 不影响导出)。
     """
-    # 优先 trade-data/data/(主库, §9 cwd 约定), 回退 _DATA_DIR(trade/data/)
+    # #384 批5: 数据根单源 data_root()/data/sw_components.json(env REPO → 布局派生),
+    # 不再写死机器路径; 旧「trade/data 回退」语义由 data_root() 的布局派生覆盖。
     candidates = [
-        Path("/Users/linhuichen/code/trade-data/data/sw_components.json"),
         _DATA_DIR / "sw_components.json",
     ]
     sw_path = next((p for p in candidates if p.exists()), None)

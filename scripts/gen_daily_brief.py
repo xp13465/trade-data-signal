@@ -60,9 +60,7 @@ except ImportError:  # pragma: no cover
 # ROOT = scripts/ 的父目录(trade/,经 trade-data/scripts symlink resolve 后同此)
 ROOT = Path(__file__).resolve().parent.parent
 # launchd 主库/主数据(与 update_all.sh REPO 一致); 云上单仓用 MAIN_REPO env 覆盖。
-# #384 批4 判定: 本文件数据根收编在批5(设计 §2.4 明列), 本次只加注不改逻辑——此处仅用于
-# 定位 <数据根>/.env(第141行), 生产链路显式给 env 时行为不变。
-MAIN_REPO = Path(os.environ.get("MAIN_REPO", "/Users/linhuichen/code/trade-data"))
+# #384 批5: 默认 = data_root()(布局派生数据根), 不再写死 mac 路径; 常量在 pick_repo import 后定义。
 
 # ── 通知(2026-08-11 追加需求):邮件+飞书报告群 ──────────────────────────────
 # 补仓库根进 sys.path(2026-11-12 修):run_daily_brief.sh 以「直接执行脚本」方式调用时
@@ -108,9 +106,12 @@ STRONG_INSTRUCTION_RE = re.compile(
 # (2026-08-18 断点根因: fetch_news/项6 写错源树 → deploy rsync 反覆盖线上, §23.11 不静默)。
 # scripts/ 已在上面 L64 sys.path.insert, 直接 import。
 from pick_repo import (  # noqa: E402
-    sentiment_db, pick_repo, pick_git_repo, force_env, guard_deploy_source_tree,
+    sentiment_db, pick_repo, pick_git_repo, force_env, guard_deploy_source_tree, data_root,
 )
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
+
+# #384 批5: MAIN_REPO 默认 = data_root()(env MAIN_REPO 仍最高优先); 不再写死 mac 路径。
+MAIN_REPO = Path(os.environ.get("MAIN_REPO", "").strip() or data_root())
 
 try:  # R2 等锁超时诊断(2026-10-23 同类面): 只读 lsof + 子进程输出尾段。
     # A 方案后上传可能走全局锁或小锁 ⇒ 逐把探测(probe_locks + lock_paths_from_env)。
@@ -142,7 +143,7 @@ def load_env() -> None:
         Path(os.environ.get("GIT_REPO", "")) / ".env" if os.environ.get("GIT_REPO") else None,
         Path(os.environ.get("REPO", "")) / ".env" if os.environ.get("REPO") else None,
         MAIN_REPO / ".env",
-        Path("/Users/linhuichen/code/trade/.env"),
+        pick_git_repo() / ".env",  # #384 批5: 代码根 .env(替掉写死 mac 路径)
     ]
     for c in candidates:
         if not c or not c.exists():

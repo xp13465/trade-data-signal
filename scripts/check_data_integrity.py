@@ -2720,7 +2720,8 @@ def detect_dirs(data_dir_arg: str | None) -> tuple[Path, Path]:
         if data_dir.exists():
             return data_dir, repo_data_dir
 
-    # 脚本所在仓库（scripts/ 的上两级）
+    # 脚本所在仓库（scripts/ 的上两级 = 代码根; #384 批5: 这是「代码仓自带产物」兜底探针,
+    # 主解析已委托 data_root()(见上 detect_dirs), 此处只扫代码仓内是否也有产物, 保留代码根语义）。
     script_root = Path(__file__).resolve().parent.parent
     data_dir = script_root / "static-site" / "data"
     repo_data_dir = script_root / "data"

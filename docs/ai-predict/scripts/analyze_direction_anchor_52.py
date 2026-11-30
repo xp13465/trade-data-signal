@@ -46,6 +46,8 @@ import math
 import sys
 from pathlib import Path
 
+# #384 批5 登记: docs/ 研究脚本(dev-only, 不进生产链/不挂 unit/CI), ROOT=代码根字面路径,
+# 不收编 data_root()(研究脚本按仓内相对定位读产物, 改根会偏离去向); 棘轮 allowlist 归 docs 面。
 ROOT = Path(__file__).resolve().parent.parent.parent.parent  # trade/
 OUT_DIR = Path(__file__).resolve().parent / "out"
 MAIN_JSON = OUT_DIR / "direction_anchor_backtest_results.json"          # 0.5 主口径

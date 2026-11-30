@@ -31,8 +31,9 @@ from pathlib import Path
 
 # 用 .absolute()（非 .resolve()）保留 symlink 路径：trade-data/scripts/ -> trade/scripts/
 # 时 REPO=trade-data/，读 trade-data/data/ 的实时 DB（非 trade/data/ 滞后镜像，§9）。
-REPO = Path(__file__).absolute().parent.parent
 sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+REPO = data_root()  # #384 批5: 布局派生数据根(env REPO → 派生, 不穿透 symlink)
 sys.path.insert(0, str(REPO))  # for `from app.db import resolve_db_path`（#335 举一反三补漏）
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 from notify_sent import notify_sent  # noqa: E402  (#241 同族: notify 真发出判据, 唯一实现)

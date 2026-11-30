@@ -37,7 +37,15 @@ env:
 """
 import http.server, json, http.client, threading, time, sys, ssl, re, os
 
-LOG = os.environ.get("TTP_LOG", "/Users/linhuichen/code/trade-data/data/logs/thinking-proxy-req.log")
+# #384 批5: 默认日志目录从 pick_repo.data_root() 派生(不写死机器路径); 单文件复制时按仓布局回退。
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from pick_repo import data_root as _data_root  # noqa: E402
+    _DEFAULT_LOG = str(_data_root() / "data" / "logs" / "thinking-proxy-req.log")
+except Exception:  # noqa: BLE001
+    _DEFAULT_LOG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                "trade-data", "data", "logs", "thinking-proxy-req.log")
+LOG = os.environ.get("TTP_LOG", _DEFAULT_LOG)
 # upstream 配置化。默认官方 DeepSeek Anthropic 兼容端点;火山兼容:host=ark.cn-beijing.volces.com base=/api/coding。
 # TTP_PROVIDER=ark|official|ark-plan 快捷切换双端(2026-08-14 加,一套脚本眷顾官方/火山;2026-08-16 加 ark-plan agent plan 端点)。
 PROVIDER = os.environ.get("TTP_PROVIDER", "")

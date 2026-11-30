@@ -20,7 +20,9 @@ os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))  # #245 批2 
 from datetime import datetime
 from pathlib import Path
 
-REPO = Path("/Users/linhuichen/code/trade")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pick_repo import code_root  # noqa: E402  (#384 批5: 代码根唯一权威入口)
+REPO = code_root()  # #384 批5: 原写死 mac 代码仓路径
 HEARTBEAT_PATH = Path("/tmp/agent_inbox_watcher.heartbeat")
 LOCK_PATH = Path("/tmp/agent_inbox.lock")
 CODEX_INBOX = Path("/tmp/codex-reports/signals/codex-inbox")

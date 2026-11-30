@@ -88,7 +88,9 @@ def _ssl_cafile() -> str | None:
             return cand
     return None
 
-REPO = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+REPO = data_root()  # #384 批5: 布局派生数据根
 SUMMARY_SRC = REPO / "static-site" / "data" / "summary_history.json"
 SUBSCRIPTIONS_SRC = REPO / "config" / "subscriptions.json"
 EMAIL_CONFIG = REPO / "config" / "email.json"

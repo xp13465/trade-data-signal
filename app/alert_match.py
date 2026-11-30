@@ -15,12 +15,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Any
 
 from .db import resolve_db_path
 
-_REPO = Path(__file__).absolute().parent.parent
+# #384 批5: 数据根委托 pick_repo.data_root()(env REPO → 布局派生), 不再自解 __file__。
+_CODE_ROOT = Path(__file__).resolve().parent.parent
+if str(_CODE_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root  # noqa: E402
+
+_REPO = data_root()
 # sentiment.db 统一走 app.db 解析阶梯(#335),缺库明确报错而不是静默建空库。
 # etf_national_team.db 是另一套库(可合法不存在),仍沿用本地推导。
 _NT_DB = _REPO / "data" / "etf_national_team.db"

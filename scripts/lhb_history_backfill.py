@@ -21,7 +21,9 @@ from pathlib import Path
 
 import akshare as ak
 
-DB_PATH = Path("/Users/linhuichen/code/trade-data/data/sentiment.db")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pick_repo import sentiment_db  # noqa: E402  (#384 批5: 主库单源, 不写死机器路径)
+DB_PATH = sentiment_db()
 START_OFFSET_DAYS = 220  # > 210 天(6m 窗口) 确保覆盖 six_m_start
 SOURCE = "akshare"
 

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -24,7 +25,13 @@ import pandas as pd
 from .db import resolve_db_path
 from .fx_contract import guard_score, DEPENDENT_SCORES, ACTIVE_SIGNAL_SQL
 
-_REPO = Path(__file__).absolute().parent.parent
+# #384 批5: 数据根委托 pick_repo.data_root()(env REPO → 布局派生), 不再自解 __file__。
+_CODE_ROOT = Path(__file__).resolve().parent.parent
+if str(_CODE_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root  # noqa: E402
+
+_REPO = data_root()
 # sentiment.db 路径统一走 app.db 的解析阶梯(#335):库不在就明确报错,
 # 不再让 sqlite3.connect 静默建出 0 字节空库、导致预警算出来全是空数据。
 # etf_national_team.db 是另一套库(可合法不存在),仍沿用本地推导。

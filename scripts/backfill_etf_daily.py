@@ -39,7 +39,9 @@ from pathlib import Path
 import akshare as ak
 import pandas as pd
 
-ROOT = Path(__file__).absolute().parent.parent  # absolute() 保持 symlink 路径 → 运行侧数据目录 data(权威)
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根(原 __file__ 自解/兄弟目录硬拼)
 
 ETF_INDEX_MAP_PATH = ROOT / "data" / "etf_index_map.json"
 BOARD_ETF_MAP_PATH = ROOT / "data" / "board_etf_map.json"
@@ -47,11 +49,8 @@ LOF_TRACK_INDEX_PATH = ROOT / "data" / "lof_track_index.json"
 
 
 def _get_etf_db_path() -> Path:
-    """ETF DB 路径：优先 trade-data/data/etf_national_team.db（主库）。
+    """ETF DB 路径：数据根权威份(data_root()/data/etf_national_team.db)。
     与 build_board_etf_map.py / simulate_trade.py 一致。"""
-    main = ROOT.parent / "trade-data" / "data" / "etf_national_team.db"
-    if main.exists():
-        return main
     return ROOT / "data" / "etf_national_team.db"
 
 

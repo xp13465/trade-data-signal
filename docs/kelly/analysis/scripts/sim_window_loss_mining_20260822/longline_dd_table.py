@@ -37,6 +37,7 @@ import statistics
 import sys
 from pathlib import Path
 
+# #384 批5 登记: docs/ 研究脚本(dev-only), HERE=脚本目录(读本目录产物, 非数据根); 不收编。
 HERE = Path(__file__).resolve().parent
 SRC = HERE / "data" / "mine25_longline_operable.json"
 OUT = HERE / "data" / "mine25_longline_dd_table.md"

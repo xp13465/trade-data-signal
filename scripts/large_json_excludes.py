@@ -42,6 +42,7 @@ import sys
 import tempfile
 import argparse
 import subprocess
+from pathlib import Path
 
 THRESHOLD = 20_000_000  # 冻结接口: 20MB(完整文件大小, 非 diff 大小)
 # 积压(backlog)阈值单一源(2026-09-26, feat/large-json-guard-sync):
@@ -81,7 +82,10 @@ DIR_EXCLUDES = (
 BLOCK_BEGIN = "# >>> large-json auto-generated >>>"
 BLOCK_END = "# <<< large-json auto-generated <<<"
 
-_DEFAULT_STATICDATA = "/Users/linhuichen/code/trade-data-signal-staticdata"
+# #384 批5: 默认 = 代码根兄弟目录 trade-data-signal-staticdata(与 pick_repo.staticdata_root()
+# 同一语义、与 staticdata_sync.sh `$(dirname "$GIT_REPO")/trade-data-signal-staticdata` 同构)。
+# 本模块会被单文件复制/桩树独立执行(stdlib-only 契约, test_249), 故这里内联派生而不 import pick_repo。
+_DEFAULT_STATICDATA = str(Path(__file__).resolve().parent.parent.parent / "trade-data-signal-staticdata")
 
 
 def staticdata_repo(repo_arg):

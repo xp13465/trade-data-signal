@@ -16,9 +16,12 @@
 复现命令: cd /Users/linhuichen/code/trade && .venv/bin/python3 scripts/verify_consensus_mode_votes.py
 """
 import json
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+ROOT = data_root()  # #384 批5: 布局派生数据根
 OVERVIEW = ROOT / "static-site" / "data" / "overview.json"
 
 # 与 queries.py _AI_CONSENSUS_PRESETS 一致(§22 登记点)

@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 
 # ── 路径设置 ──────────────────────────────────────────────────────────────────
+# #384 批5 登记: docs/ 研究脚本(dev-only), PROJ_ROOT=代码根; 不收编 data_root()(棘轮 allowlist 归 docs 面)。
 PROJ_ROOT = Path(__file__).absolute().parent.parent.parent.parent.parent.parent  # trade/
 SCRIPTS_DIR = PROJ_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))

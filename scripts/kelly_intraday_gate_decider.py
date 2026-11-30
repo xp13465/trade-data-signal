@@ -44,7 +44,9 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-REPO = Path(__file__).absolute().parent.parent
+sys.path.insert(0, str(Path(__file__).absolute().parent))
+from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
+REPO = data_root()  # #384 批5: 布局派生数据根
 STATE_PATH = REPO / "data" / "alerts" / "kelly_intraday_gate_state.json"
 LEDGER_PATH = REPO / "data" / "alerts" / "kelly_intraday_gate_ledger.jsonl"
 LOCK_PATH = REPO / "data" / "alerts" / ".kelly_intraday_gate.lock"

@@ -25,11 +25,15 @@ import datetime as dt
 import sys
 from pathlib import Path
 
-# __file__ 从 -m 跑 = trade-data/app/collector/gold_night.py (symlink 不 resolve)
-# _ROOT = trade-data/ (读主库 + 写 trade-data/static-site/data, rsync 源)
-# _TRADE = trade/ (resolve symlink, 找 static-site/export.py)
-_ROOT = Path(__file__).absolute().parent.parent.parent
-_TRADE = Path(__file__).resolve().parent.parent.parent
+# #384 批5: 两根委托 pick_repo —— _ROOT = 数据根(读主库 + 写 static-site/data, rsync 源),
+# _TRADE = 代码根(找 static-site/export.py); 不再自解 __file__ 的 absolute/resolve 双份。
+_CODE_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_CODE_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_CODE_ROOT / "scripts"))
+from pick_repo import data_root, code_root  # noqa: E402
+
+_ROOT = data_root()
+_TRADE = code_root()
 
 # 先确保 trade-data/ 在 sys.path 最前(-m 已加 cwd=trade-data, 显式保险),
 # 让 import app 从 trade-data/app(symlink) 加载 -> db.py 读主库

@@ -62,12 +62,25 @@ env:
 """
 import http.server, http.client, threading, time, sys, ssl, os, json, random
 
+# #384 批5: 日志/状态/凭据默认路径统一从 pick_repo.data_root() 派生(不写死机器路径)。
+# 本工具可能被单独复制/packaged 运行(Windows 打包先例), pick_repo 不可用时按仓布局回退。
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+try:
+    from pick_repo import data_root as _data_root  # noqa: E402
+    _LOG_DIR = str(_data_root() / "data" / "logs")
+    _ENV_DEFAULT = str(_data_root() / ".env")
+except Exception:  # noqa: BLE001  (单文件复制/打包场景)
+    _LOG_DIR = os.path.join(os.path.dirname(_SCRIPT_DIR), "trade-data", "data", "logs")
+    _ENV_DEFAULT = os.path.join(os.path.dirname(_SCRIPT_DIR), "trade-data", ".env")
+
 UPSTREAM_HOST = "token.sensenova.cn"
 UPSTREAM_PORT = 443
 UPSTREAM_BASE = "/"
 SSL_CTX = ssl._create_unverified_context()  # 本地代理,跳过证书验证(转发到已知 upstream)
 
-LOG = os.environ.get("TTP_LOG", "/Users/linhuichen/code/trade-data/data/logs/sensenova-rotate-kimi-req.log")
+LOG = os.environ.get("TTP_LOG", os.path.join(_LOG_DIR, "sensenova-rotate-kimi-req.log"))
 
 # ═══ 日志级别控制(2026-09-01 用户定「日志可以关闭了」)═══
 # 背景:代理每请求写 RESP 行 + REQDUMP 全量落盘(req.log 13MB+、sensenova-req-dump-kimi 16MB),
@@ -103,7 +116,7 @@ def _load_keys():
             nums.append(_i)
     if keys:
         return keys, nums
-    _env_file = os.environ.get("SENSENOVA_ENV_FILE", "/Users/linhuichen/code/trade-data/.env")
+    _env_file = os.environ.get("SENSENOVA_ENV_FILE", _ENV_DEFAULT)
     try:
         with open(_env_file) as _f:
             _m = {}
@@ -174,7 +187,7 @@ _cool_lock = threading.Lock()
 # 2026-09-06 P0-2 冷却持久化(与 v4-flash 版同步;本版用独立 cooldown 文件,防两进程并发覆盖)。
 # 存储格式:{"keys": {"keyN": {"cooled_until_ms": int, "level": int}, ...}, "updated_at": int(ms)}。
 # 真实 key 绝不落盘,只存 keyN 序号。路径可用 TTP_COOLDOWN_FILE 覆盖。
-COOLDOWN_FILE = os.environ.get("TTP_COOLDOWN_FILE", "/Users/linhuichen/code/trade-data/data/sensenova-cooldown-kimi.json")
+COOLDOWN_FILE = os.environ.get("TTP_COOLDOWN_FILE", os.path.join(_LOG_DIR, "sensenova-cooldown-kimi.json"))
 
 def _cool_duration_sec(level):
     """递增退避:level0=180s,level1=360s,...,封顶 2880s(48min)。
@@ -420,7 +433,7 @@ def _detect_log(command, path, body, content_type):
 #   TTP_REQDUMP_KEEP       # 非 ERR 保留最近 N 个(默认 30)
 #   TTP_REQDUMP_KEEP_ERR   # ERR 保留最近 N 个(默认 30)
 REQDUMP_ON = os.environ.get("TTP_REQDUMP", "0") == "1"  # 2026-09-01 用户定:默认关(原默认开)
-REQDUMP_DIR = os.environ.get("TTP_REQDUMP_DIR", "/Users/linhuichen/code/trade-data/data/logs/sensenova-req-dump-kimi")
+REQDUMP_DIR = os.environ.get("TTP_REQDUMP_DIR", os.path.join(_LOG_DIR, "sensenova-req-dump-kimi"))
 REQDUMP_KEEP = int(os.environ.get("TTP_REQDUMP_KEEP", "30"))
 REQDUMP_KEEP_ERR = int(os.environ.get("TTP_REQDUMP_KEEP_ERR", "30"))
 
