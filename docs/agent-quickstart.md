@@ -4,7 +4,7 @@
 > 本文档是各类任务的**总览引导 + step-by-step**。数据上线详细见 [docs/data-deploy-quickstart.md](data-deploy-quickstart.md)（数据产物改动走那里，本文只引用不重复）。
 > 深度架构文档：[docs/site-deployment.md](site-deployment.md)（站点架构+从零重建）、[docs/r2-deployment.md](r2-deployment.md)（R2 数据层）、[docs/smoke-checklist.md](smoke-checklist.md)（P0 主功能回归清单）。
 >
-> 最后更新：2026-08-16（补 §F 回测/挖掘基线= v1.1.0 基准 + 报告落档四件套 git ls-files 验收 + 汇报在跑 agent 数先核对 + 禁止用 Explore 派只读任务 + 非交易日不触发/不补发）。硬规范见 `CLAUDE.md`，本文只摘任务执行相关要点，约束引用章节号不重述全文。
+> 最后更新：2026-11-30（§F 回测/挖掘基线口径改为指针式——以 memory `test-baseline-v112-anchor` 为准，本文不复制口径数字；历史更新：2026-08-16 补 §F 基线 + 报告落档四件套 git ls-files 验收 + 汇报在跑 agent 数先核对 + 禁止用 Explore 派只读任务 + 非交易日不触发/不补发）。硬规范见 `CLAUDE.md`，本文只摘任务执行相关要点，约束引用章节号不重述全文。
 
 ---
 
@@ -249,7 +249,7 @@ curl -s https://ss.fx8.store/sw.js | grep CACHE_VERSION
 7. **派数据重跑/回测任务前先核对当前页面默认筛选/基准真值**（§18 L31）：不沿用旧报告基准。派单前 grep 当前页面 `_kellyDefaultFilters()` / `_kellyComboPresets`（默认键集/组合宏定义），基准写进 prompt 时标注"来源=当前页面 lab.js Lxxxx 核验"；发现基准过时立即 SendMessage 同步在跑 agent（避免全量重跑）。
 8. **需求叫停/改口径先复述"删到什么粒度/保留什么档"**（§18 L30）：用户叫停某功能（如"每日池+买全部没意义"）≠删整个链路，执行前 git show 原实现，列"删除清单+保留清单"确认，不把同链路可保留档（每日池+top-K）一起删；口径类改动后自验关键展示值（K 档切换最大持仓应恒定）。
 9. **口径/基准切换先派影响面审计**（§18 E25）：列"会反转/数值变化/自愈"三类再全面修正，不建立在错误口径上继续固化。
-10. **回测/挖掘第一件事=确认基线落在 v1.1.0 基准**（§18 L39，2026-08-15 立）：默认前提 = AI宏 5+3+1 = 基础5[n2NovSpecialIndustry/excludeSpecialBear/janMidRating/janMidSpecial/k2c5HkChase]+核心3[r7MayReinforced/excludeAuxCross/greedy15]+1类回测剔除(_bt_in_universe)= 8键+1类(总数9)；组合=每日资金池+K1+G用13万 P≤3d 可操作口径(裸G不是基准)。测非基准口径必须显式声明"非 v1.1.0 基准口径"+说明为何测+结论标注口径差异,不作主推结论。能复现基准基线才往下(如 G 基线 = +202,508/155.78% 且 K2C5 默认开)。
+10. **回测/挖掘第一件事=确认基线落在当前基准**（§18 L39，2026-08-15 立；2026-11-30 改指针式）：**回测/挖掘基准以 memory `test-baseline-v112-anchor` 为准（当前 v1.1.7 及版本链），本文不复制口径数字；派单时按 §5.4③ 钉基准**。confirm 基线是否落在 memory 所载当前基准上，能复现基准基线才往下。测非基准口径必须显式声明"非当前基准口径"+说明为何测+结论标注口径差异,不作主推结论。
 11. **报告落档必走四件套 + git ls-files 验收**（§18 L34，§23.5）：报告本体+生成脚本+##复现段(脚本路径/输入依赖/重跑命令/数据日期/口径一句话)+配套 commit 同批;commit 前 `git ls-files` 确认三件套均已 tracked,缺=验收不过。活脚本写指向不复制,死脚本副本放报告同目录 scripts/。
 12. **禁止用内置 Explore agent 派只读/搜索任务**（§18 L35，2026-08-15）：Explore 内置 model=claude-opus-5 不在代理白名单→绕过白名单按 v4-pro 计费(12次~45万tokens泄漏)。只读定位/搜索/结构任务一律派 researcher。
 
