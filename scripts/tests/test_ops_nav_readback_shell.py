@@ -31,7 +31,10 @@ raise SystemExit(int(os.environ['TEST_UPLOAD_RC'] if kind=='upload' else os.envi
 ''')
     py.chmod(0o700)
     calls = tmp_path/'calls'
+    # 2026-11-30 批次2: 失败路径新增「并轮重试一次(默认等 90s)+ 失败桶清单落盘」。
+    # 本用例只验「回读不影响上传结果/调用序」, 与重试语义无关 ⇒ 显式关重试, 免等 90s 超时。
     env = dict(os.environ, REPO=str(tmp_path), GIT_REPO=str(tmp_path), FUND_NAV_UPLOAD_LOCKED='1',
+               FUND_NAV_UPLOAD_RETRY='0',
                OPS_DELIVERY_EVIDENCE_ENABLED=enabled, OPS_NAV_PUBLIC_READBACK_ENABLED=optin,
                TEST_CALLS=str(calls), TEST_UPLOAD_RC=str(upload_rc), TEST_READBACK_RC=str(readback_rc))
     result = subprocess.run(['bash', str(script)], env=env, capture_output=True, text=True, timeout=10)

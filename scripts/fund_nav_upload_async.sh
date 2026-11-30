@@ -26,7 +26,7 @@ PY="$REPO/.venv/bin/python"
 # 进程互斥: 同日内重复触发(force 重跑/手动补跑)不并发上传。锁跳过=已有在跑, 那趟会负责
 # 完成+告警; 上传幂等+checkpoint, 本次跳过不丢数据。用 with_lock.py(fcntl, mac/linux 通用)。
 if [ -z "${FUND_NAV_UPLOAD_LOCKED:-}" ]; then
-  exec "$PY" "$REPO/scripts/with_lock.py" --nb /tmp/trade_fund_nav_upload.lock \
+  exec "$PY" "$REPO/scripts/with_lock.py" --nb "${FUND_NAV_UPLOAD_LOCK:-/tmp/trade_fund_nav_upload.lock}" \
     env FUND_NAV_UPLOAD_LOCKED=1 bash "$0" "$@"
 fi
 
@@ -38,17 +38,82 @@ echo "REPO=$REPO GIT_REPO=$GIT_REPO" | tee -a "$LOG"
 # B 批(2026-11-14) NAV 发布自动恢复: 注入 journal 可见性字段(业务日期/来源轮次),
 # env 未设时 upload_r2 侧字段为 None, 行为不变; 字段落在 SafeWriter journal(不进产物字节)。
 BIZ_DATE=$(date +%F)
-env R2_UPLOAD_LOCK_DOMAIN=fund_nav R2_UPLOAD_LOCK_TIMEOUT=1800 \
-  R2_BUSINESS_DATE="$BIZ_DATE" R2_SOURCE_CHANNEL=fund_nav_upload_async \
-  "$PY" "$REPO/scripts/upload_r2.py" upload-fund-nav >> "$LOG" 2>&1
+
+# 2026-11-30 批次2(体检 P1-2): 失败自动并轮重试一次 + 失败桶清单落盘次日优先补传。
+#   病灶: 11-23/25/26/27 R2 端点间歇性 readback_empty/connection, 每轮 256 桶里偶发 7 个失败,
+#   恢复原因多为瞬时网络; 旧逻辑首轮失败即 critical(连续 4 天), 而同日 18:21 下一轮就成功。
+#   处置: 同轮失败后等待 FUND_NAV_RETRY_DELAY(默认 90s, 走 checkpoint 续传只补失败桶)重试一次;
+#   仍失败才告警, 并把 FAILED_FILES 清单落盘 data/alerts/fund_nav_upload_failed.json,
+#   下一轮(upload_r2.cmd_upload_fund_nav)读该清单**优先补传**; 全成功后自动清除。
+#   测试/演练开关(生产不设): FUND_NAV_UPLOAD_CMD 覆盖上传命令; FUND_NAV_UPLOAD_RETRY=0 关重试;
+#   FUND_NAV_RETRY_DELAY 覆盖等待秒; FUND_NAV_NOTIFY_DRY_RUN=1 让 notify 只打印不外发(§18 L48)。
+FAILED_LIST="$REPO/data/alerts/fund_nav_upload_failed.json"
+mkdir -p "$(dirname "$FAILED_LIST")"
+RETRY_DELAY="${FUND_NAV_RETRY_DELAY:-90}"
+case "$RETRY_DELAY" in ''|*[!0-9]*) RETRY_DELAY=90 ;; esac
+NOTIFY_DRY_ARGS=()
+[ "${FUND_NAV_NOTIFY_DRY_RUN:-0}" = "1" ] && NOTIFY_DRY_ARGS=(--dry-run)
+
+run_upload() {
+  if [ -n "${FUND_NAV_UPLOAD_CMD:-}" ]; then
+    bash -c "$FUND_NAV_UPLOAD_CMD" >> "$LOG" 2>&1
+  else
+    env R2_UPLOAD_LOCK_DOMAIN=fund_nav R2_UPLOAD_LOCK_TIMEOUT=1800 \
+      R2_BUSINESS_DATE="$BIZ_DATE" R2_SOURCE_CHANNEL=fund_nav_upload_async \
+      FUND_NAV_FAILED_LIST_PATH="$FAILED_LIST" \
+      "$PY" "$REPO/scripts/upload_r2.py" upload-fund-nav >> "$LOG" 2>&1
+  fi
+}
+
+last_failed_files() {
+  grep -o 'FAILED_FILES: .*' "$LOG" 2>/dev/null | tail -1 | sed 's/^FAILED_FILES: //'
+}
+
+write_failed_list() {  # $1 = 退出码; 取本次日志最后一条 FAILED_FILES 落盘(空则 files=[])
+  local _rc="$1" _files
+  _files="$(last_failed_files)"
+  "$PY" - "$FAILED_LIST" "$_rc" "$_files" >> "$LOG" 2>&1 <<'PYEOF'
+import datetime, json, os, sys
+path, rc, names = sys.argv[1], int(sys.argv[2]), [s.strip() for s in sys.argv[3].split(",") if s.strip()]
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump({"ts": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+               "rc": rc, "files": names}, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+PYEOF
+  local _pyrc=$?
+  if [ "$_pyrc" -ne 0 ]; then
+    echo "⚠ fund-nav 失败桶清单落盘失败(不阻断主链)" | tee -a "$LOG"
+  fi
+}
+
+run_upload
 rc=$?
+if [ "$rc" -ne 0 ] && [ "${FUND_NAV_UPLOAD_RETRY:-1}" != "0" ]; then
+  echo "↻ upload-fund-nav 首轮失败 rc=$rc, ${RETRY_DELAY}s 后并轮重试一次(checkpoint 续传只补失败桶)" | tee -a "$LOG"
+  write_failed_list "$rc"
+  sleep "$RETRY_DELAY"
+  run_upload
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    echo "✓ 并轮重试成功(首轮失败为瞬时故障, 本轮不告警); 失败桶清单已清除" | tee -a "$LOG"
+  fi
+fi
+
+if [ "$rc" -eq 0 ]; then
+  rm -f "$FAILED_LIST"   # 全成功 → 失败桶清单使命结束(覆盖 FUND_NAV_UPLOAD_CMD 演练路径)
+fi
+
 if [ "$rc" -ne 0 ]; then
-  echo "✗ upload-fund-nav 异步上传失败 rc=$rc (不静默, 走 notify 告警)" | tee -a "$LOG"
+  write_failed_list "$rc"
+  FAILED_NOW="$(last_failed_files)"
   MM_DD_HM=$(date '+%m-%d %H:%M')
   "$PY" "$REPO/scripts/notify.py" "[告警] fund-nav R2 异步上传失败 ${MM_DD_HM}" \
-    "fund_nav 异步上传失败(退出码 $rc)。R2 nav_bucket/ 前缀可能停留旧版, 前端「净值走势」懒加载读 R2 会拿到过期数据。<br>建议手动重试: cd $REPO && python scripts/upload_r2.py upload-fund-nav<br>日志: $LOG" \
+    "fund_nav 异步上传失败(退出码 $rc; 已并轮重试一次仍失败)。R2 nav_bucket/ 前缀可能停留旧版, 前端「净值走势」懒加载读 R2 会拿到过期数据。<br>失败桶: ${FAILED_NOW:-未知(见日志 FAILED_FILES)}<br>失败清单已落盘, 下一轮将优先补传: $FAILED_LIST<br>建议手动重试: cd $REPO && python scripts/upload_r2.py upload-fund-nav<br>日志: $LOG" \
     --severe --from-prefix "[告警]" --alert-issue "fund-nav异步上传失败" --alert-log "$LOG" \
-    --dedup-key "fund_nav_async_upload_fail" --dedup-window 3600 2>&1 | tee -a "$LOG" || true
+    --dedup-key "fund_nav_async_upload_fail" --dedup-window 3600 \
+    ${NOTIFY_DRY_ARGS[@]+"${NOTIFY_DRY_ARGS[@]}"} 2>&1 | tee -a "$LOG" || true
 fi
 
 # B 批(2026-11-14) journal 自愈步: 主链 rc 判定之后、exit 之前(设计报告 D3)。

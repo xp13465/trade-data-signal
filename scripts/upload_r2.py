@@ -2340,11 +2340,24 @@ def _read_checkpoint(ckpt_path):
         return {}, False
 
 
+def _prioritize_changed(changed, local_dir, priority_rels):
+    """把上次失败的桶排到待传清单最前(2026-11-30 批次2;纯函数, 便于单测)。
+
+    只影响**上传启动顺序**(8 线程 worker 按清单顺序取任务), 不改变增量判定/状态语义;
+    priority_rels 为空或全部命中不到时返回原清单(零行为变化)。
+    """
+    prio = {str(r) for r in (priority_rels or []) if str(r)}
+    if not prio:
+        return list(changed)
+    return sorted(changed, key=lambda p: (str(p.relative_to(local_dir)) not in prio,
+                                          str(p.relative_to(local_dir))))
+
+
 def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
                         fingerprint=None, exclude_fn=None, checkpoint_every=0,
                         resume_on_stale_marker=False,
                         dry_run=None, label=None, on_fail=None, payload_validator=None,
-                        force_verify_fn=None, confirmed_out=None):
+                        force_verify_fn=None, confirmed_out=None, priority_rels=None):
     """通用增量上传引擎(2026-09-15 R2 上传增量化, 12 通道复用; 参数化 etf-hist 先例全套机制)。
 
     一次实现, 12 通道共用; 机制逐条继承 cmd_upload_etf_hist(scripts/upload_r2.py 先例):
@@ -2454,6 +2467,13 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
 
     if any(f"{r2_prefix}/{p.relative_to(local_dir)}" in _OVERFIT_PAIR for p in changed):
         changed = sorted(set(changed) | {p for p in all_json if f"{r2_prefix}/{p.relative_to(local_dir)}" in _OVERFIT_PAIR})
+    # 2026-11-30 批次2: 上次失败桶优先补传(默认 None = 其余通道零行为变化)。
+    if priority_rels and changed:
+        _prio = {str(r) for r in priority_rels if str(r)}
+        _hits = sum(1 for p in changed if str(p.relative_to(local_dir)) in _prio)
+        if _hits:
+            changed = _prioritize_changed(changed, local_dir, _prio)
+            print(f"[{label}] 失败桶优先补传: {_hits} 个排在待传清单最前")
     now = _now()                                      # 可注入冻结的运行时刻(§18 L51)
     today_weekday = now.weekday()                     # Monday=0 ... Sunday=6
     # 进度文件提前读一次(§4 复用同一份, 不再二次读盘): marker 判定必须先知道「有没有可用进度」。
@@ -2902,6 +2922,39 @@ def cmd_upload_etf_hist():
     purge_cache(uploaded_keys, cache_prefix="/r2/")
 
 
+def _fund_nav_failed_list_path() -> Path:
+    """fund-nav 上次失败桶清单(由 fund_nav_upload_async.sh 落盘; 2026-11-30 批次2)。
+
+    优先读 `FUND_NAV_FAILED_LIST_PATH`(异步脚本显式传入 = 与它写盘同一路径, 防
+    REPO 未 export 时 STATIC_DIR 根与 shell 的 $REPO 不是同一棵树); 缺省按数据根推导。
+    """
+    override = os.environ.get("FUND_NAV_FAILED_LIST_PATH")
+    if override:
+        return Path(override)
+    return STATIC_DIR.parent / "data" / "alerts" / "fund_nav_upload_failed.json"
+
+
+def _load_fund_nav_priority():
+    """读上次失败桶清单 → 待优先补传的桶文件名列表; 缺失/损坏一律返回 [](fail-open)。"""
+    p = _fund_nav_failed_list_path()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, list):
+        return []
+    return [str(f) for f in files if isinstance(f, str) and f and "/" not in f and "\\" not in f]
+
+
+def _clear_fund_nav_failed_list() -> None:
+    """上传全成功后清除失败清单(只有本函数调用方 = 全成功返回路径)。"""
+    try:
+        _fund_nav_failed_list_path().unlink(missing_ok=True)
+    except OSError as e:  # noqa: BLE001
+        print(f"[fund-nav] ⚠ 失败清单清理失败(下次仍是优先清单, 无害): {e}", file=sys.stderr)
+
+
 def cmd_upload_fund_nav():
     """上传 static-site/data/nav_bucket/*.json 到 R2 nav_bucket/ 前缀(#11 基金弹窗净值走势, 2026-08-25)。
 
@@ -2933,10 +2986,18 @@ def cmd_upload_fund_nav():
     nav_dir = STATIC_DIR / "data/nav_bucket"
     if not any(f.exists() for f in nav_dir.glob("*.json")):
         sys.exit(f"无 nav_bucket json: {nav_dir} (先跑 scripts/export_fund_nav.py 生成)")
+    # 2026-11-30 批次2: 上次失败桶优先补传(清单由异步脚本失败轮落盘; 读不到=空清单零行为变化)。
+    # 只有全成功才会从 _incremental_upload 正常返回 → 返回后清清单; 失败走引擎内 sys.exit(1),
+    # 清单保留给下一轮(异步脚本失败轮会刷新内容)。宁多传不漏传语义不变。
+    priority = _load_fund_nav_priority()
+    if priority:
+        print(f"[fund-nav] 读取上次失败桶清单 {len(priority)} 个, 本轮优先补传: "
+              f"{', '.join(priority[:10])}{' …' if len(priority) > 10 else ''}")
     # 失败时引擎内部已 print FAILED_FILES + exit 1(宁多传不漏传, checkpoint 续传语义在引擎内)
     _incremental_upload(
         nav_dir, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json",
-        checkpoint_every=500, label="fund-nav")
+        checkpoint_every=500, label="fund-nav", priority_rels=priority)
+    _clear_fund_nav_failed_list()
     # 不调 purge_cache(F3): 见 docstring。
 
 

@@ -71,6 +71,13 @@ FE_ERR_SEVERE_THRESHOLD = 20
 FAILED_UNITS_DEDUP_KEY = "failed_units_patrol"                        # #196① 云上 failed-unit 巡检首报通道
 FAILED_UNITS_ESCALATED_DEDUP_KEY = "failed_units_patrol_escalated"   # 连续 N 天异常升级档独立 key(不占首日窗)
 FAILED_UNITS_ESCALATE_DAYS = 3                                       # #196③ 用户拍板: 连续 3 天仍异常 → critical
+# 2026-11-30 批次2(体检 b.md P1-1 告警量治理): 同一 failed-units 集合**重复出现**(含
+# unit 反复 fail→clear→fail 的振荡, 集合签名 A→B→A)在窗口内已「首报直发」过 ⇒ 后续
+# 不再直发 critical, 转「只跑升级档 + 并入当日摘要」。窗口 7 天与 ESCALATE_ROLLING_WINDOW_DAYS
+# 对齐(同一观测尺度); 历史记录有界保留(见 check_failed_units._write_sig_state), 防状态膨胀。
+FAILED_UNITS_REPEAT_DIGEST_WINDOW_SECONDS = 7 * 86400
+# 两道闸的关系: 抖动抑制(FAILED_UNITS_ADDED_JITTER_WINDOW, 24h)内同集合重复 → 直接静默;
+# 24h~7d 重复 → 并入当日摘要(本文窗口); 超 7 天视为新事件直发。
 PATROL_DRIFT_DEDUP_KEY = "cloud_unit_patrol_drift"                   # #191 cloud_unit_patrol.sh 漂移首报 key(与脚本字面量一致)
 PATROL_DRIFT_ESCALATED_DEDUP_KEY = "cloud_unit_patrol_drift_escalated"  # 连续 N 天漂移升级档独立 key
 PATROL_DRIFT_ESCALATE_DAYS = 3                                       # #196③: patrol 连续 3 天仍漂移 → critical
@@ -223,6 +230,31 @@ def failed_units_identity(failed_units, watchman_problems=None) -> list:
     return out
 
 
+def _signature_recently_alerted(state: dict, signature: str, now) -> bool:
+    """该集合签名是否在 FAILED_UNITS_REPEAT_DIGEST_WINDOW_SECONDS 内被**直发**过。
+
+    读 check_failed_units._write_sig_state 维护的 `alerted_sigs`(有界列表:
+    [{"sig": <集合签名>, "at": "YYYY-MM-DD HH:MM:SS"}])。now=None/结构缺失/时间解析
+    失败一律返回 False(=没有证据 ⇒ 按新集合直发, fail-open 宁多勿吞)。
+    """
+    if now is None or not signature:
+        return False
+    entries = state.get("alerted_sigs")
+    if not isinstance(entries, list):
+        return False
+    for e in entries:
+        if not isinstance(e, dict) or str(e.get("sig") or "") != signature:
+            continue
+        try:
+            at = datetime.strptime(str(e.get("at") or ""), "%Y-%m-%d %H:%M:%S")
+        except (ValueError, TypeError):
+            continue
+        age = (now - at).total_seconds()
+        if 0 <= age < FAILED_UNITS_REPEAT_DIGEST_WINDOW_SECONDS:
+            return True
+    return False
+
+
 def failed_units_daily_judge(state: dict, signature: str, items, today_str: str, now=None) -> tuple:
     """#240 ② 方向感知每日判定(纯函数, 不碰 I/O)。返回 (send: bool, reason: str)。
 
@@ -237,6 +269,8 @@ def failed_units_daily_judge(state: dict, signature: str, items, today_str: str,
               "added-jitter"(同集合二次新增→静默) / "shrunk"(只有移除→静默) /
               "changed"(迁移期无成员快照→保守照报) /
               "same-set-prev-day"(跨日且集合与上次真发出的完全一致 → 不直发, 只升级档+摘要) /
+              "repeat-set-digest"(同一集合 7 天内已直发过、后又因振荡/复现再次成为待报集合
+                                  → 不直发, 只升级档+摘要) /
               "daily-first"(今日首报) / "same-set-same-day"(当日同集合重复→跳过)}。
     """
     if not signature:
@@ -261,6 +295,10 @@ def failed_units_daily_judge(state: dict, signature: str, items, today_str: str,
                         return False, "added-jitter"
                 except (ValueError, TypeError):
                     pass
+            # 2026-11-30 批次2: 同一集合 7 天内已直发过(振荡 A→B→A / 跨日复现) ⇒ 不直发,
+            # 转「升级档 + 并入当日摘要」(首报直发、后续并入摘要, 与体检 b.md P1-1 建议一致)。
+            if _signature_recently_alerted(state, signature, now):
+                return True, "repeat-set-digest"
             return True, "added"
         if _prev - _cur:
             return False, "shrunk"
@@ -268,6 +306,8 @@ def failed_units_daily_judge(state: dict, signature: str, items, today_str: str,
     else:
         # 迁移期(旧状态无成员快照): 方向不可判 → 按签名判「变没变」, 变了保守照报(fail-open)
         if signature != prev_sig:
+            if _signature_recently_alerted(state, signature, now):
+                return True, "repeat-set-digest"
             return True, "changed"
     if last_alert_date != today_str:
         # ★2(批次2, 2026-10-28): 跨日「集合与上次**真发出**的完全相同」不再直发。
