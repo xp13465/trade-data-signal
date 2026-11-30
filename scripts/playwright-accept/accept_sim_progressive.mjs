@@ -88,7 +88,7 @@ const stateEarly = await page.evaluate(() => {
     allHistReady: window._simAllHistReady, allHistLoading: window._simAllHistLoading,
     startD: (document.querySelector(".rule-modal:not(.hidden) .sim-date-start") || {}).value || "",
     endD: (document.querySelector(".rule-modal:not(.hidden) .sim-date-end") || {}).value || "",
-    fallback: window._simFullFallback,
+    loadErr: window._simKellyLoadErr,
   };
   window.__dbg = dbg;
   return {

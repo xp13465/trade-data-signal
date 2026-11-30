@@ -142,6 +142,25 @@ function isBootstrapDataKey(key) {
   return /^data\/(?:overview|boot|signals_today)\.json$/.test(key);
 }
 
+// P3-1(2026-11-30,用户已授权): 引导数据 JSON「收盘后窗口」边缘缓存。
+// 窗口 = 北京时间(UTC+8) 周六/周日全天, 或工作日 17:00-次日 08:30; 其余时段(含交易日盘中 08:30-17:00)保持 no-store。
+// 窗口内 boot/overview/signals_today 统一 max-age=300(300s 上限): 三者是同一首屏合同、
+// signals_today 与 overview 是同一份数据的两个消费入口(§22), 必须同时效, 不能只缓存其中一个。
+// 数据重传时各上传通道(upload_r2.py all-data/turnover 等)对本次上传 key 调 /api/purge-cache,
+// 窗口内最长 5 分钟旧版即被清除; 盘中 no-store 的新鲜度契约不变。
+// 注意: 本窗口只影响 Cache-Control 响应头, 不触碰版本串/资源 URL(§24 前端部署防撕裂不受影响)。
+const BOOTSTRAP_CLOSED_TTL = 300;
+export function isBeijingClosedWindow(nowMs) {
+  const t = (nowMs == null ? Date.now() : nowMs) + 8 * 3600 * 1000;
+  const d = new Date(t);
+  const dow = d.getUTCDay(); // 0=周日 6=周六
+  const min = d.getUTCHours() * 60 + d.getUTCMinutes();
+  return dow === 0 || dow === 6 || min >= 17 * 60 || min < 8 * 60 + 30;
+}
+function bootstrapTtl(nowMs) {
+  return isBeijingClosedWindow(nowMs) ? BOOTSTRAP_CLOSED_TTL : 0;
+}
+
 // /r2/* 代理路由（P0-4 2026-08-08）：R2 binding 直读 + Cache API 边缘缓存 1h。
 // 原直链 ssd.fx8.store（R2 public bucket）cf-cache-status DYNAMIC 每次回源 ~1s；
 // 改走 Worker 代理后二次请求边缘 HIT ~50ms。R2 key = pathname 去掉 /r2/ 前缀。
@@ -163,7 +182,8 @@ async function r2ProxyHandler(request, env, ctx, url) {
   //   同语义，一并 no-store；否则每日上传后 CF 边缘按 max-age=3600 缓存旧桶最长 1h +
   //   upload 跳过 purge → 前端读到旧净值（§22 数据一致性）。
   // Cache API delete 只清执行节点，不能靠上传端的单节点 purge 保证首屏副本新鲜度。
-  const noEdgeCache = isBootstrapDataKey(key) || key.startsWith('fund_nav/') || key.startsWith('nav_bucket/');
+  const noEdgeCache = (isBootstrapDataKey(key) && !isBeijingClosedWindow()) ||
+    key.startsWith('fund_nav/') || key.startsWith('nav_bucket/');
   // 1. 边缘缓存命中（key 用 pathname 剥离 query，?_=Date.now() 不影响命中；noEdgeCache 跳过）
   const cacheKey = new Request(url.origin + url.pathname);
   if (!noEdgeCache) {
@@ -188,7 +208,8 @@ async function r2ProxyHandler(request, env, ctx, url) {
   const headers = new Headers();
   object.writeHttpMetadata(headers);
   headers.set('etag', object.httpEtag);
-  headers.set('Cache-Control', noEdgeCache ? 'no-store, max-age=0' : 'public, max-age=3600');
+  headers.set('Cache-Control', noEdgeCache ? 'no-store, max-age=0'
+    : (isBootstrapDataKey(key) ? `public, max-age=${BOOTSTRAP_CLOSED_TTL}` : 'public, max-age=3600'));
   headers.set('Access-Control-Allow-Origin', '*');
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
   const response = new Response(object.body, { headers });
@@ -202,8 +223,9 @@ async function r2ProxyHandler(request, env, ctx, url) {
 // R2 404 回退 ASSETS（静态文件兜底，如 fund_score_top.json R2 key 在 fund_score/ 前缀）。
 // Cache API 边缘缓存 + 分层 TTL + /api/purge-cache 主动清除（上传新数据后调）。
 // 和 /r2/ 代理区分：/data/ 是前端原生 URL rewrite（0 改动），/r2/ 保留给大 range 直链。
-function dataCacheTtl(pathname) {
-  if (isBootstrapDataKey(decodeURIComponent(pathname.slice(1)))) return 0;
+export function dataCacheTtl(pathname, nowMs) {
+  // P3-1: 引导数据 JSON 按收盘后窗口给 300s, 盘中 0(no-store); 其余规则不变。
+  if (isBootstrapDataKey(decodeURIComponent(pathname.slice(1)))) return bootstrapTtl(nowMs);
   // NO_CACHE(ttl=0)：盘中高频关键文件，不查不写 edge cache，每次回源 R2。
   //   根治 R2 迁移后 PURGE_SECRET 手动部署丢失致 edge cache 旧版(max-age=14400)4h 残留事故(2026-08-09)：
   //   overview/intraday_snapshot/board_etf_map 是数据一致性核心文件，stale 不可接受。

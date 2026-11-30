@@ -4062,6 +4062,11 @@ def _data_cache_ttl(pathname):
     """镜像 worker/headers.js dataCacheTtl 判定 /data/<name>.json 的 edge cache TTL 秒数。
 
     返回 0(no-cache)/60/600/3600(秒)。与 worker/headers.js dataCacheTtl 逐行对应。
+
+    P3-1(2026-11-30) 补: worker 对首屏合同 boot/overview/signals_today 增加「收盘后窗口」TTL=300s
+    (北京时间周末全天或 17:00-次日 08:30), 盘中仍 0。300 不落本函数的低频 3600 档 ⇒ 不靠本函数 purge;
+    这三个文件每次重传时由各上传通道(upload-all-data / upload-turnover)对本次实际上传 key 调
+    purge_cache(prefix="/") 清 /data/ rewrite 路由边缘缓存, 无旧版残留窗口。
     """
     import re as _re
     if _re.search(r'^/data/(?:overview|intraday_snapshot|board_etf_map|daily_brief|'

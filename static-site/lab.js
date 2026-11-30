@@ -8597,9 +8597,10 @@ async function _kellyRunRecompute(host, loadingHtml, onResult, onDone, silent) {
   onDone(host);
 }
 
-// sigkelly 分片加载模块(2026-08-28): recent.json 首屏快速预览 + 全量兜底 + 合并各年数据
-var _labKellyFullFallback = false;     // 分片链路失败已回退全量(true 后跳过分片逻辑)
-var _labKellyLoadErr = null;           // 加载错误信息
+// sigkelly 分片加载模块(2026-08-28): 按年分片 + 两阶段渐进; P2-3(2026-11-30) 分片失败按年重试,
+// 不再回退 69MB/95MB 全量 signal_kelly_trades*.json(弱网最坏不再多下整份全量)。
+var _labKellyLoadErr = null;           // 加载错误信息(致命: 近1年两片失败)
+var _labKellyAllWarn = "";             // 非致命: 阶段2 部分年份分片失败提示(已渲染的近1年不受影响, 后台自动重试)
 var _labKellyLoadProgress = { done: 0, total: 16, lastYear: "" }; // 分片加载进度(「计算中」占位显示用, 2026-08-29 小步2)
 // ===== 渐进两阶段加载状态机(2026-09-06 #100, 评估见 docs/kelly/analysis/sigkelly-progressive-y1-load-20260904.md §③ 最小方案) =====
 // 阶段1: 先拉近1年两片(2025+2026) → state.labSigKellyTradesData=两片合并(y1 窗口基笔 100% 落这两片, 已实证)
@@ -8632,7 +8633,6 @@ function _labKellyBuyBasis() { return state.labSigKellyBuyBasis || "next_day_ope
 function _labKellyIsSdc() { return _labKellyBuyBasis() === "signal_day_close"; }
 function _labKellyTradesBaseName() { return _labKellyIsSdc() ? "signal_kelly_trades_sdc" : "signal_kelly_trades"; }
 function _labKellyTradesPartsName(year) { return _labKellyTradesBaseName() + "_parts/t" + year + ".json"; }
-function _labKellyTradesFullName() { return _labKellyTradesBaseName() + ".json"; }
 function _labKellySummaryName() { return _labKellyIsSdc() ? "signal_kelly_backtest_sdc" : "signal_kelly_backtest"; }
 function _labKellyEnsureBuyBasis() {
   if (state.labSigKellyBuyBasis) return;
@@ -8653,7 +8653,6 @@ async function _labKellySetBuyBasis(basis) {
   state.labSigKellyTradesData = null;
   state.labSigKellyTradeDims = null;
   state.labSigKellyFeeStats = null;
-  _labKellyFullFallback = false;
   _labKellyY1Ready = false;
   _labKellyAllReady = false;
   _labKellyY1Rendered = false;
@@ -8661,6 +8660,7 @@ async function _labKellySetBuyBasis(basis) {
   _labKellyShardStore = {};
   _labKellyLoadProgress = { done: 0, total: _labKellyAllYears.length, lastYear: "" };
   _labKellyLoadErr = null;
+  _labKellyAllWarn = "";
   _labKellyAllBackgroundRunning = false;
   _labKellyRetryAt = 0;
   state.kellyLossFeatReadyApplied = false;  // 特征就绪补渲单向阀重置(新口径数据可再补渲)
@@ -8763,26 +8763,6 @@ function _labKellyMergeShards(shards) {
   }
   return { fields: first.fields, fIdx: first.fIdx, quadrants: quadrants };
 }
-// 全量兜底
-async function _labKellyLoadFull() {
-  var _ep = _labKellyEpoch;   // #91 口径代际: 捕获入参时代际, 写回前校验(切口径后旧口径全量兜底不覆盖新口径数据)
-  try {
-    console.warn("[sigkelly] 分片加载失败, 回退全量 " + _labKellyTradesFullName() + "(约69MB)");
-    var tr = await _labKellyFetchTrades(_labKellyTradesFullName());
-    if (_ep !== _labKellyEpoch) return false; // 口径已切: 丢弃旧口径全量兜底结果
-    state.labSigKellyTradesData = _labKellyParseTrades(tr);
-    _labKellyFullFallback = true;
-    // 全量兜底=覆盖全史, 两阶段就绪状态全置位(此后所有周期都走全量/就绪判定, 不再触发两片渐进)(#100 2026-09-06)
-    _labKellyY1Ready = true;
-    _labKellyAllReady = true;
-    return true;
-  } catch (e) {
-    _labKellyLoadErr = e && e.message ? e.message : String(e);
-    // 全量兜底失败不清已合并在册的分片数据(y1 或阶段2 已合并的): 保留让近1年/y1 周期仍可渲染,
-    //   且短路判定(下方/Ensure 的 `&& state.labSigKellyTradesData`)不会因 flag 已置位而误短路 → 重试能重新走加载链路(#100 F2-A 回归)
-    return false;
-  }
-}
 // localStorage 缓存: _labKellySetCache 用于 recent.json 版本标记(不含合并后全量数据)
 function _labKellySetCache(name, data, meta) {
   try {
@@ -8795,7 +8775,6 @@ function _labKellySetCache(name, data, meta) {
 }
 // 加载各年数据(当年为 recent.json)并合并成完整数据 —— 两阶段渐进加载(#100 2026-09-06, 评估 docs/kelly/analysis/sigkelly-progressive-y1-load-20260904.md §③ 最小方案)
 async function _labKellyLoadYearParts() {
-  if (_labKellyFullFallback && state.labSigKellyTradesData) return true;
   // 阶段2 已完成 → 全量数据在册, 直接返回(不重复网络请求)
   if (_labKellyAllReady && state.labSigKellyTradesData) return true;
   // 阶段1 已完成 → 近1年两片已合并在册, 直接返回(不重复网络请求)
@@ -8810,9 +8789,12 @@ async function _labKellyLoadYearParts() {
     var y1Fail = [];
     for (var yi = 0; yi < y1Res.length; yi++) if (!y1Res[yi].ok) y1Fail.push(y1Res[yi].year);
     if (y1Fail.length > 0) {
-      // 近1年两片重试仍失败 → 不再用不完整数据渲染, 回退全量(比静默丢年+假全信号更诚实, §22)
-      console.warn("[sigkelly] 近1年分片 t" + y1Fail.join(",") + " 重试后仍失败, 回退全量 " + _labKellyTradesFullName() + "(约69MB)");
-      return await _labKellyLoadFull();
+      // P2-3(2026-11-30): 近1年两片已按年重试(每片 3 次 × R2/CF/SSD 三腿)仍失败 → 显式报错+可重试,
+      //   不再回退 69MB 全量文件(弱网下全量可能同样拉不完, 且移动端多下几十 MB)。不静默丢年、不显示残缺数(§23.15)。
+      console.warn("[sigkelly] 近1年分片 t" + y1Fail.join(",") + " 重试后仍失败, 停止加载(不回退全量)");
+      if (_ep !== _labKellyEpoch) return false; // #91 切档后不写旧口径错误
+      _labKellyLoadErr = "近1年分片 t" + y1Fail.join(",") + " 加载失败(已重试)。为避免下载约 69MB 全量大文件已停止;请检查网络后重试。";
+      return false;
     }
     if (_ep !== _labKellyEpoch) return false; // 口径已切: 丢弃旧口径阶段1 结果(不写分片store/loadedYears/tradesData)
     // 两片都成功才合并近1年数据并缓存分片(阶段2 全量合并需所有分片原始数据)
@@ -8826,9 +8808,10 @@ async function _labKellyLoadYearParts() {
     _labKellyLoadAllBackground();
     return true;
   } catch (e) {
-    _labKellyLoadErr = e && e.message ? e.message : String(e);
-    console.error("[sigkelly] 分片加载失败, 回退全量:", e);
-    return await _labKellyLoadFull();
+    if (_ep !== _labKellyEpoch) return false; // #91 切档后不写旧口径错误
+    _labKellyLoadErr = (e && e.message ? e.message : String(e)) + " (分片加载异常, 已停止; 不回退全量大文件)";
+    console.error("[sigkelly] 分片加载异常, 已停止(不回退全量):", e);
+    return false;
   }
 }
 
@@ -8847,7 +8830,7 @@ function _labKellyFetchYears(years) {
         return { year: y, ok: true, data: parsed };
       })
       .catch(function (e) {
-        console.warn("[sigkelly] t" + y + " 重试后仍失败(将回退全量):", e);
+        console.warn("[sigkelly] t" + y + " 重试后仍失败:", e);
         _labKellyLoadProgress.done += 1;   // 每片最终仍推进一次进度(16片尝试完毕)
         _labKellyLoadProgress.lastYear = y;
         _labKellyProgressTickUI();
@@ -8863,21 +8846,23 @@ function _labKellyLoadAllBackground() {
   if (_labKellyAllBackgroundRunning) return;
   _labKellyAllBackgroundRunning = true;
   _labKellyLoadAllBackgroundRun().catch(function (e) {
-    _labKellyLoadErr = e && e.message ? e.message : String(e);
-    console.error("[sigkelly] 阶段2 后台全量加载失败:", e);
+    // 阶段2 是后台补全, 失败不阻断已渲染的近1年数据; 记非致命提示, 长周期读取时 _labKellyMaybeResumeAllBackground 自动重试。
+    _labKellyAllWarn = "阶段2 后台补全异常, 稍后自动重试";
+    console.error("[sigkelly] 阶段2 后台加载异常(已渲染数据保留):", e);
   }).then(function () {
     _labKellyAllBackgroundRunning = false;
   });
 }
-// 自愈重触发(#100 同类边缘 2026-09-06): 阶段2 后台分片失败且全量兜底也失败时, _labKellyAllBackgroundRunning 已复位(false)但
-//   无任何入口再重触发阶段2 → 长周期永久占位「全量分片加载中」永不补齐, 只能刷新。本函数在「长周期(非 y1)被读取」的必经判定点
-//   _labKellyPeriodIsReady 里调用: 满足「y1 在册 + 全量未就绪 + 后台未在跑 + 冷却期已过」→ 重触发后台加载继续补齐。
+// 自愈重触发(#100 同类边缘 2026-09-06; P2-3 2026-11-30 起阶段2 失败不再回退全量, 改由本函数按年补齐):
+//   阶段2 后台分片失败时 _labKellyAllBackgroundRunning 已复位(false)但无任何入口再重触发阶段2 →
+//   长周期永久占位永不补齐, 只能刷新。本函数在「长周期(非 y1)被读取」的必经判定点 _labKellyPeriodIsReady 里调用:
+//   满足「y1 在册 + 全量未就绪 + 后台未在跑 + 冷却期已过」→ 重触发后台加载继续补齐。
 //   防无限重试风暴: 每次重触发即置 _labKellyRetryAt 冷却时间戳, 冷却期内(15s)不再重触发。
 //   重试网络开销: 阶段1 已加载的 2 片在 _labKellyLoadedYears 里, restYears 计算会排除不重拉;
 //   阶段2 部分成功片只进 _labKellyShardStore(loadedYears 仅在全量合并成功时置 allYears), 重试会重拉,
 //   但合并复用 store 已存数据, 正确性不受影响(弱网兜底场景可接受)。
 function _labKellyMaybeResumeAllBackground() {
-  if (_labKellyAllReady || _labKellyFullFallback) return;
+  if (_labKellyAllReady) return;
   if (_labKellyAllBackgroundRunning) return;
   if (!_labKellyY1Ready || !state.labSigKellyTradesData) return;
   if (Date.now() < _labKellyRetryAt) return; // 冷却期内: 不频繁重试(弱网防风暴)
@@ -8885,7 +8870,7 @@ function _labKellyMaybeResumeAllBackground() {
   _labKellyLoadAllBackground();
 }
 async function _labKellyLoadAllBackgroundRun() {
-  if (_labKellyFullFallback || _labKellyAllReady) return;
+  if (_labKellyAllReady) return;
   var _ep = _labKellyEpoch;   // #91 口径代际: 捕获入参时代际, 分片入store/最终写回前校验(切口径后旧口径阶段2 不污染新口径分片store/不覆盖新口径数据)
   // 剩余年份 = 全量清单 - 已加载(渐进两阶段共用同一 store, 任何已加载年份不再重复拉)
   var restYears = [];
@@ -8901,11 +8886,10 @@ async function _labKellyLoadAllBackgroundRun() {
     else _labKellyShardStore[res[fi].year] = res[fi].data;
   }
   if (failNames.length > 0) {
-    // 阶段2 有片重试仍失败 → 不回退已渲染的 y1, 直接兜底全量(诚实回退, §22)
-    console.warn("[sigkelly] 阶段2 分片 t" + failNames.join(",") + " 重试后仍失败, 回退全量 " + _labKellyTradesFullName() + "(约69MB)");
-    await _labKellyLoadFull();
-    if (_ep !== _labKellyEpoch) return;
-    _labKellyOnAllReady();
+    // P2-3(2026-11-30): 阶段2 有片按年重试仍失败 → 保留已渲染的近1年数据(不回退 69MB 全量),
+    //   长周期继续显示「计算中」占位(不显残缺数 §23.15); 记非致命提示并允许 _labKellyMaybeResumeAllBackground 自动重试。
+    console.warn("[sigkelly] 阶段2 分片 t" + failNames.join(",") + " 重试后仍失败, 保留近1年数据, 不回退全量");
+    _labKellyAllWarn = "部分历史年份(t" + failNames.join(",t") + ")加载失败, 长周期数据稍后自动重试补齐";
     return;
   }
   // 全部 16 片都成功 → 按 _labKellyAllYears 顺序合并全量(_labKellyMergeShards 顺序无关也安全)
@@ -8919,6 +8903,7 @@ async function _labKellyLoadAllBackgroundRun() {
   _labKellyLoadedYears = _labKellyAllYears.slice();
   state.labSigKellyTradesData = fullMerged;
   _labKellyAllReady = true;
+  _labKellyAllWarn = "";
   _labKellyOnAllReady();
 }
 
@@ -8936,9 +8921,9 @@ function _labKellyOnAllReady() {
 }
 
 // 周期就绪判定(未就绪周期渲染层只显示占位, 不显示残缺数 §23.15):
-//   全量就绪/兜底=全周期就绪; 否则当前已加载分片数 ≥ 该周期所需片数才就绪(y1=2/y3=4/y5=6/y10=11/all=16, 评估实证)
+//   全量就绪=全周期就绪; 否则当前已加载分片数 ≥ 该周期所需片数才就绪(y1=2/y3=4/y5=6/y10=11/all=16, 评估实证)
 function _labKellyPeriodIsReady(periodKey) {
-  if (_labKellyFullFallback || _labKellyAllReady) return true;
+  if (_labKellyAllReady) return true;
   if (!_labKellyY1Ready) return false;                        // 阶段1 未完成: 所有周期视为未就绪(保守, 走静态/cache 逻辑)
   // #100 同类边缘自愈钩子(2026-09-06): 本判定是「长周期(非 y1)被读取」的必经点 → 让后台失败后能自动续跑补齐,
   //   不再永久占位只能刷新(函数内部有 _labKellyAllBackgroundRunning 防重入 + 15s 冷却防风暴, 见定义)
@@ -8954,6 +8939,8 @@ function _labKellyPeriodIsReady(periodKey) {
 //   默认周期=y1, 阶段1 两片就绪即渲染 y1(评估实证 y1 窗口基笔 100% 落 2025+2026 两片), 阶段2 是后台补全不阻塞。
 function _labKellyProgStr() {
   var p = _labKellyLoadProgress;
+  // P2-3(2026-11-30): 阶段2 部分年份失败时, 长周期占位显示明示的降级提示(自动重试中), 不静默停在「计算中」。
+  if (_labKellyY1Ready && !_labKellyAllReady && _labKellyAllWarn) return " · " + _labKellyAllWarn;
   if (!p || !p.total || p.done >= p.total) return "";
   if (!_labKellyY1Ready) {
     // 阶段1: 近1年两片加载中(默认 y1 视图片到即可渲染)
@@ -8979,10 +8966,9 @@ function _labKellyProgressTickUI() {
 // 返回 Promise<true>就绪 / <false>失败(错误已记录在 _labKellyLoadErr)
 // 内存态(state.labSigKellyTradesData)已就绪时直接返回,不重复网络请求。
 async function _labKellyTradesEnsure(opt) {
-  if (state.labSigKellyTradesData && !_labKellyFullFallback) return true; // 已就绪
-  if (_labKellyFullFallback) return !!state.labSigKellyTradesData;
+  if (state.labSigKellyTradesData) return true; // 已就绪(近1年两片或全量合并均在此)
 
-  // 加载完整分片数据(recent + t2011-t2026 合并, localStorage 不缓存合并后全量)
+  // 加载完整分片数据(近1年两片 → 后台补齐其余年份, localStorage 不缓存合并后全量)
   return await _labKellyLoadYearParts();
 }
 
@@ -13178,13 +13164,14 @@ async function _openSigKellyTradesModal(quadKey, modeKey, period) {
     if (!ok) {
       overlay.innerHTML = `<div class="lab-sigkelly-modal"><div class="lab-custom-error"><div class="lab-custom-error-title">⚠️ 交易记录加载失败</div><div class="lab-custom-error-detail">${_labKellyLoadErr || "unknown"}</div><button type="button" class="lab-custom-retry">重试</button></div></div>`;
       overlay.querySelector(".lab-custom-retry").onclick = () => {
-        // #100 F2-A: 重试必须重置整个两阶段状态机(不只 data/dims/FullFallback), 否则 _labKellyY1Ready 残留 true 会
+        // #100 F2-A: 重试必须重置整个两阶段状态机(不只 data/dims/就绪标志), 否则 _labKellyY1Ready 残留 true 会
         //   让 _labKellyLoadYearParts 短路(return false)不再重新加载 → 卡死只能刷新; 重置后重试真正重新走加载链路
         // batch2(2026-09-19, reviewer 防御位): 同步重置 y1 就地渲染单向阀——弱网下阶段1 完成后曾就地渲染过 y1
         //   (Y1Rendered=true)时, 不重置则重试后的阶段1(y1Ready 重新=true)不再触发 y1 就地渲染, 静默丢 y1 首屏快速预览。
         state.labSigKellyTradesData = null; state.labSigKellyTradeDims = null;
-        _labKellyFullFallback = false; _labKellyY1Ready = false; _labKellyAllReady = false;
+        _labKellyY1Ready = false; _labKellyAllReady = false;
         _labKellyY1Rendered = false;
+        _labKellyLoadErr = null; _labKellyAllWarn = ""; _labKellyRetryAt = 0;
         _openSigKellyTradesModal(quadKey, modeKey, period);
       };
       return;

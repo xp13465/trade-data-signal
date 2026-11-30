@@ -101,8 +101,9 @@ function loadLabScript() {
   return _labScriptPromise;
 }
 
-// P2-5: echarts.min.js 按 tab 懒加载（首屏不下载 615KB echarts，省 76% 首屏 JS）
-// index.html 不再预加载 echarts.min.js，renderTab 触发时才 dynamic 注入。
+// P2-5: echarts.min.js 按需懒加载（首屏不下载 echarts）
+// index.html 不再预加载 echarts.min.js；market/sentiment/fund/lab 各自 render 入口 await，
+// overview 默认轻量 SVG 零 echarts(P2-1 2026-11-30)，仅显式关闭轻量图表时才加载。
 // 版本号 URL 由 <meta name="echarts-asset-url"> 持有（bump 同 script 标签机制注入 ?v= 破缓存）。
 let _echartsScriptPromise = null;
 function loadEcharts() {
@@ -2748,7 +2749,8 @@ async function _appendOverfitCard(colA2, r, snap) {
     });
   }
   try {
-    await loadEcharts();
+    // P2-1(2026-11-30): 轻量图表默认零 echarts, 本卡两图走 _lwSetup 的 SVG 渲染;仅轻量关闭(回落 echarts)才加载。
+    if (!siteCfg("charts.lightweight", true)) await loadEcharts();
     // v1.1.5: 走共享 promise(_fetchOverfitMonitor, 与首页枯竭 chip 同一份数据防 27MB 双拉; 失败语义不变)
     const data = await _fetchOverfitMonitor();
     if (!data || !data.accuracy || !data.overfit) throw new Error("overfit 数据不完整");
@@ -3620,7 +3622,8 @@ function _bindSigSwitchRow(sigCard) {
 // 用全历史真实信号交易记录(2011-2026 全历史 27万条), 按当前
 // AI降亏过滤 / AI仓位建议K档 / 交易模式(A-I) / 费率设置, 实时过滤并算出费后逐笔盈亏与累积收益。
 // 数据分片加载: 打开只拉 recent.json 热区片(最近约60天, ≤3MB 秒开); 提交范围超出热区时按年并行拉
-// signal_kelly_trades_parts/t{YYYY}.json(模块级缓存); 任一分片失败回退全量 signal_kelly_trades.json(老路径兜底)。
+// signal_kelly_trades_parts/t{YYYY}.json(模块级缓存); 分片失败先按年重试,仍失败则显式报错+可重试
+// (P2-3 2026-11-30: 不再回退 95MB 全量 signal_kelly_trades.json, 移动端/弱网最坏不再多下约 95MB)。
 // 纯新增展示, 不引用 lab.js 任何全局函数(首页不加载 lab.js, 引用会运行时报错), 自带轻量版过滤逻辑。
 // 降亏判定: 与首页降亏判定在 trades 侧等价(v1.1.7 起首页默认=s06 动态组合; v1.1.5~v1.1.6 默认=NEW14 十四键; _AI_MACRO_FILTER_NAMES 保留作老兜底映射)——
 //   本弹窗直接复用 lab.js _kellyDefaultFilters 默认勾选键集(v1.1.5 起=new14·NEW14 十四键, 见 lab.js 默认勾选迁移段),
@@ -3633,11 +3636,10 @@ var _simKellyLoading = false;
 var _simBasisGen = 0;         // #72 买入口径切档代际: 切档+1, 作废旧口径 in-flight 加载的写回(防跨口径串数据)
 var _simKellyLoadErr = null;
 // 分片加载(2026-08-22): 打开弹窗只拉 recent.json 热区片秒开; 提交范围超出热区时按年并行拉 t{YYYY}.json。
-// 两策略互斥(热区内只用 recent / 超出只用年片覆盖), 合并不重复计数。任一分片失败回退拉全量(老路径兜底)。
+// 两策略互斥(热区内只用 recent / 超出只用年片覆盖), 合并不重复计数。分片失败按年重试,仍失败显式报错。
 var _simPartsCache = new Map();  // "recent" | "t2011"... -> 已解析分片(切范围不重复拉)
 var _simHotMinDate = "";         // recent 片最小 signal_date(热区下界 YYYYMMDD, 空=未加载)
 var _simHotMaxDate = "";         // recent 片最大 signal_date(=数据最新日, 热区上界)
-var _simFullFallback = false;    // 分片链路失败已回退全量(true 后跳过分片逻辑)
 var _simAllHistReady = false;    // 全史分片(2011..最新)是否已全部就绪(决定 peakAllHist 口径可信)
 var _simAllHistLoading = false;  // 后台补齐进行中(防重入)
 
@@ -3949,7 +3951,6 @@ function _simBuyBasis() {
 function _simIsSdc() { return _simBuyBasis() === "signal_day_close"; }
 function _simTradesBaseName() { return _simIsSdc() ? "signal_kelly_trades_sdc" : "signal_kelly_trades"; }
 function _simTradesPartsName(name) { return _simTradesBaseName() + "_parts/" + name + ".json"; }
-function _simTradesFullName() { return _simTradesBaseName() + ".json"; }
 function _simSummaryName() { return _simIsSdc() ? "signal_kelly_backtest_sdc" : "signal_kelly_backtest"; }
 // #91 口径切换: 数据源整体替换 → 清全部数据/加载/缓存状态 → 整区重建(防切档后显示旧口径数据 §22)
 // F1(#72 2026-09-06 竞态根治): 切档递增 _simBasisGen(旧口径 in-flight 加载的写回判定失效),
@@ -3966,7 +3967,6 @@ async function _simSetBuyBasis(basis) {
   _simKellyCfg = null;
   _simHotMinDate = "";
   _simHotMaxDate = "";
-  _simFullFallback = false;
   _simKellyLoadErr = null;
   _simPartsCache = new Map();
   const modal = document.getElementById("simBacktestModal");
@@ -3984,22 +3984,6 @@ function _simParseTrades(tr) {
   const fIdx = {};
   fields.forEach((f, i) => { fIdx[f] = i; });
   return { fields, fIdx, quadrants: tr.quadrants || {} };
-}
-// 兜底全量加载(老路径 signal_kelly_trades.json 仍在, 分片任一步失败即走此路, 天然兜底)
-async function _simLoadFull() {
-  const gen = _simBasisGen;              // #72 捕获切档代际, 写回前校验(防跨口径串数据)
-  try {
-    console.warn("[simbt] 分片加载失败, 回退全量 " + _simTradesFullName() + "(约64MB, 首次数秒)");
-    const tr = await _fetchSimTrades(_simTradesFullName());
-    if (gen !== _simBasisGen) return false;  // #72 加载期间已切档 → 丢弃旧口径全量结果
-    _simKellyData = _simParseTrades(tr);
-    _simFullFallback = true;
-    return true;
-  } catch (e) {
-    _simKellyLoadErr = e && e.message ? e.message : String(e);
-    _simKellyData = null;
-    return false;
-  }
 }
 // 已缓存分片合并(quadrants 同 key 数组拼接; 调用方保证各分片行集互斥, 拼接不重复计数)
 function _simMergeShards(shards) {
@@ -4064,7 +4048,7 @@ async function _loadSimKellyData() {
     if (stale()) return null;            // #72 cfg 等待期间切档 → 不写旧口径 cfg
     _simKellyCfg = (cfg && cfg.config) ? cfg.config : { sell_modes: {} };
   } catch (e) {
-    // recent 重试仍失败: 明确报错降档, 不回退全量 75M(batch2 弱网修复; 全量回退仅保留给年片 _simEnsureRange)
+    // recent 重试仍失败: 明确报错降档, 不回退全量 95M(batch2 弱网修复; 年片路径亦已改为按年重试+显式报错)
     console.error("[simbt] recent.json 重试仍失败, 不回退全量:", e);
     _simKellyLoadErr = "recent 分片加载失败(已重试): " + (e && e.message ? e.message : String(e)) + " — 请检查网络后重试";
     _simKellyData = null;
@@ -4074,12 +4058,12 @@ async function _loadSimKellyData() {
   return _simKellyData;
 }
 // 二级加载(提交时): 所选范围超出热区下界(或未设下界) → 并行拉缺失的 tYYYY.json 年片(模块级 Map 缓存,
-// 切范围不重复拉), 全部到位合并后渲染; 任一年片失败回退全量。返回 true=就绪 / false=失败(_simKellyLoadErr 已置)。
+// 切范围不重复拉), 全部到位合并后渲染。P2-3(2026-11-30): 单片失败退避后按年重试一次,仍失败则显式报错
+// (不再回退 95MB 全量 signal_kelly_trades.json)。返回 true=就绪 / false=失败(_simKellyLoadErr 已置)。
 // onStep(msg): 拉片期间更新 loading 文案(如「正在加载 2020 年数据…」)。
 async function _simEnsureRange(startD, endD, onStep) {
   const gen = _simBasisGen;              // #72 捕获切档代际: 切档后本拉片作废(写回前校验拦截)
   const stale = () => gen !== _simBasisGen;
-  if (_simFullFallback) return !_simKellyLoadErr;
   if (!_simKellyData || !_simHotMinDate) return !!_simKellyData;
   // 热区判定: 仅当「设了下界且下界落在热区内」时 recent 已覆盖所选范围(startD 为空=不筛下界=要最老数据, 须拉年片)
   if (startD && startD >= _simHotMinDate) return true;
@@ -4092,8 +4076,14 @@ async function _simEnsureRange(startD, endD, onStep) {
   const missing = years.filter((nm) => !_simPartsCache.has(nm));
   if (missing.length) {
     let doneN = 0;
+    const failedYears = [];
+    // P2-3(2026-11-30): 单片失败退避 600ms 后按年重试一次(复用 R2→CF 双源 _fetchSimTrades)。
+    const _fetchYearRetry = (nm) => _fetchSimTrades(_simTradesPartsName(nm)).catch((e) => {
+      console.warn("[simbt] 分片 " + nm + ".json 加载失败, 600ms 后按年重试一次(不回退全量):", e);
+      return new Promise((r) => setTimeout(r, 600)).then(() => _fetchSimTrades(_simTradesPartsName(nm)));
+    });
     const results = await Promise.all(missing.map((nm) =>
-      _fetchSimTrades(_simTradesPartsName(nm))
+      _fetchYearRetry(nm)
         .then((tr) => {
           if (stale()) return true;      // #72 拉片期间切档 → 不写旧口径年片缓存
           _simPartsCache.set(nm, _simParseTrades(tr));
@@ -4102,11 +4092,18 @@ async function _simEnsureRange(startD, endD, onStep) {
           return true;
         })
         .catch((e) => {
-          console.warn("[simbt] 分片 " + nm + ".json 加载失败, 回退全量:", e);
+          if (stale()) return true;    // #72 切档后本口径失败不记错(防旧口径错误串到新口径)
+          console.warn("[simbt] 分片 " + nm + ".json 重试后仍失败:", e);
+          failedYears.push(nm);
           return false;
         })
     ));
-    if (results.some((r) => !r)) return _simLoadFull();
+    if (results.some((r) => !r)) {
+      if (stale()) return false;       // #72 期间已切档 → 不写旧口径错误
+      _simKellyLoadErr = "历史分片 " + failedYears.map((nm) => nm.slice(1) + "年").join("、") +
+        " 加载失败(已按年重试)。为避免下载约 95MB 全量大文件已停止;已成功年份已缓存,请检查网络后重试。";
+      return false;
+    }
   }
   if (stale()) return false;             // #72 合并前切档 → 丢弃, 等新口径重拉
   // 合并年片(互斥策略: 走年片就不用 recent —— 年片覆盖含热区内全部日期, 拼接无重复行)
@@ -4117,7 +4114,6 @@ async function _simEnsureRange(startD, endD, onStep) {
 
 // 全史分片(recent + t2011..t最新)是否已全部在缓存 —— 决定 peakAllHist 口径可信(_simAllHistReady)
 function _simAllHistCached() {
-  if (_simFullFallback) return true;  // 全量回退=天然全史就绪
   if (!_simKellyData || !_simHotMaxDate) return false;
   const toY = parseInt(String(_simHotMaxDate).slice(0, 4), 10);
   for (let y = 2011; y <= toY; y++) {
@@ -4129,7 +4125,7 @@ function _simAllHistCached() {
 // 后台补齐全史(2026-09-07 渐进加载): 窗口先渲染可看, 全史年片后台拉齐后原地重渲染,
 // 把「累积盈亏%分母 / 净资产曲线初始资金」从窗口内峰值刷新成全史峰值口径。复用 _simEnsureRange, 不重复拉已缓存片。
 async function _simEnsureBackgroundAll(modal) {
-  if (_simFullFallback || _simKellyLoadErr) { _simAllHistReady = true; return; }
+  if (_simKellyLoadErr) { _simAllHistReady = true; return; }
   if (_simAllHistReady || _simAllHistLoading) return;
   if (!_simKellyData || !_simHotMaxDate) return;
   _simAllHistLoading = true;
@@ -4654,11 +4650,11 @@ async function _simRenderOnce(modal) {
 
   // 分片二级加载(2026-08-22): 所选范围超出 recent 热区(或未设下界)时并行拉缺失年片, 全部到位再渲染;
   // 热区内直接用已加载的 recent 渲染(不触发任何新请求)。年片走模块级 Map 缓存, 切范围不重复拉;
-  // 任一年片失败自动回退全量(老路径兜底)。500 天闸在前, 超限请求到不了这里不会触发拉片。
+  // 任一年片失败按年重试一次,仍失败显式报错(P2-3: 不再回退 95MB 全量)。500 天闸在前, 超限请求到不了这里不会触发拉片。
   // 渐进加载(2026-09-07): 先按所选窗口范围拉年片, 秒开可看; peakAllHist 若全史未就绪先取窗口内峰值并标
   // 「全史校准中」(#51 全史口径在 _simEnsureBackgroundAll 补齐后原地刷成全史)。kept 渲染窗口筛选本来就把
   // 窗口外信号滤掉, 窗口内展示数字与全史路径逐位一致(§23.15 不显残缺数)。窗口=全史(startD 空)时直接全量。
-  if (!_simFullFallback && !_simKellyLoadErr) {
+  if (!_simKellyLoadErr) {
     loadingEl.style.display = "block";
     loadingEl.textContent = "正在加载数据分片…";
     bodyEl.innerHTML = "";
@@ -4671,7 +4667,7 @@ async function _simRenderOnce(modal) {
       return;
     }
   }
-  // 渐进加载(2026-09-07): 分片就绪(或全量回退)后同步全史就绪标记 —— 窗口=全史(startD 空)或全量回退时此处即全史就绪;
+  // 渐进加载(2026-09-07): 分片就绪后同步全史就绪标记 —— 窗口=全史(startD 空)时此处即全史就绪;
   // 窗口=部分时 false, peakAllHist 取窗口内峰值并标「全史校准中」, 由 _simEnsureBackgroundAll 补齐后置 true。
   _simAllHistReady = _simAllHistCached();
 
@@ -12041,7 +12037,9 @@ async function renderTab() {
   // index.html 侧默认 display:none,防刷新 #market 等非 overview 直链时第一帧闪烁。
   const _tvEmbedSection = document.getElementById("tvEmbedSection");
   if (_tvEmbedSection) _tvEmbedSection.style.display = state.tab === "overview" ? "" : "none";
-  loadEcharts();   // P0-1: 启动 echarts 加载（不 await 阻塞，子 render 按需 await loadEcharts；loadEcharts 内部缓存 Promise 不重复加载）
+  // P2-1(2026-11-30): 首屏不预加载 echarts。各 tab 的 render 入口自行按需 await loadEcharts
+  //   (market 18610 / sentiment 21895 / fund 28056 / lab 12061); overview 默认轻量 SVG 零 echarts,
+  //   仅当用户显式关闭轻量图表(charts.lightweight=false,回落 echarts)时才在 renderOverview 内加载。
   // 确保 SIM_INDICES 动态清单已加载（initSimIndices 启动时发 fetch），避免首渲按钮全灰
   if (_simIndicesPromise) { try { await _simIndicesPromise; } catch (e) { /* catch 内已处理 */ } }
   clearCharts();
@@ -17736,7 +17734,9 @@ async function renderOverview() {
   }
 
   // 指数 sparkline 网格
-  await loadEcharts();   // 方案A: sparkline 改 echarts 需就绪；亦为后续 lineChart(恐贪/A股情绪分)+盘中分时图(renderIntradaySection)就绪
+  // P2-1(2026-11-30): 默认轻量图表(charts.lightweight=true)下 sparkline/折线卡/分时图全走零 echarts 的 SVG,
+  //   首屏不再下载 340KB(压缩后) echarts;仅用户显式关掉轻量图表(回落 echarts)时才按需加载,非默认路径行为不回归。
+  if (!siteCfg("charts.lightweight", true)) await loadEcharts();
   const grid = document.createElement("div");
   grid.className = "spark-grid";
   // #74 8 宽基四档聚合卡 → KPI 行首张(2026-09-25 用户拍板): 插到 cards 首位(cards 已在 16358 append 入 content)。
@@ -20151,6 +20151,14 @@ function _lwSetup(container, cfg, echartsFn) {
       _lwBind(container, liteCfg);
     } else if (typeof echarts !== "undefined" && echartsFn) {
       echartsFn(container);
+    } else if (!_lite && echartsFn) {
+      // P2-1(2026-11-30): 轻量关闭(回落 echarts)但 echarts 尚未加载(首屏不再预加载) → 按需加载后重渲染本图。
+      // 单点兜底覆盖 _lwSetup 全部消费方(首页常驻图/弹窗图/分时图), 防切开关后图表空白。
+      // 每容器只补一次(脚本 onload 但未挂 echarts 时不至于无限重试)。
+      if (!container._lwEchRetry) {
+        container._lwEchRetry = true;
+        loadEcharts().then(() => { if (container.isConnected) render(); }).catch(() => {});
+      }
     }
   };
   _lwRenderers.set(container, render);
@@ -33827,7 +33835,14 @@ function initThemeSwitcher() {
         _setSiteCfgLocal("charts.lightweight", _liteVal ? "true" : "false");
         renderChartLiteActive();
         // P1 Step②(2026-08-12): 首页全部已接轻量图即时重渲染(ETF评分弹窗走势 + sparkline ~39 卡 + 常驻图/热力图/分时图/弹窗图)
-        if (typeof _reRenderHomeCharts === "function") _reRenderHomeCharts();
+        // P2-1(2026-11-30): 首屏默认不再预加载 echarts; 切回 echarts 渲染前先按需加载完成, 防 sparkline/常驻图空白。
+        if (_liteVal) {
+          if (typeof _reRenderHomeCharts === "function") _reRenderHomeCharts();
+        } else {
+          loadEcharts().then(function () {
+            if (typeof _reRenderHomeCharts === "function") _reRenderHomeCharts();
+          }).catch(function () {});
+        }
       } else if (opt.classList.contains("compliance-option")) {
         // 合规开关：即时生效（切字典重渲染），不自动关弹窗，用户可继续切皮肤或手动关闭
         // gating：完整版（off）为登录特权 hasPrivilege("detailed_view")，未登录弹提示+登录入口不切换
