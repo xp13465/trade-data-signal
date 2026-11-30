@@ -32,17 +32,28 @@ schema/PK 不同避免冲突）。
   待写宇宙数 < 库中 DISTINCT code 数即拒绝落盘+告警。人工通道:
   `python -m app.collector.mootdx_daily reconcile`。
 - **不复权**：mootdx 默认（与 D1 akshare `adjust=""` 一致）。
-- **baostock fallback**：mootdx 通达信行情接口全 empty 停服时（2026-07-17+
-  回归，80 节点 0 可用），run_batch 连续 `consecutive_fail_limit`（默认 50）
-  只失败后自动切 baostock 采剩余 code，字段映射后写 **同一张 mootdx_daily_raw**
-  表（下游 run_recent 无感）。baostock 含 turn 换手率 -> 填补 mootdx 原本恒
-  NULL 的 turnover；pctChg(服务端算) -> 替代 mootdx 自算(不跨除权失真)；
-  preclose 丢弃(表无此字段)。进度写 mootdx_progress.json，mootdx 恢复后
-  这些 code 不重复采、自动回归 mootdx 主力。
+- **停服自动切源（2026-11-30 组7，异源兜底链）**：mootdx 通达信行情接口全
+  empty 停服时（2026-07-17+ 回归，80 节点 0 可用；2026-11-18~27 又连续 8 个
+  交易日全停服），run_batch 连续 `consecutive_fail_limit`（默认 50）只失败后
+  走 `run_failover` 统一兜底链，字段映射后写 **同一张 mootdx_daily_raw** 表
+  （下游 run_recent/width_history/industry_width 无感）：
+    ① **腾讯（首选）**：`tencent_daily` 批量实时快照（收盘后=当日最终日线，
+       60 只/请求，实测 120 只 0.5s，覆盖沪/深/北/新三板）补「只差当日一根」；
+       是否只缺当日一根**按交易日历判定**（缺失交易日<=1 才用快照，长假不失速）；
+       含中间交易日则逐只日K补齐（快照只有最后一根，防中间交易日漏采）。免登录、
+       不封 IP——修 2026-11-27 baostock 串行 1625s + 15 只失败的病灶。
+    ② **baostock（限流+熔断）**：只采腾讯未解决的残余；请求间隔限流，连续
+       登录/网络错误（10001011/10002007）达阈值即熔断，剩余交末级源，防把
+       baostock 会话再次打黑（与 public_fund 16:20/17:00 任务结构性错峰）。
+    ③ **akshare 东财（末级补漏）**：既有实现，时间预算自限。
+  三源都含 turn 换手率 -> 填补 mootdx 原本恒 NULL 的 turnover；服务端
+  pctChg/涨跌幅 -> 替代 mootdx 自算(不跨除权失真)；进度写 mootdx_progress.json，
+  mootdx 恢复后这些 code 不重复采、自动回归 mootdx 主力。
 - **CLI**：`python -m app.collector.mootdx_daily <command>`
     full [--limit N] [--fail-limit N]   全量（断点续传，跳过已采）
     update [--limit N] [--fail-limit N] 增量所有 code（只拉最新 1-2 页 + 过滤）
-        --fail-limit: 连续N只失败切baostock(默认50，验证可设小值如3)
+        --fail-limit: 连续N只失败切异源兜底链(腾讯->baostock->akshare;
+                      默认50，验证可设小值如3)
     one CODE                        单只全量回填
     upone CODE                      单只增量
     stats                           库统计
@@ -438,10 +449,257 @@ def upsert_rows(rows: list[tuple]) -> int:
 _AKSHARE_FALLBACK_BUDGET = float(
     os.environ.get("AKSHARE_FALLBACK_BUDGET", "1500"))  # 秒,默认 25min
 
+# ── 停服自动切源(2026-11-30 组7:异源兜底链 腾讯->baostock->akshare) ──────────
+# 依据:体检 /tmp/healthcheck-20261130-a.md P2-1 —— 2026-11-18~27 共 8 个交易日
+# mootdx 全停服,baostock 串行兜底 1625s、15 只失败(北交所 baostock 不支持/会话断线)。
+# 腾讯(qt.gtimg.cn 快照 + newfqkline 日K)覆盖沪深北、免登录不封 IP,日常「只差当日
+# 一根」场景 5200 只 ~1min 采完,作为停服后的首选主源;baostock 降为限流残余源。
+_FAILOVER_BUDGET = float(os.environ.get("MOOTDX_FAILOVER_BUDGET", "1500"))
+#   整条兜底链预算秒(runner 对 mootdx step SIGALRM 1800s,留 300s 余量防被 alarm 杀半截;
+#   预算用尽的 code 留 progress 断点次日接力,不虚报成功)
+_TENCENT_KLINE_BUDGET = float(os.environ.get("TENCENT_KLINE_BUDGET", "450"))
+#   腾讯日K(多日缺口/全量)时间片秒;快照阶段本身分钟级,不单独设预算
+_BAOSTOCK_FALLBACK_BUDGET = float(os.environ.get("BAOSTOCK_FALLBACK_BUDGET", "480"))
+#   baostock 残余段预算秒(限流后单只 ~0.5s,480s 约 950 只;超出交 akshare 末级)
+_BAOSTOCK_FALLBACK_INTERVAL = float(os.environ.get("BAOSTOCK_FALLBACK_INTERVAL", "0.4"))
+#   baostock 兜底请求间隔秒(叠加 baostock_daily 自带 0.1s 节流 = ~0.5s/只,限流防黑)
+_BAOSTOCK_FALLBACK_BREAKER = int(os.environ.get("BAOSTOCK_FALLBACK_BREAKER", "5"))
+#   连续登录/网络错误达此数即熔断(交 akshare),防 10001011/10002007 风暴
+#   快照只覆盖「当日一根」:是否可走快照按**交易日历**判定(见 _trading_days_missing)——
+#   缺失交易日 <=1 才走快照;长假/周末的自然空档不算缺口, 不会把全市场推去逐只日K。
+#   baostock 网络/黑名单错误码(与 baostock_daily._NETWORK_ERROR_CODES 同族 + 登录失败),
+#   命中即计入熔断(残余交 akshare, 不硬刷)
+_BAOSTOCK_NET_ERROR_CODES = (
+    "10001001", "10001011", "10002001", "10002002", "10002003",
+    "10002004", "10002005", "10002006", "10002007", "10002008",
+)
+
+
+def _is_baostock_net_err(msg: str) -> bool:
+    """baostock 返回/异常文本是否属登录/网络类(熔断判据)。"""
+    if not msg:
+        return False
+    low = msg.lower()
+    if "login failed" in low:
+        return True
+    return any(code in msg for code in _BAOSTOCK_NET_ERROR_CODES)
+
+
+def _stage_budget(stage_budget: float, deadline: float | None) -> float:
+    """单源预算 = min(该源默认预算, 整链剩余时间);<=0 表示已无时间。"""
+    if deadline is None:
+        return stage_budget
+    left = deadline - time.monotonic()
+    return max(0.0, min(stage_budget, left))
+
+
+def _gap_days(last: str | None, today: str) -> int | None:
+    """progress 末日到 today 的日历天数;无/非法 -> None(按全量历史处理)。"""
+    if not last:
+        return None
+    try:
+        d1 = dt.datetime.strptime(last, "%Y%m%d").date()
+        d2 = dt.datetime.strptime(today, "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return None
+    return (d2 - d1).days
+
+
+def _weekday_days(start: str, end: str) -> list[str]:
+    """[start, end] 内的周一至周五(周末启发式, 不含节假日)。
+
+    仅当日历不可用/未覆盖 today 时的保守兜底: 节假日的工作日会被多算,
+    方向=「宁可多走日K, 绝不漏交易日」。
+    """
+    try:
+        d0 = dt.datetime.strptime(start, "%Y%m%d").date()
+        d1 = dt.datetime.strptime(end, "%Y%m%d").date()
+    except (TypeError, ValueError):
+        return []
+    out: list[str] = []
+    cur = d0
+    while cur <= d1:
+        if cur.weekday() < 5:
+            out.append(cur.strftime("%Y%m%d"))
+        cur += dt.timedelta(days=1)
+    return out
+
+
+def _calendar_missing_days(last: str, today: str) -> int | None:
+    """(last, today] 内缺失的交易日个数(用 app/calendar 交易日历);不可用/未覆盖 -> None。
+
+    日历覆盖判据: 缓存最大日期 >= today(akshare 年度交易日表含未来日期, 正常刷新
+    必覆盖 today; 跨年未刷新则判不可用 -> 走周末启发式保守兜底)。
+    """
+    try:
+        from .. import calendar as _cal  # app/calendar.py(延迟 import, 不拖慢采集启动)
+        dates = _cal._load_trade_dates()  # 只读, 仅用于「是否覆盖 today」判定
+        if not dates or max(dates) < today:
+            return None
+        return sum(1 for d in _cal.trading_days_between(last, today) if d > last)
+    except Exception:  # noqa: BLE001  日历异常 -> None(保守兜底)
+        return None
+
+
+def _trading_days_missing(last: str | None, today: str) -> int | None:
+    """(last, today] 内缺失的**交易日**个数;last 缺失/非法 -> None。
+
+    用途(2026-11-30 组7 审查 F1): 腾讯快照只有「当日一根」, 只有当缺失交易日
+    <=1 时才能用快照;否则中间交易日会被永久漏采(progress 被推到 today 后不再回补)。
+    旧实现按自然日 gap<=5 判定 -> progress=周四、today=次周一(含周五交易日)会漏采。
+
+    判定链: ①交易日历(准, 长假不误判) ②日历不可用/跨年未刷新 -> 周末启发式
+    (节假日偏保守, 宁可多走日K不漏交易日)。
+    """
+    if not last:
+        return None
+    gap = _gap_days(last, today)
+    if gap is None:
+        return None
+    if gap <= 0:
+        return 0
+    cal_missing = _calendar_missing_days(last, today)
+    if cal_missing is not None:
+        return cal_missing
+    if gap > 40:  # 远超任何法定长假(<=9 天), 必是多交易日缺口, 不必逐日枚举
+        return 2
+    return sum(1 for d in _weekday_days(last, today) if d > last)
+
+
+def _to_mootdx_row(code: str, bar: dict) -> tuple:
+    """腾讯 bar -> mootdx_daily_raw 行(字段顺序与 fetch_one 一致)。"""
+    return (str(code), bar["date"], bar["open"], bar["high"], bar["low"],
+            bar["close"], bar["volume"], bar["amount"], bar["pct_change"],
+            bar["turnover"])
+
+
+def _run_tencent_fallback(codes: list[str], *, progress: dict[str, str],
+                          incremental: bool, today: str,
+                          verbose: bool = True,
+                          budget: float | None = None) -> tuple[int, int, set[str]]:
+    """腾讯异源兜底(停服自动切主源的首选)。返回 (写入行数, 已解决数, 已解决集合)。
+
+    两路分流(按 progress 缺口的**交易日**数, 见 _trading_days_missing):
+      · 只缺当日一根(incremental 且缺失交易日 <=1; 长假/周末空档不算缺口):
+        批量实时快照(60 只/请求, 收盘后即当日最终日线);
+      · 缺多个交易日 / 非增量 / 无 progress: 逐只日K历史(2016 起, 按预算翻页),
+        中间交易日一并补齐(快照只给最后一根, 不能用于多日缺口, 见审查 F1)。
+
+    停牌/盘前判定: 同批快照里「有成交」占比 >=50% 才认定当日是交易日;此时
+    volume==0 的 code 按「当日停牌无日线」记已解决(不计失败);同批全无成交
+    (盘前/休市)一律不判定, 留给下级源, 防「盘前跑一轮把全市场标成已解决」静默空转。
+    """
+    from . import tencent_daily as _td  # 延迟 import(requests 轻量, 但保持与 akshare 同模式)
+    if not codes:
+        return 0, 0, set()
+    end = time.monotonic() + budget if budget and budget > 0 else None
+    done: set[str] = set()
+    total_rows = 0
+
+    spot_codes: list[str] = []
+    for c in codes:
+        # 北交所/新三板(8/4/92)不采: 主宽度宇宙不含北交所(#101 拍板 + #163 口径,
+        # 混入会把涨跌家数凭空放大); 记已解决(口径外, 不计失败), 与 baostock skip_bj 同义
+        if str(c).startswith(("92", "8", "4")):
+            done.add(c)
+            continue
+        last = progress.get(c)
+        if last and last >= today:
+            done.add(c)
+            continue
+        # 只有「缺 <=1 个交易日」才走快照(快照只含最后一根);多日缺口走日K补齐,
+        # 否则 progress 推到 today 后中间交易日永久缺失(F1)
+        missing = _trading_days_missing(last, today)
+        if incremental and missing is not None and missing <= 1:
+            spot_codes.append(c)
+
+    # ① 批量实时快照(只差当日一根)
+    for i in range(0, len(spot_codes), max(1, _td.BATCH_SIZE)):
+        if end is not None and time.monotonic() >= end:
+            if verbose:
+                print("    [tencent-spot] 预算用尽, 剩余交下级源", flush=True)
+            break
+        chunk = spot_codes[i:i + max(1, _td.BATCH_SIZE)]
+        batch = _td.fetch_spot_batch(chunk)
+        alive = sum(1 for b in batch.values() if (b.get("volume") or 0) > 0)
+        session_alive = alive >= max(1, len(batch) // 2) if batch else False
+        new_rows: list[tuple] = []
+        for c in chunk:
+            b = batch.get(c)
+            if not b:
+                continue
+            last = progress.get(c)
+            d = b["date"]
+            if last and d <= last:
+                if d == last:  # 停牌/非交易日: 无新数据, 记已解决
+                    done.add(c)
+                continue
+            if (b.get("volume") or 0) <= 0:
+                if session_alive:  # 当日是交易日 -> 该股停牌, 当日无日线
+                    done.add(c)
+                continue
+            new_rows.append(_to_mootdx_row(c, b))
+            progress[c] = d
+            done.add(c)
+        if new_rows:
+            total_rows += upsert_rows(new_rows)
+        if verbose and new_rows and (i // max(1, _td.BATCH_SIZE)) % 10 == 0:
+            print(f"    [tencent-spot] {i + len(chunk)}/{len(spot_codes)}: "
+                  f"+{len(new_rows)} rows", flush=True)
+
+    # ② 日K历史(多日缺口/全量/快照未覆盖的残余)
+    rest = [c for c in codes if c not in done]
+    save_every = 20
+    for j, c in enumerate(rest):
+        if end is not None and time.monotonic() >= end:
+            if verbose:
+                print(f"    [tencent-kline] 预算 {(budget or 0):.0f}s 用尽于 {j}/{len(rest)},"
+                      f"其余交 baostock/akshare", flush=True)
+            break
+        last = progress.get(c)
+        if last and last >= today:
+            done.add(c)
+            continue
+        if incremental and last:
+            # 45 天回看: 保证缺口首行的 pct_change 有前收盘可算
+            start_dt = dt.datetime.strptime(last, "%Y%m%d").date() - dt.timedelta(days=45)
+            start = start_dt.strftime("%Y%m%d")
+        else:
+            start = "20160101"  # 与 baostock fallback 同口径(2016 起, 老段单独补)
+        try:
+            rows, msg = _td.fetch_kline(c, start, today)
+        except Exception as e:  # noqa: BLE001  单只失败继续
+            if verbose:
+                print(f"    [tencent-kline {j+1}/{len(rest)}] {c}: ERR "
+                      f"{type(e).__name__}: {str(e)[:100]}", flush=True)
+            continue
+        if not rows:
+            # 源返空: 仅当此前无任何历史(last 缺失=退市/无效代码)才记已解决;
+            # 已知历史却返空 = 源端异常(如盘前/接口抖动), 留给下级源, 不虚报成功
+            if last is None and msg in ("empty", "ok 0 rows"):
+                done.add(c)
+            continue
+        new = [r for r in rows if not last or r[1] > last]
+        if not new:
+            done.add(c)
+            continue
+        total_rows += upsert_rows(new)
+        progress[c] = max(r[1] for r in new)
+        done.add(c)
+        if verbose and (j + 1) % 100 == 0:
+            print(f"    [tencent-kline {j+1}/{len(rest)}] {c}: +{len(new)} rows",
+                  flush=True)
+        if (j + 1) % save_every == 0:
+            save_progress(progress)
+
+    save_progress(progress)
+    return total_rows, len(done), done
+
 
 def _run_akshare_fallback(codes: list[str], *, progress: dict[str, str],
                           incremental: bool, today: str,
-                          verbose: bool = True) -> tuple[int, int, int]:
+                          verbose: bool = True,
+                          budget: float | None = None) -> tuple[int, int, int]:
     """akshare(东财 push2his)三级兜底采剩余 codes,写 mootdx_daily_raw 同表。
 
     - 覆盖口径仅 SH/SZ(与 mootdx 主链一致),北交所/老三板前缀 code 跳过;
@@ -465,7 +723,8 @@ def _run_akshare_fallback(codes: list[str], *, progress: dict[str, str],
     ok = 0
     skip_bj = 0
     save_every = 5
-    budget_end = time.monotonic() + _AKSHARE_FALLBACK_BUDGET if _AKSHARE_FALLBACK_BUDGET > 0 else None
+    _budget = _AKSHARE_FALLBACK_BUDGET if budget is None else budget
+    budget_end = time.monotonic() + _budget if _budget > 0 else None
 
     for j, code in enumerate(codes):
         last = progress.get(code)
@@ -477,7 +736,7 @@ def _run_akshare_fallback(codes: list[str], *, progress: dict[str, str],
         if budget_end is not None and time.monotonic() >= budget_end:
             if verbose:
                 print(f"    [akshare-fallback] 时间预算 "
-                      f"{_AKSHARE_FALLBACK_BUDGET:.0f}s 用尽于 {j+1}/{len(codes)},"
+                      f"{_budget:.0f}s 用尽于 {j+1}/{len(codes)},"
                       f"保存进度留续传(下轮接力)", flush=True)
             break
         # 起始日期(增量从 progress+1;full 或无 progress 从 2016 起)
@@ -541,14 +800,21 @@ def _baostock_to_mootdx_rows(bs_rows: list[tuple]) -> list[tuple]:
 
 def _run_baostock_fallback(codes: list[str], *, progress: dict[str, str],
                            incremental: bool, today: str,
-                           verbose: bool = True) -> tuple[int, int, int]:
-    """mootdx 连续失败(疑似全停服)时用 baostock 兜底采剩余 codes，写
-    mootdx_daily_raw 表（下游 run_recent 读该表无感）。
+                           verbose: bool = True,
+                           budget: float | None = None) -> tuple[int, int, int]:
+    """mootdx 停服兜底链的**残余源**: baostock 限流 + 熔断(腾讯未解决的 code 才进来)。
 
     增量模式: 从 progress[code]+1 到 today（无 progress 则从 2016-01-01）。
     全量模式: 从 2016-01-01 到 today（覆盖下游近 10 年需求；1990-2015 老段
               由 baostock old 命令单独补，fallback 不采老段避免耗时）。
     今天已采(progress[code]>=today)的跳过。北交所 code 由 baostock 内部跳过。
+
+    限流/错峰(2026-11-30 组7):
+      - 每个 code 前额外 sleep `BAOSTOCK_FALLBACK_INTERVAL`(默认 0.4s, 叠自带 0.1s)；
+      - 连续登录/网络错误(10001011 黑名单 / 10002007 断链 / login failed)达
+        `BAOSTOCK_FALLBACK_BREAKER`(默认 5)即熔断退出, 残余交 akshare 末级——
+        防「停服日把 baostock 会话打黑 1625s、拖垮 public_fund 等共用账号任务」；
+      - 单段预算 `budget` 秒(默认 BAOSTOCK_FALLBACK_BUDGET=480), 用尽即停留断点。
 
     进度写 mootdx_progress.json（非 baostock_progress.json），保证 mootdx
     恢复后这些 code 不重复采、自动回归 mootdx 主力。
@@ -558,16 +824,24 @@ def _run_baostock_fallback(codes: list[str], *, progress: dict[str, str],
     from . import baostock_daily  # 延迟 import，避免启动开销/循环依赖
     baostock_daily._ensure_login()
     recent_start = baostock_daily.RECENT_START.replace("-", "")  # '20160101'
+    _budget = _BAOSTOCK_FALLBACK_BUDGET if budget is None else budget
+    budget_end = time.monotonic() + _budget if _budget > 0 else None
     total_rows = 0
     ok = 0
     skip_bj = 0
     save_every = 5
+    consec_err = 0
 
     for j, code in enumerate(codes):
         last = progress.get(code)
         # 今天已采跳过（full/incremental 通用）
         if last and last >= today:
             continue
+        if budget_end is not None and time.monotonic() >= budget_end:
+            if verbose:
+                print(f"    [fallback] 预算 {_budget:.0f}s 用尽于 {j+1}/{len(codes)},"
+                      f"其余交 akshare 末级(断点已存)", flush=True)
+            break
         # 起始日期
         if incremental and last:
             d = dt.datetime.strptime(last, "%Y%m%d").date() + dt.timedelta(days=1)
@@ -577,14 +851,33 @@ def _run_baostock_fallback(codes: list[str], *, progress: dict[str, str],
         end = today
         if start.replace("-", "") > end.replace("-", ""):
             continue
+        if _BAOSTOCK_FALLBACK_INTERVAL > 0:
+            time.sleep(_BAOSTOCK_FALLBACK_INTERVAL)  # 限流: 降 baostock 会话压力
 
         try:
             bs_rows, msg = baostock_daily.fetch_one(code, start, end)
         except Exception as e:  # noqa: BLE001
+            err = f"{type(e).__name__}: {str(e)[:120]}"
+            if _is_baostock_net_err(err):
+                consec_err += 1
+                if consec_err >= _BAOSTOCK_FALLBACK_BREAKER:
+                    if verbose:
+                        print(f"    [fallback] 连续 {consec_err} 次登录/网络错误"
+                              f"({err[:80]}), 熔断退出, 残余交 akshare 末级", flush=True)
+                    break
             if verbose:
-                print(f"    [fallback {j+1}/{len(codes)}] {code}: ERR "
-                      f"{type(e).__name__}: {str(e)[:100]}", flush=True)
+                print(f"    [fallback {j+1}/{len(codes)}] {code}: ERR {err[:100]}",
+                      flush=True)
             continue
+        if _is_baostock_net_err(msg):
+            consec_err += 1
+            if consec_err >= _BAOSTOCK_FALLBACK_BREAKER:
+                if verbose:
+                    print(f"    [fallback] baostock 熔断({msg[:80]}), 残余交 akshare",
+                          flush=True)
+                break
+            continue
+        consec_err = 0
         if not bs_rows:
             if "skip bj" in msg:
                 skip_bj += 1
@@ -606,6 +899,90 @@ def _run_baostock_fallback(codes: list[str], *, progress: dict[str, str],
     # 不主动 logout：baostock login 进程级幂等，退出自然释放；避免影响可能
     # 并行的 baostock pipeline 的全局 login 状态。
     return total_rows, ok, skip_bj
+
+
+def run_failover(codes: list[str], *, progress: dict[str, str],
+                 incremental: bool, today: str, verbose: bool = True,
+                 budget: float | None = None) -> dict:
+    """mootdx 不可用时统一异源兜底链: 腾讯(主) -> baostock(限流/熔断) -> akshare(末级)。
+
+    2026-11-30 组7 落点(体检 P2-1): mootdx 连续 8 个交易日全停服期间, 原链路直接
+    退 baostock 串行 1625s、15 只失败。本链改为先切腾讯(覆盖沪深北、免登录不封 IP,
+    只差当日一根时分钟级), baostock 仅采腾讯未解决残余并限流/熔断, akshare 末级补漏。
+
+    预算: 整链默认 `MOOTDX_FAILOVER_BUDGET`=1500s(runner SIGALRM 1800s 留余量),
+    每源再按该源默认预算与剩余时间取小; 预算用尽的 code 留 progress 断点次日接力,
+    不虚报成功(§23.15 数据就绪优先于按时收工)。
+
+    返回 {rows, ok, done(set), by_source{tencent,baostock,akshare}, errors[list]}。
+    """
+    total_budget = _FAILOVER_BUDGET if budget is None else budget
+    # budget<=0 = 已无时间(跳过全部源, 留断点); None = 用默认整链预算
+    deadline = time.monotonic() + max(0.0, total_budget)
+    by_source = {"tencent": 0, "baostock": 0, "akshare": 0}
+    errors: list[str] = []
+    rows = 0
+    done: set[str] = set()
+
+    # ① 腾讯(首选异源)
+    _tb = _stage_budget(_TENCENT_KLINE_BUDGET, deadline)
+    if _tb > 0:
+        try:
+            t_rows, t_ok, t_done = _run_tencent_fallback(
+                codes, progress=progress, incremental=incremental, today=today,
+                verbose=verbose, budget=_tb)
+            rows += t_rows
+            by_source["tencent"] = t_ok
+            done |= t_done
+        except Exception as e:  # noqa: BLE001  腾讯挂 -> 继续 baostock, 不阻断
+            errors.append(f"tencent: {type(e).__name__}: {str(e)[:100]}")
+
+    # ② baostock(腾讯未解决残余; 限流+熔断)
+    _bb = _stage_budget(_BAOSTOCK_FALLBACK_BUDGET, deadline)
+    remaining = [c for c in codes if c not in done]
+    if remaining and _bb > 0:
+        try:
+            b_rows, b_ok, _b_skip = _run_baostock_fallback(
+                remaining, progress=progress, incremental=incremental, today=today,
+                verbose=verbose, budget=_bb)
+            rows += b_rows
+            by_source["baostock"] = b_ok
+        except Exception as e:  # noqa: BLE001  登录失败等 -> 交 akshare
+            errors.append(f"baostock: {type(e).__name__}: {str(e)[:100]}")
+        for c in remaining:
+            if (progress.get(c) or "") >= today:
+                done.add(c)
+
+    # ③ akshare 东财(末级补漏, 既有实现)
+    _ab = _stage_budget(_AKSHARE_FALLBACK_BUDGET, deadline)
+    remaining2 = [c for c in codes if c not in done]
+    if remaining2 and _ab > 0:
+        try:
+            a_rows, a_ok, _a_skip = _run_akshare_fallback(
+                remaining2, progress=progress, incremental=incremental, today=today,
+                verbose=verbose, budget=_ab)
+            rows += a_rows
+            by_source["akshare"] = a_ok
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"akshare: {type(e).__name__}: {str(e)[:100]}")
+        for c in remaining2:
+            if (progress.get(c) or "") >= today:
+                done.add(c)
+
+    save_progress(progress)
+    return {"rows": rows, "ok": len(done), "done": done,
+            "by_source": by_source, "errors": errors}
+
+
+def _dedupe(seq: list[str]) -> list[str]:
+    """保序去重(兜底链入参 = 已失败 + 剩余; 两者可能交集)。"""
+    seen: set[str] = set()
+    out: list[str] = []
+    for x in seq:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
 
 
 # ── 增量更新（单只） ──────────────────────────────────────────────────────────
@@ -647,7 +1024,8 @@ def update_one(code: str, progress: dict[str, str] | None = None,
 # ── 批量 ──────────────────────────────────────────────────────────────────────
 def run_batch(codes: list[str], *, incremental: bool = False,
               save_every: int = 5, verbose: bool = True,
-              consecutive_fail_limit: int = 50) -> dict:
+              consecutive_fail_limit: int = 50,
+              today: str | None = None) -> dict:
     """批量拉取。incremental=True 走 update_one（拉 2 页+过滤），否则全量回填。
 
     串行（mootdx TCP 连接数安全；0.12s/只，5200 只 ~10min）。
@@ -656,17 +1034,25 @@ def run_batch(codes: list[str], *, incremental: bool = False,
     consecutive_fail_limit: 连续 N 只失败(无 rows)提前终止，避免数据源异常
         (服务端限流/封 IP/返回全 empty)时 5200 只空转数小时触发耗时告警。
         正常时偶发 empty 不会连续达阈值；50 只连续失败 ≈ 数据源已坏。
+        触达后走 `run_failover` 异源兜底链(腾讯->baostock->akshare, 见模块头),
+        已失败 + 剩余 code 全部补采, 补到的从 fail 挪回 ok(体检 2026-11-30 P2-1)。
+
+    today: 运行日 YYYYMMDD(默认本机当天)。测试注入固定日(L51 冻结运行日),
+        生产不传。
     """
     init_db()
     # T2:裸 load 换 reconciled(load ∪ DB 对账),残缺文件不再决定宇宙
     progress, _fixed = load_progress_reconciled()
-    today = dt.date.today().strftime("%Y%m%d")
+    if today is None:
+        today = dt.date.today().strftime("%Y%m%d")
     ok = fail = total_rows = 0
     consecutive_fails = 0
     aborted = False
     fallback_used = False
     fallback_rows = 0
     fallback_ok = 0
+    fallback_by_source: dict[str, int] = {}
+    failed_codes: list[str] = []
     details: list[tuple] = []
     client = None
     t_start = time.time()
@@ -674,50 +1060,29 @@ def run_batch(codes: list[str], *, incremental: bool = False,
     try:
         client = tdx_client()
     except Exception as e:
-        # mootdx 整体不可达(连 client 都建不起) -> 秒级切 baostock fallback 采
-        # 全部 code，避免逐只 5s 超时累计 7h（2026-07-17 事故根因：当时此分支
-        # 直接 return 全 fail 不 fallback，5203 只空转 7.28h）。baostock 是独立
-        # HTTP 源，不受 mootdx/通达信 TCP 7709 停服影响。
+        # mootdx 整体不可达(连 client 都建不起) -> 秒级切异源兜底链采全部 code，
+        # 避免逐只 5s 超时累计 7h（2026-07-17 事故根因：当时此分支直接 return 全 fail
+        # 不 fallback，5203 只空转 7.28h）。腾讯/baostock/akshare 均独立 HTTP 源，
+        # 不受 mootdx/通达信 TCP 7709 停服影响。
         if verbose:
             print(f"!! tdx_client init failed: {e}", flush=True)
-            print(f"  ⚠ mootdx 完全不可达，全部 {len(codes)} 只改用 baostock fallback",
-                  flush=True)
-        fb_err = ""
-        try:
-            fb_rows, fb_ok, _fb_skip = _run_baostock_fallback(
-                codes, progress=progress, incremental=incremental,
-                today=today, verbose=verbose)
-        except Exception as fe:  # noqa: BLE001  baostock 也挂的极端情况
-            if verbose:
-                print(f"  ⚠ baostock fallback 也失败: "
-                      f"{type(fe).__name__}: {str(fe)[:120]}", flush=True)
-            fb_rows, fb_ok = 0, 0
-            fb_err = f"mootdx不可达+baostock fallback失败: {type(fe).__name__}: {str(fe)[:80]}"
-        # T3 三级兜底(2026-08-27):baostock 封禁期由 akshare 东财补漏。progress
-        # 过滤天然去重 baostock 已成功 code,只补失败段;预算自限防 SIGALRM 杀半截。
-        try:
-            ak_rows, ak_ok, _ak_skip = _run_akshare_fallback(
-                codes, progress=progress, incremental=incremental,
-                today=today, verbose=verbose)
-            if verbose and ak_ok:
-                print(f"  [akshare-fallback] 三级兜底 +{ak_rows}rows/{ak_ok}codes",
-                      flush=True)
-            fb_rows += ak_rows
-            fb_ok += ak_ok
-        except Exception as ae:  # noqa: BLE001  三级也挂:并入错误信息不阻塞返回
-            fb_err = ((fb_err + ";") if fb_err else "") + \
-                f"akshare fallback 失败: {type(ae).__name__}: {str(ae)[:80]}"
+            print(f"  ⚠ mootdx 完全不可达，全部 {len(codes)} 只改用 "
+                  f"腾讯->baostock->akshare 兜底链", flush=True)
+        fb = run_failover(codes, progress=progress, incremental=incremental,
+                          today=today, verbose=verbose)
         save_progress(progress)
         elapsed = time.time() - t_start
         if verbose:
-            print(f"=== batch done (mootdx不可达+baostock fallback): "
-                  f"ok={fb_ok} fail={len(codes) - fb_ok} rows={fb_rows} "
-                  f"elapsed={elapsed:.0f}s ===", flush=True)
-        return {"ok": fb_ok, "fail": len(codes) - fb_ok, "total_rows": fb_rows,
-                "processed": len(codes), "details": [], "elapsed": elapsed,
-                "aborted": True, "fallback_used": True,
-                "fallback_rows": fb_rows, "fallback_ok": fb_ok,
-                "error": fb_err or str(e)[:150]}
+            print(f"=== batch done (mootdx不可达+异源兜底链): "
+                  f"ok={fb['ok']} fail={len(codes) - fb['ok']} rows={fb['rows']} "
+                  f"by_source={fb['by_source']} elapsed={elapsed:.0f}s ===",
+                  flush=True)
+        err = "; ".join([str(e)[:150]] + list(fb["errors"]))
+        return {"ok": fb["ok"], "fail": len(codes) - fb["ok"],
+                "total_rows": fb["rows"], "processed": len(codes), "details": [],
+                "elapsed": elapsed, "aborted": True, "fallback_used": True,
+                "fallback_rows": fb["rows"], "fallback_ok": fb["ok"],
+                "fallback_by_source": fb["by_source"], "error": err}
 
     for i, code in enumerate(codes):
         try:
@@ -746,6 +1111,7 @@ def run_batch(codes: list[str], *, incremental: bool = False,
             else:
                 fail += 1
                 consecutive_fails += 1
+                failed_codes.append(code)
                 details.append((code, "fail", msg))
             if verbose and (i + 1) % 100 == 0:
                 elapsed = time.time() - t_start
@@ -756,6 +1122,7 @@ def run_batch(codes: list[str], *, incremental: bool = False,
         except Exception as e:  # noqa: BLE001  其它错误记 fail 不中断
             fail += 1
             consecutive_fails += 1
+            failed_codes.append(code)
             details.append((code, "fail", f"{type(e).__name__}: {str(e)[:150]}"))
             if verbose:
                 print(f"  [{i+1}/{len(codes)}] {code}: ERR {type(e).__name__}: "
@@ -767,41 +1134,66 @@ def run_batch(codes: list[str], *, incremental: bool = False,
                 pass
         if (i + 1) % save_every == 0:
             save_progress(progress)
-        # 连续失败提前终止：mootdx 全 empty/封 IP/停服时，切 baostock fallback
-        # 采剩余 code，写 mootdx_daily_raw（下游无感），避免 5200 只空转数小时。
+        # 连续失败提前终止：mootdx 全 empty/封 IP/停服时，走异源兜底链
+        # 腾讯(主)->baostock(限流)->akshare(末级) 采「已失败 + 剩余」code,
+        # 写 mootdx_daily_raw（下游无感），避免 5200 只空转数小时。
         if (consecutive_fail_limit > 0
                 and consecutive_fails >= consecutive_fail_limit
                 and not aborted):
             aborted = True
             remaining_codes = codes[i + 1:]
+            fallback_codes = _dedupe(failed_codes + remaining_codes)
             if verbose:
                 print(f"  ⚠ 连续{consecutive_fails}只失败(阈值{consecutive_fail_limit})，"
-                      f"mootdx 疑似全停服，剩余{len(remaining_codes)}只改用 baostock fallback",
+                      f"mootdx 疑似全停服，已失败{len(failed_codes)}只+剩余"
+                      f"{len(remaining_codes)}只改用 腾讯->baostock->akshare 兜底链",
                       flush=True)
-            if remaining_codes:
+            if fallback_codes:
                 fallback_used = True
-                fb_rows, fb_ok, _fb_skip = _run_baostock_fallback(
-                    remaining_codes, progress=progress, incremental=incremental,
-                    today=today, verbose=verbose)
-                # T3 三级兜底:baostock 失败段由 akshare 东财补(progress 去重+
-                # 时间预算自限),统计并入 fallback_* 口径供日志统一展示
-                try:
-                    ak_rows, ak_ok, _ak_skip = _run_akshare_fallback(
-                        remaining_codes, progress=progress, incremental=incremental,
-                        today=today, verbose=verbose)
-                    if verbose and ak_ok:
-                        print(f"  [akshare-fallback] 三级兜底 "
-                              f"+{ak_rows}rows/{ak_ok}codes", flush=True)
-                    fb_rows += ak_rows
-                    fb_ok += ak_ok
-                except Exception as ae:  # noqa: BLE001
-                    print(f"  ⚠ akshare fallback 失败: {type(ae).__name__}: "
-                          f"{str(ae)[:100]}", flush=True)
-                fallback_rows = fb_rows
-                fallback_ok = fb_ok
-                total_rows += fb_rows
-                ok += fb_ok
+                spent = time.time() - t_start
+                fb = run_failover(fallback_codes, progress=progress,
+                                  incremental=incremental, today=today,
+                                  verbose=verbose,
+                                  budget=max(60.0, _FAILOVER_BUDGET - spent))
+                done = fb["done"]
+                # 兜底链补回的已失败 code 从 fail 挪回 ok(体检口径: 失败数应归零)
+                fixed = sum(1 for c in failed_codes if c in done)
+                ok += fixed
+                fail -= fixed
+                rest_ok = sum(1 for c in remaining_codes if c in done)
+                ok += rest_ok
+                fail += len(remaining_codes) - rest_ok
+                fallback_rows = fb["rows"]
+                fallback_ok = len(done)
+                fallback_by_source = fb["by_source"]
+                total_rows += fb["rows"]
+                if fb["errors"] and verbose:
+                    print(f"  ⚠ 兜底链部分源失败: {'; '.join(fb['errors'])[:200]}",
+                          flush=True)
             break
+
+    # 收尾补漏(「失败个股当日补到」, 2026-11-30 组7): 未触达连续失败阈值的零星失败
+    # (正常日偶发 empty/个别 source 抖动)也走一次腾讯兜底; 成本秒级(只查失败 code),
+    # 补不到的(真无数据: 退市/长期停牌)保持 fail 不虚报。北交所口径外由腾讯段自行跳过。
+    if fail > 0 and not aborted and failed_codes:
+        spent = time.time() - t_start
+        fb = run_failover(_dedupe(failed_codes), progress=progress,
+                          incremental=incremental, today=today, verbose=verbose,
+                          budget=max(30.0, min(300.0, _FAILOVER_BUDGET - spent)))
+        done = fb["done"]
+        fixed = sum(1 for c in failed_codes if c in done)
+        if fixed:
+            ok += fixed
+            fail -= fixed
+            total_rows += fb["rows"]
+            fallback_used = True
+            fallback_rows += fb["rows"]
+            fallback_ok += fixed
+            for k, v in fb["by_source"].items():
+                fallback_by_source[k] = fallback_by_source.get(k, 0) + v
+        if fb["errors"] and verbose:
+            print(f"  ⚠ 收尾补漏兜底部分源失败: {'; '.join(fb['errors'])[:200]}",
+                  flush=True)
 
     save_progress(progress)
     elapsed = time.time() - t_start
@@ -809,15 +1201,16 @@ def run_batch(codes: list[str], *, incremental: bool = False,
         abort_tag = ""
         if aborted:
             abort_tag = " ABORTED(mootdx停服" + (
-                f"+baostock fallback: +{fallback_rows}rows/{fallback_ok}codes)" if fallback_used
-                else ")")
+                f"+异源兜底链 {fallback_by_source}: +{fallback_rows}rows/"
+                f"{fallback_ok}codes)" if fallback_used else ")")
         print(f"=== batch done: ok={ok} fail={fail} rows={total_rows} "
               f"processed={ok + fail}/{len(codes)} elapsed={elapsed:.0f}s{abort_tag} ===",
               flush=True)
     return {"ok": ok, "fail": fail, "total_rows": total_rows,
             "processed": ok + fail, "details": details, "elapsed": elapsed,
             "aborted": aborted, "fallback_used": fallback_used,
-            "fallback_rows": fallback_rows, "fallback_ok": fallback_ok}
+            "fallback_rows": fallback_rows, "fallback_ok": fallback_ok,
+            "fallback_by_source": fallback_by_source}
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
