@@ -152,6 +152,30 @@ def test_freshness_quarterly_row_threshold(tmp_path, monkeypatch):
     assert "补采" in reason
 
 
+def test_freshness_asset_threshold_90pct(tmp_path, monkeypatch):
+    """xq 源覆盖上限约 94.6%(结构缺口): 946/1000 应判「无新数据」, 800/1000 才补采。"""
+
+    def run_with(asset_funds):
+        d = tmp_path / f"a{asset_funds}"
+        d.mkdir()
+        db = _tmp_db(d, holding_rows=3088, asset_funds=asset_funds)
+
+        def fake_conn():
+            c = sqlite3.connect(str(db))
+            c.row_factory = sqlite3.Row
+            return c
+
+        monkeypatch.setattr(pf, "get_conn", fake_conn)
+        monkeypatch.setattr(pf, "_fetch_source_holding_row_count", lambda _d: 3088)
+        return pf._judge_freshness("20260930", top_n=1000)
+
+    should_run, reason = run_with(946)
+    assert should_run is False, reason
+    should_run, reason = run_with(800)
+    assert should_run is True, reason
+    assert "asset_alloc=800/1000" in reason
+
+
 def test_freshness_halfyear_row_threshold_fallback(tmp_path, monkeypatch):
     """源行数拿不到时按报告期类型兜底: 半年报 4500*0.85=3825, 季报 2000*0.85=1700。"""
     db = _tmp_db(tmp_path, holding_rows=3900, asset_funds=1000)

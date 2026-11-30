@@ -871,7 +871,10 @@ def _judge_freshness(src_latest: str | None, top_n: int = QUARTERLY_TOP_N) -> tu
     # 一/三季报只披露前十大(~3000 行), 写死 4500 会让季报期天天空转"补采"。
     expected_holding = _fetch_source_holding_row_count(db_latest) or _expected_holding_rows(db_latest)
     holding_threshold = int(expected_holding * 0.85)
-    asset_threshold = int(top_n * 0.95)
+    # asset_alloc 阈值 95%->90%(2026-11-30 实测): top1000 里 xq 源覆盖约 94.6%, 未覆盖的基金
+    # 两个季度都拿不到数据(000002 等 Q2/Q3 均 KeyError), 属结构缺口不是采集失败; 95% 会让
+    # 季报期每次都判"未采全"反复重跑。90% 仍能兜住系统性故障(源挂了成功率会远低于 90%)。
+    asset_threshold = int(top_n * 0.90)
     conn = get_conn()
     try:
         row = conn.execute(
@@ -925,7 +928,7 @@ def has_new_data(top_n: int = QUARTERLY_TOP_N) -> tuple[bool, str]:
          fallback: fund_asset_alloc MAX(report_date); 再 fallback: None(首次跑必采)
       3. 覆盖率判断(源==DB 时):
          - fund_holding_stock @ db_latest 行数 < 源侧行数×85%(半年报~5300 / 季报~3000)
-         - fund_asset_alloc @ db_latest DISTINCT fund_code < top_n * 0.95
+         - fund_asset_alloc @ db_latest DISTINCT fund_code < top_n * 0.90(xq 源覆盖上限 ~94.6%)
          任一不足 -> 补采
 
     抓取报告期与判定共用 `_resolve_report_date()`(见 pipeline_quarterly), 不再各算一套。
