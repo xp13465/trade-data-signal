@@ -21,6 +21,8 @@ from app.collector.runner import upsert_index_rows
 from app.db import get_conn
 
 # 62 个新指数 id（与 indicators.yaml 路B段对应）
+# 注: csi_000813 细分化工已于 2026-11-30 结构性移出信号宇宙(indicators.yaml enabled:false);
+#     本脚本是 2026-08-07 一次性全历史回填的历史记录(不在日常链路), 保留原清单不改。
 NEW_IDS = [
     # A组 国证(7) 新浪
     "gz_399368", "gz_399395", "gz_399396", "gz_399431", "gz_399439", "gz_399440", "gz_399365",

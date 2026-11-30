@@ -228,6 +228,8 @@ TRACK_INDEX_KW: dict[str, dict] = {
     "csi_000998": {"include": ["中证TMT", "TMT"], "exclude": []},
     "csi_000961": {"include": ["中证上游资源", "上游资源"], "exclude": []},
     "csi_000805": {"include": ["A股资源", "中证资源"], "exclude": []},
+    # csi_000813 细分化工: 2026-11-30 结构性移出信号宇宙(indicators.yaml enabled:false → 不在 board_ids,
+    # 不建 board_etf_map key)。本关键词条目保留供回退/历史映射参考(§23.6 声明见 universe_rules.yaml)。
     "csi_000813": {"include": ["细分化工"], "exclude": []},
     "csi_000010": {"include": ["上证180"], "exclude": []},
     "csi_000330": {"include": ["深证100"], "exclude": []},

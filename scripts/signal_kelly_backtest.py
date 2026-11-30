@@ -849,10 +849,14 @@ def _detect_freeze_orphan_buy_events(freeze, present_di):
     判据刻意用 (date,index_id) **整行缺失**(而非精确三元组缺失): 信号类型漂移(buy→sell/buy_aux)
     会让精确键失配但行仍在(_freeze_fallback 已接住), 那不是孤儿; 只有整行消失才是
     「重算抹除历史行」的症状。present_di = 现值表全部 (date,index_id) 集合。
+    2026-11-30: universe_rules.yaml `structural_exit` 指数(用户拍板移出信号宇宙)的冻结键
+    **不报孤儿**——其行消失是停采/停产信号的预期结果, 不是历史行被抹; 其余指数照常检测。
     返回 sorted list[(date,index_id,signal)]。
     """
     fk = _freeze_buy_keys(freeze)
-    return sorted((d, i, s) for (d, i, s) in fk if (d, i) not in present_di)
+    exits = _structural_exit_ids()
+    return sorted((d, i, s) for (d, i, s) in fk
+                  if (d, i) not in present_di and i not in exits)
 
 
 def _load_freeze_backfill_registry():
@@ -1088,6 +1092,40 @@ def _iid_in_excluded_category(iid):
         if any(iid.startswith(p) or iid == p for p in pats):
             return True
     return False
+
+
+_STRUCTURAL_EXIT_CACHE = None
+
+
+def _structural_exit_ids():
+    """读 config/universe_rules.yaml 中 `structural_exit: true` 的字面 index_id 集(缓存)。
+
+    2026-11-30 起: 结构性移出信号宇宙的指数(目前 csi_000813 细分化工)会随 signals.compute
+    停采而让 signal_daily 历史行在下一轮全表重算消失 —— 这是**用户拍板的预期行为**, 不是
+    「历史行被抹」真故障。`_detect_freeze_orphan_buy_events` 需据此豁免其冻结表残留键,
+    否则每天报一批假孤儿噪声; 其余指数(含债类/情绪等排除类别)照常检测, 真故障判别维度不降。
+
+    fail-open: 配置读不到/解析失败 ⇒ 空集(不豁免, 孤儿照常报), 绝不因配置问题静默吞告警。
+    """
+    global _STRUCTURAL_EXIT_CACHE
+    if _STRUCTURAL_EXIT_CACHE is None:
+        out = set()
+        try:
+            cfg_path = os.path.join(ROOT, "config", "universe_rules.yaml")
+            with open(cfg_path, encoding="utf-8") as f:
+                rules = yaml.safe_load(f) or {}
+            for cat in rules.get("excluded_categories") or []:
+                if not cat.get("structural_exit"):
+                    continue
+                m = cat.get("match")
+                if isinstance(m, str) and m:
+                    out.add(m)
+        except Exception as e:  # noqa: BLE001  配置问题不改变告警判别(fail-open)
+            print(f"   ⚠ structural_exit 读取失败({type(e).__name__}: {e}), 孤儿检测不做结构性移出豁免",
+                  file=sys.stderr)
+            out = set()
+        _STRUCTURAL_EXIT_CACHE = frozenset(out)
+    return _STRUCTURAL_EXIT_CACHE
 
 
 def _resolve_etf(date, iid, sig, best_etf, freeze, latest_signal_date=None):
