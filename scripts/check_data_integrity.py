@@ -2250,6 +2250,67 @@ def check_export_manifest(data_dir: Path) -> CheckResult:
     return _ok(name, msg)
 
 
+# ── §22 公募报告期同源（2026-11-30 P1-2）──────────────────────────────────────
+# export_data 7 JSON + sw 档 JSON = 同一张公募基金卡片的 8 档展示，报告期必须同日。
+PUBLIC_FUND_PERIOD_JSONS = (
+    "public_fund_summary.json",
+    "public_fund_holdings.json",
+    "public_fund_industry.json",
+    "public_fund_top20.json",
+    "public_fund_asset_alloc.json",
+    "public_fund_industry_fund_map.json",
+    "public_fund_manuf_subind_fund_map.json",
+    "public_fund_sw_industry_alloc.json",
+)
+
+
+def check_public_fund_report_period(data_dir: Path) -> CheckResult:
+    """§22 公募 8 个 JSON 的 report_date 必须完全一致（2026-11-30 P1-2 机检兜底）。
+
+    事故场景：export_data 的 7 JSON 原按日历季末（_latest_report_dates）取报告期，
+    而 sw 档按 MAX(fund_portfolio_hold) 取——「季末+22 天」披露窗口边界前后两者可
+    相差一季，前端卡片因此在无提示的情况下混期展示（P1-2）。
+    修复：两处统一走 app/collector/public_fund.py::latest_report_period（DB MAX
+    fund_holding_stock，空表回退日历）。本机检保证回归时 8 件产物 report_date 不漂移：
+      - 任一文件 report_date 缺失/非 8 位数字 → FAIL（schema 漂移）
+      - 已读到的 report_date 出现多个不同值 → FAIL（混期）
+      - 部分文件缺失（其余项由 export_manifest 报）→ WARN（无法全量判定）
+      - 全部缺失 → WARN（export_manifest 已 FAIL 阻断）
+    """
+    name = "public_fund_report_period"
+    missing: list[str] = []
+    bad: list[str] = []
+    periods: dict[str, str] = {}
+    for fname in PUBLIC_FUND_PERIOD_JSONS:
+        p = data_dir / fname
+        if not p.exists():
+            missing.append(fname)
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            bad.append(f"{fname}({type(e).__name__})")
+            continue
+        rd = data.get("report_date") if isinstance(data, dict) else None
+        if not isinstance(rd, str) or len(rd) != 8 or not rd.isdigit():
+            bad.append(f"{fname}={rd!r}")
+        else:
+            periods[fname] = rd
+
+    if bad:
+        return _fail(name, f"report_date 缺失/非法: {bad}")
+    if not periods:
+        return _warn(name, f"公募 8 件产物均缺失, 无法判定(export_manifest 会阻断): {missing}")
+    uniq = sorted(set(periods.values()))
+    if len(uniq) > 1:
+        detail = ", ".join(
+            f"{k[len('public_fund_'):-len('.json')]}={v}" for k, v in sorted(periods.items()))
+        return _fail(name, f"§22 公募 8 JSON 报告期不一致(同卡片多档混期): {detail}")
+    if missing:
+        return _warn(name, f"report_date 一致={uniq[0]}; 缺 {missing}(缺失由 export_manifest 另行判定)")
+    return _ok(name, f"公募 8 JSON 报告期一致={uniq[0]}")
+
+
 # ── changelog 与版本串一致性 ─────────────────────────────────────────────────
 
 def check_changelog_current_version(repo_root: Path) -> CheckResult:
@@ -2365,6 +2426,9 @@ def run_all_checks(data_dir: Path, repo_data_dir: Path) -> list[CheckResult]:
     # P1-D2 export 导出面全量断言（2026-08-23，单一事实源=export.py EXPORT_MANIFEST，
     # E16 防「生成了没上线」31 产物盲区，见 docs/bug-pattern-site-audit-20260823.md D 族）
     results.append(check_export_manifest(data_dir))
+    # §22 公募 8 JSON 报告期同源（2026-11-30 P1-2：export_data 日历 vs sw DB MAX 双源
+    # 可差一季 → 同卡片静默混期；修复后 8 件 report_date 必须完全一致）
+    results.append(check_public_fund_report_period(data_dir))
 
     # S06 动态模式快照机检（2026-08-26 接入 deploy 同链，S06 切全站默认前置条件）：
     # 委托 scripts/check_s06_state.py 四断言（A1 独立复算/A2 decision_date 防前视/

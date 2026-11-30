@@ -218,6 +218,25 @@ def _latest_report_dates(n: int = 4) -> list[str]:
     return _latest_quarter_dates(n)
 
 
+def latest_report_period(conn: sqlite3.Connection) -> str:
+    """报告期单一事实源(§22): 已采数据的最新报告期 = fund_holding_stock 的 DB MAX。
+
+    2026-11-30 修 P1-2: export_data 的 7 JSON 原用日历季末(_latest_report_dates),
+    而 sw 档用 MAX(fund_portfolio_hold), 两个期源在「季末+22 天」披露窗口边界前后
+    可相差一季 —— 同一张公募基金卡片的各档数据会静默混期。现统一走本函数:
+
+      - 有数据: 以库里实际采到的最新期为准(DB MAX), 不用日历推断;
+      - 表空(新库/首采前): 回退日历 _latest_report_dates(1)[0], 与旧行为一致。
+
+    调用方: export_data(7 JSON) + queries.public_fund_sw_industry_alloc(sw JSON)。
+    机检兜底: scripts/check_data_integrity.py::check_public_fund_report_period
+    (8 个 JSON 的 report_date 必须完全一致)。
+    """
+    row = conn.execute("SELECT MAX(report_date) FROM fund_holding_stock").fetchone()
+    db_latest = row[0] if row and row[0] else None
+    return db_latest or _latest_report_dates(1)[0]
+
+
 def _quarter_ends_between(start: str, end: str) -> list[str]:
     """YYYYMMDD 区间 [start, end] 内的全部季末(升序), 供历史回填用。"""
     sy, ey = int(start[:4]), int(end[:4])
@@ -4985,8 +5004,8 @@ def _compute_sw_industry_alloc(conn, report_date: str, stock_ind_map: dict[str, 
       - 证监会口径: 19 个粗门类, 基金直接披露全仓位行业配置(含非重仓股)
 
     3 个硬限制(前端诚实标注):
-      1. 时序不可用: fund_portfolio_hold 仅 1 期(最新季报 20260630), 无历史对比
-      2. 覆盖率 ~42%: top10 重仓股平均占净值 42.39%, 仅反映重仓股部分行业暴露, 非完整行业配置
+      1. 时序不可用: fund_portfolio_hold 当期一期(最新季报), 无历史对比
+      2. 覆盖率随季报变动: 见返回 coverage_pct(top10 重仓股平均占净值比例, 仅重仓股部分暴露, 非完整行业配置)
       3. 反查口径: 基于重仓股反查申万一级(非基金直接披露), 有信息差价值但非官方披露
 
     聚合口径(和证监会 industry JSON 字段对齐便于前端复用):
@@ -5735,7 +5754,8 @@ def export_data() -> tuple[dict, dict, dict, dict, dict, dict, dict]:
     Returns: (summary, holdings, industry, top20, asset_alloc, industry_fund_map, manuf_subind_fund_map)
     """
     conn = get_conn()
-    report_date = _latest_report_dates(1)[0]
+    # §22 报告期单一事实源: 7 JSON 与 sw 档同源(不再用日历季末推断)
+    report_date = latest_report_period(conn)
 
     # 1. summary: 8 指标 + 元信息
     metric_rows = conn.execute(

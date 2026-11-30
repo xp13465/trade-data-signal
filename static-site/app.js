@@ -22856,6 +22856,12 @@ async function renderPublicFund(container) {
   let indTotalWeight = indDataAll.reduce((s, d) => s + d.weight, 0) || 1;
   // 申万一级反查口径数据(惰性加载, 切换到 'sw' 档时 fetch public_fund_sw_industry_alloc.json)
   let swDataLoaded = null;  // {data:[{name,weight,value,fundCount,industryCount,breakdown:null,avgWeight}], coverage_pct, coverage_note}
+  // 覆盖率公示一律取产物 coverage_pct(§21/§22: 不再硬编码 42%, 随季报更新; 未加载前用不含量词的兜底)
+  const _swCoverageText = () => {
+    const pct = swDataLoaded && swDataLoaded.coverage_pct;
+    return (typeof pct === "number" && pct > 0) ? `覆盖约${pct}%仓位` : "覆盖重仓股部分仓位";
+  };
+  const _swTitleText = () => `申万一级反查口径(基于重仓股反查, 揭示真实风格暴露, ${_swCoverageText()}仅最新一期)`;
   const _loadSwIndData = async () => {
     if (swDataLoaded) return swDataLoaded;
     const data = await fetchJSON("https://ss.fx8.store/r2/public_fund/public_fund_sw_industry_alloc.json").catch(() => null);
@@ -22873,6 +22879,11 @@ async function renderPublicFund(container) {
       coverage_pct: data.coverage_pct,
       coverage_note: data.coverage_note,
     };
+    // 数据到位后刷新公示数字(按钮 title + 副标题), 与产物 coverage_pct 一致
+    const swBtn = indCard.querySelector('[data-ind-class="sw"]');
+    if (swBtn) swBtn.title = _swTitleText();
+    const covEl = indCard.querySelector(".pf-ind-sw-cov");
+    if (covEl) covEl.textContent = _swCoverageText();
     return swDataLoaded;
   };
 
@@ -22888,12 +22899,12 @@ async function renderPublicFund(container) {
     + '<button class="pf-ind-sort-btn active" data-ind-class="all" type="button" title="显示全部行业(证监会+GICS混合)">全部</button>'
     + '<button class="pf-ind-sort-btn" data-ind-class="csrc" type="button" title="只看证监会门类口径(A股基金披露)">证监会</button>'
     + '<button class="pf-ind-sort-btn" data-ind-class="gics" type="button" title="只看GICS口径(QDII/港股基金披露)">GICS</button>'
-    + '<button class="pf-ind-sort-btn" data-ind-class="sw" type="button" title="申万一级反查口径(基于重仓股反查, 揭示真实风格暴露, 覆盖约42%仓位仅最新一期)">申万一级</button>'
+    + '<button class="pf-ind-sort-btn" data-ind-class="sw" type="button" title="' + _swTitleText() + '">申万一级</button>'
     + '<span id="pfIndHelpBtn" data-ind-help="" style="margin-left:6px;cursor:help;color:var(--text-3);font-size:14px;line-height:1;user-select:none" title="行业配置口径说明">❓</span>'
     + '</div>'
     + '<div class="chart-subtitle" style="font-size:11px;color:var(--text-3);margin:0 0 4px 0;line-height:1.5">Top15 + 其他聚合(柱状图)；下方矩形树图看全景集中度(点按钮切换面积维度)；柱状图/矩形树图切换独立, 标签跟随各自选中维度: 权重和数值 / 平均权重% / 持仓市值亿</div>'
     + '<div class="chart-subtitle pf-ind-sub-default" style="font-size:11px;color:var(--text-3);margin:0 0 4px 0;line-height:1.5">🔬 点击<b>制造业</b>柱展开申万一级子行业(电子/通信/电力设备…, 基于重仓股拆分非直接披露)；矩形树图点制造业矩形弹子行业列表</div>'
-    + '<div class="chart-subtitle pf-ind-sub-sw" style="font-size:11px;color:var(--text-3);margin:0 0 4px 0;line-height:1.5;display:none">🔬 <b>申万一级反查口径</b>: 基于基金前10大重仓股反查申万一级(非基金直接披露), 揭示真实风格暴露较官方证监会粗门类; <b>覆盖约42%仓位</b>(重仓股部分), 仅最新一期无历史时序; 31个细分行业(电子/通信/医药生物…), 申万一级已是细分口径无下钻</div>'
+    + '<div class="chart-subtitle pf-ind-sub-sw" style="font-size:11px;color:var(--text-3);margin:0 0 4px 0;line-height:1.5;display:none">🔬 <b>申万一级反查口径</b>: 基于基金前10大重仓股反查申万一级(非基金直接披露), 揭示真实风格暴露较官方证监会粗门类; <b class="pf-ind-sw-cov">' + _swCoverageText() + '</b>(重仓股部分), 仅最新一期无历史时序; 31个细分行业(电子/通信/医药生物…), 申万一级已是细分口径无下钻</div>'
     + '<div class="chart pf-ind-bar" style="height:360px"></div>'
     + '<div class="chart-title" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:8px">'
     + '<span>🎯 抱团集中度全景（矩形面积随选中维度变化）</span>'
@@ -23110,7 +23121,7 @@ async function renderPublicFund(container) {
       + '<div style="margin-bottom:12px">公募基金行业配置数据由<b>三套口径</b>构成：</div>'
       + '<div style="margin-bottom:6px;padding-left:12px">• <b>证监会门类(CSRC)</b>：A股基金直接披露，19大门类（制造业/金融业/信息传输软件和信息技术服务业/建筑业等），基金季报直接披露</div>'
       + '<div style="margin-bottom:6px;padding-left:12px">• <b>全球行业分类标准(GICS)</b>：合格境内机构投资者(QDII)/港股基金直接披露，11大类（能源/材料/工业/医疗保健/通信服务等），基金季报直接披露</div>'
-      + '<div style="margin-bottom:12px;padding-left:12px">• <b>申万一级</b>：基于基金前10大重仓股<b>反查</b>申万一级行业（<b>非基金直接披露</b>），揭示真实风格暴露，独立数据源，覆盖率约42%仓位，仅最新一期无时序——详见下文「🧬 申万一级反查口径」章节</div>'
+      + '<div style="margin-bottom:12px;padding-left:12px">• <b>申万一级</b>：基于基金前10大重仓股<b>反查</b>申万一级行业（<b>非基金直接披露</b>），揭示真实风格暴露，独立数据源，' + _swCoverageText() + '，仅最新一期无时序——详见下文「🧬 申万一级反查口径」章节</div>'
       + '<div style="margin-bottom:14px;color:var(--text-3)">前两套(CSRC/GICS)为基金直接披露、合并展示，你会同时看到"制造业"(CSRC)和"通信服务"(GICS)；第三套申万一级为反查独立口径，切换"申万一级"按钮重渲染。</div>'
       + '<div style="margin-bottom:10px"><b style="font-size:14px;color:#e6492e">🔁 切换功能（标题旁"口径"按钮组）</b></div>'
       + '<div style="margin-bottom:6px;padding-left:12px">• <b>全部</b>：显示所有行业（默认，混合口径）</div>'
@@ -23132,7 +23143,7 @@ async function renderPublicFund(container) {
       + '<div style="margin-bottom:6px"><b>和制造业拆分的区别</b>：拆分只展开证监会"制造业"门类下18个子项（仍属证监会口径视图）；申万一级是<b>全市场31行业视角</b>（含银行/房地产/非银金融等非制造业），独立数据源。</div>'
       + '<div style="margin-bottom:6px"><b>3个硬限制（诚实标注）</b>：</div>'
       + '<div style="margin-bottom:4px;padding-left:12px">① <b>时序不可用</b>：fund_portfolio_hold 仅1期（最新季报），无历史对比，不能看轮动</div>'
-      + '<div style="margin-bottom:4px;padding-left:12px">② <b>覆盖率约42%</b>：前10大重仓股平均占净值42%，仅反映重仓股部分行业暴露，非完整行业配置（较证监会口径含全仓位）</div>'
+      + '<div style="margin-bottom:4px;padding-left:12px">② <b>覆盖率</b>：' + _swCoverageText() + '（前10大重仓股平均占净值比例），仅反映重仓股部分行业暴露，非完整行业配置（较证监会口径含全仓位）</div>'
       + '<div style="margin-bottom:14px;padding-left:12px">③ <b>反查口径</b>：基于重仓股反查（非基金直接披露），未映射股票（港股等）归"未分类"</div>'
       + '<div style="margin-bottom:10px"><b style="font-size:14px;color:#e6492e">📊 数值口径</b></div>'
       + '<div style="margin-bottom:6px;padding-left:12px">• <b>权重和</b> = 全市场基金该行业权重%求和（抱团集中度）</div>'

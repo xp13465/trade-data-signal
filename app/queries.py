@@ -2985,19 +2985,20 @@ def public_fund_sw_industry_alloc():
     fund_count, industries:[{industry_name, total_weight, total_value, fund_count, avg_weight}]}。
 
     3 个硬限制(前端诚实标注):
-      1. 时序不可用: fund_portfolio_hold 仅 1 期(最新季报), 无历史对比
-      2. 覆盖率 ~42%: top10 重仓股平均占净值 42.39%, 仅反映重仓股部分行业暴露
+      1. 时序不可用: fund_portfolio_hold 当期一期(最新季报), 无历史对比
+      2. 覆盖率随季报变动: 见返回 coverage_pct(top10 重仓股平均占净值比例)
       3. 反查口径: 基于重仓股反查申万一级(非基金直接披露), 有信息差价值但非官方披露
 
     供前端"行业配置"卡第四档 'sw' 切换( vs 证监会口径 industry 19 大类)。"""
     from .collector.public_fund import (
-        _compute_sw_industry_alloc, _load_stock_industry_map, get_conn)
+        _compute_sw_industry_alloc, _load_stock_industry_map, get_conn,
+        latest_report_period)
     conn = get_conn()
     try:
-        # 报告期以「表里实际有数据的最新期」为准(2026-11-30 修 P1-1 配套):
-        # 原用日历季末, 一旦日历前进到未采的期, 这里会查到空期 -> sw 档整块空。
-        row = conn.execute("SELECT MAX(report_date) FROM fund_portfolio_hold").fetchone()
-        report_date = row[0] if row and row[0] else None
+        # §22 报告期单一事实源(2026-11-30 修 P1-2): 与 export_data 的 7 JSON 同源
+        # (fund_holding_stock DB MAX), 不再单独用 MAX(fund_portfolio_hold) ——
+        # 两源在披露窗口边界前后可差一季, 导致同卡片各档静默混期。
+        report_date = latest_report_period(conn)
         if not report_date:
             return {"report_date": None, "coverage_pct": None,
                     "coverage_note": "无重仓股数据", "period_count": 0, "industries": []}
