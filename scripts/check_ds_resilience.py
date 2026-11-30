@@ -582,14 +582,16 @@ def behavior_checks() -> None:
         cal_mod = importlib.import_module("app.calendar")
         real_loader = cal_mod._load_trade_dates
         cal_mod._load_trade_dates = lambda: {
-            "20260930", "20261009", "20261126", "20261127", "20261130", "20261201"}
+            "20260930", "20261008", "20261009", "20261126", "20261127",
+            "20261130", "20261201"}
         try:
-            f1 = amod._trading_days_missing("20261126", "20261130")
-            f2 = amod._trading_days_missing("20260930", "20261009")
+            f1 = amod._trading_days_missing("20261126", "20261130")   # 含 11-27 -> 2
+            f2 = amod._trading_days_missing("20260930", "20261008")   # 长假后首日 -> 1
+            f3 = amod._trading_days_missing("20260930", "20261009")   # 节后第二日 -> 2
         finally:
             cal_mod._load_trade_dates = real_loader
-        check("F7 交易日历判定(含中间交易日=2 需补K线; 长假=1 可快照)",
-              f1 == 2 and f2 == 1, f"f1={f1} f2={f2}")
+        check("F7 交易日历判定(含中间交易日=2 需补K线; 长假首日=1 可快照; 节后第二日=2)",
+              f1 == 2 and f2 == 1 and f3 == 2, f"f1={f1} f2={f2} f3={f3}")
     except Exception as e:  # noqa: BLE001
         check("F7 交易日历判定行为", False, f"{type(e).__name__}: {e}")
 

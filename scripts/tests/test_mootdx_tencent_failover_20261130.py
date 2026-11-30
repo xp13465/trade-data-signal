@@ -67,9 +67,11 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket.socket, "connect", deny)
 
 
-# 固定交易日历(2026-09-30 节前 / 10-01~10-08 国庆假 / 11-26 周四 / 11-27 周五 /
-# 11-30 周一 / 12-01 周二)。用例显式注入, 不读真实日历文件/不触发 akshare 网络。
-CAL_DAYS = {"20260930", "20261009", "20261126", "20261127", "20261130", "20261201"}
+# 固定交易日历(与真实日历逐日对齐): 2026 国庆 10-01~10-07 休市、10-08(周四)节后首个
+# 交易日、10-09(周五)第二个; 11-26 周四 / 11-27 周五 / 11-30 周一 / 12-01 周二。
+# 用例显式注入, 不读真实日历文件/不触发 akshare 网络。
+CAL_DAYS = {"20260930", "20261008", "20261009",
+            "20261126", "20261127", "20261130", "20261201"}
 
 
 @pytest.fixture(autouse=True)
@@ -450,7 +452,7 @@ def test_multi_day_gap_uses_kline(monkeypatch, store):
 
     monkeypatch.setattr(td, "fetch_spot_batch", fake_spot)
     monkeypatch.setattr(td, "fetch_kline", fake_kline)
-    prog = {"000001": "20261001"}  # 落后 60 天 > SPOT_MAX_GAP_DAYS
+    prog = {"000001": "20261001"}  # 落后 60 天 = 多交易日缺口(日历判定走日K)
     rows, ok, done = md._run_tencent_fallback(
         codes, progress=prog, incremental=True, today=_DAY, verbose=False)
     assert calls and calls[0][0] == "000001"
@@ -488,19 +490,24 @@ def test_progress_gap_with_trading_days_backfills_all(monkeypatch, store):
 
 
 def test_long_holiday_gap_uses_spot_not_kline(monkeypatch, store):
-    """审查 F2: 长假(日历内只缺 1 个交易日)走快照, 不因自然日 gap>5 推全市场日K。"""
+    """审查 F2: 长假(日历内只缺 1 个交易日)走快照, 不因自然日 gap>5 推全市场日K。
+
+    真实日历: 2026 国庆 10-01~10-07 休市, 10-08 是节后首个交易日。
+    """
     codes = ["000001"]
-    assert md._gap_days("20260930", "20261009") == 9          # 自然日 9 天(>旧阈值5)
-    assert md._trading_days_missing("20260930", "20261009") == 1  # 但只缺 1 个交易日
+    assert md._gap_days("20260930", "20261008") == 8          # 自然日 8 天(>旧阈值5)
+    assert md._trading_days_missing("20260930", "20261008") == 1  # 但只缺 1 个交易日
     monkeypatch.setattr(td, "fetch_spot_batch",
-                        lambda chunk: {c: _bar(date="20261009") for c in chunk})
+                        lambda chunk: {c: _bar(date="20261008") for c in chunk})
     monkeypatch.setattr(td, "fetch_kline",
                         lambda *a, **k: pytest.fail("长假只缺 1 个交易日, 不应走日K"))
     prog = {"000001": "20260930"}
     rows, ok, done = md._run_tencent_fallback(
-        codes, progress=prog, incremental=True, today="20261009", verbose=False)
+        codes, progress=prog, incremental=True, today="20261008", verbose=False)
     assert rows == 1 and ok == 1 and done == {"000001"}
-    assert prog["000001"] == "20261009"
+    assert prog["000001"] == "20261008"
+    # 节后第二个交易日(10-09)时, 区间已含 10-08+10-09 两个交易日 -> 必须走日K(防漏 10-08)
+    assert md._trading_days_missing("20260930", "20261009") == 2
 
 
 def test_multi_trading_day_gap_budget_resumes(monkeypatch, store):
