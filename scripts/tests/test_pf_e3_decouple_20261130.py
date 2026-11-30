@@ -36,6 +36,11 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+# 真实导入 app.queries(必须早于下面 pf fixture 对 app.collector.base 的桩,
+# 否则 queries→multisource 会 import 桩里不存在的 UA 而失败)。
+from app import queries as queries_mod  # noqa: E402
+
 DAILY = ROOT / "scripts" / "public_fund_daily.sh"
 
 DAY = dt.datetime(2026, 11, 30)  # 冻结运行日(周一, 事故当日)
@@ -197,6 +202,25 @@ def test_publish_wrapper_annotates_for_both_writers(pf, monkeypatch):
                                      "rows": {"hs300": 8}, "failed": {}}), encoding='utf-8')
     out2 = pf.m.compute_position_estimate_for_publish(None)
     assert out2 == base
+
+
+def test_queries_publish_path_carries_marker(pf, monkeypatch):
+    """F1 端到端: deploy 链真实入口 app/queries.public_fund_position_estimate() 产出的
+    发布产物必须带降级字段(而不是只在 collector 侧标注)。"""
+    monkeypatch.setitem(sys.modules, 'app.collector.public_fund', pf.m)
+    monkeypatch.setattr(pf.m, '_compute_position_estimate',
+                        lambda conn: {'current': {'date': '2026-11-27', 'r_hs300': 0.42},
+                                      'meta': {'method': 'x'}})
+    monkeypatch.setattr(pf.m, 'get_conn', lambda **kw: SimpleNamespace(close=lambda: None))
+    pf.status.write_text(json.dumps({"date": "20261130", "success": False,
+                                     "rows": {"hs300": 0},
+                                     "failed": {"hs300": "TimeoutError: 超时"}}),
+                         encoding='utf-8')
+    out = queries_mod.public_fund_position_estimate()
+    assert out['meta']['index_degraded'] is True
+    assert 'TimeoutError' in out['meta']['index_degraded_reason']
+    assert out['current']['index_stale'] is True
+    assert out['current']['r_hs300'] == 0.42  # 数值不伪造
 
 
 def test_publish_chain_source_guard():
