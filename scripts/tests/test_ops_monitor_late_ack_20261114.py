@@ -304,6 +304,18 @@ class SameRoundLateConfirmTests(unittest.TestCase):
         self.assertTrue(report['delivery']['ok'])
         self.assertTrue(report['delivery']['confirmed_by_ack'])
 
+    def test_ack_wrong_snapshot_id_is_not_received(self):
+        # 审查 F5①: ACK 返回 received=true 但 snapshot_id 不匹配 ⇒ ProtocolError, 不得判成功。
+        snap = self._snapshot()
+        with server('wrongidack') as port:
+            cfg = m.Settings(output_dir=str(Path(self.temp.name) / 'out-wrong'),
+                             secret_file=str(self.secret),
+                             ingest_url=f'http://127.0.0.1:{port}/api/ops/ingest')
+            confirm = m.confirm_delivery_late(cfg, snap['snapshot_id'], test_local=True)
+        self.assertFalse(confirm['ok'])
+        self.assertNotEqual(confirm.get('received'), True)
+        self.assertEqual(confirm.get('error_kind'), 'ProtocolError')
+
     def test_run_once_timeout_and_ack_lost_still_fails(self):
         # 负面控制: ACK 明确 received=False ⇒ 仍 exit 2, 不把真失联吞掉。
         snap = self._snapshot()

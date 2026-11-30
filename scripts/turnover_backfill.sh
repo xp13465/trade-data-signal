@@ -206,6 +206,35 @@ if [ "$RC_PIPE" -eq 0 ]; then
   else
     echo "✓ ind_turn 重算完成" >> "$LOG"
   fi
+  # 2c) 生效校验(2026-11-30 审查 F9): check_data_gap 22:35 早于本 90min 链完成, 且 17:50
+  #   core 每日都会把 ind_turn 写成 T-1 ⇒ 「重算没生效」只会呈现 lag=1, 触不到 >2 天机检阈值。
+  #   这里在重算后直接核 MAX(date)==当日; 不对齐 ⇒ warning(非阻断, 但可见)。
+  #   告警四元组(必声明): 默认 tier=warning(--tier warning) / dedup window=86400s /
+  #   聚合域=collect / 首报策略=立即(同域 2h 内已告警则并入摘要)。
+  #   key=ind_turn_recompute_stale, 与 turnover_backfill_fail / budget_fatal 独立。
+  IND_STATE=$("$PY" -c '
+import os, sqlite3
+try:
+    from app.calendar import last_trading_day
+    con = sqlite3.connect(os.path.join(os.environ["REPO"], "data", "sentiment.db"), timeout=30.0)
+    mx = con.execute("SELECT MAX(date) FROM daily_metric WHERE metric_id LIKE \"ind_turn_sw_%\"").fetchone()[0]
+    con.close()
+    print("ok" if mx == last_trading_day() else "stale:" + str(mx))
+except Exception as exc:
+    print("check_error:" + type(exc).__name__)
+' 2>>"$LOG")
+  case "$IND_STATE" in
+    ok) echo "✓ ind_turn 当日值已落库" >> "$LOG" ;;
+    stale:*)
+      echo "⚠ ind_turn 未对齐当日($IND_STATE), 发 warning(非阻断)" >> "$LOG"
+      "$PY" scripts/notify.py \
+        "[告警] ind_turn 21:10 重算未生效 ${IND_STATE#stale:} $(date '+%m-%d %H:%M')" \
+        "turnover 独立任务(21:10)的 31 行业换手率重算已执行, 但 daily_metric ind_turn_sw_* MAX(date)=${IND_STATE#stale:} 未对齐当日。<br>影响: 行业卡换手率仍停 T-1(与价格类指标日期不同步)。<br>日志: $LOG (尾部 50 行)<br>建议: 查 ind_turn_* 写入段与 baostock_daily_raw 当日增量。" \
+        --tier warning --from-prefix "[告警]" \
+        --alert-issue "ind_turn 重算未生效" --alert-log "$LOG" \
+        --dedup-key ind_turn_recompute_stale --dedup-window 86400 2>&1 | tee -a "$LOG" || true ;;
+    *) echo "⚠ ind_turn 当日值校验不可用($IND_STATE), 本任务不阻断" >> "$LOG" ;;
+  esac
 fi
 
 # 3) 增量重导换手率相关展示文件(仅采集成功时; overview 必更白名单 + a-stock 6 range 全量重算,

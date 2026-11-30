@@ -182,8 +182,9 @@ CREATE INDEX IF NOT EXISTS idx_futures_ih_detail_acc_date ON futures_ih_detail_a
 -- 盘中实时快照：单行覆盖（id=1 CHECK 强制只保留最新一行）。
 -- indices/industries/concepts/us_futures/global_realtime 存 JSON 字符串。每次采集 UPSERT 覆盖，体现"最新快照"语义。
 -- global_realtime (2026-07-31 加)：全球指数实时报价(德法DAX/CAC40等)，防 export.py reload 丢失致前端角标无实时数据。
--- 遗留表(2026-11-30 数据卫生批标注): intraday_snapshot 仅 1 行且不再更新;
--- 盘中快照实体=static-site/data/intraday_snapshot.json(R2 发布), 本表仅历史兼容。
+-- 标注(2026-11-30 数据卫生批, 审查 F2 订正): 本表是**现行实时快照表**(单行覆盖语义,
+-- 每日 15:35 及盘中链路经 intraday_snapshot._save_db 写入, 云上当天仍在更新);
+-- 同时 dump static-site/data/intraday_snapshot.json 经 R2 发布, 二者同源, 并非遗留表。
 CREATE TABLE IF NOT EXISTS intraday_snapshot (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   collected_at TEXT NOT NULL,

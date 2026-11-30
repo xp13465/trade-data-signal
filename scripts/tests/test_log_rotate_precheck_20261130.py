@@ -119,3 +119,13 @@ def test_monitor_hook_skips_on_darwin(tmp_path):
     ns, calls = _extract_disk_preclean(tmp_path, platform="darwin")
     ns["_disk_preclean"]()
     assert calls == []
+
+
+def test_monitor_call_point_requires_75_percent():
+    """审查 F5③: 钩子调用点本身(静态守卫)—— 只有 >=75% 才调 _disk_preclean。"""
+    src = (Path(__file__).absolute().parent.parent / "schedule_monitor.sh").read_text(encoding="utf-8")
+    assert "DISK_PRECLEAN_PCT = 75.0" in src
+    assert "if _disk_pct is not None and _disk_pct >= DISK_PRECLEAN_PCT:" in src
+    # 调用点紧跟在阈值判断之后(同一 for 循环内)
+    tail = src.split("if _disk_pct is not None and _disk_pct >= DISK_PRECLEAN_PCT:", 1)[1]
+    assert "_disk_preclean()" in tail[:200]

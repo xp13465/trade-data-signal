@@ -4,7 +4,7 @@ from functools import lru_cache
 import pandas as pd
 
 from ..db import get_conn
-from ..collector.fetchers import load_config
+from ..collector.fetchers import STALE_METRIC_IDS, load_config
 
 _WINDOW = 120
 _MIN_PERIODS = 10  # 涨停板池等快照指标历史仅近 2 周，放宽 min_periods 让 §4 近期可算，随每日积累稳定
@@ -13,6 +13,9 @@ _MIN_PERIODS = 10  # 涨停板池等快照指标历史仅近 2 周，放宽 min_
 def load_metric_series(metric_id: str) -> pd.Series:
     if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
         # Legacy and staged FX histories are not active indicators.
+        return pd.Series(dtype=float)
+    if metric_id in STALE_METRIC_IDS:
+        # 陈旧/脏键(2026-11-30 数据卫生批): 与 queries.metric_series 同一份清单。
         return pd.Series(dtype=float)
     conn = get_conn()
     rows = conn.execute(
@@ -31,6 +34,9 @@ def load_metric_value(metric_id: str) -> pd.Series:
     """
     if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
         # Legacy and staged FX histories are not active indicators.
+        return pd.Series(dtype=float)
+    if metric_id in STALE_METRIC_IDS:
+        # 陈旧/脏键(2026-11-30 数据卫生批): 与 queries.metric_series 同一份清单。
         return pd.Series(dtype=float)
     conn = get_conn()
     rows = conn.execute(

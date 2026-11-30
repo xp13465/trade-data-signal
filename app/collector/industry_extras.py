@@ -16,7 +16,7 @@ import sqlite3
 import time
 from pathlib import Path
 
-from .base import em_get, safe_call
+from .base import em_get, log_collect, safe_call
 from ..db import get_conn
 
 # stock_daily.db（baostock_daily_raw 换手率聚合原料库）
@@ -489,7 +489,6 @@ def collect_industry_extras(verbose=True):
     成交额已在 index_daily.amount（F1），不重复采。
     """
     from ..calendar import last_trading_day
-    from .base import log_collect
 
     today = last_trading_day()
     ok = fail = 0

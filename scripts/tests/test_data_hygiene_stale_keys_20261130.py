@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).absolute().parent.parent.parent))
 
 from app.collector import fetchers, index_backfill, runner  # noqa: E402
 from app import queries  # noqa: E402
+from app.compute import normalize  # noqa: E402
 
 OLD_BJ = {"a_bj_zt_count", "a_bj_dt_count", "a_bj_up_count", "a_bj_down_count", "a_bj_amount"}
 
@@ -53,6 +54,29 @@ def test_query_side_excludes_stale_keys():
     assert queries.metric_series(conn, "usdcnh", "20260101", "20261231") == []
     assert len(queries.metric_series(conn, "a_width_zt_count", "20260101", "20261231")) == 1
     assert len(queries.metric_series(conn, "ind_turn_sw_801010", "20260101", "20261231")) == 1
+
+
+def test_second_read_path_normalize_excludes_stale(monkeypatch, tmp_path):
+    """审查 F6: normalize.load_metric_series/load_metric_value 也必须排除陈旧键。"""
+    path = tmp_path / "normalize.db"
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE daily_metric (date TEXT, metric_id TEXT, value REAL)")
+    for mid in ("invalid_metric", "a_bj_zt_count", "a_width_zt_count"):
+        conn.execute("INSERT INTO daily_metric VALUES ('20261130', ?, 1.0)", (mid,))
+    conn.commit()
+    conn.close()
+
+    def _conn():
+        c = sqlite3.connect(path)
+        c.row_factory = sqlite3.Row
+        return c
+
+    monkeypatch.setattr(normalize, "get_conn", _conn)
+    assert normalize.load_metric_series("invalid_metric").empty
+    assert normalize.load_metric_series("a_bj_zt_count").empty
+    assert len(normalize.load_metric_series("a_width_zt_count")) == 1
+    assert normalize.load_metric_value("a_bj_zt_count").empty
+    assert len(normalize.load_metric_value("a_width_zt_count")) == 1
 
 
 def test_qvix_aux_warn_downgraded_when_primary_normal():

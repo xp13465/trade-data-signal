@@ -186,7 +186,7 @@ def test_actual_normalize_and_alert_loaders(db,tmp_path,monkeypatch):
     def conn():
         c=sqlite3.connect(path);c.row_factory=sqlite3.Row;return c
     for name in ("load_metric_value","load_metric_series"):
-        fn=extract("app/compute/normalize.py",name,{"pd":pd,"get_conn":lambda:pytest.fail("must not read legacy")})
+        fn=extract("app/compute/normalize.py",name,{"pd":pd,"get_conn":lambda:pytest.fail("must not read legacy"),"STALE_METRIC_IDS":fetchers.STALE_METRIC_IDS})
         assert fn("usdcnh").empty
     fn=extract("app/compute/normalize.py","load_score_value",{"pd":pd,"get_conn":conn,"__package__":"app.compute"})
     assert fn("cross_market").empty
@@ -264,7 +264,7 @@ def test_real_cross_compute_store_and_global_export_chain(db,tmp_path):
     def conn():
         c=sqlite3.connect(path);c.row_factory=sqlite3.Row;return c
     cfg={"metrics":[dict(id=m,type="simple",enabled=True,group="global") for m in ("gold","oil","brent","usdcnh")],"indices":[]}
-    load=extract("app/compute/normalize.py","load_metric_series",{"pd":pd,"get_conn":conn})
+    load=extract("app/compute/normalize.py","load_metric_series",{"pd":pd,"get_conn":conn,"STALE_METRIC_IDS":fetchers.STALE_METRIC_IDS})
     rank=extract("app/compute/normalize.py","rolling_percentile",{"pd":pd,"_WINDOW":120,"_MIN_PERIODS":10})
     normalize=extract("app/compute/normalize.py","normalized",{"pd":pd,"load_metric_series":load,"rolling_percentile":rank,"directions":lambda:{},"_WINDOW":120})
     compute=extract("app/compute/cross.py","compute",{"pd":pd,"np":np,"load_config":lambda:cfg,"normalized":normalize,"GROUP_LABELS":{"global":"全球"}})
@@ -283,7 +283,7 @@ def test_real_cross_compute_store_and_global_export_chain(db,tmp_path):
     assert payload["extras"]["usdcnh"]==[] and payload["extras_signals"]["usdcnh"]==[]
     assert payload["extras_stats"]["usdcnh"]=={} and payload["extras_availability"]["usdcnh"]["active"] is False
     # Real signal engine after the score write, using only the isolated SQLite readers.
-    value_reader=extract("app/compute/normalize.py","load_metric_value",{"pd":pd,"get_conn":conn})
+    value_reader=extract("app/compute/normalize.py","load_metric_value",{"pd":pd,"get_conn":conn,"STALE_METRIC_IDS":fetchers.STALE_METRIC_IDS})
     score_reader=extract("app/compute/normalize.py","load_score_value",{"pd":pd,"get_conn":conn,"__package__":"app.compute"})
     pure={"pd":pd,"np":np,"_STD_SELL_IDS":{"usdcnh"}}
     for name in ("_rsi","_bollinger","_macd"):

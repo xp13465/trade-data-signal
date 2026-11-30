@@ -76,6 +76,12 @@
                       warn, 滞后数周)。本条只新增不删旧(checker 12 原判定保留)。
                       真实日历锚点(2026-10-12 核对 data/trade_dates.txt): 10-09→10-12 =1 交易日,
                       10-08→10-12 =2 交易日(即本检查器要抓的形态)。(纯新增, 不改现有检查器)
+  ind_turn_freshness  31 行业换手率 ind_turn_* 日期同步(checker 14, 2026-11-30 体检 P2-1):
+                      MAX(date) 落后最近交易日 >2 交易日 → WARN; 零行 → SEVERE; 覆盖 <31 行业
+                      → WARN。17:50 core 采集时 baostock 当日日线未回补, 21:10 turnover_backfill
+                      重算当日值; 本检查器兜底「重算整体停摆」。注: 「重算当次没生效」由
+                      turnover_backfill.sh 的 2c 生效校验(MAX(date)==当日, warning)捕获。
+                      (纯新增, 不改现有检查器)
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
