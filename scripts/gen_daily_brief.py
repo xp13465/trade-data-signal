@@ -830,6 +830,34 @@ def _load_news_inject(root_data_dir: Path, date: str, last_brief_candidates: lis
             "_cursor": cursor, "_covered": covered}
 
 
+def _build_signal_stats_buy_top(stats, name_map, fx_active, limit: int = 10):
+    """从 signal_stats.json( per-index map)取 buy 系 20d 胜率 top。
+
+    健壮性(F15, 2026-11-30): 文件可能带 `_fx_activation`/`_updated_at` 等**保留键**(值为字符串),
+    遍历必须跳过非 dict 值, 否则 `st.get(...)` 抛 AttributeError 会让 20:40 日报整条崩掉。
+    """
+    buy_rank = []
+    for iid, st in (stats or {}).items():
+        if not isinstance(st, dict):
+            continue
+        if str(iid).startswith("_"):
+            continue
+        if iid == "g.usdcnh" or (iid in ("s.cross_market", "s.fear_greed") and not fx_active):
+            continue
+        for sig in ("buy", "buy_aux", "buy_special", "buy_backup"):
+            s20 = (st.get(sig) or {}).get("20d") or {}
+            wr = s20.get("win_rate")
+            n = s20.get("n") or 0
+            if wr is not None and n >= 10:
+                buy_rank.append({
+                    "index_id": iid,
+                    "name": (name_map or {}).get(iid, iid),
+                    "signal": sig, "win_rate": round(wr, 3), "n": n,
+                })
+    buy_rank.sort(key=lambda x: (x["win_rate"], x["n"]), reverse=True)
+    return buy_rank[:limit]
+
+
 def load_data(static_dir: Path, db_path: Path, date: str) -> dict:
     """注入数据聚合(全部站点已有,JSON 结构化给模型)。"""
     from app.fx_contract import DEPENDENT_SCORES, availability, filter_signals, active_score_version
@@ -926,24 +954,9 @@ def load_data(static_dir: Path, db_path: Path, date: str) -> dict:
 
     # 信号历史胜率:buy 系 20d 胜率 top(明日关注排序依据,P1-4 简化版)
     stats = _read_json(static_dir / "signal_stats.json") or {}
-    buy_rank = []
     from app.fx_contract import activation_enabled
     _fx_active = activation_enabled()
-    for iid, st in stats.items():
-        if iid == "g.usdcnh" or (iid in ("s.cross_market", "s.fear_greed") and not _fx_active):
-            continue
-        for sig in ("buy", "buy_aux", "buy_special", "buy_backup"):
-            s20 = (st.get(sig) or {}).get("20d") or {}
-            wr = s20.get("win_rate")
-            n = s20.get("n") or 0
-            if wr is not None and n >= 10:
-                buy_rank.append({
-                    "index_id": iid,
-                    "name": d["name_map"].get(iid, iid),
-                    "signal": sig, "win_rate": round(wr, 3), "n": n,
-                })
-    buy_rank.sort(key=lambda x: (x["win_rate"], x["n"]), reverse=True)
-    d["signal_stats_buy_top"] = buy_rank[:10]
+    d["signal_stats_buy_top"] = _build_signal_stats_buy_top(stats, d["name_map"], _fx_active)
 
     # ── #4 公募基金行业配置(中期风格参考,季报滞后约2月)──────────────────────
     try:

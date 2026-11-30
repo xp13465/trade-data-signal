@@ -240,7 +240,7 @@ def export_for_date(date: str | None = None) -> dict:
     from app.fx_contract import active_score_version, activation_marker
     alert = {
         "fx_contract": active_score_version(),
-        "fx_activation": activation_marker(),
+        "_fx_activation": activation_marker(),
         "availability": "unavailable" if pd.isna(ha) or pd.isna(la) else "available",
         "date": actual_date,
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),

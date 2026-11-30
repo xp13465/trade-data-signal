@@ -1,6 +1,6 @@
 "use strict";
 // FX 激活态(v1.1.22)守卫行为: 直接从生产 app.js 抽取契约常量 + _guardFxPayload 真实函数执行。
-// 激活判据 = 导出产物里的 fx_activation="active"(与后端开关同源; 前端无常量开关)。
+// 激活判据 = 导出产物里的保留键 `_fx_activation="active"`(与后端开关同源; 前端无常量开关)。
 // 覆盖: active 放行已核验行 / 旧契约行屏蔽 / 无契约历史行保持 / 缺标记或 inactive 整体屏蔽 /
 //       alert+summary 契约门 / extras 恢复 / 回退路径。
 const fs = require("node:fs"), path = require("node:path"), vm = require("node:vm");
@@ -29,12 +29,12 @@ function guardFn() {
 const guard = guardFn();
 const verified = () => JSON.stringify({ _fx_contract: VERIFIED, _fx_available: true });
 const legacy = () => JSON.stringify({ _fx_contract: "fx-excluded-v1", _fx_available: true });
-const ACTIVE = { fx_activation: "active" };
-const INACTIVE = { fx_activation: "inactive" };
+const ACTIVE = { _fx_activation: "active" };
+const INACTIVE = { _fx_activation: "inactive" };
 
 test("F0 inactive / 缺标记时整体屏蔽(回退路径, 静态缓存旧 verified 值也不放行)", () => {
   const verifiedRow = { value: 55.5, components: verified() };
-  for (const marker of [INACTIVE, {}]) {
+  for (const marker of [INACTIVE, {}, { fx_activation: "inactive" }]) {
     const out = guard("overview.json", { ...marker, today: { scores: { cross_market: verifiedRow } } });
     assert.equal(out.today.scores.cross_market.value, null, JSON.stringify(marker));
   }

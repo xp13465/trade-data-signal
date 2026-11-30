@@ -67,7 +67,7 @@ def activation_marker() -> str:
     """导出侧写进 JSON 的激活标记(前端据此决定是否放行, 与后端开关同源)。
 
     回退机制(F3, 2026-11-30 审查): 关闭后端开关后必须**重新 export/deploy**——导出侧会把
-    所有相关 JSON 的 `fx_activation` 写成 "inactive", 前端据此整体屏蔽静态缓存里的旧
+    所有相关 JSON 的 `_fx_activation` 保留键写成 "inactive", 前端据此整体屏蔽静态缓存里的旧
     verified 值; 仅关 env 不动静态产物不足以回退。
     """
     return "active" if activation_enabled() else "inactive"

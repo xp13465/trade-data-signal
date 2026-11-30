@@ -301,7 +301,7 @@ def test_history_audit_integration_pre_registered_and_scoped(db, monkeypatch):
 
 
 def test_export_writes_activation_marker(monkeypatch, tmp_path):
-    """审查 F3: 导出侧必须写 fx_activation 标记(回退=重新 export 即能让前端整体屏蔽)。"""
+    """F3/F15: 导出侧写**保留键** `_fx_activation`(map 形态消费方按 `_` 跳过;回退=重新 export)。"""
     import importlib.util
     from pathlib import Path
     spec = importlib.util.spec_from_file_location(
@@ -311,15 +311,37 @@ def test_export_writes_activation_marker(monkeypatch, tmp_path):
     on = tmp_path / "overview.json"
     monkeypatch.setenv(fx.FX_ACTIVATION_ENV, "1")
     mod.write_json(on, {"today": {}})
-    assert json.loads(on.read_text(encoding="utf-8"))["fx_activation"] == "active"
+    assert json.loads(on.read_text(encoding="utf-8"))["_fx_activation"] == "active"
     off = tmp_path / "sentiment-all.json"
     monkeypatch.delenv(fx.FX_ACTIVATION_ENV)
     mod.write_json(off, {"cross_market": []})
-    assert json.loads(off.read_text(encoding="utf-8"))["fx_activation"] == "inactive"
+    assert json.loads(off.read_text(encoding="utf-8"))["_fx_activation"] == "inactive"
     # 非受管文件名不加标记
     other = tmp_path / "board_etf_map.json"
     mod.write_json(other, {"x": 1})
-    assert "fx_activation" not in json.loads(other.read_text(encoding="utf-8"))
+    assert "_fx_activation" not in json.loads(other.read_text(encoding="utf-8"))
+
+
+def test_daily_brief_buy_rank_skips_marker_key():
+    """F15: signal_stats map 带保留键时, gen_daily_brief 的 buy 排行必须跳过且不抛异常。
+
+    判别力:去掉 `isinstance(st, dict)` 保护后,`_fx_activation` 字符串会触发 AttributeError。
+    """
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "gdb_probe", Path(__file__).resolve().parents[2] / "scripts" / "gen_daily_brief.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    stats = {
+        "_fx_activation": "active",
+        "_updated_at": "20261130",
+        "sh": {"buy": {"20d": {"win_rate": 0.6, "n": 20}}},
+        "sz": {"buy_aux": {"20d": {"win_rate": 0.5, "n": 10}}},
+    }
+    top = mod._build_signal_stats_buy_top(stats, {"sh": "上证"}, True)
+    assert {r["index_id"] for r in top} == {"sh", "sz"}
+    assert mod._build_signal_stats_buy_top({"_fx_activation": "active"}, {}, True) == []
 
 
 # ───────────── 前端判据与后端同源 ─────────────
@@ -327,7 +349,7 @@ def test_frontend_uses_export_marker_not_hardcoded_switch():
     from pathlib import Path
     src = (Path(__file__).resolve().parents[2] / "static-site" / "app.js").read_text(encoding="utf-8")
     assert "const _FX_ACTIVATION_ENABLED" not in src
-    assert 'data.fx_activation === "active"' in src
+    assert "data._fx_activation || data.fx_activation" in src
     assert f'const _FX_VERIFIED_SCORE_VERSION = "{fx.VERIFIED_SCORE_VERSION}";' in src
     assert (Path(__file__).resolve().parents[2] / "static-site" / "purpose-notes.js").read_text(
         encoding="utf-8").count("纽约 17:00 收盘") >= 2

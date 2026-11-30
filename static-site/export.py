@@ -798,7 +798,7 @@ def write_json(path: Path, data):
     if isinstance(data, dict) and managed:
         # 自包含读同一 env(不依赖 app 包, 外部抽函数执行的测试也能跑);与 fx_contract.activation_marker 同义。
         _raw = __import__("os").environ.get("FX_ACTIVATION_ENABLED", "")
-        data["fx_activation"] = "active" if str(_raw).strip().lower() in ("1", "true", "yes", "on") else "inactive"
+        data["_fx_activation"] = "active" if str(_raw).strip().lower() in ("1", "true", "yes", "on") else "inactive"
     # 紧凑输出（separators 无空白）--industry-all.json 全历史约 26MB，
     # 默认 ', '/': ' 分隔会让其超 Cloudflare Pages 25MB 单文件限制。
     text = json.dumps(data, ensure_ascii=False, default=_json_default,

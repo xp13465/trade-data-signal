@@ -9969,7 +9969,7 @@ function dataUrl(filename) {
   return _R2_LARGE_RANGE_RE.test(filename) ? _R2_DATA_BASE + filename : "./data/" + filename;
 }
 // FX 激活判据(F3/F8, 2026-11-30 审查): 不再用前端硬编码开关, 只认导出产物里的
-// `fx_activation` 标记(后端 activation_marker() 写, 与 FX_ACTIVATION_ENABLED 同源)。
+// `_fx_activation` 保留键标记(后端 activation_marker() 写, 与 FX_ACTIVATION_ENABLED 同源)。
 //   "active" = 放行已核验 CNH 数据; "inactive"/缺失/旧契约包 = 整体按旧逻辑屏蔽。
 // 因此回退 = 后端关 env + 重新 export/deploy + CF purge(导出侧写 inactive), 静态缓存里的旧
 // verified 值也会被前端按标记屏蔽; 前端无需再改常量发版。
@@ -9985,7 +9985,8 @@ function _guardFxPayload(url, data) {
   //   - 顶层带契约: 必须=已核验契约, 否则整包继续走下方旧屏蔽(防旧缓存解禁)。
   //   - 分数行: 无 components(HC18 之前的历史已发布值, 按 B-120 只重算 2015-04-27 起)放行;
   //     带旧契约或 _fx_available!=true 的隔离期行屏蔽。
-  if (data.fx_activation === "active") {
+  const _fxMarker = data._fx_activation || data.fx_activation;  // 保留键(下划线)优先;兼容旧包
+  if (_fxMarker === "active") {
     const _contract = data.fx_contract || data._fx_contract;
     if (!_contract || _contract === _FX_VERIFIED_SCORE_VERSION) {
       if (name === "summary_history.json") {
@@ -10027,7 +10028,7 @@ function _guardFxPayload(url, data) {
     }
   }
   // 旧屏蔽逻辑只在「关闭态」或「激活态下遇到旧契约包」时执行; 期望契约随开关切换。
-  const version = (data.fx_activation === "active") ? _FX_VERIFIED_SCORE_VERSION : "fx-excluded-v1";
+  const version = ((data._fx_activation || data.fx_activation) === "active") ? _FX_VERIFIED_SCORE_VERSION : "fx-excluded-v1";
   if (name === "summary_history.json") {
     const mask = item => _guardFxPayload("summary.json", item);
     if (Array.isArray(data)) return data.map(mask);
@@ -16610,7 +16611,7 @@ async function renderOverview() {
     content.innerHTML = "";
     _homeNewsReset(); // 2026-08-19:失败重建也重置首页新闻板块缓存+杀旧轮询,防旧轮询残留往死节点挂
     renderPurposeNote(content, PURPOSE_NOTES["overview"]);
-  if (!(r && r.fx_activation === "active")) _appendFxCoverageNotice(content);
+  if (!(r && (r._fx_activation || r.fx_activation) === "active")) _appendFxCoverageNotice(content);
     renderErrorState(content, "overview 数据加载失败" + (r && r.error ? "（" + r.error + "）" : ""), () => renderOverview());
     return;
   }
@@ -16628,7 +16629,7 @@ async function renderOverview() {
   content.innerHTML = "";
   _homeNewsReset(); // 2026-08-19:清空内容重建后,重置首页新闻板块节点缓存+杀掉旧轮询,防轮询往旧 banner 后重挂死节点/重复堆积(根治"板块消失/不更新"反复复发)
   renderPurposeNote(content, PURPOSE_NOTES["overview"]);
-  if (!(r && r.fx_activation === "active")) _appendFxCoverageNotice(content);
+  if (!(r && (r._fx_activation || r.fx_activation) === "active")) _appendFxCoverageNotice(content);
   // C6 综合风险预警条:high_alert>=72(高位红)/low_alert>=85(低位蓝)时顶部提示(异步,不阻塞渲染)
   renderAlertBar(content);
   // 数据时效栏已移入"数据更新规则"弹窗（ℹ️ 图标入口），首页不再展示健康横幅。
@@ -21816,7 +21817,7 @@ async function renderGlobal(container = content) {
     us10y: "美国10年国债收益率,全球资产定价锚。上升常压制成长股/黄金,关注其拐点。T+1(常停T-3)。",
   };
   for (const [id, name] of Object.entries(extras)) {
-    if (id === "usdcnh" && !(r && r.fx_activation === "active")) {
+    if (id === "usdcnh" && !(r && (r._fx_activation || r.fx_activation) === "active")) {
       globalAnchorBar._observeIndexCard(_fxUnavailableCard(cardGrid));
       continue;
     }
