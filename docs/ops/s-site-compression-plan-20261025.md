@@ -687,7 +687,8 @@ curl -sS --resolve s.sugas.site:443:104.233.148.233 -o /dev/null --max-time 20 -
 
 - **首访无 SW 时**仍走网络拉 8 个 gz(约 482KB);第二次起 SW `cacheFirst` 命中。SW 新装版本的
   预缓存改拉 gz 同键,避免白下 1.09MB。
-- **不支持 `DecompressionStream` 的浏览器**(Safari < 16.4 等)自动走原生文件,不省流量但功能不坏。
+- **不支持 `DecompressionStream` 的浏览器**(Safari < 16.4 等)自动走原生文件,不省流量但功能不坏;
+  这类浏览器在 s 站**离线**时缺 app shell 缓存(新 SW 只预缓存 gz),属已知降级(在线正常)。
 - **帽子云缓存**:s 站 `cache-control: max-age=1200`,发布后旧 HTML/gz 最长 20 分钟窗口;
   版本 query 参与 URL,不会串版本。
 - 真机/弱网 LCP 未测(本机无网络限速);本次只承诺字节与洁净度证据,不承诺 LCP 秒数。
