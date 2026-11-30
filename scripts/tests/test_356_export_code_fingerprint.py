@@ -44,10 +44,16 @@ def _load_export(path: Path):
     # #384 批5: conftest 统一 setdefault REPO=仓库根; export.py 的 ROOT 现由 pick_repo.data_root()
     # 认 env REPO 最高优先 ⇒ 不覆盖的话替身树仍解析到真实仓(指纹自然不随替身文件变)。
     # 载入期把 REPO/GIT_REPO 指到替身根(单仓形态), 载入后恢复, 不污染其他用例。
-    _saved_env = {k: os.environ.get(k) for k in ("REPO", "GIT_REPO")}
+    _saved_env = {k: os.environ.get(k) for k in ("REPO", "GIT_REPO", "MAIN_REPO")}
     _tree_root = path.parent.parent
     os.environ["REPO"] = str(_tree_root)
     os.environ["GIT_REPO"] = str(_tree_root)
+    # #384 批5 续修: export.py 模块级 `ROOT = data_root()` 会走 guard_deploy_source_tree;
+    # 只把 REPO/GIT_REPO 指到替身/真实根、MAIN_REPO 留空时, pick_repo._is_single_repo()
+    # 在本机双仓检查(mac trade + trade-data 都存在)判成「非单仓」⇒ 导入即 SystemExit。
+    # 载入期同时把 MAIN_REPO 指到同一根(REPO=GIT_REPO=MAIN_REPO = 单仓夹具),
+    # 载入后恢复; 不改变被测指纹逻辑, 也不放宽任何断言。
+    os.environ["MAIN_REPO"] = str(_tree_root)
     try:
         spec.loader.exec_module(mod)
     finally:
