@@ -3267,6 +3267,31 @@ else:
 #   -> 指标回落（未 seen）时由主循环统一发恢复邮件（同 staticdata 心跳块的模式，不另写 inline）。
 RESOURCE_WARN_PCT = 85.0
 RESOURCE_SEVERE_PCT = 90.0
+# 2026-11-30 体检 P3-4: 75% 预清理线。85/90 才发声时已偏晚(09-30 到 92% 全靠人眼);
+# 磁盘 used% >=75 先做**可逆**的旧日志轮转(14 天未写的 *.log → .log.gz, 内容不丢可 gunzip),
+# 给 85% 预警线腾缓冲。只在云上 Linux 执行(mac 开发机 statvfs 口径不可比, 且本机不跑生产定时)。
+DISK_PRECLEAN_PCT = 75.0
+_disk_preclean_done = False
+
+
+def _disk_preclean():
+    """磁盘 >=75% 时轮转旧日志(只压缩不删除; 失败只记录, 不影响本轮其它检查)。"""
+    global _disk_preclean_done
+    if _disk_preclean_done:
+        return
+    _disk_preclean_done = True
+    if not sys.platform.startswith("linux"):
+        return
+    _script = REPO / "scripts" / "log_rotate_precheck.py"
+    if not _script.exists():
+        print("[warn] log_rotate_precheck.py 缺失, 跳过 75% 预清理", file=sys.stderr)
+        return
+    try:
+        _p = subprocess.run([sys.executable, str(_script), "--log-dir", str(LOG_DIR)],
+                            capture_output=True, text=True, timeout=180, check=False)
+        print(f"[disk-preclean] rc={_p.returncode} {(_p.stdout or '').strip()[:300]}")
+    except Exception as _e:  # noqa: BLE001  预清理失败不阻断资源告警
+        print(f"[warn] disk-preclean 失败: {_e}", file=sys.stderr)
 
 
 def _df_pct_ceil(_pct):
@@ -3423,7 +3448,10 @@ for _p in (str(REPO), "/"):
     if _dev not in [_d for _d, _ in _res_targets]:
         _res_targets.append((_dev, _p))
 for _dev, _p in _res_targets:
-    _check_resource("主机磁盘", _p, _df_used_pct(_p))
+    _disk_pct = _df_used_pct(_p)
+    if _disk_pct is not None and _disk_pct >= DISK_PRECLEAN_PCT:
+        _disk_preclean()
+    _check_resource("主机磁盘", _p, _disk_pct)
     _check_resource("主机inode", _p, _inode_used_pct(_p))
 _check_resource("主机内存", "host", _mem_used_pct())
 _check_resource("主机swap", "host", _swap_used_pct())

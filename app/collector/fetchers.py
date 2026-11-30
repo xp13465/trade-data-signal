@@ -30,6 +30,17 @@ SOURCE_EM = "em"              # cn10y/a_turnover_rate/gold/美股全球指数: �
 SOURCE_SSE = "sse"            # qvix: 上交所官方 IV 方差互换自算(真异源,权威)
 SOURCE_RV_LOCAL = "rv_local"  # qvix 网底: 本地已实现波动率(口径差异,已公示)
 
+# ── 陈旧/脏指标键停写清单(2026-11-30 数据卫生批; 单一事实源)──
+# 写入侧(app/collector/runner.upsert_metric*)直接拒写, 查询侧(app/queries.metric_series)
+# 显式排除 —— 两者都引用本常量, 防同一清单两份副本漂移(§22)。
+# - invalid_metric: 2026-07-03 手工接口脏数据(非法指标名), 禁止再生;
+# - a_bj_* 旧北交所宽度组(无 width_ 段): 2026-09-03 停写, 已被 a_bj_width_* 取代,
+#   陈旧键与现行值口径不同, 任何再写/再读都会误导(2026-11-30 体检 P3-1)。
+STALE_METRIC_IDS = frozenset({
+    "invalid_metric",
+    "a_bj_zt_count", "a_bj_dt_count", "a_bj_up_count", "a_bj_down_count", "a_bj_amount",
+})
+
 # ── akshare 接口假死超时保护(2026-08-19 东财事故根修 → 2026-08-24 泛化为全源统一)──
 # 2026-08-19 根因:akshare stock_hsgt_hist_em 内部 requests.get 无 timeout,东财连接挂起
 #   不返回时 safe_call 永久阻塞,backfill_evening 卡 4.7h + 21:00 漏跑。当时只保护 _em 结尾。

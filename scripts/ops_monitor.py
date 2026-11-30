@@ -1285,6 +1285,24 @@ def attempts_detail(delivery):
     return detail
 
 
+def confirm_delivery_late(cfg, snapshot_id, test_local=False):
+    """Same-round late confirmation (2026-11-30 体检 P3-2 降噪).
+
+    A POST that timed out may still have been stored by the server (observed:
+    three TimeoutError attempts, next round's late_ack says the snapshot was
+    received). Before reporting the round as failed, do one bounded read-only
+    ack GET for *this* snapshot_id: received=True => delivery really landed
+    (exit 0, delivery.ok=True + confirmed_by_ack). received=False / unknown =>
+    the round stays failed (never guess a loss away).
+    """
+    try:
+        parsed = urlsplit(cfg.ingest_url)
+        ack_url = parsed._replace(path='/api/ops/ack', query='snapshot_id=' + snapshot_id).geturl()
+        return late_ack_probe(LATE_ACK_SECONDS, ack_url, cfg.secret_file, snapshot_id, test_local=test_local)
+    except Exception:
+        return {'ok': False, 'error_kind': 'NetworkError'}
+
+
 def reconcile_late_ack(cfg, round_started_wall, test_local=False, runner=None):
     """Separate 'arrived late but stored' from 'never arrived' for the previous
     failed round. One bounded journal read + one read-only server GET; never
@@ -1447,6 +1465,15 @@ def run_once(cfg, collect_only=False, test_local_http=False):
                                        record_attempt=persist_attempt)
         except Exception as exc:
             delivery = {'ok': False, 'error_kind': network_error_kind(exc)}
+    # Same-round late confirmation (2026-11-30, P3-2): a timeout does not prove
+    # the snapshot was not stored. Confirm by snapshot_id before failing the unit.
+    if not collect_only and not delivery.get('ok') and delivery.get('error_kind') in ('TimeoutError', 'ConnectionError'):
+        confirmed = confirm_delivery_late(cfg, snapshot['snapshot_id'], test_local=test_local_http)
+        if confirmed.get('ok') and confirmed.get('received') is True:
+            delivery['ok'] = True
+            delivery['confirmed_by_ack'] = True
+            if confirmed.get('received_at'):
+                delivery['received_at'] = confirmed['received_at']
     late_ack = None
     if not collect_only:
         try:
@@ -1484,7 +1511,8 @@ def main(argv=None):
             endpoint(cfg.publication_head_url, head=True, test_local=args.test_local_http)
         report, code = run_once(cfg, collect_only=args.collect_only, test_local_http=args.test_local_http)
         delivery_projection = {key: report['delivery'][key] for key in ('http_status', 'error_kind', 'quota_kind', 'attempts', 'elapsed_ms',
-                                                                       'deadline_exhausted', 'attempt_deadline_exceeded')
+                                                                       'deadline_exhausted', 'attempt_deadline_exceeded',
+                                                                       'confirmed_by_ack')
                                if key in report['delivery']}
         detail = attempts_detail(report['delivery'])
         if detail:

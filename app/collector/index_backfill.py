@@ -873,6 +873,25 @@ def backfill_series_metrics(date):
     return ok, has_today_new
 
 
+GAP_LOG_TAGS = ("qvix_aux_unavailable:", "qvix_fallback_unavailable:", "rejected=", "error=")
+
+
+def series_gap_log_status(msg, rows, newer, latest=""):
+    """序列指标缺口补采的 collect_log 级别(纯函数, 2026-11-30 体检 P3-4 降噪)。
+
+    返回 'warn'/'ok'/None(无问题标签不记)。
+    降噪口径: 两类「主源正常」预期降级记 ok —— ①本次已补到更新数据(newer 非空);
+    ②仅 qvix_aux_unavailable 且主源 rows 已覆盖 DB 现有最新日 latest(optbbs k.csv 为
+    T+1 源, 只缺当日 just_date 而 sse/RV 当日不可用属每日预期形态)。若主源连 latest
+    都没覆盖(自身停更), 仍记 warn, 不把真故障降噪掉。
+    """
+    if not any(tag in msg for tag in GAP_LOG_TAGS):
+        return None
+    _covered = bool(latest) and any(d == latest for d, _ in rows)
+    _expected_aux = "qvix_aux_unavailable:" in msg and _covered
+    return "ok" if (newer or _expected_aux) else "warn"
+
+
 def backfill_history_gaps(date, verbose=True, strict_global=False):
     """检查所有 enabled 指数/序列指标的历史缺口,latest 落后期望日期则补采。
 
@@ -991,9 +1010,10 @@ def backfill_history_gaps(date, verbose=True, strict_global=False):
                 if verbose:
                     print(f"  [gap] {mid} 补采异常: {e}")
                 continue
-            if any(tag in msg for tag in ("qvix_aux_unavailable:", "qvix_fallback_unavailable:", "rejected=", "error=")):
-                log_collect(date, mid, "warn", msg)
             newer = [rw for rw in rows if rw[0] > latest] if rows else []
+            _gap_status = series_gap_log_status(msg, rows, newer, latest)
+            if _gap_status:
+                log_collect(date, mid, _gap_status, msg)
             if newer:
                 for part, _, src in batches:
                     if part:

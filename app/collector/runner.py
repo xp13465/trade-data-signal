@@ -100,6 +100,9 @@ def _turnover_date_coverage(date_ymd, universe):
 def upsert_metric(date, metric_id, value, source="akshare"):
     if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
         raise ValueError("FX must use the dedicated contract writer")
+    # 陈旧/脏键停写(2026-11-30 数据卫生批): 清单单一事实源见 fetchers.STALE_METRIC_IDS。
+    if metric_id in fetchers.STALE_METRIC_IDS:
+        raise ValueError(f"stale metric id is write-disabled: {metric_id}")
     conn = get_conn()
     conn.execute(
         "INSERT INTO daily_metric (date, metric_id, value, source, updated_at) "
@@ -120,6 +123,9 @@ def upsert_metrics_many(metric_id, rows, source="akshare"):
     (treasury/hkex/em/sse/rv_local 等,见 fetchers),便于溯源与前端降级透明化。"""
     if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
         raise ValueError("FX must use the dedicated contract writer")
+    # 陈旧/脏键停写(2026-11-30 数据卫生批): 清单单一事实源见 fetchers.STALE_METRIC_IDS。
+    if metric_id in fetchers.STALE_METRIC_IDS:
+        raise ValueError(f"stale metric id is write-disabled: {metric_id}")
     conn = get_conn()
     conn.executemany(
         "INSERT INTO daily_metric (date, metric_id, value, source, updated_at) "

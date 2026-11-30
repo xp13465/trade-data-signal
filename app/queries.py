@@ -21,7 +21,7 @@ from pathlib import Path
 
 from .fx_contract import availability as fx_availability, filter_signals as fx_filter_signals, guard_score as fx_guard_score
 from .calendar import last_trading_day
-from .collector.fetchers import load_config
+from .collector.fetchers import STALE_METRIC_IDS, load_config
 from .compute import signal_stats as sigstats
 from .compute.market_summary import generate_summary, summary_brief
 from .compute.futures_position import compute_role_ih_detail
@@ -109,8 +109,15 @@ def range_for(rng: str):
 
 
 def metric_series(conn, metric_id, start, end, *, cache=None):
-    """daily_metric 序列。cache 非空时优先读缓存（全量），按 start/end 字符串切片。"""
+    """daily_metric 序列。cache 非空时优先读缓存（全量），按 start/end 字符串切片。
+
+    陈旧/脏键显式排除(2026-11-30 数据卫生批): usdcnh 旧历史合同未验证(专用合同写入器
+    另走 fx_contract), 以及 fetchers.STALE_METRIC_IDS(invalid_metric / 旧 a_bj_* 组)
+    一律不返回 —— 与写入侧停写同一份清单, 防按前缀/全表取数读到陈旧口径。
+    """
     if metric_id == "usdcnh" or metric_id.startswith("usdcnh."):
+        return []
+    if metric_id in STALE_METRIC_IDS:
         return []
     if cache is not None:
         key = ("metric", metric_id)

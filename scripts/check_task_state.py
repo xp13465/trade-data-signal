@@ -454,7 +454,11 @@ def check_zombie_crons(repo: Path) -> CheckResult:
     name = "zombie_crons"
     cron_p = repo / ".claude" / "scheduled_tasks.json"
     if not cron_p.exists():
-        return _warn(name, f"scheduled_tasks.json 不存在: {cron_p}(无 cron 可检, 跳过)")
+        # 2026-11-30 数据卫生批: cron 清单只存在于主控工作机(.claude/scheduled_tasks.json
+        # 不入 git); 云上部署仓 git pull 后必然没有该文件, 原 WARN 每轮/每天刷一条
+        # `zombie_crons: scheduled_tasks.json 不存在` 属死检查噪音。文件不存在 = 本机没有
+        # 巡检 cron 可检, 不是故障 ⇒ OK 跳过; 文件存在但读坏/结构坏仍 WARN(真异常可见)。
+        return _ok(name, f"scheduled_tasks.json 不存在: {cron_p}(无 cron 可检, 跳过)")
     data, err = _load_json(cron_p)
     if err:
         return _warn(name, f"scheduled_tasks.json 读取失败: {err}(跳过僵尸 cron 检测)")
