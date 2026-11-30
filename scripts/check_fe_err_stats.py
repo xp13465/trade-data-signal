@@ -59,6 +59,7 @@ def fetch_stats(url: str, admin_pwd: str, days: int = 1, limit: int = 100) -> di
     req = urllib.request.Request(full, headers={
         "X-Admin-Pwd": admin_pwd,
         "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
     })
     with urllib.request.urlopen(req, timeout=TIMEOUT_FETCH) as resp:
         body = resp.read().decode("utf-8", errors="replace")
