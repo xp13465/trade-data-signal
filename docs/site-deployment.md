@@ -262,17 +262,15 @@ nc -z -w 5 github.com 22 && echo "SSH 22 通"                                   
 
 ### 3.2 Python 依赖（requirements.txt）
 
+**唯一权威清单 = 仓库根 `requirements.txt`**（2026-11-30 起按云上生产 venv 实装版本钉死，含 Web / 采集 / 回测 /
+文档 / 通知全部顶层 import 的包）。此处不再复制清单——重复副本会漂移；安装直接：
+
+```bash
+.venv/bin/pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt
 ```
-fastapi>=0.110              # Web 框架（动态版/API）
-uvicorn[standard]>=0.29     # ASGI 服务器
-akshare==1.18.64            # 东财/新浪/腾讯数据源
-mootdx==0.11.7              # 通达信 TCP 日线
-stockstats==0.6.8           # 技术指标计算
-pyyaml>=6.0                 # indicators.yaml 解析
-python-dateutil>=2.9        # 日期处理
-mini-racer==0.14.1          # V8 引擎（akshare 加密 JS 接口依赖）
-rcssmin>=1.1                # CSS 压缩（build_min.py 依赖）
-```
+
+- 版本对齐与三方漂移说明:`docs/ops/dependency-alignment-20261130.md`
+- 机检（代码 import ⊆ 清单 + CI pin 一致）:`python3 scripts/check_requirements_imports.py`（CI ⑬ 步）
 
 > **注意 mini-racer**：必须用 `bpcreech/mini-racer`（包名 `mini-racer`），不要装 `sqreen/py-mini-racer==0.6.0`（只带 muslc.so，macOS arm64 不兼容，会导致 akshare 指数采集全挂）。
 

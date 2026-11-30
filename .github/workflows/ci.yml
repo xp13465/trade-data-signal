@@ -190,8 +190,9 @@ jobs:
           # app.compute/* 类算法函数可测(现 CI 只能测纯 JSON 算法)。akshare/requests 仍保持
           # stub(网络采集层, 边界判据见该报告 §1)。
           # pin 版本: numpy/pyarrow 三环境一致(dev 两 venv == 云上生产 venv);
-          #           pandas 取云上生产 venv 实跑值 3.0.5(本机两 dev venv 仍 3.0.3, 存在漂移, 待统一;
-          #           requirements.txt 未 pin 三件 ⇒ 无仓内权威 pin 源)。
+          #           pandas 取云上生产 venv 实跑值 3.0.5(本机两 dev venv 仍 3.0.3, 存在漂移, 待统一)。
+          #           2026-11-30 组5 起 requirements.txt 已按云上实装钉死三件 ⇒ 仓内权威 pin 源存在,
+          #           本行 pin 与 requirements.txt 的一致性由 ⑬ 步机检(改这里必须同批改 requirements.txt)。
           pip install pytest pyyaml certifi numpy==2.4.6 pandas==3.0.5 pyarrow==25.0.1
           python3 -m pytest -q scripts/tests/
 
@@ -230,6 +231,20 @@ jobs:
         #   自测全程在 tempfile 临时库里跑: 不碰生产 DB / R2, 零外发(通知走临时目录里的 notify.py 桩;
         #   #250 独立复查已用零外发探针实证 TRAP_HITS=[], 阳性对照 RAISED)。
         #   交易日历取自仓库内 data/trade_dates.txt(git 跟踪; 脚本先读 parents[1] 仓根, CI 上可得)。
+
+      - name: ⑬ 依赖清单一致性机检(import ⊆ requirements + CI pin 一致, FAIL 阻断)
+        run: |
+          # 体检 e P2-1 / P2-5(2026-11-30 组5):requirements.txt 曾漏登记 baostock/pandas/numpy/requests
+          #   等代码直接 import 的包 ⇒ 灾难恢复按清单装不起来;CI 的 numpy/pandas/pyarrow pin 与仓内清单
+          #   各说各话 ⇒ 三方漂移无闸门。本步两道检查(脚本自带 --selftest 四向变异,§18 L49):
+          #   ① 代码顶层 import ⊆ requirements.txt(标准库/仓内本地模块除外);
+          #   ② 各 workflow 的 `pip install ... name==ver` pin 与 requirements.txt 同名同版本
+          #      (ci.yml 的 numpy/pandas/pyarrow、deploy 系 PyYAML、ops-monitoring-checks 同款)。
+          # 零网络:只读仓内文本,不 exec 被测代码、不装包。
+          python3 scripts/check_requirements_imports.py --repo "$GITHUB_WORKSPACE"
+          python3 scripts/check_requirements_imports.py --repo "$GITHUB_WORKSPACE" --selftest
+          # .py 路径回潮面(体检 e P2-3):棘轮扩到 scripts/**/*.py,挂在 ⑧ pytest 内
+          #   (scripts/tests/test_repo_paths_ratchet_pytest.py),此处单列便于本机手动跑。
 
   # ---------------------------------------------------------------- Job 2: 数据产物一致性门禁
   quality-gate-data:

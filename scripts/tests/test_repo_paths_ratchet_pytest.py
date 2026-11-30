@@ -34,6 +34,9 @@ def test_ratchet_main_pass():
     assert "RESULT=PASS" in r.stdout, r.stdout
     assert "RESULT=FAIL" not in r.stdout, r.stdout
     assert "命中标准样本 OK" in r.stdout, f"R3 正则健康自检未 OK(空转风险):\n{r.stdout}"
+    # 2026-11-30 组5(R5):.py 面也必须在扫,且代码行判定自检 OK(空转 = FAIL)。
+    assert "扫描 scripts/**/*.py(R5)" in r.stdout, r.stdout
+    assert "R5 代码行判定健康自检: OK" in r.stdout, f"R5 自检未 OK(空转风险):\n{r.stdout}"
 
 
 def test_ratchet_mutation_selftest():
@@ -43,3 +46,4 @@ def test_ratchet_mutation_selftest():
     assert r.returncode == 0, f"ratchet --selftest rc={r.returncode}\n{r.stdout}\n{r.stderr}"
     assert "[ratchet-selftest] PASS" in r.stdout, r.stdout
     assert "变异样本" in r.stdout and "RESULT=FAIL" in r.stdout, r.stdout
+    assert "R5 闸门真响" in r.stdout, f"R5(.py 回潮)变异未响, 自测不完整:\n{r.stdout}"
