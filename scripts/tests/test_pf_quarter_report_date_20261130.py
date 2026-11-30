@@ -299,6 +299,14 @@ def test_fetch_fund_industry_alloc_rejects_bad_report_date(tmp_path, monkeypatch
         {"行业类别": "000532", "占净值比例": None, "市值": None, "截止时间": "混合型偏股"},
     ])
     monkeypatch.setattr(pf, "get_conn", fake_conn)
+    # CI 门禁 ⑧ 不装 akshare ⇒ conftest 注入空桩 ModuleType(见 scripts/tests/_ci_stubs.py)。
+    # `fetch_fund_industry_alloc` 里 `safe_call(ak.fund_portfolio_industry_allocation_em, ...)`
+    # 的属性 deref **发生在 safe_call 调用之前** ⇒ 只 patch safe_call 不够: CI 上空桩无该属性
+    # 会先抛 AttributeError(被函数内 except 吞成 n=0), 本机装真库则假绿(§18 L49 反面;
+    # 同 test_251_fundnav_col_bugfix / test_252_fund_nav_pct 的 hasattr 先例)。
+    # raising=False: 空桩本来无此属性, 直接补;真库时 monkeypatch 结束后自动还原。
+    monkeypatch.setattr(pf.ak, "fund_portfolio_industry_allocation_em",
+                        lambda *a, **k: None, raising=False)
     monkeypatch.setattr(pf, "safe_call", lambda *a, **k: df)
 
     n = pf.fetch_fund_industry_alloc("000532", "2026")
