@@ -5274,6 +5274,29 @@ try:
                   f"{_fe_err_stderr[:200]}", file=sys.stderr)
 except Exception as e:
     print(f"[warn] fe-err check 失败(不阻塞): {e}", file=sys.stderr)
+
+# ============================================================
+# 2026-11-30 批次2(体检 b.md P2-3): 值守事件「超期无新观测」自动关闭 + 已下线功能残留键清理。
+#   · 必须在**所有 save_alert_state 之后**跑: producer 归属键由该步用 notify 共享状态锁收口,
+#     否则本轮快照会把 producer 键按磁盘旧值原样写回(见 save_alert_state 的 producer 分支)。
+#   · 只动状态层 + 当日摘要留痕(不即时外发); 失败只 warn, 不阻塞监控主流程。
+#   · ALERT_STALE_SWEEP_DRY_RUN=1 演练; ALERT_STALE_SWEEP_DISABLE=1 在子脚本内总停用。
+# ============================================================
+try:
+    _ss_args = [sys.executable, str(REPO / "scripts" / "alert_stale_sweep.py"),
+                "--repo", str(REPO)]
+    if os.environ.get("ALERT_STALE_SWEEP_DRY_RUN", "0") == "1":
+        _ss_args.append("--dry-run")
+    _r_ss = subprocess.run(_ss_args, capture_output=True, text=True, timeout=180, check=False)
+    if _r_ss.stdout:
+        print(_r_ss.stdout.strip()[:800])
+    _ss_stderr = (_r_ss.stderr or "").strip()
+    if _ss_stderr:
+        print(f"[stale-sweep][stderr] {_ss_stderr[:400]}")
+    if _r_ss.returncode != 0:
+        print(f"[warn] stale-sweep rc={_r_ss.returncode}: {_ss_stderr[:200]}", file=sys.stderr)
+except Exception as e:
+    print(f"[warn] stale-sweep 失败(不阻塞): {e}", file=sys.stderr)
 PYEOF
 
 # 总是 exit 0：告警已发邮件，避免 launchd 因非0退出重试
