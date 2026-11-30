@@ -74,6 +74,10 @@ const CACHE_RULES = [
   {
     match: p =>
       p === '/' || p === '/index.html' ||
+      // 无扩展名导航页 + 同名 .html(2026-11-30 域D P3-2): /guide /about /privacy /trade_sim /databrief
+      // 原先落兜底规则(private, no-cache, must-revalidate)、行为不确定; 显式并入 HTML 入口规则,
+      // 与 index 同口径 no-store(头部可控, 每次回源最新)。.html 直链同样覆盖。
+      /^\/(?:guide|about|privacy|trade_sim|databrief)(?:\.html)?$/.test(p) ||
       /^\/trade_sim_/.test(p) ||
       p === '/data/feed.xml' || p === '/feed.xml',
     cc: 'no-store, max-age=0',

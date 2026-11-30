@@ -842,6 +842,8 @@ fi
 # ⚠️ bump 阶段产物全量 add(与 bump_asset_version.py 实际写入对齐):
 #    8 个 min 产物(common/purpose-notes/kelly-review-notes/kelly-reports-content/app/lab
 #    的 .min.js + style.min.css + lab.min.css)
+#    + 8 个 s 站客户端压缩产物(build_min.py 同批生成: app/common/purpose-notes .min.js.gz +
+#      style/lab .min.css.gz + qr/i18n/inline-init .js.gz; 2026-11-30 方案 E, 与 min 逐字节同源)
 #    + 全量 html(index/about/guide/privacy/databrief/trade_sim——bump 脚本对 static-site/*.html
 #    全量 glob, 每个都写 <meta name="build-id">; 即便无 ?v= 资源引用也会写 meta, 故必须全列,
 #    漏列 = build-id meta 残留工作区进不了 git, 线上各入口 build-id 不一致, inline-init.js
@@ -861,6 +863,10 @@ BUMP_PRODUCTS=(static-site/app.min.js static-site/lab.min.js static-site/common.
                static-site/purpose-notes.min.js static-site/kelly-review-notes.min.js \
                static-site/kelly-reports-content.min.js \
                static-site/style.min.css static-site/lab.min.css \
+               static-site/app.min.js.gz static-site/common.min.js.gz \
+               static-site/purpose-notes.min.js.gz \
+               static-site/style.min.css.gz static-site/lab.min.css.gz \
+               static-site/qr.js.gz static-site/i18n.js.gz static-site/inline-init.js.gz \
                static-site/index.html static-site/about.html \
                static-site/guide.html static-site/privacy.html \
                static-site/databrief.html static-site/trade_sim.html \

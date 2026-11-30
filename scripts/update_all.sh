@@ -241,7 +241,8 @@ echo "-> 预警数据独立上传 R2（首次尝试，alert.json + alert_analyze
 alert_r2_upload 60 首次
 ALERT_R2_TRY1=$?
 
-# P1-新-C ETF买卖清单：全市场 ETF评分排序 -> etf_score_list_{buy,sell,hold}.json (+ .gz)
+# P1-新-C ETF买卖清单：全市场 ETF评分排序 -> etf_score_list_{buy,sell,hold}.json
+# (2026-11-30 域D P3-3: .json.gz 已停生成, 前端 tryGz=false 不读, 死产物清理)
 # B4 并发改造(2026-07-24):加 --full-market 跑全市场1371只(原62只代表性),
 # 跟随 alert 每日重算（买卖清单应每日最新），失败不阻塞；口径同 export_alert
 # P0-2 (2026-08-05): 拆 3 JSON (buy/sell/hold) + 懒加载, 原 18MB 单文件 -> buy+sell ~2.6MB + hold 13MB(懒加载)

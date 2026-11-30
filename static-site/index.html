@@ -78,10 +78,94 @@
   <script type="application/ld+json">
   {"@context":"https://schema.org","@type":"WebApplication","name":"信号实验室","alternateName":["tdsignal","A股情绪看板","情绪数据复盘看板"],"url":"https://ss.fx8.store/","description":"A股/港股/全球盘后复盘情绪看板:综合情绪分(0-100)、市场宽度、恐贪指数与技术分析参考点,一屏看懂多市场冷热。","applicationCategory":"FinanceApplication","operatingSystem":"Web","inLanguage":"zh-CN","offers":{"@type":"Offer","price":"0","priceCurrency":"CNY"},"keywords":"A股情绪看板,市场情绪指数,盘后复盘,恐贪指数,市场宽度,综合情绪分,涨跌家数,涨停连板,行业热力图,技术分析参考点,tdsignal"}
   </script>
-  <link rel="preload" href="./style.min.css?v=20261130-a671" as="style" onload="this.onload=null;this.rel='stylesheet'">
+  <!-- s 站客户端压缩(2026-11-30 方案 E, docs/ops/s-site-compression-plan-20261025.md):
+       帽子云 MaoziYun 静态托管不回 Content-Encoding, s.sugas.site 改由前端拉 <asset>.gz + DecompressionStream
+       解压; 其它站点(ss/sss)/不支持 DecompressionStream 的老浏览器 document.write 原生标签, 行为逐字不变。
+       ?gz=1 强制启用(本地自测) / ?nogz=1 强制关闭。只覆盖首屏 8 个文本资源(HTML 自身无法自解压)。 -->
+  <script>
+  (function () {
+    var host = location.hostname;
+    var qs = location.search || '';
+    var forceOn = /[?&]gz=1(?:&|$)/.test(qs);
+    var forceOff = /[?&]nogz=1(?:&|$)/.test(qs);
+    var meta = document.querySelector('meta[name="build-id"]');
+    var ver = (meta && meta.getAttribute('content')) || '';
+    var q = ver ? '?v=' + ver : '';
+    var useGz = !forceOff && (host === 's.sugas.site' || forceOn) &&
+                typeof DecompressionStream !== 'undefined' && typeof fetch === 'function';
+    // 拼路径时故意拆开字面量: 防 bump_asset_version.py 的 ./<asset>?\?v= 正则把 .gz URL 改写坏。
+    function u(name) { return './' + name + q; }
+    function dec(r) {
+      if (!r || !r.ok) throw new Error('http ' + (r && r.status));
+      return new Response(r.body.pipeThrough(new DecompressionStream('gzip'))).text();
+    }
+    var A = { gz: useGz };
+    // CSS: 解压完成立即注入 <style>(与现有 preload 异步口径一致); 失败回退原生 <link>。
+    A.css = function (name) {
+      if (!useGz) {
+        document.write('<link rel="preload" href="' + u(name) + '" as="style" onload="this.onload=null;this.rel=\'stylesheet\'">');
+        return;
+      }
+      fetch(u(name + '.gz')).then(dec).then(function (css) {
+        var st = document.createElement('style');
+        st.setAttribute('data-gz', name);
+        st.textContent = css;
+        (document.head || document.documentElement).appendChild(st);
+      }).catch(function (e) {
+        console.warn('[asset-gz] CSS 解压失败, 回退原文件: ' + name, e && e.message);
+        var l = document.createElement('link');
+        l.rel = 'stylesheet';
+        l.href = u(name);
+        (document.head || document.documentElement).appendChild(l);
+      });
+    };
+    // 脚本: 并行预取, 解析完成时(readyState 变 interactive, 早于 DOMContentLoaded)按注册顺序注入,
+    //       与原生 defer 的「解析完、DCL 前、文档顺序执行」一致; 失败项回退原生 src 并等 onload 再继续。
+    var chain = null;
+    A.js = function (name) {
+      if (!useGz) {
+        document.write('<script defer src="' + u(name) + '"><\/script>');
+        return;
+      }
+      var p = fetch(u(name + '.gz')).then(dec).catch(function (e) {
+        console.warn('[asset-gz] JS 解压失败, 回退原文件: ' + name, e && e.message);
+        return null;
+      });
+      if (!chain) {
+        chain = new Promise(function (resolve) {
+          if (document.readyState !== 'loading') return resolve();
+          var h = function () {
+            if (document.readyState !== 'loading') {
+              document.removeEventListener('readystatechange', h);
+              resolve();
+            }
+          };
+          document.addEventListener('readystatechange', h);
+        });
+      }
+      chain = chain.then(function () { return p; }).then(function (code) {
+        return new Promise(function (done) {
+          var s = document.createElement('script');
+          s.async = false;
+          if (code != null) {
+            s.textContent = code;
+            document.body.appendChild(s);
+            done();
+          } else {
+            s.src = u(name);
+            s.onload = s.onerror = function () { done(); };
+            document.body.appendChild(s);
+          }
+        });
+      });
+    };
+    window.__tdsAsset = A;
+  })();
+  </script>
+  <script>__tdsAsset.css('style.min.css');</script>
   <noscript><link rel="stylesheet" href="./style.min.css?v=20261130-a671"></noscript>
   <!-- lab.min.css 懒加载：首屏不用 lab- 类（仅 trade_sim 弹窗动态注入 .lab-win-bar 等 5 个类），改 preload 异步加载省首屏阻塞 -->
-  <link rel="preload" href="./lab.min.css?v=20261130-a671" as="style" onload="this.onload=null;this.rel='stylesheet'">
+  <script>__tdsAsset.css('lab.min.css');</script>
   <noscript><link rel="stylesheet" href="./lab.min.css?v=20261130-a671"></noscript>
 <!-- 防闪烁：CSS 加载后、body 渲染前读 localStorage 提前设 data-theme -->
 <script>
@@ -116,7 +200,7 @@
      原内联于 head（hm.baidu/navSticky）与 body 末（zz.bdstatic），现统一抽到 inline-init.js。
      <script defer> 在 HTML 解析完成后、DOMContentLoaded 前执行；
      theme 防闪烁对时序敏感（需 CSS 加载前设 data-theme），保留内联。 -->
-<script defer src="./inline-init.js?v=20261130-a671"></script>
+<script>__tdsAsset.js('inline-init.js');</script>
 </head>
 <body>
 <noscript>
@@ -330,12 +414,12 @@
 
   <!-- C6①(弱网第三批): qr.js(1.5KB 纯数据全局) 补 defer, 不再阻塞 HTML 解析;
        defer 保序 ⇒ 仍在 common/app(亦 defer) 之前执行, QR_MODULES 消费点(app.js 二维码绘制)不受影响。 -->
-  <script defer src="./qr.js?v=20261130-a671"></script>
-  <script defer src="./common.min.js?v=20261130-a671"></script>
-  <script defer src="./purpose-notes.min.js?v=20261130-a671"></script>
+  <script>__tdsAsset.js('qr.js');</script>
+  <script>__tdsAsset.js('common.min.js');</script>
+  <script>__tdsAsset.js('purpose-notes.min.js');</script>
   <!-- P1-01(2026-08-29): kelly-reports-content/kelly-review-notes 改 lab.js 动态懒加载,首页不预加载(省 379KB) -->
-  <script defer src="./i18n.js?v=20261130-a671"></script>
-  <script defer src="./app.min.js?v=20261130-a671"></script>
+  <script>__tdsAsset.js('i18n.js');</script>
+  <script>__tdsAsset.js('app.min.js');</script>
   <!-- B5: lab.min.js 不再预加载，切到 lab tab/#lab 直链时由 app.js dynamic 注入 -->
   <meta name="lab-asset-url" content="./lab.min.js?v=20261130-a671">
   <!-- P2-5: echarts.min.js 不再预加载（省 615KB 首屏 JS），renderTab 触发时由 app.js dynamic 注入 -->
