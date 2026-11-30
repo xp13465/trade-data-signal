@@ -1,5 +1,8 @@
 # 凯利回测结果问题根因分析 + 信号分类重跑方案 + 稳定交易方案建议
 
+> **注记(2026-11-30)**:文中提及的 `scripts/signal_kelly_rebucket.py` 为**计划脚本、从未落地**
+> (全仓与 git 历史均无此文件,该「信号分类重跑」方案未实施);正文保留当时计划路径不改,勿按此路径找脚本。
+
 > 生成日期：2026-08-09 ｜ 只调研分析，未改任何代码 ｜ 数据源：`static-site/data/signal_kelly_backtest.json` + `signal_kelly_trades.json`（generated_at 2026-08-09 17:52，7472 笔去重交易）
 
 ## 0. 摘要（核心结论先讲）

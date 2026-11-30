@@ -879,9 +879,11 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
             # HTTP 5xx / 429 / 408 重试(R2 S3 API 偶发 InternalError,与网络异常重试对称)。
             # R2 侧偶发 500 InternalError 自愈,重试 1-2 次通常即成功,避免单文件 5xx
             # 致整批 ok!=total -> intraday 告警邮件轰炸(2026-07-30 修复)。
-            # 429(TooManyRequests, R2 同 key 并发写限速~1 写/秒)/408(RequestTimeout) 是瞬时限流,
-            # 与同文件 _classify_transfer_error 的 408/425/429→network 可重试口径对齐(2026-11-30 P1,
-            # 依据: 10-21 589050-all.json [PUT] 429 无重试直接落 failed / 11-12 thsc_301079 回读 429)。
+            # 429(TooManyRequests, R2 同 key 并发写限速~1 写/秒)/408(RequestTimeout) 是瞬时限流/超时,
+            # 本层单请求重试; 与同文件 _classify_transfer_error 的 408/429→network 可重试口径对齐。
+            # 425(TooEarly) 该函数也归 network(上层下一轮续传), 但本层**不重试**——R2 从未观测到
+            # 该码, 不为未证实的码改生产重试语义(2026-11-30 审查低危①: 原注释误称 425 已对齐, 已订正)。
+            # 依据: 10-21 589050-all.json [PUT] 429 无重试直接落 failed / 11-12 thsc_301079 回读 429。
             # attempt 0-3 重试(sleep 1s/2s/4s/8s),attempt 4(最后一次)return 让调用方记失败。
             if (resp.status in (408, 429) or resp.status >= 500) and attempt < attempts - 1:
                 import time
@@ -971,7 +973,8 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
             resp.read()
             if not keep_alive:
                 conn.close()
-            # 429/408 同 s3_request(P1, 2026-11-30): HEAD 回读 429 曾被误判为「对象不存在」。
+            # 429/408 同 s3_request(P1, 2026-11-30): HEAD 回读 429 曾被误判为「对象不存在」;
+            # 425 归 network 但本层不重试(同 s3_request 注释, 审查低危① 订正口径)。
             if (status in (408, 429) or status >= 500) and attempt < 4:
                 wait = 2 ** attempt
                 if keep_alive:
@@ -2214,7 +2217,14 @@ def _backup_overwritten_keys(r2_keys, label, md5_map=None):
             _fail(key, "回读", f"异常 {_e}")
             return
         if t_st != 200:
-            _fail(key, "回读", f"目标对象不存在 status={t_st}")
+            # 审查低危②(2026-11-30): 重试耗尽后不能一律写「不存在」——429/408/425/5xx 是限流/服务异常,
+            # 只有 404 才是目标缺失; 仍记失败(不静默), 但告警正文要能一眼分清查网络还是查数据。
+            if t_st == 404:
+                _fail(key, "回读", "目标对象不存在 status=404")
+            elif t_st in (408, 425, 429) or t_st >= 500:
+                _fail(key, "回读", f"回读限流/服务异常 status={t_st}(重试耗尽, 非目标缺失)")
+            else:
+                _fail(key, "回读", f"回读失败 status={t_st}")
             return
         if tgt_multipart or src_multipart:
             ok = (t_len is not None and int(t_len) == len(body))

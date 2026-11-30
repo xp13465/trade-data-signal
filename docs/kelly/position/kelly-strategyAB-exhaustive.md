@@ -1,5 +1,10 @@
 # 凯利回测:策略A(固定拆K) vs 策略B(每日池等分) 穷举对比报告(2026-08-14)
 
+> **注记(2026-11-30)**:文中提及的 `scripts/strategyAB_compare.py`、`scripts/strategyAB_robust.py`、
+> `scripts/amount_verify.js`、`scripts/kelly_verify_amount.py`、`scripts/kelly_combo_advice_analysis.py`、
+> `scripts/kelly_posfilter_backtest.py`、`scripts/dailypool_rerun_core.py` 均已归档到
+> `docs/kelly/scripts/` 同名文件(原 `scripts/` 路径不存在);正文保留当时路径不改,按归档路径查阅。
+
 > 生成:2026-08-14。只读分析,不改生产代码。
 > 复用管线:`scripts/strategyAB_compare.py`(主对比,逐位+Σ)、`scripts/strategyAB_robust.py`(稳健性)、`scripts/amount_verify.js` + `scripts/kelly_verify_amount.py`(K=3 分仓行为)、`scripts/kelly_combo_advice_analysis.py` + `scripts/kelly_posfilter_backtest.py`(共享依赖)、`scripts/dailypool_rerun_core.py`(每日池管线)。
 > 与报告 [kelly-dailypool-exhaustive-rerun.md](kelly-dailypool-exhaustive-rerun.md) 同口径对齐:主基准 = 当前页面 AI宏7键默认推荐(先 toggle 过滤 → 再 topK → 每笔=DAILY/当日保留数)。

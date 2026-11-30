@@ -2,17 +2,21 @@
 /**
  * verify_sim_modal_layout.js — 「模拟回测」弹窗顶部筛选条排布自验(2026-08-24)
  *
- * 演进: 两行版(1aa2bf8cd)→ 用户二次反馈仍太高 → 单行版(本版): 四控件组(时间范围起/止+交易模式+
- * AI降亏过滤+AI仓位建议K=5 DOM 块)合 1 行横排, 费率块独占一行; 间距/padding 同步收紧。
+ * 演进: 两行版(1aa2bf8cd)→ 用户二次反馈仍太高 → 单行版(2026-08-24): 四控件组合 1 行横排;
+ *       2026-08-30 加「长线管位 G/H/I」、2026-09-06 加「价格口径 #91」、v1.1.7 默认降亏切 s06
+ *       ⇒ 现行布局 = 7 筛选块 + 1 费率块 = 8 直接子块(.sim-ctrl-row 在 820px 弹窗内自动折行)。
+ *       2026-11-30 本脚本断言同步到现行布局(块数 6→8/筛选 5→7/默认 new14→s06)。
  *
  * 任务: feat/sim-modal-filter-compact(app.js _openSimBacktestModal 区 + style.css .sim-ctrl-row 段)
- * 验收口径(主控任务书+追加单行几何条目):
- *   ① 单行排布: 5 筛选块同视觉一行(top 差≤8px), 费率块在其下独占一行(断言 DOM 顺序+几何)
+ * 验收口径(主控任务书+追加单行几何条目;2026-11-30 更新):
+ *   ① 8 直接子块(7 筛选 + 1 费率), 标签顺序固定, 筛选块自动折行不越出容器, 费率块在筛选块下方
  *   ② 交易模式下拉宽度收敛(max-width:170px)且选项文字完整可读(canvas measureText 最长选项 ≤ 宽度)
  *   ③ 切换各筛选值功能正常(日期/降亏模式/K档/交易模式), 表格重渲染, 事件绑定未被布局改动破坏
  *   ④ 窄屏 390px 自然折行不横向溢出、不重叠, pageerror=0
- *   ⑤ 默认打开状态与现版一致(§23.7 只动布局): 起=今-30/止=今/降亏=new14/K=K1/模式=A/费率默认档
+ *   ⑤ 默认打开状态与现版一致(§23.7 只动布局): 起=今-30/止=今/降亏=s06/K=K1/模式=A/费率默认档
  *      (+ sim_modal_baseline_probe.js 对现版构建 A/B diff)
+ *   ⚠️ 本脚本需完整 static-site/data(全历史回测 JSON)+ 本地 http.server + Playwright, 故只挂
+ *      CI 语法检查(node --check), 不挂浏览器 e2e(CI 无完整数据仓, fx-browser 用合成数据拦截)。
  *
  * 用法:
  *   ln -sfn /Users/linhuichen/code/trade/static-site/data static-site/data   # worktree 只读数据软链
@@ -32,8 +36,8 @@ function check(tag, cond, detail) {
   console.log(`${cond ? 'PASS' : 'FAIL'}  ${tag}${detail ? '  (' + detail + ')' : ''}`);
 }
 
-// 断言辅助: 单行版几何(2026-08-24 二次反馈: 四控件合 1 行)——
-// .sim-ctrl-row 直接子块=4 筛选块+1 费率块; 同行判定=top 差≤8px(flex-end 底对齐下控件高度差容忍)
+// 断言辅助: .sim-ctrl-row 直接子块 = 7 筛选块 + 1 费率块(2026-11-30 现行布局)。
+// 820px 弹窗内无法一行放下 7 块, 故只断言「筛选块不越出容器 + 费率块在筛选行下方」, 不锁单行。
 async function auditLines(page) {
   return page.evaluate(() => {
     const modal = document.getElementById('simBacktestModal');
@@ -63,6 +67,8 @@ async function auditLines(page) {
       blockN: blocks.length,
       filterLabels: filters.map((b) => b.label),
       filterTops, filterSpread,
+      filterBottoms: filters.map((b) => Math.round(b.bottom)),
+      filterRights: filters.map((b) => Math.round(b.right)),
       filterBottomSpread: filters.length ? Math.max(...filters.map((b) => Math.round(b.bottom))) - Math.min(...filters.map((b) => Math.round(b.bottom))) : 0,
       feeTop: fee ? Math.round(fee.top) : null,
       filterTop: filterTops[0] || null,
@@ -115,20 +121,21 @@ async function auditLines(page) {
   check('①1b 弹窗数据加载完成(loading隐藏+summary有值)', !!loaded);
 
   const audit = await auditLines(page);
-  // 注: 「四控件」中时间范围=起/止两输入框, 故 DOM 为 5 非费率块 + 1 费率块 = 6 直接子块
-  check('①2 单行容器(5筛选块+1费率块=6直接子块, 无行分组)', audit.blockN === 6,
+  // 注: 时间范围=起/止两输入框; 现行 7 非费率块(起/止/价格口径/交易模式/长线管位/AI降亏/AI仓位K)+1 费率块
+  check('①2 ctrl-row(7筛选块+1费率块=8直接子块, 无行分组)', audit.blockN === 8,
     `实际 ${audit.blockN} 块`);
-  check('①3 顺序=起/止/交易模式/AI降亏过滤/AI仓位建议K',
-    audit.filterLabels.length === 5 &&
+  check('①3 顺序=起/止/价格口径/交易模式/长线管位/AI降亏过滤/AI仓位建议K',
+    audit.filterLabels.length === 7 &&
     /时间范围\(起\)/.test(audit.filterLabels[0]) && /时间范围\(止\)/.test(audit.filterLabels[1]) &&
-    /交易模式/.test(audit.filterLabels[2]) && /AI降亏过滤/.test(audit.filterLabels[3]) &&
-    /AI仓位建议 K/.test(audit.filterLabels[4]),
+    /价格口径/.test(audit.filterLabels[2]) && /交易模式/.test(audit.filterLabels[3]) &&
+    /长线管位/.test(audit.filterLabels[4]) && /AI降亏过滤/.test(audit.filterLabels[5]) &&
+    /AI仓位建议 K/.test(audit.filterLabels[6]),
     audit.filterLabels.join(' | '));
-  // 主控追加口径: 单行几何断言——五块 top 差=0(flex-end 底对齐, 控件高度差给 ≤8px 视觉同行容差)
-  check('①4 五筛选块同视觉一行(top差≤8px)', audit.filterSpread <= 8,
-    `top=[${audit.filterTops.join(',')}] spread=${audit.filterSpread} bottom差=${audit.filterBottomSpread}`);
-  check('①5 费率块在四块下方独占一行', audit.feeTop !== null && audit.feeTop > audit.filterTop + 10,
-    `filterTop=${audit.filterTop} feeTop=${audit.feeTop}`);
+  // 820px 弹窗内 7 块自动折行是设计行为(flex-wrap), 断言: 每块右缘不越出 ctrl-row
+  check('①4 筛选块自动折行不越出 ctrl-row 右缘', Math.max(...audit.filterRights) <= audit.rowRight + 2,
+    `filterRights=[${audit.filterRights.join(',')}] rowRight=${audit.rowRight}`);
+  check('①5 费率块在筛选块下方(独占整行)', audit.feeTop !== null && audit.feeTop > Math.max(...audit.filterTops) + 10,
+    `maxFilterTop=${Math.max(...audit.filterTops)} feeTop=${audit.feeTop}`);
   if (audit.lastFilterRight != null) {
     check('①6 桌面单行未折行(K档右缘 ≤ ctrl-row 右缘-10 即同排有富余)',
       audit.lastFilterRight <= audit.rowRight - 10,
@@ -163,7 +170,7 @@ async function auditLines(page) {
   });
   check('⑤1 默认起=今-30', defState.start === defState.expStart, `${defState.start} vs 期望 ${defState.expStart}`);
   check('⑤2 默认止=今天', defState.end === defState.expEnd, `${defState.end} vs 期望 ${defState.expEnd}`);
-  check('⑤3 默认降亏模式=v1.1.5 new14', defState.fadeVal === 'new14', `value=${defState.fadeVal}`);
+  check('⑤3 默认降亏模式=s06(v1.1.7 起)', defState.fadeVal === 's06', `value=${defState.fadeVal}`);
   check('⑤4 默认K档=K1★主推', defState.kActive === '1', `active k=${defState.kActive}`);
   check('⑤5 默认交易模式=A', defState.modeVal === 'A', `value=${defState.modeVal}`);
   // 注: 默认窗口(最近30天×模式A)当前数据下可能合法为 0 行(rows 数值由 A/B 基线探针对比现版定论),
@@ -282,7 +289,7 @@ async function auditLines(page) {
   check('④n3 控件块无越出弹窗体右缘', narrow.overBody.length === 0,
     narrow.overBody.map((b) => b.label).join(',') || 'clean');
   check('④n4 同行控件无重叠', narrow.overlaps.length === 0, narrow.overlaps.join(',') || 'clean');
-  check('④n5 控件齐全(6块都在)', narrow.blockN === 6, `blocks=${narrow.blockN}`);
+  check('④n5 控件齐全(8块都在)', narrow.blockN === 8, `blocks=${narrow.blockN}`);
   check('④窄屏 pageerror/console error=0', merrors.length === 0, merrors.slice(0, 3).join(' ; ') || 'clean');
   await mp.close();
 

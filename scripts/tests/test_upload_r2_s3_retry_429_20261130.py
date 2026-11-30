@@ -4,7 +4,8 @@
 依据 /tmp/backup-ledger-report-20261130.md:
 - 10-21 `etf/589050-all.json [PUT] status=429` 直接落 failed(旧条件只重试 >=500);
 - 11-12 `index/thsc_301079-all.json [回读] 429` 被 HEAD 判成「对象不存在」(疑似误判);
-- 同文件 `_classify_transfer_error` 早已把 408/429 归 network 可重试, 两处口径对齐。
+- 同文件 `_classify_transfer_error` 把 408/429 归 network 可重试, 两处口径对齐; 425 也归 network
+  但本层不重试(R2 未观测到 425)。审查低危① 2026-11-30 订正原注释「425 已对齐」的误述。
 
 本文件锁定:
   ① s3_request 429→200 ⇒ 成功且恰好 2 次连接;
