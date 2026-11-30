@@ -2,7 +2,7 @@
 
 > 本节为 CLAUDE.md §18 犯错积累与防重犯(2026-08-08 起)原文全量快照,由 CLAUDE.md 整理提炼(去重12+提炼8+归档3大件)归档。
 > 原文出处:CLAUDE.md L205-287(归档前版本,commit 见 git log)。CLAUDE.md 现保留索引+防重犯精华,索引能反向追到此原文。
-> 反向追踪:文件末尾附「防重犯锚点索引」块(L01-L60 过错锚点 + E01-E31 经验锚点,每行含归档行号),根 CLAUDE.md §18 索引表逐行对锚点 id,`grep -c '^L[0-9]'` == 60 = 零丢失校验锚(机检 `scripts/check_ledger.py`)。
+> 反向追踪:文件末尾附「防重犯锚点索引」块(L01-L64 过错锚点 + E01-E31 经验锚点,每行含归档行号),根 CLAUDE.md §18 索引表逐行对锚点 id,`grep -c '^L[0-9]'` == 64 = 零丢失校验锚(机检 `scripts/check_ledger.py`)。
 > 归档日期:2026-08-12
 
 ---
@@ -111,7 +111,7 @@
 > 注意:本文件行号会随未来编辑漂移,追到后若行号对不上按锚点 id 关键词 grep 定位。
 > 「**机检=**」字段(2026-10-18 加,评鉴 P9⑥):每条锚点行尾带 `机检=是(闸门:<脚本/闸门名>)` 或 `机检=否`。判据:**是** = 该条约束**现存可指认的自动拦闸门**(脚本/CI/hook,改名要跟着改);**否** = 目前只靠纪律执行(其中「是否可机检化」留 P5 逐条评估,此字段只表达现状不表达潜力)。**新增/补录锚点必带此字段**,由 `scripts/check_ledger.py` F 维机检(缺字段即 FAIL)。
 
-### 过错锚点(60 条;线性列表,锚点 id 可 `grep` 反查原文,与根 CLAUDE.md §18 滚动窗锚点 id 一致)
+### 过错锚点(64 条;线性列表,锚点 id 可 `grep` 反查原文,与根 CLAUDE.md §18 滚动窗锚点 id 一致)
 
 L01 | 通知丢失不设cron傻等 → 防重犯:§11 cron兜底必设 | archive:L13 | 机检=否
 L02 | DB方案理解反复3次 → 关键决策前复述确认 | archive:L14 | 机检=否
@@ -186,6 +186,14 @@ L58 | main-merge 用过期本地 ref 合错 head(worktree 内 agent push 只更�
 L59 | 改「登记类计数/列表常量」后没跑 CI 侧独立断言面，CI 确定性红(2026-11-18 09:36)：commit `5dfc71289` 修 FOF 回补单元入登记后 `ops/monitoring/tests/smoke_local.py:144` 的 registry_services 断言 45→46 才让 CI 绿 —— 前一笔只把单元加进登记表、只跑了改动相关的 pytest，而该硬编码数字断言是 CI `ops-monitoring-checks` 工作流里的**独立断言面**（不在 pytest 范围内），故 CI 确定性红。 → 防再犯：改任何「登记类列表/计数常量」（服务登记 / timer 单元登记 / 白名单条目数 / 键集常量）后，自验必含①**全仓 grep 该计数/列表名，同步所有独立断言面**（`ops/monitoring/tests/smoke_local.py` 等 CI 闸门里的硬编码数字/长度断言）②本机跑 `pytest -q scripts/tests/` 全量 + 该 smoke 断言；「pytest 绿 ≠ CI 绿」已有 E31（生效判定）/ push-main-then-check-ci 家族，本条补的是 **CI 内部另一类断言面（非 pytest）**（同族：L52 改源码未跑全量 pytest / L51 时敏测试跨天红 —— 测试面覆盖族） | (2026-11-18 新加；来源：FOF 回补单元入登记后 CI ops-monitoring-checks 红，修复 commit `5dfc71289`；断言锚点 `ops/monitoring/tests/smoke_local.py:144`) | 机检=是(闸门:ops/monitoring/tests/smoke_local.py registry_services 断言 + CI ops-monitoring-checks)
 
 L60 | 看门狗「无法判定」分支无去重键，异常态每 15 分钟一条 critical 邮件(2026-11-18)：17:2x 用户收到「断档邮件」，根因=`scripts/check_fof_backfill.py:104-106` 进度文件旧格式缺 `last_runs` 键 → `judge()` raise ValueError → 调用方 `:184-196` 以 `refs=None` 走 `dispatch(...)` → critical 告警无 dedup key → 每 15 分钟一条；21:00 新代码首跑写入 last_runs 后自愈（21:00:35 后零新增，实测） → 防再犯：所有「无法判定/数据缺失/格式不符」类守护分支：①**告警必须带稳定 dedup key**（对象标识入键），不许因取值失败退化成无键；②正文写明**缺失字段名与期望格式**；③**解析前先兼容旧格式**（缺字段降级为一次格式告警 + 可自愈判定），不让每轮轮询重复炸；④新增/改看门狗必须用「喂旧格式进度文件」用例验证不轰炸（同族：§23.10 通知一致性 / L48 通知脚本自测打桩 —— 告警稳定性族） | (2026-11-18 新加；来源：FOF 回补看门狗旧格式进度文件致 critical 邮件每 15 分钟一条；锚点 `scripts/check_fof_backfill.py:104-106`、`:176` key 生成、`:184-196` refs=None 分支) | 机检=否,待补用例;复审期限:永久(方法论类)
+
+L61 | 子 agent 在云上跑未合并分支 `git checkout -f FETCH_HEAD` 切 detached，导致主控两次 main-merge「云上同步失败」(2026-11-30)：公募 Q3 补采 agent 为在云上跑新代码把 /home/ubuntu/code/trade-data-signal 切到 feat FETCH_HEAD（detached HEAD）；主控当时正合 HOT/csi，push 后云上 `git pull` 报 divergent branches 失败（两次）；main 已上、云上滞后，主控手动补同步，产物无损失。根因：任务书只约束「只推 feat」未写「用完恢复云上仓库」，主控合并前也未核云上 branch。 → 防再犯：①派单凡让 agent 在云上运行未合并代码，任务书必须写「收工前 `git checkout main && git pull --ff-only`，报告写明 branch=main 且 HEAD==origin/main」；②主控每次 main-merge 前 ssh 只读核云上 `git branch --show-current`=main；③main-merge 报「云上同步失败」= 已知分支（push 已成、仅云上滞后），手动补 pull 并记录，不重复合（→memory cloud-detached-by-agent-restore-main） | (2026-11-30 新加；来源：公募补采 FETCH_HEAD 两次挡同步) | 机检=否,复审期限:挂具类(补偿派单纪律)6 个月
+
+L62 | 拍板建议用「风险预估」对抗「更正确的方案」被用户打回(2026-11-30)：FX 历史范围 A vs B 拍板，主控建议 A（只改 2023-03 起），论据全是预估（「B 会改写十年历史、连锁重算、工作量大」）；用户要「修正前账单」，实测账单显示影响面远小于预估——凯利/HOT 回测链零影响（宇宙排除 s.*/g.*）、必重跑回测仅 2 个（backtest_alert/backtest_buy_aux）、约 25 个代码点；用户原话「你只是预估 不足以和 b 是更完整更正确的逻辑相对抗」「发出去的历史快照如果是错的 就算不修正我也觉得没太大意义」。 → 防再犯：凡「改历史/改口径/改已发布数据」类拍板，必须先用实测出影响面账单（错误史+变更逐项+消费方盘点+重跑清单+工作量）再给建议；纯预估只能作风险提示，不得作为「选保守方案」的推荐依据；用户偏好「严格正确 > 省事」（→memory decide-impact-bill-over-estimate） | (2026-11-30 新加；来源：FX B 账单反转 A 建议；锚点 `docs/ops/healthcheck-20261130/` + /tmp/fx-b-impact-bill-20261130.md) | 机检=否,复审期限:永久(方法论类)
+
+L63 | 主控在主会话同步 sleep 等 CI/merge、亲自反复查 CI API/云上状态(2026-11-30)：用户在长合并链中直接点破「怎么你一直卡着。主会话平时不是不干活么」——主控半小时内多次在主会话 `sleep 300-600s` 等 main-merge CI 轮询、反复亲自 curl GitHub API 与云上状态，既让会话呈现卡死，又违反「主控只调度」定位（§0.1）。 → 防再犯：①长任务（merge/CI 轮询/全量 pytest/云上任务）禁止在主会话同步等待，等待交巡检 cron 驱动，主控收到巡检或 agent 通知才做「验收→下一步调度」②只读核验派 tester/researcher 或写进巡检步骤，主控单次确认可以、轮询不行 ③主控亲自白名单=启动 main-merge/建改巡检/验收报告出结论/治理文档/汇报拍板 ④巡检只报有进展或需拍板，无进展零输出（§0.3；→memory main-controller-async-dispatch） | (2026-11-30 新加；来源：用户点破主会话卡着) | 机检=否,复审期限:永久(方法论类)
+
+L64 | 体检修复清单「挑着派」漏项 → 当天真实事故上门(2026-11-30)：体检 A 域 P2-2「公募日更把指数源与净值发布绑死」在整理第二批修复项时被漏派（20 项里派了其余 19 项未发现漏项）；当天 16:20 `trade-public-fund-daily.service` 实测：净值采集成功（fund_daily_nav 24475 行）、[E3] baostock sh.000300 指数 SDK 超时 reconnect 3/3 失败 → 整链 exit=124「跳过 export+deploy 避免推旧数据上线」，净值发布被指数故障阻断（同型 11-25/26 各两次）。用户原话「历史遗留 不管是否着急 只要属于该修的 都修 除非卡在是需要我配合的」。 → 防再犯：收到 N 项修复清单必须按编号逐项对照派单（N→N 映射：派了哪几项/哪几项不派+理由），禁止挑着派；收尾再对一遍编号全闭合；「漏派 = 等真实事故上门」（§5.8 修复批次清单编号对齐）。 | (2026-11-30 新加；来源：公募日更 16:20 事故=漏派的体检项现场复现) | 机检=否,复审期限:永久(方法论类)
 
 ### 经验锚点(31 条,非过错,适用场景;线性列表,锚点 id 可 `grep` 反查原文)
 
