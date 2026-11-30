@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "generated_by": "手工策展(2026-11-30 用户拍板方案 A:统一到现网基准口径);改任何数字须用户拍板",
+  "purpose": "HOT 档(a9/b9)展示文案的单一数据源。static-site/common.js 的模式下拉 hotTip 与 static-site/lab.js 的组成对比卡都从本文件取数,JS 里禁止硬编码这些数字(机检 scripts/tests/test_hot_tier_metrics_20261130.py)。",
+  "baseline_version": "v1.1.7",
+  "data_as_of": "20261119",
+  "caliber": {
+    "mode": "A(固定持有10天)",
+    "cost": "费后(含交易成本,etf_def 补位口径)",
+    "K": 1,
+    "overlay": "叠9键口径(叠加规则非独立组合)",
+    "period": "全史 + 近1年"
+  },
+  "source": {
+    "decision": "2026-11-30 用户拍板方案 A:统一到现网基准口径 101,467 / 近1年 +7,494 / 回撤 -13,633,并一步到位做单一数据源;2026-08 挖掘的 on9 口径(119,110 / 26,630 / 12,408)弃用。",
+    "origin_run": "2026-11-19 现网 v1.1.7 基准 / K1 / 费后回测(原始实时指标产物与运行日志均已失,无法回放复现)",
+    "evidence_chain": [
+      "2026-11-22 用户拍板 HOT 角标体系(memory new-hot-badge-system-decision)",
+      "2026-11-23 实施把口径文案写进下拉 hotTip(static-site/common.js);该次实施报告 /tmp/hot-visibility-report-20261123.md 已不在,其原话由 2026-11-29 旧债调研报告 /tmp/debt6-research-report-20261129.md §4 引用保底(第 61 行原话:两处口径不同但各自标注,未改数值)",
+      "2026-11-29 旧债调研定级 P2:同一档 a9 两处文案用了两套回测数字(debt6 报告 §4)",
+      "2026-11-30 用户拍板方案 A(任务书 /tmp/task-hot-unify-20261130.md)"
+    ],
+    "honesty": "101,467 / +7,494 / -13,633 的原始回测产物与运行日志均未留存,无法由脚本重跑复现;数字以 2026-11-30 用户拍板 + 2026-11-23/11-29 报告与 common.js 实文互证为准。要重新出数须用户拍板。"
+  },
+  "tiers": {
+    "a9": {
+      "tier": "a9",
+      "display_name": "A 进攻王",
+      "period": "all",
+      "cost": "fee_after",
+      "K": 1,
+      "overlay": "叠9键口径(叠加规则非独立组合)",
+      "net_profit": 101467,
+      "y1": 7494,
+      "max_dd": null,
+      "unavailable": {
+        "max_dd": "2026-11-19 口径未取得该值;2026-08-23 快照的 -6,784 属另一数据窗口,不得在本口径文案中展示"
+      },
+      "baseline_version": "v1.1.7",
+      "data_as_of": "20261119",
+      "source": "2026-11-19 现网 v1.1.7 / K1 / 费后回测(产物已失,证据链见根 source.evidence_chain)"
+    },
+    "b9": {
+      "tier": "b9",
+      "display_name": "B 均衡卡",
+      "period": "all",
+      "cost": "fee_after",
+      "K": 1,
+      "overlay": "叠9键口径(叠加规则非独立组合)",
+      "net_profit": null,
+      "y1": null,
+      "max_dd": -13633,
+      "unavailable": {
+        "net_profit": "2026-11-19 口径未取得该值;2026-08-23 快照的 109,572 属另一数据窗口,不得在本口径文案中展示",
+        "y1": "2026-11-19 口径未取得该值;2026-08-23 快照的 22,905 属另一数据窗口,不得在本口径文案中展示"
+      },
+      "baseline_version": "v1.1.7",
+      "data_as_of": "20261119",
+      "source": "2026-11-19 现网 v1.1.7 / K1 / 费后回测(产物已失,证据链见根 source.evidence_chain)"
+    }
+  }
+}

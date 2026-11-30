@@ -10236,7 +10236,8 @@ var _KELLY_MODE_COMPARE_CARDS = [
     ],
     perf: { net: "+73,103", y1: "+17,213", mdd: "-17,650", rec: "349天", n: "1032笔/胜率53.1%" },
     tip: "【9键 · 叠8键+候选1】✓ 叠 8 键再开候选1(bullAuxBackupStop 牛市·主升×辅买∪备买全停)。【白话】比 8键全面小胜 +6,572 元, 但也只是「8键 plus」无质变。【场景】A/B/C 三张卡的叠放基座就是它; v1.1.4 及以前默认口径(v1.1.5 起为对照档, 现役默认=NEW14 十四键)。【1:1】全史净利 +73,103 元, 最大回撤 -17,650 元(恢复 349 天); 近1年 +17,213 / 2026YTD +7,490; 1032 笔胜率 53.1%。" },
-  { id: "a9", name: "A进攻王(on9)", tagline: "进攻王·近端牛市吃满", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, best: true, hot: true, hotTip: "历史效果最好的进攻档: 全史净利 +119,110 元、近1年 +26,630 元全场第一(数据验证)",
+  // HOT(2026-11-30 用户拍板统一 v1.1.7 现网基准口径): 本卡数字全部来自 hot-tier-metrics.json(metricsTier), 禁在本文件硬编码
+  { id: "a9", name: "A进攻王(on9)", tagline: "进攻王·近端牛市吃满", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, best: true, hot: true, metricsTier: "a9", hotTipFallback: "历史效果最好的进攻档(数据验证)",
     keys: [
       ["excludeSpecialBear", "追关注×熊市交叉(四档)", "base"],
       ["n2NovSpecialIndustry", "11月+追关注+行业", "base"],
@@ -10256,9 +10257,8 @@ var _KELLY_MODE_COMPARE_CARDS = [
       ["r2bSpecialGlobal", "追关注×全球类(R2b)", "add"],
       ["r2gLowRatingQ3", "7-9月+低评+低分(R2g)", "add"]
     ],
-    perf: { net: "+119,110", y1: "+26,630", mdd: "-6,784", rec: "99天", n: "574笔/胜率63.1%" },
-    tip: "【A进攻王(on9)】⚠ 叠 9 键口径: 在 9 键基座上再叠 8 条规则(T1/Q1/M1/V1/R1/R2a≡主关注×概念/R2b/R2g), 不是独立组合。【白话】赚最多跑最快: 频次砍半、胜率升到 63%, 近端牛市吃满。【场景】要历史利润最大化且回撤可控、能接受偶发砍牛市利润时选它。【1:1】全史净利 +119,110 元(vs 8键 +66,530); 回撤 -6,784 元恢复 99 天(8键 350 天的不到三分之一); 近1年 +26,630 全场第一 / 2026YTD +15,574 第一; 574 笔胜率 63.1%。弱=新方案里回撤最大、2019-20 结构牛会砍利润、G/I 长线不适配。" },
-  { id: "b9", name: "B均衡卡(on9)", tagline: "均衡卡·K档最钝感", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, best: false, hot: true, hotTip: "最大回撤 -12,408 元、K 档最钝感(数据验证)",
+    tip: "【A进攻王(on9)】⚠ 叠 9 键口径: 在 9 键基座上再叠 8 条规则(T1/Q1/M1/V1/R1/R2a≡主关注×概念/R2b/R2g), 不是独立组合。【白话】赚最多跑最快: 频次砍半、胜率明显提高, 近端牛市吃满。【场景】要历史利润最大化且回撤可控、能接受偶发砍牛市利润时选它。【1:1】{hot1v1}。弱=新方案里回撤最大、2019-20 结构牛会砍利润、G/I 长线不适配。诚实标注: 2026-08-23 快照的口径细节(恢复天数/笔数/胜率/2026YTD)属另一数据窗口, 仍存 mine24_compare.json 可查, 与本卡现网口径数字不可直接比。" },
+  { id: "b9", name: "B均衡卡(on9)", tagline: "均衡卡·K档最钝感", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, best: false, hot: true, metricsTier: "b9", hotTipFallback: "K 档最钝感(数据验证)",
     keys: [
       ["excludeSpecialBear", "追关注×熊市交叉(四档)", "base"],
       ["n2NovSpecialIndustry", "11月+追关注+行业", "base"],
@@ -10276,8 +10276,7 @@ var _KELLY_MODE_COMPARE_CARDS = [
       ["r2bSpecialGlobal", "追关注×全球类(R2b)", "add"],
       ["r2gLowRatingQ3", "7-9月+低评+低分(R2g)", "add"]
     ],
-    perf: { net: "+109,572", y1: "+22,905", mdd: "-12,408", rec: "267天", n: "628笔/胜率61.5%" },
-    tip: "【B均衡卡(on9)】⚠ 叠 9 键口径: 在 9 键基座上叠 6 条规则(T1/Q1/M1/R1/R2b/R2g)。【白话】每项都不差、无单项冠军也无短板, K 档最不敏感(±710)。【场景】想要 K 档敏感性最小的稳妥叠加、不追求单项极致时选它。【1:1】全史净利 +109,572 元; 回撤 -12,408 元恢复 267 天; 近1年 +22,905 / 2026YTD +11,849; 628 笔胜率 61.5%。弱=回撤明显大于 A/C/NEW。诚实标注: 速查卡曾写恢复「约200天」, mine24_compare.json 原始值=267 天(trough 2022-05-10 → recover 2023-02-02), 以 json 为准。" },
+    tip: "【B均衡卡(on9)】⚠ 叠 9 键口径: 在 9 键基座上叠 6 条规则(T1/Q1/M1/R1/R2b/R2g)。【白话】每项都不差、无单项冠军也无短板, K 档最不敏感。【场景】想要 K 档敏感性最小的稳妥叠加、不追求单项极致时选它。【1:1】{hot1v1}。弱=回撤明显大于 A/C/NEW。诚实标注: 2026-08-23 快照的净利/恢复天数/笔数/胜率属另一数据窗口, 仍存 mine24_compare.json 可查, 与本卡现网口径数字不可直接比。" },
   { id: "c9", name: "C on9", tagline: "保守防守·熊市少亏", caliber: "⚠ 叠 9 键口径(注: 选 C 更优应叠 8 键并下线候选1)", calWarn: true, best: false,
     keys: [
       ["excludeSpecialBear", "追关注×熊市交叉(四档)", "base"],
@@ -10342,6 +10341,56 @@ var _KELLY_MODE_COMPARE_CARDS = [
     tip: "【NEW14+1 · 15键 · 可选档非默认(§23.7 纯新增)】⚠ 重构换基座口径: NEW14 十四键原样保留 + 整剔有跟踪ETF象限(best ETF 无强关联/相关/近似档跟踪标的的信号=track_tier=none/null 整卡, 2026-08-24 扩围含 <30 极弱/无分 null 档)。【白话】连一只像样跟踪标的都配不上的信号=指数代表性最差一档, 整组不碰; 主收益是回撤变浅不是多赚。【场景】想要比 NEW14 更浅回撤时切模式下拉「NEW14+1 · 15键」一键带上(单独手开整剔有跟踪ETF象限 toggle 亦可)。【1:1·⚠扩围前仅剔none历史口径(下述数字扩围后作废待重算)】全史净利 +122,705 元(vs NEW14 +122,648, 仅 +56.61/+0.05%); 回撤 -3,550 元(vs NEW14 -4,178, 浅 628/-15%), 谷日 20240913/恢复 20241009 不变; 近1年 +18,804(vs NEW14 +18,189); 415 笔胜率 67.7%(被剔 17 笔占入选 3.96%)。页面费率口径复核(mine29c §10.4): 被剔17笔毛+584.62/费359.07/净+225.56, 替补3笔-196.70, Δ=-422。⚠诚实标注: mine29 判决=「噪声级无效改善」, bootstrap 全窗含0 不显著, 回撤改善是唯一真实正效用; 用户知情后拍板保留为可选档供实测。" }
 ];
 
+// HOT 档指标取数(单一数据源=./hot-tier-metrics.json, common.js 加载后暴露 _hotTier* 取数函数;
+//   本文件只读不复制数字, 机检 scripts/tests/test_hot_tier_metrics_20261130.py 禁硬编码)
+function _kellyHotAsOf(tier) {
+  var raw = (typeof window._hotTierMeta === "function") ? window._hotTierMeta(tier, "data_as_of") : null;
+  var s = raw ? String(raw) : "";
+  return s.length === 8 ? s.slice(0, 4) + "-" + s.slice(4, 6) + "-" + s.slice(6, 8) : "";
+}
+function _kellyHotCaliberTag(tier) {
+  var ver = (typeof window._hotTierMeta === "function") ? window._hotTierMeta(tier, "baseline_version") : null;
+  var asof = _kellyHotAsOf(tier);
+  return (ver && asof) ? "（" + ver + " 现网基准口径 · 数据到 " + asof + "）" : "";
+}
+// tip 里 {hot1v1} 占位符的一行定量文案
+function _kellyHotOneLiner(c) {
+  var tier = c && c.metricsTier;
+  if (!tier || typeof window._hotTierNum !== "function") return "（口径数据加载中，见 hot-tier-metrics.json）";
+  var net = window._hotTierSigned(tier, "net_profit");
+  var y1 = window._hotTierSigned(tier, "y1");
+  var mdd = window._hotTierNum(tier, "max_dd");
+  var tag = _kellyHotCaliberTag(tier);
+  if (tier === "a9" && net && y1) return "全史净利 " + net + " 元、近1年 " + y1 + " 全场第一" + tag;
+  if (tier === "b9" && mdd) return "最大回撤 " + mdd + " 元" + tag;
+  return "（本口径缺该值，见 hot-tier-metrics.json）";
+}
+// 卡头 HOT 角标 hover 一句
+function _kellyHotTip(c) {
+  var tier = c && c.metricsTier;
+  if (!tier || typeof window._hotTierNum !== "function") return (c && c.hotTipFallback) || "数据验证";
+  var net = window._hotTierSigned(tier, "net_profit");
+  var y1 = window._hotTierSigned(tier, "y1");
+  var mdd = window._hotTierNum(tier, "max_dd");
+  if (tier === "a9" && net && y1) return "历史效果最好的进攻档: 全史净利 " + net + " 元、近1年 " + y1 + " 元全场第一(数据验证)";
+  if (tier === "b9" && mdd) return "最大回撤 " + mdd + " 元、K 档最钝感(数据验证)";
+  return (c && c.hotTipFallback) || "数据验证";
+}
+// 卡底 perf 行(HOT 卡只展示本口径确有值的维度, 缺值不编数字)
+function _kellyHotPerfHTML(c) {
+  var tier = c.metricsTier;
+  var parts = [];
+  var net = window._hotTierSigned(tier, "net_profit");
+  var mdd = window._hotTierNum(tier, "max_dd");
+  var y1 = window._hotTierSigned(tier, "y1");
+  if (net) parts.push("全史净利 <b>" + net + "</b> 元");
+  if (mdd) parts.push("回撤 <b>" + mdd + "</b> 元");
+  if (y1) parts.push("近1年 " + y1);
+  var tag = _kellyHotCaliberTag(tier);
+  if (!parts.length) return "口径数据加载中 — 见 hot-tier-metrics.json";
+  return parts.join(" · ") + tag;
+}
+
 // T2(2026-08-23): 组成对比折叠区 HTML(纯展示, <details> 默认收起; 展开态持久化 state.labSigKellyModeCompareOpen)
 function _kellyModeCompareHTML() {
   var _chipCls = { base: "lab-sigkelly-mode-chip-base", add: "lab-sigkelly-mode-chip-add", reb: "lab-sigkelly-mode-chip-reb" };
@@ -10349,11 +10398,15 @@ function _kellyModeCompareHTML() {
     var chips = c.keys.map(function (kv) {
       return `<span class="lab-sigkelly-mode-chip ${_chipCls[kv[2]] || ""}" title="${kv[0]}">${kv[1]}</span>`;
     }).join("");
-    return `<div class="lab-sigkelly-mode-card${c.best ? " lab-sigkelly-mode-card-best" : ""}" tabindex="0" data-no-pop="" data-tip="${c.tip}">` +
-        `<div class="lab-sigkelly-mode-card-head"><span class="lab-sigkelly-mode-card-name">${c.name}</span>${c.hot ? '<span class="hot-tier-badge" data-hot="1" title="' + c.hotTip + '">HOT</span>' : ""}<span class="lab-sigkelly-mode-tagline">${c.tagline}</span>${c.best ? '<span class="lab-sigkelly-mode-star">★</span>' : ""}</div>` +
+    var tipText = (c.tip || "").replace("{hot1v1}", _kellyHotOneLiner(c));
+    var perfHTML = c.metricsTier
+      ? _kellyHotPerfHTML(c)
+      : ("全史净利 <b>" + c.perf.net + "</b> 元 · 回撤 <b>" + c.perf.mdd + "</b>(恢复 " + c.perf.rec + ") · 近1年 " + c.perf.y1 + " · " + c.perf.n);
+    return `<div class="lab-sigkelly-mode-card${c.best ? " lab-sigkelly-mode-card-best" : ""}" tabindex="0" data-no-pop="" data-tip="${tipText}">` +
+        `<div class="lab-sigkelly-mode-card-head"><span class="lab-sigkelly-mode-card-name">${c.name}</span>${c.hot ? '<span class="hot-tier-badge" data-hot="1" title="' + _kellyHotTip(c) + '">HOT</span>' : ""}<span class="lab-sigkelly-mode-tagline">${c.tagline}</span>${c.best ? '<span class="lab-sigkelly-mode-star">★</span>' : ""}</div>` +
         `<div class="lab-sigkelly-mode-caliber${c.calWarn ? " warn" : ""}">${c.caliber}</div>` +
         `<div class="lab-sigkelly-mode-keys">${chips}</div>` +
-        `<div class="lab-sigkelly-mode-perf">全史净利 <b>${c.perf.net}</b> 元 · 回撤 <b>${c.perf.mdd}</b>(恢复 ${c.perf.rec}) · 近1年 ${c.perf.y1} · ${c.perf.n}<span class="lab-sigkelly-toggle-tip" title="${c.tip}">ⓘ</span></div>` +
+        `<div class="lab-sigkelly-mode-perf">${perfHTML}<span class="lab-sigkelly-toggle-tip" title="${tipText}">ⓘ</span></div>` +
       `</div>`;
   }).join("");
   return `<details class="lab-sigkelly-mode-compare"${state.labSigKellyModeCompareOpen ? " open" : ""}>` +
@@ -10361,10 +10414,29 @@ function _kellyModeCompareHTML() {
       `<div class="lab-sigkelly-mode-compare-body">` +
         `<div class="lab-sigkelly-mode-compare-note">⚠ 先看清口径: <b>A/B/C</b> 是在 9 键基座上加规则(叠加口径, 金色=基座键/绿色=本方案叠加键); <b>NEW 14键/NEW14+1·15键</b> 是完全不同的组合结构(重构换基座, 蓝色=成员键, 不预设 8 默认在场、弃候选1; NEW14+1 为可选档非默认), 两者不能混为一谈。(NEW2·18键对照卡已于 2026-08-26 移除: 与14键差异太小, 原始数字存 mine24_compare.json)</div>` +
         `<div class="lab-sigkelly-mode-cards">${cardsHTML}</div>` +
-        `<div class="lab-sigkelly-mode-compare-foot">📐 数字口径: mode A + K1 + etf_def 费后补位口径(signal_date 切片); 数据快照日 2026-08-23(当时 signal_kelly_trades 产物; 注: 该产物自 #222 起不再写 generated_at 键, 故本快照只标日期不引用该键), 权威值=mine24_compare.json(经独立审查二次验证, docs/kelly/analysis/sim-combo-cheatsheet-20260823.md)。★=该维度冠军(A=近端收益冠军 / NEW=全史净利+回撤双冠)。本区为纯展示快照, 不随页面开关重算(交互切换归后续版本)。</div>` +
+        `<div class="lab-sigkelly-mode-compare-foot">📐 数字口径: ①<b>A/B 两张 HOT 卡</b>=v1.1.7 现网基准口径(2026-11-19 数据, 单一数据源 hot-tier-metrics.json, 与模式下拉 HOT 文案同源同数); ②其余对照卡=mode A + K1 + etf_def 费后补位口径(signal_date 切片), 数据快照日 2026-08-23(当时 signal_kelly_trades 产物; 注: 该产物自 #222 起不再写 generated_at 键, 故本快照只标日期不引用该键), 权威值=mine24_compare.json(经独立审查二次验证, docs/kelly/analysis/sim-combo-cheatsheet-20260823.md)。①②数据窗口不同, 跨卡数字仅供参考, 不可直接相加比较。★=该维度冠军(A=近端收益冠军 / NEW=全史净利+回撤双冠)。本区为纯展示快照, 不随页面开关重算(交互切换归后续版本)。</div>` +
       `</div>` +
     `</details>`;
 }
+
+// 指标 JSON 晚于组成对比区渲染到达时的回填钩子(common.js 在 JSON 加载成功后调用)。
+// 重建这一段并重新绑定折叠态持久化(与 _renderSigKellyBar 内绑定同款), 避免 open 状态失效。
+window._hotTierRefreshLab = function () {
+  try {
+    var cur = document.querySelector(".lab-sigkelly-mode-compare");
+    if (!cur || typeof _kellyModeCompareHTML !== "function" || !cur.parentNode) return;
+    var wasOpen = cur.hasAttribute("open");
+    var tmp = document.createElement("div");
+    tmp.innerHTML = _kellyModeCompareHTML();
+    var next = tmp.firstElementChild;
+    if (!next) return;
+    if (wasOpen) next.setAttribute("open", "");
+    next.addEventListener("toggle", function () {
+      state.labSigKellyModeCompareOpen = next.open;
+    });
+    cur.parentNode.replaceChild(next, cur);
+  } catch (e) { /* 回填失败只是文案停在无数字版, 不影响页面 */ }
+};
 
 // === 信号凯利回测演进弹窗(2026-09-04 断链根治配套) ===
 // 数据源=signal_kelly_snapshots/index.json(scripts/signal_kelly_snapshot.py 每日生成, 只读小 JSON)。

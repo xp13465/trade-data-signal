@@ -886,11 +886,12 @@ var _KELLY_FADE_MODE_PRESETS = [
     keys: ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15"] },
   { id: "p9", name: "⭐ 9键", tagline: "8键+候选1·牛市辅备买拦截", caliber: "✓ 叠 8 键(+候选1)", calWarn: false, stars: 1,
     keys: ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop"] },
-  // HOT(2026-11-22 用户拍板): 老档双第一(净利 101,467 / 近1年 +7,494), 仅展示层角标, 键集/判定/默认零变化
-  { id: "a9", name: "⭐⭐ A 进攻王", tagline: "近端牛市吃满·回撤恢复99天", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, stars: 2, hot: true, hotTip: "历史效果最好的档: 净利 101,467、近1年 +7,494 老档双第一(数据验证)",
+  // HOT(2026-11-22 用户拍板, 2026-11-30 拍板统一 v1.1.7 现网基准口径): 老档双第一, 仅展示层角标, 键集/判定/默认零变化
+  // 数字单一数据源=./hot-tier-metrics.json(禁在本文件硬编码, 机检 test_hot_tier_metrics_20261130.py)
+  { id: "a9", name: "⭐⭐ A 进攻王", tagline: "近端牛市吃满·回撤恢复快", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, stars: 2, hot: true,
     keys: ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop", "t1LowTurnSpecial", "q1QvixLowPct", "m1MarginDownBull", "v1HighVol20", "r1VolRatioLow", "k3ConceptBuy", "r2bSpecialGlobal", "r2gLowRatingQ3"] },
-  // HOT(2026-11-22 用户拍板): 最大回撤 -13,633(数据验证); 文案不用「最」字绝对词, 避免与 NEW14 冻结公示「回撤最浅」同屏互斥
-  { id: "b9", name: "⭐ B 均衡卡", tagline: "每项不差无短板·K档最钝感", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, stars: 1, hot: true, hotTip: "最大回撤 -13,633,持仓更稳(数据验证)",
+  // HOT(2026-11-22 用户拍板, 2026-11-30 统一 v1.1.7 现网基准口径): 最大回撤见 hot-tier-metrics.json(数据验证); 文案不用「最」字绝对词, 避免与 NEW14 冻结公示「回撤最浅」同屏互斥
+  { id: "b9", name: "⭐ B 均衡卡", tagline: "每项不差无短板·K档最钝感", caliber: "⚠ 叠 9 键口径(叠加规则非独立组合)", calWarn: true, stars: 1, hot: true,
     keys: ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop", "t1LowTurnSpecial", "q1QvixLowPct", "m1MarginDownBull", "r1VolRatioLow", "r2bSpecialGlobal", "r2gLowRatingQ3"] },
   { id: "c9", name: "C 防守", tagline: "笔数最少·熊市少亏", caliber: "⚠ 叠 9 键口径(速查卡注: 真选 C 应叠 8 键下线候选1)", calWarn: true,
     keys: ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop", "n1NorthOutflow", "t1LowTurnSpecial", "d1LowDivYield", "h1VolChgHighA", "m1MarginDownBull", "p1LowDivBackup", "r2bSpecialGlobal"] },
@@ -985,10 +986,111 @@ var _TDS_FADE_DD_MORE_LABEL = "更多模式(5 档·已收纳)";
 function _tdsFadeModeEscHTML(s) {
   return String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
-// HOT 角标: 样式类独立(.hot-tier-badge 与已上线 NEW 角标同款药丸风), 仅展示层; hotTip=hover 一句白话数据依据
+// ===== HOT 档指标单一数据源(2026-11-30 用户拍板: 统一 v1.1.7 现网基准口径) =====
+// 真源=./hot-tier-metrics.json。本文件下拉 hotTip 与 lab.js 组成对比卡都经这里取数/格式化,
+// JS 里禁止硬编码这些数字(机检 scripts/tests/test_hot_tier_metrics_20261130.py)。
+// 取数失败(网络/文件缺)只降级成「无数字版」文案, 不白屏、不编数字。
+window._HOT_TIER_METRICS = null;        // 原始 JSON(单一数据源)
+window._HOT_TIER_METRICS_ERROR = null;  // 加载失败原因(诊断用)
+window._HOT_TIER_METRICS_READY = null;  // Promise<void>, lab.js 需要时 await
+window._hotTierRaw = function (tier, key) {
+  var m = window._HOT_TIER_METRICS;
+  var t = m && m.tiers ? m.tiers[tier] : null;
+  if (!t) return null;
+  var v = t[key];
+  return (typeof v === "number" && isFinite(v)) ? v : null;
+};
+// 普通千分位(正数不带 +);取不到返回 ""
+window._hotTierNum = function (tier, key) {
+  var v = window._hotTierRaw(tier, key);
+  return v == null ? "" : v.toLocaleString("en-US");
+};
+// 带正号千分位(涨跌/盈亏口径, 正数补 + 号)
+window._hotTierSigned = function (tier, key) {
+  var v = window._hotTierRaw(tier, key);
+  if (v == null) return "";
+  return (v > 0 ? "+" : "") + v.toLocaleString("en-US");
+};
+// 口径元信息(基线版本/数据截止日), 供公示文案拼接
+window._hotTierMeta = function (tier, key) {
+  var m = window._HOT_TIER_METRICS;
+  var t = m && m.tiers ? m.tiers[tier] : null;
+  if (t && t[key]) return t[key];
+  return m ? m[key] : null;
+};
+// 各档 hotTip 文案构造器: 数字全部来自上面的取数函数(改措辞只改这里)
+var _HOT_TIER_TIP_BUILDERS = {
+  a9: function () {
+    var net = window._hotTierNum("a9", "net_profit");
+    var y1 = window._hotTierSigned("a9", "y1");
+    if (!net || !y1) return "";
+    return "历史效果最好的档: 净利 " + net + "、近1年 " + y1 + " 老档双第一(数据验证)";
+  },
+  b9: function () {
+    var mdd = window._hotTierNum("b9", "max_dd");
+    if (!mdd) return "";
+    return "最大回撤 " + mdd + ",持仓更稳(数据验证)";
+  }
+};
+var _HOT_TIER_TIP_FALLBACK = { a9: "历史效果最好的档(数据验证)", b9: "持仓更稳(数据验证)" };
+function _tdsHotTierTip(p) {
+  if (!p || !p.hot) return "";
+  var build = _HOT_TIER_TIP_BUILDERS[p.id];
+  var txt = build ? build() : "";
+  return txt || _HOT_TIER_TIP_FALLBACK[p.id] || "历史效果最好的档(数据验证)";
+}
+// HOT 角标: 样式类独立(.hot-tier-badge 与已上线 NEW 角标同款药丸风), 仅展示层; title=hover 一句白话数据依据
 function _tdsFadeModeHotBadgeHTML(p) {
   if (!p || !p.hot) return "";
-  return '<span class="hot-tier-badge" data-hot="1" title="' + _tdsFadeModeEscHTML(p.hotTip || "历史效果最好的档, 数据验证") + '">HOT</span>';
+  return '<span class="hot-tier-badge" data-hot="1" title="' + _tdsFadeModeEscHTML(_tdsHotTierTip(p)) + '">HOT</span>';
+}
+// 指标 JSON 晚于下拉渲染到达时, 回填已渲染的角标 title(触发按钮 cur-hot + 面板各档 HOT 角标)
+function _tdsHotTierRefreshBadges() {
+  try {
+    var ws = document.querySelectorAll(".tds-fade-mode-dd");
+    for (var i = 0; i < ws.length; i++) {
+      var w = ws[i];
+      if (typeof _tdsFadeModeDdSync === "function") _tdsFadeModeDdSync(w);
+      var opts = w.querySelectorAll("[data-fade-mode-opt]");
+      for (var j = 0; j < opts.length; j++) {
+        var p = (typeof _tdsFadeModeById === "function") ? _tdsFadeModeById(opts[j].getAttribute("data-fade-mode-opt")) : null;
+        var badge = opts[j].querySelector(".hot-tier-badge");
+        if (badge && p && p.hot) badge.setAttribute("title", _tdsHotTierTip(p));
+      }
+    }
+  } catch (e) { /* 回填失败不影响页面, 只是文案停在无数字版 */ }
+  // lab.js 组成对比卡若已渲染, 同步回填(该函数由 lab.js 注册)
+  if (typeof window._hotTierRefreshLab === "function") {
+    try { window._hotTierRefreshLab(); } catch (e2) {}
+  }
+}
+// 加载单一数据源(fetchJSON=app.js 统一加载器, 自带备站/ssd 兜底); 失败只降级不白屏
+function _hotTierMetricsLoad() {
+  if (window._HOT_TIER_METRICS_READY) return;
+  if (typeof fetchJSON !== "function") {
+    window._HOT_TIER_METRICS_ERROR = "fetchJSON unavailable";
+    window._HOT_TIER_METRICS_READY = Promise.resolve();
+    return;
+  }
+  window._HOT_TIER_METRICS_READY = fetchJSON("./hot-tier-metrics.json", 15000).then(function (d) {
+    if (d && d.tiers) {
+      window._HOT_TIER_METRICS = d;
+      _tdsHotTierRefreshBadges();
+    } else {
+      window._HOT_TIER_METRICS_ERROR = "empty payload";
+      console.warn("[hot-tier-metrics] 返回空内容, HOT 文案降级为无数字版本");
+    }
+  }).catch(function (e) {
+    window._HOT_TIER_METRICS_ERROR = (e && e.message) || String(e);
+    console.warn("[hot-tier-metrics] 加载失败, HOT 文案降级为无数字版本:", window._HOT_TIER_METRICS_ERROR);
+  });
+}
+// ⚠ 必须等 DOMContentLoaded: common.min.js 先于 app.min.js 执行, 此刻 fetchJSON 尚未定义;
+//   DOMContentLoaded 在所有 defer 脚本执行完之后才触发(兼容脚本被动态后加载的 complete 分支)。
+if (document.readyState === "complete") {
+  _hotTierMetricsLoad();
+} else {
+  document.addEventListener("DOMContentLoaded", _hotTierMetricsLoad);
 }
 function _tdsFadeModeOptHTML(p, selectedId) {
   var on = p.id === selectedId;
