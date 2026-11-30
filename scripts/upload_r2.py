@@ -1624,6 +1624,7 @@ def cmd_recover_protected():
     safe.gc_tolerate_unreadable = auto
     failures = []
     unreadable = []
+    recovered_nav = []   # (key, sha256): 本轮从 journal 恢复确认的 nav_bucket 键(P3-3 账目同步)
     for path in sorted(safe.root.glob("*.json")):
         if path.name == "gc-manifest.json":
             continue
@@ -1666,6 +1667,8 @@ def cmd_recover_protected():
                 ("key", "run_id", "write_id", "sha256", "state", "confirmed", "pending_purge", "pair_id")}))
             if row["state"] != "confirmed":
                 failures.append(key)
+            elif str(key).startswith("nav_bucket/"):
+                recovered_nav.append((key, row.get("sha256")))
         except Exception as exc:
             failures.append(key or path.name)
             print(f"R2_RECOVERY: {key or path.name}: {exc}", file=sys.stderr)
@@ -1675,6 +1678,13 @@ def cmd_recover_protected():
     if unreadable:
         print(f"R2_RECOVERY: 坏 journal {len(unreadable)} 个已跳过(其余键照常处理): {unreadable}",
               file=sys.stderr)
+    # P3-3(2026-11-30): 恢复确认的 nav 桶回写状态账目。失败只告警不改变恢复 rc(账目问题
+    # 不等于对象恢复失败); helper 内部只同步 sha256 与本地逐位一致的桶。
+    if recovered_nav:
+        try:
+            _sync_nav_state_from_recovered(recovered_nav)
+        except Exception as _e:  # noqa: BLE001
+            print(f"[nav-state] ⚠ journal 恢复账目同步失败(不改恢复 rc): {_e}", file=sys.stderr)
     if failures or unreadable:
         sys.exit(1)
 
@@ -2344,7 +2354,8 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
                         fingerprint=None, exclude_fn=None, checkpoint_every=0,
                         resume_on_stale_marker=False,
                         dry_run=None, label=None, on_fail=None, payload_validator=None,
-                        force_verify_fn=None, confirmed_out=None):
+                        force_verify_fn=None, confirmed_out=None,
+                        partial_state_advance=False):
     """通用增量上传引擎(2026-09-15 R2 上传增量化, 12 通道复用; 参数化 etf-hist 先例全套机制)。
 
     一次实现, 12 通道共用; 机制逐条继承 cmd_upload_etf_hist(scripts/upload_r2.py 先例):
@@ -2380,6 +2391,13 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
         的失败分支、sys.exit(1) 之前调用一次 —— 给增量通道预留「失败 loud」发声点(此前引擎
         自身 exit 1 让调用方拿不到返回值, 无法在 cmd 层接 _notify_channel_upload_fail)。
         默认 None = 零行为变化(其余 11 个增量通道不传即维持原样); etf-score 传入 notify 回调。
+      - partial_state_advance(可选, 2026-11-30, 默认 False=原行为逐字不变): 部分失败时把
+        **本轮 PUT+HEAD(ETag)已确认**的 rel 前进到状态清单, 并清掉 marker, 让下一轮只重试
+        「本地已变但未确认」的那几个键。根因(2026-11-27 fund-nav 实测): 旧口径「任一失败整轮
+        不写 state」+ marker 残留强制全量 ⇒ 3 个瞬时失败让 243 个已确认键次日重复全传, 且
+        state 长期落后于 R2(243/256 md5 不一致)。安全边界: 只记录本轮校验通过的指纹;
+        失败项本地指纹≠旧状态时从清单剔除(=下轮必重传), 本地指纹==旧状态时保留旧条目
+        (=内容没变, R2 上是上一轮已确认的同一内容) —— 绝不把未确认内容记为已上传。
     返回 (ok, total, failed_rels, uploaded_keys) —— 与 _upload_glob 同签名, 调用方照旧拿
     uploaded_keys 调 purge_cache(引擎不负责 purge, 各通道 purge 口径不同由通道函数自理)。"""
     from r2_safe_write import SafeWriter, UnsafeWrite, protected as _protected_key, PAIR as _OVERFIT_PAIR
@@ -2757,12 +2775,40 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
     _phase_timing(label, "total", t0)   # B-0: 总耗时段收口(失败分支也会走到, 便于定位)
 
     if ok != total:
-        # 失败也把已成功部分刷进 checkpoint(下轮续传), 但 state 保持旧值不写 —— 宁多传不漏传。
+        # 失败也把已成功部分刷进 checkpoint(下轮续传), 但 state 默认保持旧值不写 —— 宁多传不漏传。
         if ckpt_path is not None:
             try:
                 _save_ckpt(done_map)
             except OSError as e:
                 print(f"[{label}] ⚠ checkpoint 落盘失败({e}), 下轮将从断点前续传")
+        # 2026-11-30 账目对齐(仅 partial_state_advance 通道, 现为 fund-nav):
+        # 已 ETag 确认的成功项先并入状态; 失败项本地指纹≠旧状态 ⇒ 从清单剔除(下轮必重传),
+        # 本地指纹==旧状态 ⇒ 保留旧条目(内容没变, R2 上是上一轮已确认的同一内容)。
+        # 前提 old_files 非空(首次/无状态全量不在此记半份状态 —— 防绕过 export-guard L3;
+        # 显式 ALLOW_FULL_UPLOAD=1 人工放行时允许记, 避免每轮都要人工 override)。
+        if partial_state_advance and not dry_run and (old_files or os.environ.get("ALLOW_FULL_UPLOAD") == "1"):
+            failed_set = set(failed_rels)
+            partial = {}
+            for rel, sig in sigs.items():
+                if rel in failed_set and _norm_state_val(old_files.get(rel))[1] != sig["md5"]:
+                    continue
+                partial[rel] = sig
+            # 全灭保护: 本轮没有任何可入账项(例如状态全旧 + 全部失败) ⇒ 不写状态。
+            # 写空 state 会被下一轮当成「无状态全量」触发 export-guard L3 拦截/人工 override,
+            # 比保留旧状态 + marker(下轮全量重试)更糟。
+            if not partial:
+                print(f"[{label}] 无任何已确认项可入账, 保留旧 state + marker(下轮全量重试)", file=sys.stderr)
+            else:
+                try:
+                    _save_state(partial, mode + "(部分成功, 仅前进已确认项)", changed_rels)
+                    print(f"[{label}] 部分失败但已前进状态: 确认 {len(changed_rels) - len(failed_set)} 个, "
+                          f"状态记录 {len(partial)} 个(失败项 {len(failed_set)} 个下轮重试)")
+                    try:
+                        marker_path.unlink(missing_ok=True)   # 已确认项均已入账, marker 不再需要强制全量
+                    except OSError:
+                        pass
+                except OSError as e:
+                    print(f"[{label}] ⚠ 部分状态落盘失败({e}), 保持旧 state + marker(下轮全量)", file=sys.stderr)
         print(f"FAILED_FILES: {', '.join(failed_rels)}")
         if on_fail is not None:
             try:
@@ -2789,6 +2835,63 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
             pass
 
     return ok, total, failed_rels, uploaded_keys
+
+
+def _sync_nav_state_from_recovered(confirmed):
+    """journal 恢复成功后, 把 nav_bucket/ 键回写进 .r2_fund_nav_state.json(2026-11-30 P3-3)。
+
+    背景(体检 c.md P3-3): R2 nav_bucket 与本地逐位一致, 但 `.r2_fund_nav_state.json` 有
+    243/256 md5 不一致 —— 根因是「失败轮不写 state」+「recover-protected 从 journal 逐键
+    恢复后也不回写 state」。前者由 _incremental_upload(partial_state_advance=True) 收口,
+    后者由本函数收口: 恢复确认的桶同步进状态账目, 下一轮增量不再把已恢复键当「待传」。
+
+    confirmed: [(key, sha256)] 本轮 SafeWriter.recover 后 state=confirmed 的键。
+    安全边界: 只同步「R2 对象 sha256 == 本地当前文件 sha256」的桶(证明状态 md5 对应的就是
+    R2 内容); 本地已变/文件缺失一律跳过, 交下一轮正常增量上传 —— 绝不凭日志写未核对的指纹。
+    状态文件不存在时不新建(防绕过 export-guard L3 的「无状态全量」拦截)。返回回写条数。
+    """
+    pairs = [(k, s) for k, s in confirmed if str(k).startswith("nav_bucket/") and s]
+    if not pairs:
+        return 0
+    state_path = STATIC_DIR.parent / "data" / ".r2_fund_nav_state.json"
+    if not state_path.exists():
+        print("[nav-state] 状态文件不存在, 跳过 journal 恢复账目同步(留待正常增量建账)")
+        return 0
+    try:
+        with open(state_path, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError) as e:
+        print(f"[nav-state] ⚠ 状态文件损坏, 跳过同步: {e}", file=sys.stderr)
+        return 0
+    files = state.get("files") if isinstance(state.get("files"), dict) else {}
+    nav_dir = STATIC_DIR / "data" / "nav_bucket"
+    synced = 0
+    for key, sha in pairs:
+        rel = key[len("nav_bucket/"):]
+        try:
+            raw = (nav_dir / rel).read_bytes()
+        except OSError:
+            continue
+        if hashlib.sha256(raw).hexdigest() != sha:
+            print(f"[nav-state] {rel} 本地内容已变(≠恢复的 R2 对象), 跳过同步, 下轮增量重传")
+            continue
+        files[rel] = {"size": len(raw), "md5": hashlib.md5(raw).hexdigest()}
+        synced += 1
+    if not synced:
+        return 0
+    state["files"] = files
+    state["count"] = len(files)
+    state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    state["reconciled_at"] = state["updated_at"]
+    state["reconcile_source"] = "recover-protected"
+    tmp = state_path.with_name(state_path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, state_path)
+    print(f"[nav-state] journal 恢复账目同步: {synced} 个桶回写 state(共 {len(files)})")
+    return synced
 
 
 def cmd_upload_trade_sim():
@@ -2929,6 +3032,11 @@ def cmd_upload_fund_nav():
       - **跳过 purge(F3 主控拍板 NO_CACHE, 2026-08-25)**: worker 对 nav_bucket/ 前缀 no-store
         不查不写 edge cache, 前端每次回源 R2 拿最新; 日增量 256 keys 的 purge 本身秒级,
         但沿用 no-store 语义省掉(与旧 fund_nav/ 前缀一致)。
+      - **部分成功前进状态(2026-11-30 P3-3)**: partial_state_advance=True。11-27 21:35 实测
+        243 待传/3 个瞬时失败(backup readback / write unconfirmed)⇒ 旧口径整轮不写 state,
+        state 停留 18:52(243/256 md5 与 R2 不一致), 次日起每天把 240 个已确认桶重传一遍。
+        现改为「已 ETag 确认项先入账、失败项留待下轮」; 配合 recover-protected 恢复后回写
+        state(_sync_nav_state_from_recovered), 账目与 R2 逐位对齐且不牺牲「宁多传不漏传」。
     """
     nav_dir = STATIC_DIR / "data/nav_bucket"
     if not any(f.exists() for f in nav_dir.glob("*.json")):
@@ -2936,7 +3044,7 @@ def cmd_upload_fund_nav():
     # 失败时引擎内部已 print FAILED_FILES + exit 1(宁多传不漏传, checkpoint 续传语义在引擎内)
     _incremental_upload(
         nav_dir, ["*.json"], "nav_bucket", ".r2_fund_nav_state.json",
-        checkpoint_every=500, label="fund-nav")
+        checkpoint_every=500, label="fund-nav", partial_state_advance=True)
     # 不调 purge_cache(F3): 见 docstring。
 
 

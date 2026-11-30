@@ -696,6 +696,36 @@ VERIFY_FAILURE_DETAILS_HTML=$(printf '%s\n' "$VERIFY_REPORT" | sed -n 's/^VERIFY
 # public_fund 演练产物（gz 0.75GiB + db 2.76GiB）校验完立即清，不等 EXIT trap
 rm -rf "$PF_DIR"
 
+# ---- 5c. C4 证据层判定（2026-11-30 体检 b.md P2-2）----
+# C4 only consumes an explicitly selected manifest (+ trusted digest), never
+# treats successful DB download/integrity as proof of paired JSON restoration.
+# The target is this run's fresh isolated /tmp child; trap removes it afterwards.
+# No manifest => unknown/not_verified receipt. 本段只判定、不动既有退出码与告警契约:
+# 「✓ 通过」不能再把 status=unknown/restore_status=not_verified 掩盖成机器可核通过,
+# 但也不升级成失败(nightly 噪声) —— 判定为 warning 写日志/结论提示, 供体检与人工复核。
+VERIFY_EVIDENCE="disabled"
+VERIFY_EVIDENCE_DETAIL=""
+if [ "${OPS_DELIVERY_EVIDENCE_ENABLED:-0}" = "1" ]; then
+  EVIDENCE_OUT="$TMPDIR/benefit-restore-evidence.json"
+  EVIDENCE_RC=0
+  "$PY" "$GIT_REPO/ops/monitoring/benefit_restore.py" \
+    --data-root "$REPO" --target "$TMPDIR/benefit-restore" > "$EVIDENCE_OUT" 2>> "$LOG" || EVIDENCE_RC=$?
+  # 原样落日志(证据 JSON 可反查), 再按判据归类: ok / warning / missing / disabled。
+  cat "$EVIDENCE_OUT" >> "$LOG" 2>/dev/null || true
+  EVIDENCE_VERDICT=$("$PY" "$GIT_REPO/scripts/lib/verify_evidence.py" "$EVIDENCE_OUT" "$EVIDENCE_RC" 2>> "$LOG" || true)
+  VERIFY_EVIDENCE=$(printf '%s\n' "$EVIDENCE_VERDICT" | sed -n 's/^VERIFY_EVIDENCE=//p' | head -1)
+  VERIFY_EVIDENCE_DETAIL=$(printf '%s\n' "$EVIDENCE_VERDICT" | sed -n 's/^VERIFY_EVIDENCE_DETAIL=//p' | head -1)
+  [ -z "$VERIFY_EVIDENCE" ] && VERIFY_EVIDENCE="missing"
+  if [ "$VERIFY_EVIDENCE" != "ok" ]; then
+    echo "⚠ C4 evidence 未达机器可核(${VERIFY_EVIDENCE}: ${VERIFY_EVIDENCE_DETAIL})——原校验退出码不变；成套恢复未获证明" | tee -a "$LOG"
+  fi
+fi
+echo "VERIFY_EVIDENCE=${VERIFY_EVIDENCE}" | tee -a "$LOG"
+echo "VERIFY_EVIDENCE_DETAIL=${VERIFY_EVIDENCE_DETAIL}" | tee -a "$LOG"
+if [ "$VERIFY_EVIDENCE" = "warning" ] || [ "$VERIFY_EVIDENCE" = "missing" ]; then
+  echo "=== 证据层提醒(warning, 不计入退出码)：${VERIFY_EVIDENCE_DETAIL}；未配置时按 ops/monitoring/benefit-restore.md 显式提供 manifest，或显式关闭 OPS_DELIVERY_EVIDENCE_ENABLED ===" | tee -a "$LOG"
+fi
+
 # ---- 6. 失败告警 ----
 if [ "$VERIFY_OK" != "1" ] || [ "$PF_RC" -ne 0 ]; then
   RC=1
@@ -707,6 +737,10 @@ if [ "$VERIFY_OK" != "1" ] || [ "$PF_RC" -ne 0 ]; then
   # #342：点名真因（结论行同一串），免收件人只看到通用文案还得翻日志。
   # 为空=本次没有跳过/失败项 ⇒ 不追加，禁止留「失败/跳过项：」空尾巴。
   [ -n "${VERIFY_SKIP_NOTES:-}" ] && BODY="$BODY<br>失败/跳过项：$VERIFY_SKIP_NOTES"
+  # P2-2: 证据层未达机器可核时一并点名(不改变告警档位/退出码), 免收件人以为恢复链条已被证明。
+  # 变量走 :- 默认值: 本段会被 test_codex_alert_context 单独切片执行(set -u), 必须自包含。
+  { [ "${VERIFY_EVIDENCE:-disabled}" = "warning" ] || [ "${VERIFY_EVIDENCE:-disabled}" = "missing" ]; } \
+    && BODY="$BODY<br>证据层：${VERIFY_EVIDENCE:-disabled}（${VERIFY_EVIDENCE_DETAIL:-}）"
   BODY="$BODY<br>日志：$LOG<br>临时目录：${TMPDIR}（已清理）<br>请排查：来源证明/对象身份/备份完整性/R2 上传；live_drift 另查 history_overwrite_audit，不据跨时点计数断言丢数据。"
   # A download failure already used its original severe alert above; no duplicate.
   # 注: 本段被 test_codex_alert_context 按「echo 发送...」截取做正文渲染回归,
@@ -720,16 +754,6 @@ if [ "$VERIFY_OK" != "1" ] || [ "$PF_RC" -ne 0 ]; then
       $DRY_FLAG 2>&1 | tee -a "$LOG" || true
   [ "${VERIFY_NOTIFY_SUPPRESS:-0}" = "1" ] \
     && echo "  (VERIFY_NOTIFY_SUPPRESS=1: 演练失败告警由 backup_db.sh 合并发送)" | tee -a "$LOG" || true
-fi
-
-# C4 only consumes an explicitly selected manifest (+ trusted digest), never
-# treats successful DB download/integrity as proof of paired JSON restoration.
-# The target is this run's fresh isolated /tmp child; trap removes it afterwards.
-# No manifest => unknown/not_verified receipt. Preserve original RC/alert behavior.
-if [ "${OPS_DELIVERY_EVIDENCE_ENABLED:-0}" = "1" ]; then
-  "$PY" "$GIT_REPO/ops/monitoring/benefit_restore.py" \
-    --data-root "$REPO" --target "$TMPDIR/benefit-restore" >> "$LOG" 2>&1 \
-    || echo "⚠ C4 restore/evidence failure (原校验退出码不变；成套恢复未获证明)" | tee -a "$LOG"
 fi
 
 echo "=== verify_backup.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=$RC ===" | tee -a "$LOG"
