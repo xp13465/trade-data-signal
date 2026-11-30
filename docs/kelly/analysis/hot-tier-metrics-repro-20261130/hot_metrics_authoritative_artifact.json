@@ -1,0 +1,726 @@
+{
+ "schema_version": 1,
+ "artifact": "hot-tier a9/b9 11-19 口径复现产物(组2 调研, 2026-11-30)",
+ "generated_at": "2026-11-30 14:41:16",
+ "authority": {
+  "engine": "mine24/sim 引擎(sim_core.calc_row + mine21_bigtour.build_rules + mine22_joint.build_r2); 与生产 loss_rules.py 17 键命中集逐位一致(本目录 diff 实测 0)",
+  "fee_caliber": "sim_core FP_DEF = 佣金万3/最低5元/滑点千1/过户万0.1(仅沪)/卖出印花万5 —— 即原报告所称 etf_def 费后补位口径(app/回测引擎档, 非 lab.js 的 etf_def 档(stamp=0))",
+  "period": "全史(2011-2026, 信号截止 20261119) + 近1年(20251119 起)",
+  "K": "1(每日资金池 1 万等分, 每天只买排序最优 1 笔); K2 为敏感性",
+  "pool": "mode A 全池(16 象限去重, pool=8068) + 降亏键集补位过滤 + 每日 top-K"
+ },
+ "data_provenance": {
+  "trades": "云上权威 /home/ubuntu/code/trade-data/static-site/data/signal_kelly_trades.json (2026-11-30 07:13, 95,002,864 B, 字段28列含ma3); 拉取副本 /tmp/hot-metrics-repro-20261130/skt_cloud.json (md5见下)",
+  "reconstruction": "按 2026-11-22 原文件等效重建: signal_date<=20261119; sell_date<=20261119 为已平仓; sell_date>20261119/空 的转为持仓, current_price=20261119 accum_nav(云上 etf_national_team.db etf_daily), 复算 /tmp/hot-metrics-repro-20261130/skt_recon_1119.json",
+  "s06_snapshot": "云上 kelly_mode_s06_state.json(2026-11-30 版, coverage 20100201-20261127; 历史 effective_mode 行与 11-20 版一致)",
+  "s06_role": "仅用于 S06 对照档; a9/b9 是静态键集, 不依赖 S06",
+  "trades_md5": "4c72b17a927a4cd633028e7afbb2010e",
+  "trades_bytes": 95002864,
+  "recon_file_bytes": 103699775,
+  "recon_pool_n_modeA": 8068,
+  "original_live_file_pool_n": 8068
+ },
+ "original_evidence_chain_recovered": {
+  "note": "任务书称原始产物已失; 实际可从主会话转录恢复原报告全文与计算脚本, 证据链成立",
+  "main_transcript": "/Users/linhuichen/.claude/projects/-Users-linhuichen-code-trade/d08c47ab-19eb-44fb-85c4-4b62d4809072.jsonl L111810(2026-11-22 07:33 通知: 各档效果表)/ L111842(主控给用户拍板原话)",
+  "subagent_transcript": ".../subagents/agent-ae2432754923b190c.jsonl L227(计算脚本 heredoc) L421-469(脚本/数据/结果) L470(报告 heredoc)",
+  "recovered_report": "/tmp/hot-metrics-repro-20261130/hot-tier-research-report-20261122.md (275行, 转录恢复)",
+  "recovered_script": "/tmp/hot-metrics-repro-20261130/hot_tier_compute_20261122.py (156行, 转录恢复)",
+  "original_run_caliber": "线上 trades max signal=20261119 + 线上 S06 快照 2026-11-20; 口径 v1.1.7/K1/etf_def(含印花万5)/未平仓按 current_price 计入"
+ },
+ "reconciliation": {
+  "verdict": "一致(可复现)。历史 2011-2025 逐年逐位 0 差异; 最大回撤逐位一致; 残差 = 2026 年未平仓 8 笔的估值时点差, 合计 +1,382.50 元(a9 1.36% / b9 1.46%), 不影响回撤结论",
+  "published": {
+   "a9": {
+    "net_profit": 101467.0,
+    "y1": 7494.31,
+    "max_dd": -16031.37,
+    "n": 612,
+    "source": "2026-11-22 /tmp/hot-tier-metrics-live.json 打印行(报告 §3 表①); 该文件已删, 内容由会话转录 agent-ae2432754923b190c.jsonl L457 保留"
+   },
+   "b9": {
+    "net_profit": 94499.8,
+    "y1": 6168.12,
+    "max_dd": -13632.93,
+    "n": 666,
+    "source": "同上"
+   }
+  },
+  "reproduced": {
+   "a9": {
+    "net_profit": 102849.5,
+    "y1": 8876.82,
+    "max_dd": -16031.37,
+    "n": 612,
+    "win_pct": 60.8,
+    "mdd_trough": "20261118"
+   },
+   "b9": {
+    "net_profit": 95882.3,
+    "y1": 7550.62,
+    "max_dd": -13632.93,
+    "n": 666,
+    "win_pct": 59.8,
+    "mdd_trough": "20261118"
+   }
+  },
+  "delta": {
+   "a9": {
+    "net_profit": 1382.5,
+    "y1": 1382.51,
+    "max_dd": 0.0
+   },
+   "b9": {
+    "net_profit": 1382.5,
+    "y1": 1382.5,
+    "max_dd": 0.0
+   }
+  },
+  "a9_yearly_check": {
+   "2011": {
+    "published": -504.21,
+    "reproduced": -504.21,
+    "diff": 0.0
+   },
+   "2012": {
+    "published": 0,
+    "reproduced": 0,
+    "diff": 0
+   },
+   "2013": {
+    "published": 2599.92,
+    "reproduced": 2599.92,
+    "diff": 0.0
+   },
+   "2014": {
+    "published": 6471.2,
+    "reproduced": 6471.2,
+    "diff": 0.0
+   },
+   "2015": {
+    "published": -135.16,
+    "reproduced": -135.16,
+    "diff": 0.0
+   },
+   "2016": {
+    "published": 282.61,
+    "reproduced": 282.61,
+    "diff": 0.0
+   },
+   "2017": {
+    "published": 3527.22,
+    "reproduced": 3527.22,
+    "diff": 0.0
+   },
+   "2018": {
+    "published": -2604.91,
+    "reproduced": -2604.91,
+    "diff": 0.0
+   },
+   "2019": {
+    "published": 11425.57,
+    "reproduced": 11425.57,
+    "diff": 0.0
+   },
+   "2020": {
+    "published": 15542.77,
+    "reproduced": 15542.77,
+    "diff": 0.0
+   },
+   "2021": {
+    "published": 7760.25,
+    "reproduced": 7760.25,
+    "diff": 0.0
+   },
+   "2022": {
+    "published": 7604.46,
+    "reproduced": 7604.46,
+    "diff": 0.0
+   },
+   "2023": {
+    "published": 3536.74,
+    "reproduced": 3536.74,
+    "diff": 0.0
+   },
+   "2024": {
+    "published": 20317.61,
+    "reproduced": 20317.61,
+    "diff": 0.0
+   },
+   "2025": {
+    "published": 27114.3,
+    "reproduced": 27114.3,
+    "diff": 0.0
+   },
+   "2026": {
+    "published": -1471.38,
+    "reproduced": -88.88,
+    "diff": 1382.5
+   }
+  },
+  "residual_attribution": "a9/b9/s06/p8/p9 全部档位的净利/近1年差均为同一常数 +1,382.50/+1,382.51 且回撤逐位一致 ⇒ 差异来自共同持仓笔(最近 8 笔未平仓)的 current_price 估值时点(原文件 11-19/11-20 快照 vs 今日重生成数据), 非选笔/规则/引擎差异"
+ },
+ "recommended_caliber": {
+  "main": "a9/b9 × K1 × 费后(sim_stamp5) × 全史",
+  "y1": "同口径近1年",
+  "note": "K2 每日池等分净利/近1年全面低于 K1 且回撤更深; K2 每笔1万(mine24 旧法)净利虚高但回撤翻倍, 属虚假杠杆(memory E23), 不作主推"
+ },
+ "matrix": {
+  "a9|K1|sim_stamp5": {
+   "n": 612,
+   "net": 102849.5,
+   "mdd": -16031.37,
+   "trough": "20261118",
+   "y1_net": 8876.82,
+   "y1_n": 107,
+   "win": 60.8
+  },
+  "a9|K1|lab_etf_main": {
+   "n": 612,
+   "net": 123971.08,
+   "mdd": -14950.32,
+   "trough": "20261118",
+   "y1_net": 12481.96,
+   "y1_n": 107,
+   "win": 62.4
+  },
+  "a9|K1|lab_etf_def": {
+   "n": 612,
+   "net": 118413.21,
+   "mdd": -15241.36,
+   "trough": "20261118",
+   "y1_net": 11513.92,
+   "y1_n": 107,
+   "win": 62.1
+  },
+  "a9|K1|before": {
+   "n": 612,
+   "net": 137166.08,
+   "mdd": -14285.37,
+   "trough": "20261118",
+   "y1_net": 14766.7,
+   "y1_n": 107,
+   "win": 63.4
+  },
+  "a9|K2|sim_stamp5": {
+   "n": 975,
+   "net": 73486.46,
+   "mdd": -15756.81,
+   "trough": "20261120",
+   "y1_net": 3727.53,
+   "y1_n": 187,
+   "win": 60.2
+  },
+  "a9|K2|lab_etf_main": {
+   "n": 975,
+   "net": 95232.65,
+   "mdd": -14506.26,
+   "trough": "20261120",
+   "y1_net": 7825.85,
+   "y1_n": 187,
+   "win": 63.0
+  },
+  "a9|K2|lab_etf_def": {
+   "n": 975,
+   "net": 85883.97,
+   "mdd": -15053.73,
+   "trough": "20261120",
+   "y1_net": 6042.22,
+   "y1_n": 187,
+   "win": 62.2
+  },
+  "a9|K2|before": {
+   "n": 975,
+   "net": 105734.04,
+   "mdd": -13914.32,
+   "trough": "20261120",
+   "y1_net": 9815.68,
+   "y1_n": 187,
+   "win": 64.1
+  },
+  "a9|K2x10k|sim_stamp5": {
+   "n": 975,
+   "net": 156806.25,
+   "mdd": -30938.81,
+   "trough": "20261120",
+   "y1_net": 9330.66,
+   "y1_n": 187,
+   "win": 61.2
+  },
+  "a9|K2x10k|lab_etf_main": {
+   "n": 975,
+   "net": 190465.3,
+   "mdd": -29012.52,
+   "trough": "20261120",
+   "y1_net": 15651.7,
+   "y1_n": 187,
+   "win": 63.0
+  },
+  "a9|K2x10k|lab_etf_def": {
+   "n": 975,
+   "net": 181613.67,
+   "mdd": -29531.94,
+   "trough": "20261120",
+   "y1_net": 13962.35,
+   "y1_n": 187,
+   "win": 62.8
+  },
+  "a9|K2x10k|before": {
+   "n": 975,
+   "net": 211468.08,
+   "mdd": -27828.64,
+   "trough": "20261120",
+   "y1_net": 19631.35,
+   "y1_n": 187,
+   "win": 64.1
+  },
+  "b9|K1|sim_stamp5": {
+   "n": 666,
+   "net": 95882.3,
+   "mdd": -13632.93,
+   "trough": "20261118",
+   "y1_net": 7550.62,
+   "y1_n": 113,
+   "win": 59.8
+  },
+  "b9|K1|lab_etf_main": {
+   "n": 666,
+   "net": 118826.26,
+   "mdd": -12545.28,
+   "trough": "20261118",
+   "y1_net": 11357.3,
+   "y1_n": 113,
+   "win": 61.7
+  },
+  "b9|K1|lab_etf_def": {
+   "n": 666,
+   "net": 112784.42,
+   "mdd": -12837.27,
+   "trough": "20261118",
+   "y1_net": 10335.71,
+   "y1_n": 113,
+   "win": 61.1
+  },
+  "b9|K1|before": {
+   "n": 666,
+   "net": 133152.92,
+   "mdd": -11874.86,
+   "trough": "20261118",
+   "y1_net": 13765.95,
+   "y1_n": 113,
+   "win": 62.8
+  },
+  "b9|K2|sim_stamp5": {
+   "n": 1078,
+   "net": 66397.39,
+   "mdd": -16241.57,
+   "trough": "20261120",
+   "y1_net": 1020.27,
+   "y1_n": 198,
+   "win": 58.3
+  },
+  "b9|K2|lab_etf_main": {
+   "n": 1078,
+   "net": 90393.37,
+   "mdd": -14948.48,
+   "trough": "20261120",
+   "y1_net": 5352.8,
+   "y1_n": 198,
+   "win": 61.3
+  },
+  "b9|K2|lab_etf_def": {
+   "n": 1078,
+   "net": 80070.49,
+   "mdd": -15514.55,
+   "trough": "20261120",
+   "y1_net": 3466.88,
+   "y1_n": 198,
+   "win": 60.3
+  },
+  "b9|K2|before": {
+   "n": 1078,
+   "net": 101974.55,
+   "mdd": -14336.35,
+   "trough": "20261120",
+   "y1_net": 7453.2,
+   "y1_n": 198,
+   "win": 62.6
+  },
+  "b9|K2x10k|sim_stamp5": {
+   "n": 1078,
+   "net": 143652.03,
+   "mdd": -31888.79,
+   "trough": "20261120",
+   "y1_net": 4023.55,
+   "y1_n": 198,
+   "win": 59.3
+  },
+  "b9|K2x10k|lab_etf_main": {
+   "n": 1078,
+   "net": 180786.74,
+   "mdd": -29896.95,
+   "trough": "20261120",
+   "y1_net": 10705.59,
+   "y1_n": 198,
+   "win": 61.3
+  },
+  "b9|K2x10k|lab_etf_def": {
+   "n": 1078,
+   "net": 171011.93,
+   "mdd": -30434.02,
+   "trough": "20261120",
+   "y1_net": 8919.22,
+   "y1_n": 198,
+   "win": 60.9
+  },
+  "b9|K2x10k|before": {
+   "n": 1078,
+   "net": 203949.1,
+   "mdd": -28672.69,
+   "trough": "20261120",
+   "y1_net": 14906.4,
+   "y1_n": 198,
+   "win": 62.6
+  },
+  "p9|K1|sim_stamp5": {
+   "n": 1079,
+   "net": 57472.85,
+   "mdd": -17714.1,
+   "trough": "20261118",
+   "y1_net": 527.01,
+   "y1_n": 155,
+   "win": 52.0
+  },
+  "p9|K1|lab_etf_main": {
+   "n": 1079,
+   "net": 94418.4,
+   "mdd": -16058.31,
+   "trough": "20261118",
+   "y1_net": 5747.56,
+   "y1_n": 155,
+   "win": 54.8
+  },
+  "p9|K1|lab_etf_def": {
+   "n": 1079,
+   "net": 84669.15,
+   "mdd": -16501.91,
+   "trough": "20261118",
+   "y1_net": 4350.19,
+   "y1_n": 155,
+   "win": 53.9
+  },
+  "p9|K1|before": {
+   "n": 1079,
+   "net": 117411.35,
+   "mdd": -15035.56,
+   "trough": "20261118",
+   "y1_net": 9031.86,
+   "y1_n": 155,
+   "win": 56.5
+  },
+  "p9|K2|sim_stamp5": {
+   "n": 1740,
+   "net": 35258.39,
+   "mdd": -19908.26,
+   "trough": "20261120",
+   "y1_net": -5171.14,
+   "y1_n": 267,
+   "win": 51.0
+  },
+  "p9|K2|lab_etf_main": {
+   "n": 1740,
+   "net": 73777.32,
+   "mdd": -18031.35,
+   "trough": "20261120",
+   "y1_net": 664.76,
+   "y1_n": 267,
+   "win": 55.2
+  },
+  "p9|K2|lab_etf_def": {
+   "n": 1740,
+   "net": 57180.09,
+   "mdd": -18851.16,
+   "trough": "20261120",
+   "y1_net": -1872.46,
+   "y1_n": 267,
+   "win": 53.6
+  },
+  "p9|K2|before": {
+   "n": 1740,
+   "net": 92315.32,
+   "mdd": -17140.24,
+   "trough": "20261120",
+   "y1_net": 3484.31,
+   "y1_n": 267,
+   "win": 57.0
+  },
+  "p9|K2x10k|sim_stamp5": {
+   "n": 1740,
+   "net": 87969.5,
+   "mdd": -38955.57,
+   "trough": "20261120",
+   "y1_net": -7674.78,
+   "y1_n": 267,
+   "win": 52.2
+  },
+  "p9|K2x10k|lab_etf_main": {
+   "n": 1740,
+   "net": 147554.65,
+   "mdd": -36062.7,
+   "trough": "20261120",
+   "y1_net": 1329.52,
+   "y1_n": 267,
+   "win": 55.2
+  },
+  "p9|K2x10k|lab_etf_def": {
+   "n": 1740,
+   "net": 131834.83,
+   "mdd": -36840.31,
+   "trough": "20261120",
+   "y1_net": -1074.13,
+   "y1_n": 267,
+   "win": 54.7
+  },
+  "p9|K2x10k|before": {
+   "n": 1740,
+   "net": 184630.64,
+   "mdd": -34280.48,
+   "trough": "20261120",
+   "y1_net": 6968.62,
+   "y1_n": 267,
+   "win": 57.0
+  },
+  "new14|K1|sim_stamp5": {
+   "n": 476,
+   "net": 103572.72,
+   "mdd": -18156.43,
+   "trough": "20261118",
+   "y1_net": -4214.11,
+   "y1_n": 90,
+   "win": 62.4
+  },
+  "new14|K1|lab_etf_main": {
+   "n": 476,
+   "net": 120049.33,
+   "mdd": -16569.5,
+   "trough": "20261118",
+   "y1_net": -1228.16,
+   "y1_n": 90,
+   "win": 65.1
+  },
+  "new14|K1|lab_etf_def": {
+   "n": 476,
+   "net": 115717.08,
+   "mdd": -16994.9,
+   "trough": "20261118",
+   "y1_net": -2037.71,
+   "y1_n": 90,
+   "win": 64.9
+  },
+  "new14|K1|before": {
+   "n": 476,
+   "net": 130364.8,
+   "mdd": -15626.28,
+   "trough": "20261118",
+   "y1_net": 668.87,
+   "y1_n": 90,
+   "win": 66.0
+  },
+  "new14|K2|sim_stamp5": {
+   "n": 801,
+   "net": 71620.28,
+   "mdd": -17755.55,
+   "trough": "20261120",
+   "y1_net": -6656.26,
+   "y1_n": 161,
+   "win": 59.9
+  },
+  "new14|K2|lab_etf_main": {
+   "n": 801,
+   "net": 89507.11,
+   "mdd": -15915.32,
+   "trough": "20261120",
+   "y1_net": -3173.3,
+   "y1_n": 161,
+   "win": 63.5
+  },
+  "new14|K2|lab_etf_def": {
+   "n": 801,
+   "net": 81816.67,
+   "mdd": -16718.03,
+   "trough": "20261120",
+   "y1_net": -4700.02,
+   "y1_n": 161,
+   "win": 62.5
+  },
+  "new14|K2|before": {
+   "n": 801,
+   "net": 98161.38,
+   "mdd": -15067.45,
+   "trough": "20261120",
+   "y1_net": -1481.08,
+   "y1_n": 161,
+   "win": 64.3
+  },
+  "new14|K2x10k|sim_stamp5": {
+   "n": 801,
+   "net": 151330.28,
+   "mdd": -34668.02,
+   "trough": "20261120",
+   "y1_net": -11707.57,
+   "y1_n": 161,
+   "win": 61.2
+  },
+  "new14|K2x10k|lab_etf_main": {
+   "n": 801,
+   "net": 179014.23,
+   "mdd": -31830.63,
+   "trough": "20261120",
+   "y1_net": -6346.59,
+   "y1_n": 161,
+   "win": 63.5
+  },
+  "new14|K2x10k|lab_etf_def": {
+   "n": 801,
+   "net": 171733.25,
+   "mdd": -32591.94,
+   "trough": "20261120",
+   "y1_net": -7793.13,
+   "y1_n": 161,
+   "win": 63.3
+  },
+  "new14|K2x10k|before": {
+   "n": 801,
+   "net": 196322.77,
+   "mdd": -30134.91,
+   "trough": "20261120",
+   "y1_net": -2962.16,
+   "y1_n": 161,
+   "win": 64.3
+  },
+  "s06|K1|sim_stamp5": {
+   "n": 586,
+   "net": 125848.59,
+   "mdd": -18359.18,
+   "trough": "20261118",
+   "y1_net": 5228.83,
+   "y1_n": 109,
+   "win": 64.2
+  },
+  "s06|K1|lab_etf_main": {
+   "n": 586,
+   "net": 146146.01,
+   "mdd": -16943.33,
+   "trough": "20261118",
+   "y1_net": 8891.85,
+   "y1_n": 109,
+   "win": 66.4
+  },
+  "s06|K1|lab_etf_def": {
+   "n": 586,
+   "net": 140813.28,
+   "mdd": -17323.57,
+   "trough": "20261118",
+   "y1_net": 7907.24,
+   "y1_n": 109,
+   "win": 66.0
+  },
+  "s06|K1|before": {
+   "n": 586,
+   "net": 158841.72,
+   "mdd": -16071.36,
+   "trough": "20261118",
+   "y1_net": 11211.06,
+   "y1_n": 109,
+   "win": 66.7
+  }
+ },
+ "reproduction": {
+  "commands": [
+   "ssh -4 -i ~/tdsignal.pem ubuntu@122.51.111.173 'gzip -1 -c /home/ubuntu/code/trade-data/static-site/data/signal_kelly_trades.json' > skt_cloud.json.gz && gunzip -c skt_cloud.json.gz > skt_cloud.json",
+   "python3 /tmp/hot-metrics-repro-20261130/build_recon_1119.py  # 重建 11-19 等效输入(见重建说明)",
+   "python3 /tmp/hot-metrics-repro-20261130/hot_tier_compute_recon1119.py  # 原 11-22 脚本复算六值+逐年",
+   "python3 /tmp/hot-metrics-repro-20261130/hot_metrics_matrix.py  # 全矩阵(K1/K2/费前后/全史/近1年)"
+  ],
+  "files": [
+   "/tmp/hot-metrics-repro-20261130/skt_recon_1119.json",
+   "/tmp/hot-metrics-repro-20261130/hot_tier_metrics_recon1119.json",
+   "/tmp/hot-metrics-repro-20261130/hot_metrics_authoritative_matrix.json",
+   "/tmp/hot-metrics-repro-20261130/hot-tier-research-report-20261122.md",
+   "/tmp/hot-metrics-repro-20261130/hot_tier_compute_20261122.py"
+  ]
+ },
+ "honesty": [
+  "原始 11-22 运行日志/JSON 不在 /tmp, 但计算脚本与结果打印可从会话转录逐字恢复, 本产物已在今日数据上重放并逐年对账",
+  "2026 年残差 1,382.50 元来自未平仓笔估值时点, 不追求强行抹平; 不用该残差改公示数字",
+  "hot-tier-metrics.json 现有 caliber 'etf_def 补位口径' 未写印花万5, 而 lab.js 的 etf_def 档印花=0; 两者会算出差 ~1.5-1.8 万, 实施落档时必须写全费率参数",
+  "b9 名为 B均衡卡但卖出模式=A(固定10天), 字母 B 指键集子集, 非卖出模式 B"
+ ],
+ "stability": {
+  "a9": {
+   "win_pct": 60.8,
+   "peak_pos": 10,
+   "rmh_pct": 102.85,
+   "neg_years": 4,
+   "neg_years_list": [
+    "2011",
+    "2015",
+    "2018",
+    "2026"
+   ],
+   "worst_year": [
+    "2018",
+    -2604.91
+   ],
+   "max_year_share": 0.264,
+   "mdd": {
+    "value": -16031.37,
+    "trough": "20261118",
+    "recovered": false
+   },
+   "bear_windows": {
+    "2015股灾~熔断": -333.12,
+    "2018贸易战熊市": -2604.91,
+    "2022单边熊": 7604.46,
+    "2024Q1小微盘流动性危机": 6868.39
+   }
+  },
+  "b9": {
+   "win_pct": 59.8,
+   "peak_pos": 10,
+   "rmh_pct": 95.88,
+   "neg_years": 4,
+   "neg_years_list": [
+    "2011",
+    "2015",
+    "2018",
+    "2026"
+   ],
+   "worst_year": [
+    "2018",
+    -1459.8
+   ],
+   "max_year_share": 0.28,
+   "mdd": {
+    "value": -13632.93,
+    "trough": "20261118",
+    "recovered": false
+   },
+   "bear_windows": {
+    "2015股灾~熔断": -1606.14,
+    "2018贸易战熊市": -1459.8,
+    "2022单边熊": 766.13,
+    "2024Q1小微盘流动性危机": 8640.05
+   }
+  }
+ },
+ "matrix_notes": {
+  "K1": "主推: 每日资金池 1 万等分, 每天只买排序最优 1 笔",
+  "K2": "每日资金池 1 万等分, 每天买前 2 笔(每笔 5 千)",
+  "K2x10k": "敏感性(非每日池): K2 每笔固定 1 万 = 虚假杠杆(memory E23), 净利虚高、回撤翻倍, 不作主推",
+  "sim_stamp5": "发布口径: sim_core calc_row(佣金万3/最低5/滑点千1/过户万0.1/卖出印花万5)",
+  "lab_etf_main": "lab.js 页面默认费率(万0.5/最低0.1/无印花)重算, 单次滑点(KP._recompute_trade 先还原原始滑点)",
+  "lab_etf_def": "lab.js etf_def 档(万3/最低5/无印花)重算, 单次滑点",
+  "before": "费前: 还原信号日/卖出日原始价(去掉引擎滑点), 0 费 0 印花"
+ }
+}

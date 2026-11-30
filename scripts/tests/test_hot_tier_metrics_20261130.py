@@ -11,7 +11,9 @@
 【背景】2026-11-23 实施时同一档 a9 两处文案用了两套数字(下拉=现网 v1.1.7/K1/费后 11-19 口径,
   对比卡=2026-08 挖掘 on9 口径), 用户在同一页面看到两个值。2026-11-29 旧债调研定级 P2,
   2026-11-30 用户拍板统一到现网基准口径(101,467 / 近1年 +7,494 / 回撤 -13,633)并做单一数据源。
-  数字原始回测产物已失, 证据链写在 JSON 的 source.evidence_chain(如实标注, 不编可复现性)。
+  2026-11-30 组 2 已从会话转录恢复原 11-22 报告+计算脚本, 重放对账=一致(2011-2025 逐位 0 差异,
+  残差仅 2026 未平仓估值时点 +1,382.50 元); 产物链落在 docs/kelly/analysis/hot-tier-metrics-repro-20261130/,
+  JSON 的 source.artifact / source.repro / source.residual 指向它(本测试 ⑤ 锁定)。
 
 【方法口径】读真实文件(不读 min 产物; min 每次发布由 build_min 从源重建):
   · 禁数面 = static-site/common.js + static-site/lab.js 源文件全文(含注释, 防止注释里留旧值误导后人);
@@ -125,3 +127,30 @@ def test_frontend_wiring_reads_single_source():
 def test_metrics_file_is_small_and_shippable():
     size = (SITE / "hot-tier-metrics.json").stat().st_size
     assert size < 100 * 1024, f"hot-tier-metrics.json 体积 {size}B 超过 100KB(走 CF Static Assets 的阈值)"
+
+
+# ── ⑤ source 必须是「产物链」: 指向仓库内权威产物 + 复现命令 + 残差说明 ─────────
+ARTIFACT_REL = "docs/kelly/analysis/hot-tier-metrics-repro-20261130/hot_metrics_authoritative_artifact.json"
+
+
+def test_source_points_to_artifact_chain():
+    """source 从「决策链」升级为「产物链」(2026-11-30 组 2):不指向权威产物 = 退回『产物已失』。"""
+    d = _metrics()
+    s = d.get("source") or {}
+    art = s.get("artifact")
+    assert isinstance(art, str) and art.endswith(ARTIFACT_REL), \
+        f"source.artifact 须指向 {ARTIFACT_REL}, 实得 {art!r}"
+    art_path = ROOT / art
+    assert art_path.exists(), f"source.artifact 指向的产物文件不存在: {art_path}"
+    payload = json.loads(art_path.read_text(encoding="utf-8"))
+    assert payload.get("reconciliation", {}).get("published"), \
+        "权威产物缺 reconciliation.published(发布值/重放值对账)"
+    repro = s.get("repro") or ""
+    for needle in ("build_recon_1119.py", "hot_tier_compute_recon1119.py", "hot_metrics_matrix.py"):
+        assert needle in repro, f"source.repro 缺复现命令 {needle}"
+    residual = s.get("residual") or ""
+    assert "1,382.50" in residual and "1.36%" in residual, \
+        "source.residual 须写明未平仓估值时点残差 +1,382.50 / a9 1.36%"
+    # 产物链只放证据指针, 展示数值仍只活在 tiers(防 source 里另立一套数字)
+    for k in ("net_profit", "y1", "max_dd"):
+        assert k not in s, f"source 不许另立展示数值键 {k}; 数值只在 tiers"
