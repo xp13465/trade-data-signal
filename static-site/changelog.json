@@ -322,5 +322,8 @@
   ],
   "20261125-a668": [
     "fix(ma3-post): \u4e09\u5904\u540c\u53e3\u5f84\u5c55\u793a\u4f4d\u6ce8\u5165 post \u5254\u9664 + \u65e7\u552f\u4e00\u5316\u4ea7\u7269 schema \u663e\u5f0f\u5224\u578b(\u5ba1\u67e5\u8fd4\u5de5)"
+  ],
+  "20261130-a669": [
+    "chore(#hot-unify): hot-tier-metrics.json \u8865\u6bcf\u6863 mode \u5b57\u6bb5(\u4efb\u52a1\u4e66\u5b57\u6bb5\u6e05\u5355\u5bf9\u9f50)"
   ]
 }
