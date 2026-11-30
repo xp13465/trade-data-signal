@@ -133,7 +133,7 @@
 - 风险:shard 拆分要保证没有跨文件顺序依赖(L56 教训:测试有环境变量泄漏)。先按"文件级 split + 两个 shard 各自全绿"验一轮再上。
 
 **O-2 把文档漂移闸门扩到"基准版本号"**
-- 数据:check_doc_staleness.py 扫描 336 个文件 PASS,但它只查 launchd/15:33/废弃 unit 名,不查基准版本。agent-quickstart 的 v1.1.0 就是这样漏掉的。
+- 数据:check_doc_staleness.py 扫描 336 个文件 PASS,但它只查 launchd/15:33/废弃 unit 名,不查基准版本。agent-quickstart 的 v1.1.0 就是这样漏掉的。 <!-- staleness-ok: 历史陈述(此处描述闸门自身的检测范围,非调度口径) -->
 - 建议:在 check_doc_staleness.py 加一条规则:活文档(排除 archive/analysis/ops 历史)里出现「基准」+ `v1\.1\.\d` 的字面量即 FAIL(豁免"历史"上下文)。预期收益:基准升级时强制同步文档,不再靠人记。
 
 **O-3 ratchet 扩到 .py(承接 P2-3)**
