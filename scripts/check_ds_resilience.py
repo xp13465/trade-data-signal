@@ -30,6 +30,9 @@
     D1-D4 静态(fallback 契约/12->10列映射/run_batch 接线/T2 三件套/source 参数化);
     D5 行为(覆盖口径+去重+progress 固化+列映射精确值);D6 stock_daily 护栏;
     D7 cleanup source=mootdx 聚合五指标+非法 source raise+daily_metric source 标记
+  F组(2026-11-30 组7: mootdx 停服自动切源):F1 腾讯异源模块;F2 兜底链函数;
+    F3 链顺序 腾讯->baostock->akshare;F4 run_batch 两处+runner 接线;
+    F5 baostock 残余源限流+熔断(行为级由 scripts/tests/test_mootdx_tencent_failover_*.py 覆盖)
   E组(P2 内审修复批 2026-08-27):
     E1 P2-1 并发锁内读改写:_update_latest 单一入口(flock+read+compose 同锁段),
        _mirror_latest_entry 锁外零直读(镜像真身,#218-⑥-K1 起 _mirror_severe 为委托薄壳);
@@ -137,9 +140,10 @@ def static_checks() -> None:
     check("D1c 12列->10列映射取[0..7,9,11](amplitude/pct_amt弃,turnover服务端值)",
           "(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[9], r[11])" in m3)
     n_wire_call = m3.count("_run_akshare_fallback(") - m3.count("def _run_akshare_fallback")
-    check("D1d run_batch 两处接线(client失败分支+aborted分支)",
-          n_wire_call >= 2 and m3.count("ak_rows, ak_ok") >= 2,
-          f"调用点={n_wire_call} 接线段={m3.count('ak_rows, ak_ok')}处")
+    check("D1d akshare 末级接线(兜底链 run_failover 内, 2026-11-30 组7 收敛)",
+          n_wire_call >= 1 and ("ak_rows, ak_ok" in m3 or "a_rows, a_ok" in m3)
+          and "def run_failover(" in m3,
+          f"调用点={n_wire_call}")
     sd = read(REPO / "app" / "collector" / "stock_daily.py")
     check("D2 stock_daily T2 三件套(snapshot/reconciled/护栏)",
           "def db_progress_snapshot" in sd and "def load_progress_reconciled" in sd
@@ -153,6 +157,26 @@ def static_checks() -> None:
           and '{"baostock": "baostock_daily_raw", "mootdx": "mootdx_daily_raw"}' in c2)
     check("D4b CLI --source 校验只放行 baostock/mootdx",
           '--source' in c2 and 'src not in ("baostock", "mootdx")' in c2)
+
+    # F 组(2026-11-30 组7: mootdx 停服自动切源 腾讯->baostock->akshare)
+    tdx = read(REPO / "app" / "collector" / "tencent_daily.py")
+    check("F1 腾讯异源模块(批量快照 fetch_spot_batch + 日K fetch_kline, 单位归一)",
+          "def fetch_spot_batch" in tdx and "def fetch_kline" in tdx
+          and "万元" in tdx and "科创板" in tdx)
+    check("F2 mootdx 兜底链函数存在(腾讯首选 _run_tencent_fallback / 统一入口 run_failover)",
+          "def _run_tencent_fallback" in m3 and "def run_failover" in m3)
+    _rf = m3.index("def run_failover(")
+    check("F3 兜底链顺序 腾讯 -> baostock -> akshare",
+          _rf < m3.index("_run_tencent_fallback(", _rf)
+          < m3.index("_run_baostock_fallback(", _rf)
+          < m3.index("_run_akshare_fallback(", _rf))
+    n_failover_wire = m3.count("run_failover(") - m3.count("def run_failover")
+    check("F4 run_batch 两处接线(client失败分支+aborted分支)+runner progress空分支",
+          n_failover_wire >= 2 and "mootdx_daily.run_failover(" in r,
+          f"mootdx 内调用点={n_failover_wire}")
+    check("F5 baostock 残余源限流+熔断(间隔/熔断阈值/网络错误判据)",
+          "BAOSTOCK_FALLBACK_INTERVAL" in m3 and "BAOSTOCK_FALLBACK_BREAKER" in m3
+          and "_is_baostock_net_err" in m3)
 
 
 # ──────────────────────────── 行为断言(A5/B4/B5) ────────────────────────────

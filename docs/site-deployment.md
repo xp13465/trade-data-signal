@@ -139,6 +139,7 @@ trade/
 │   │   ├── baostock_daily.py    # BaoStock 日线
 │   │   ├── baostock_parallel.py # BaoStock 多进程
 │   │   ├── tencent.py           # 腾讯实时行情
+│   │   ├── tencent_daily.py     # 腾讯个股日线兜底(mootdx 停服自动切源)
 │   │   ├── etf_national_team.py # ETF 国家队
 │   │   ├── public_fund.py       # 公募基金
 │   │   ├── intraday_snapshot.py # 盘中快照

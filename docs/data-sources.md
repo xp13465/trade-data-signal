@@ -22,7 +22,7 @@
 | 申万（swsresearch.com） | HTTPS | 申万一级 31 行业指数全历史 | T+1 偶发 | 当日或次日 |
 | 中证指数公司（csindex） | HTTP | 中证红利 / 红利低波指数 | T+0 | 当日 |
 | 新浪财经 | HTTP | A 股/港股/美股指数 / 商品期货 / 外盘期货 / 国债收益率 | T+0 | 当日 |
-| 腾讯财经（qt.gtimg.cn） | HTTP（GBK） | 实时行情 / 换手率 / 北证50 兜底 | 实时 | 实时 |
+| 腾讯财经（qt.gtimg.cn） | HTTP（GBK） | 实时行情 / 换手率 / 北证50 兜底 / 个股日线兜底 | 实时 | 实时 |
 | CFFEX（中金所） | HTTP（akshare 封装） | IF/IC/IH/IM 期货前 20 会员持仓 | T+0 盘后 | 当日 |
 | cninfo（巨潮资讯） | HTTP / PDF | ETF 持有人结构（年报/半年报）/ IPO 数据 | 半年 | 滞后 2-3 月 |
 | legulegu | HTTPS | 申万行业成分股映射（当前快照） | 不定期 | 当前 |
@@ -69,7 +69,15 @@
 
 **单次硬上限**：800 行/页，循环 start=0→800→1600 拉全历史。不复权（与 D1 akshare `adjust=""` 一致）。
 
-**fallback**：mootdx 通达信行情接口全 empty 停服时（2026-07-17+ 曾回归，80 节点 0 可用），自动切 BaoStock 采剩余 code。
+**fallback（2026-11-30 组7 起为三源兜底链）**：mootdx 通达信行情接口全 empty 停服时
+（2026-07-17+ 曾回归，80 节点 0 可用；2026-11-18~27 又连续 8 个交易日全停服），
+`run_batch` 连续失败达阈值后走 [`run_failover`](../app/collector/mootdx_daily.py)：
+**① 腾讯（首选）** → **② BaoStock（限流+熔断）** → **③ akshare 东财（末级补漏）**。
+腾讯侧见 [`app/collector/tencent_daily.py`](../app/collector/tencent_daily.py)：批量实时快照
+（收盘后=当日最终日线，60 只/请求，5200 只约 1 分钟）补「只差当日一根」，多日缺口用日K
+历史翻页补；免登录、不封 IP、覆盖沪深北。BaoStock 仅采腾讯未解决的残余并限流（每只
++0.4s）+ 熔断（连续 5 次登录/网络错误即停，残余交末级），防把会话打黑/拖垮共用账号任务。
+（旧单源 BaoStock 兜底在停服日曾串行 1625s、15 只失败。）
 
 ---
 
@@ -207,9 +215,10 @@ akshare 封装的同花顺接口。
 
 ## 11. 腾讯财经（qt.gtimg.cn）
 
-**采集器**：[`app/collector/tencent.py`](../app/collector/tencent.py) + [`app/collector/intraday_snapshot.py`](../app/collector/intraday_snapshot.py)
+**采集器**：[`app/collector/tencent.py`](../app/collector/tencent.py) + [`app/collector/tencent_daily.py`](../app/collector/tencent_daily.py)（个股日线兜底） + [`app/collector/intraday_snapshot.py`](../app/collector/intraday_snapshot.py)
 
-**URL**：`https://qt.gtimg.cn/q=` + 逗号分隔代码（如 `sh000001,sz399006`）
+**URL**：`https://qt.gtimg.cn/q=` + 逗号分隔代码（如 `sh000001,sz399006`）；日K历史走
+`https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get`（不复权，单页 640 根）。
 
 **特性**：不封 IP，GBK 编码，`~` 分隔 88 字段。
 
@@ -218,6 +227,10 @@ akshare 封装的同花顺接口。
 - 盘中实时行情（[`intraday_snapshot.py`](../app/collector/intraday_snapshot.py)）：9 指数实时主源，新浪逐个降级备
 - 北证50 兜底（[`index_backfill.py`](../app/collector/index_backfill.py)）：baostock 无北证50，腾讯 `bj899050` 补
 - 国债指数（func=`stock_zh_index_daily_tx`，symbol=`sh000012`）
+- **个股日线兜底（2026-11-30 组7）**：[`tencent_daily.py`](../app/collector/tencent_daily.py)
+  供 `mootdx_daily.run_failover` 在 mootdx 停服时首选接管（批量快照补当日 + 日K补缺口）。
+  入库口径与 `mootdx_daily_raw` 一致：成交量归一到「股」（科创板源为股、其它板块手×100）、
+  成交额万元×10000=元、换手率直接取；涨跌幅快照用源字段、日K自算（跨除权失真不修）。
 
 ---
 
@@ -290,7 +303,10 @@ akshare 封装的同花顺接口。
 
 1. **多源补采**：[`index_backfill.py`](../app/collector/index_backfill.py) 主源采后校验 8 核心 A 股指数，缺失则 baostock（7/8）→ 腾讯（兜底 kc50/bj50）补采
 2. **CFFEX 双时点**：19:45 + 21:20 两次拉期货持仓（19:45 先采一次，20:00 后 CFFEX 才发完整数据，21:20 兜底复查）
-3. **mootdx → BaoStock fallback**：mootdx 通达信行情接口全 empty 时自动切 BaoStock 采剩余
+3. **mootdx → 腾讯 → BaoStock → akshare 兜底链（2026-11-30 组7）**：mootdx 通达信行情接口
+   连续失败达阈值时，先切腾讯（批量快照/日K，免登录不封 IP）补当日与缺口；残余才交
+   BaoStock（限流+熔断），最后 akshare 东财补漏。整链预算 1500s（runner SIGALRM 1800s
+   留梯度），用尽存 progress 断点次日接力
 4. **ETF 份额双源**：沪市 `fund_etf_scale_sse`（上交所）+ 深市 `fund_scale_daily_szse`（深交所）+ mootdx bars 兜底
 5. **backfill-evening 02:00 + 16:35**：凌晨 + 下午两次兜底补漏
 6. **进程互斥**：`update_all.sh` 用 `fcntl.flock --nb` 独占锁，防止多个 update_all 并发跑（撞 mootdx/stock_daily progress 原子写 + 通达信/东财并发限流全 empty 空转）
@@ -316,7 +332,7 @@ akshare 封装的同花顺接口。
 > 全项目单源/伪多源指标 → 免费异源组合,逐源实测(数据截止 2026-08-15)。所有"实测可达"均有本次 curl 实测支撑,非文档推断。
 
 ### 15.1 真异源互备标杆(项目已有范式)
-核心指数(新浪→baostock→腾讯)、主力净流入(东财→同花顺)、北向(HKEX→东财)、盘中实时(腾讯→新浪)、申万行业(申万→同花顺)、分时1min(同花顺→东财)、ETF日线(fetch_etf_ohlc sina+mootdx)。
+核心指数(新浪→baostock→腾讯)、主力净流入(东财→同花顺)、北向(HKEX→东财)、盘中实时(腾讯→新浪)、申万行业(申万→同花顺)、分时1min(同花顺→东财)、ETF日线(fetch_etf_ohlc sina+mootdx)、**个股日线(mootdx→腾讯快照/日K→baostock→akshare, 2026-11-30 组7)**。
 
 ### 15.2 可直接上(数值逐位互证)
 > ✅ **已实施(2026-08-15,feat/free-multisource-fallback)**:下列 6 组已落 `app/collector/multisource.py`
