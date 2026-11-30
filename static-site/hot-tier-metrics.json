@@ -26,6 +26,7 @@
     "a9": {
       "tier": "a9",
       "display_name": "A 进攻王",
+      "mode": "A",
       "period": "all",
       "cost": "fee_after",
       "K": 1,
@@ -43,6 +44,7 @@
     "b9": {
       "tier": "b9",
       "display_name": "B 均衡卡",
+      "mode": "A",
       "period": "all",
       "cost": "fee_after",
       "K": 1,
