@@ -5,7 +5,7 @@
 ①显式声明(config/universe_rules.yaml 单一事实源) ②强制公示 ③1:1遵从 ④对称校验 ⑤变更联动。
 本脚本做 ④对称校验: 自动比对「回测/首页注入的入样判定」vs「board_etf_map 重算 + 白名单 + yaml 声明」。
 
-4 断言(任一 FAIL 打印明确错误并以非0退出, FAIL 阻断上线, 同 §22 数据一致性校验逻辑):
+5 断言(任一 FAIL 打印明确错误并以非0退出, FAIL 阻断上线, 同 §22 数据一致性校验逻辑):
   断言1 - 入样判定对称: overview.json signals_today 每信号 _bt_in_universe ⟺ 用 board_etf_map 重算
           (该 key 的 ETF 列表任一有非空 track_score; key 缺失=空=不在宇宙)逐条相等, 逐条不等 → FAIL 列明细。
           注: self-ETF(cgb_10y_etf 等 func=fund_etf_hist_sina)由 queries.py _self_etf_for 注入且无
@@ -236,13 +236,33 @@ def assertion5(indicators, rules, board_map, frontend_texts) -> bool:
     ②indicators.yaml 该 id enabled 明确 false(停采/停产信号, 宇宙取数自然不含);
     ③该 id 必须同时命中某个 mode=absent 类目且 board_etf_map 不为它带数据(不入样);
     ④disclosure_token 必填, purpose-notes.js / lab.js / app.js 三处公示都必须含它
-      (前端算法公示 = 用户可读的宇宙口径, §23.6②)。任一项缺失 → FAIL。
+      (前端算法公示 = 用户可读的宇宙口径, §23.6②);
+    ⑤反向钉清单 `expected_structural_exits`: 声明项与清单必须双向全等(删声明只留 enabled:false
+      ⇒ FAIL);若 purpose-notes 已公示「结构性移出信号宇宙」但清单为空/缺失, 同样 FAIL(防连声明
+      一起删却留公示)。任一项缺失 → FAIL。
     frontend_texts: {文件名: 文本或 None(读不到)}。
     """
-    problems = []
+    problems: list[str] = []
     exits = [c for c in (rules.get("excluded_categories") or []) if c.get("structural_exit")]
-    if not exits:
+    expected = rules.get("expected_structural_exits")
+    if expected is None:
+        expected = []
+    if not isinstance(expected, list) or not all(isinstance(x, str) and x for x in expected):
+        problems.append("expected_structural_exits 必须是 index_id 字符串列表")
+        expected = []
+    _pn_text = frontend_texts.get("purpose-notes.js") or ""
+    if not exits and not expected:
+        if "结构性移出信号宇宙" in _pn_text:
+            return False, ("purpose-notes.js 已公示「结构性移出信号宇宙」但 universe_rules.yaml "
+                           "无 expected_structural_exits / structural_exit 声明(公示↔声明不对称)")
         return True, "universe_rules.yaml 未声明 structural_exit 类目(无需校验)"
+    declared = {c.get("match") for c in exits if isinstance(c.get("match"), str)}
+    for _e in expected:
+        if _e not in declared:
+            problems.append(f"expected_structural_exits 列了 {_e} 但 excluded_categories 无"
+                            f" structural_exit 声明(删声明只留 enabled:false = 偏回退, 须 FAIL)")
+    for _d in sorted(declared - set(expected)):
+        problems.append(f"structural_exit 声明 {_d} 未登记 expected_structural_exits(钉清单须双向全等)")
     ind_map = {i.get("id"): i for i in (indicators.get("indices") or []) if i.get("id")}
     absent_patterns = []
     for cat in (rules.get("excluded_categories") or []):

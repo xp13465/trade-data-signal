@@ -100,6 +100,28 @@ def test_universe_rules_structural_exit_declared():
     note = cat.get("note") or ""
     assert "上市" in note and ("低置信" in note or "low_confidence" in note), \
         "显式声明须写明理由(映射 ETF 上市晚/低置信)"
+    # F4 反向钉清单: 删声明只留 enabled:false 必须能被断言5 抓住
+    assert rules.get("expected_structural_exits") == [IID], \
+        "expected_structural_exits 必须钉住 csi_000813(断言5 反向判据)"
+
+
+def test_lab_js_exclusion_enumeration_includes_structural_exit():
+    """F2 回归锁: 凯利区三处用户可见「回测剔除类别」枚举都要含结构性移出(§22 多展示位一致)。"""
+    text = (ROOT / "static-site/lab.js").read_text(encoding="utf-8")
+    assert text.count("结构性移出(细分化工 csi_000813)") >= 3, \
+        "lab.js 三处剔除类别枚举(+1 data-tip / +1 title / 全信号建议 note)须同步新增项"
+    assert "港股行业hk_*/空数组/结构性移出(细分化工 csi_000813)" in text
+
+
+def test_disclosure_has_no_stale_track_score_claim():
+    """F1 回归锁: 公示不得再写死过时的「最高 track_score 2.0」(云上实测 4.3/冻结 4.6)。"""
+    names = ("config/indicators.yaml", "config/universe_rules.yaml", "README.md",
+             "static-site/purpose-notes.js", "static-site/lab.js")
+    stale = ("最高 track_score 仅 2.0", "最高跟踪分仅 2.0", "track_score 仅 2.0")
+    for name in names:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        for phrase in stale:
+            assert phrase not in text, f"{name} 仍写死过时公示数字: {phrase!r}"
 
 
 # ── ③ 公示↔配置一致机检(含变异必红) ─────────────────────────────────────────
@@ -123,7 +145,9 @@ def test_disclosure_consistency_pass_on_real_repo():
 
 
 def test_disclosure_consistency_mutations_go_red():
-    """变异必红: ①enabled 加回 ②board_etf_map 仍带数据 ③任一公示文件漏 token。"""
+    """变异必红: ①enabled 加回 ②board_etf_map 仍带数据 ③任一公示文件漏 token
+    ④只删 structural_exit 声明、保留 enabled:false(expected 钉清单残留)⑤连声明+钉清单一并删、
+    但 purpose-notes 仍公示「结构性移出信号宇宙」(公示↔声明不对称)。"""
     cua = _assertion5_module()
     _, real_ind = _indicator()
     rules = _load_yaml("config/universe_rules.yaml")
@@ -141,6 +165,19 @@ def test_disclosure_consistency_mutations_go_red():
         broken[missing] = broken[missing].replace(TOKEN, "")
         assert cua.assertion5({"indices": [real_ind]}, rules, {}, broken)[0] is False, \
             f"{missing} 漏公示 token 必须 FAIL"
+
+    # F4: 偏回退①只删声明, 钉清单还在 ⇒ FAIL
+    no_decl = dict(rules)
+    no_decl["excluded_categories"] = [c for c in rules["excluded_categories"]
+                                      if not c.get("structural_exit")]
+    assert cua.assertion5({"indices": [real_ind]}, no_decl, {}, texts)[0] is False, \
+        "只删声明保留 enabled:false(expected 钉清单残留)必须 FAIL"
+
+    # F4: 偏回退②声明+钉清单一并删, 但公示仍写「结构性移出信号宇宙」⇒ FAIL
+    no_decl_no_expected = dict(no_decl)
+    no_decl_no_expected.pop("expected_structural_exits", None)
+    assert cua.assertion5({"indices": [real_ind]}, no_decl_no_expected, {}, texts)[0] is False, \
+        "声明+钉清单全删但 purpose-notes 仍公示 ⇒ FAIL"
 
 
 # ── ④ 冻结表孤儿检测豁免(判别维度不丢) ───────────────────────────────────────

@@ -195,7 +195,7 @@ def test_partial_audit_value_to_missing_recorded(no_alert):
     assert len(changes) == 1
 
 
-# ────────────────────────── D. 48 条腾讯映射 vs 配置(配置驱动) ──────────────────────────
+# ────────────────────────── D. 47 条腾讯映射 vs 配置(配置驱动) ──────────────────────────
 
 def _indicator_symbols():
     """config/indicators.yaml 的 id → (name, symbol)(递归收集所有含 id+symbol 的条目)。"""
