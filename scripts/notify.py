@@ -60,7 +60,7 @@ import urllib.error
 import urllib.request
 import uuid
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from email.mime.text import MIMEText
 from email.utils import formataddr, formatdate
 from pathlib import Path
@@ -877,7 +877,8 @@ def _record_ledger(subject: str, results: dict, *, tier: str | None = None,
                    key: str | None = None, source: str | None = None,
                    group: str | None = None, merged_count: int = 0,
                    noise_class: str | None = None,
-                   dry_run: bool = False, ops_event_refs=None, attempt_id=None, attempted_channels=None) -> None:
+                   dry_run: bool = False, ops_event_refs=None, attempt_id=None, attempted_channels=None,
+                   part: str | None = None) -> None:
     """向单点台账追加一行 JSONL（best-effort，任何失败不影响通知主链路）。
 
     results：{"email": bool, "telegram": bool, "feishu": bool}——仅当**至少一个真实
@@ -924,6 +925,11 @@ def _record_ledger(subject: str, results: dict, *, tier: str | None = None,
         if noise_class:
             # 批次3-B：只打四类（见 docstring 值域）；None 不写字段（=旧行形态，读侧兼容）
             rec["noise_class"] = str(noise_class)
+        if part:
+            # 2026-11-30 体检 P2-4: 长摘要分片(飞书 80 行/16KB 上限)会按同一 subject
+            # 写多行台账(第 2+ 片 feishu-only)。加显式分片号 i/n, 让审计能把「同一封摘要
+            # 的分片」与「真的重复推送」区分开(旧行为只有 subject, 无法区分)。
+            rec["part"] = str(part)
         line = json.dumps(rec, ensure_ascii=False) + "\n"
         p = _ledger_path()
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -1980,7 +1986,8 @@ def send(subject: str, body: str, severe: bool = False, dry_run: bool = False,
          ledger_tier: str | None = None, ledger_key: str | None = None,
          ledger_group: str | None = None, merged_count: int = 0,
          budget_exempt: bool = False, dedup_window: int | None = None,
-         digest_only: bool = False, ops_event_refs=None) -> dict:
+         digest_only: bool = False, ops_event_refs=None,
+         ledger_part: str | None = None) -> dict:
     """多渠道分发通知（邮件 + Telegram + 飞书）。各渠道独立失败不互相阻塞。
 
     先邮件后 Telegram 再飞书，任一渠道失败不影响其他。返回聚合结果：
@@ -2372,7 +2379,8 @@ def send(subject: str, body: str, severe: bool = False, dry_run: bool = False,
                    group=(ledger_group or feishu_group
                           or _resolve_feishu_chat_key(subject, from_prefix, severe)),
                    merged_count=merged_count,
-                   noise_class=_noise_class_of(subject), dry_run=dry_run)
+                   noise_class=_noise_class_of(subject), dry_run=dry_run,
+                   part=ledger_part)
     return {"email": email_ok, "telegram": tg_ok, "feishu": fs_ok}
 
 
@@ -2759,6 +2767,170 @@ def update_dedup(key: str) -> None:
         print(f"[notify][dedup] 更新 key={key} last_alerted=now", file=sys.stderr)
     except Exception as e:  # noqa: BLE001
         print(f"[notify][dedup] 更新失败(不影响本次发送)：{e}", file=sys.stderr)
+
+
+# ── 2026-11-30 体检 P1-3: critical 事件恢复闭环(并入摘要, 不单独发邮件) ──────────
+# 背景: 30 天 272 条 critical 对应 87 个键, 用户只看到故障看不到恢复; alert_state 的
+# recovered 只服务 schedule_monitor 自己跟踪的键, 而大批 critical 由独立脚本直发
+# (failed_units_patrol / R2 上传族 / 部署校验族), 这些脚本没有恢复信号。
+# 方案(不改现有框架): notify 是全部 critical 的单一出口 —— 在 critical 直发时登记
+# "open 事件"; 生产脚本的成功路径调 `notify.py --recover-key KEY`, 本模块把一条
+# [恢复] 消息交给既有 send()(B3 会把 [恢复] 并入当日摘要), 因此不新增邮件、不加噪声。
+# 只登记白名单键(与各脚本 --recover-key 一一对应), 防把 schedule_monitor 自有键灌进来。
+CRITICAL_EPISODE_MAX_OPEN_DAYS = 30
+RECOVERABLE_CRITICAL_KEYS = frozenset({
+    "failed_units_patrol",
+    "failed_units_patrol_escalated",
+    "cloud_unit_patrol_drift",
+    "unit_registry_drift",
+    "deploy_r2_upload_fail",
+    "fund_nav_async_upload_fail",
+    "intraday_upload_intraday_r2_fail",
+    "intraday_upload_index_r2_fail",
+    "intraday_schedule_stats_r2_fail",
+    "schedule_stats_r2_fail",
+    "deploy_check_data_integrity_fail",
+    "board_etf_map_stale",
+})
+
+
+def _episode_path() -> Path:
+    """按当前 REPO 动态派生(测试 setenv REPO=tmp 时自动隔离, 不污染仓库 data/)。"""
+    return Path(os.environ.get("REPO") or REPO) / "data" / "alerts" / "critical_episode_state.json"
+
+
+def _episode_int(value, default: int = 0) -> int:
+    """F2(审查): 状态字段类型坏(字符串/None)不得抛 ValueError, 坏值按 default。"""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _episode_disabled() -> bool:
+    """F7(审查/L48): 测试/沙箱一键关死 episode 状态读写与恢复发送。"""
+    return os.environ.get("ALERT_EPISODE_DISABLE") == "1"
+
+
+def _episode_lock():
+    """F3(低分项): 状态文件读改写串行化(并行流水线防丢 open/recovered)。"""
+    from contextlib import contextmanager
+    import fcntl
+
+    @contextmanager
+    def _ctx():
+        path = _episode_path().with_suffix(".lock")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(path, "a+")
+        except OSError as e:
+            print(f"[notify][episode] 锁打开失败(继续无锁): {e}", file=sys.stderr)
+            yield
+            return
+        with fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    return _ctx()
+
+
+def _episode_load() -> dict:
+    try:
+        state = json.loads(_episode_path().read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            return {}
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # noqa: BLE001
+        print(f"[notify][episode] 状态读取失败(按空处理): {e}", file=sys.stderr)
+        return {}
+    # 过期清理: 长期 open 且无恢复的事件丢弃, 防状态文件无限增长/永久误恢复
+    cutoff = datetime.now() - timedelta(days=CRITICAL_EPISODE_MAX_OPEN_DAYS)
+    for k in list(state):
+        ep = state.get(k)
+        if not isinstance(ep, dict) or ep.get("status") != "open":
+            continue
+        try:
+            opened = datetime.strptime(str(ep.get("last_opened") or "")[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            opened = cutoff
+        if opened < cutoff:
+            state.pop(k, None)
+    return state
+
+
+def _episode_save(state: dict) -> None:
+    try:
+        path = _episode_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001
+        print(f"[notify][episode] 状态写失败(不阻塞发送): {e}", file=sys.stderr)
+
+
+def mark_critical_episode_open(key: str, subject: str) -> None:
+    """critical 直发时登记 open 事件; 只认白名单键(恢复探测已接线的键)。"""
+    if not key or key not in RECOVERABLE_CRITICAL_KEYS or _episode_disabled():
+        return
+    with _episode_lock():
+        state = _episode_load()
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        prev = state.get(key) if isinstance(state.get(key), dict) else {}
+        # 新事件(上一轮已 recovered)重新从当前时间计时, 不继承上一段的 first_opened。
+        prev_open = prev.get("status") == "open"
+        state[key] = {
+            "status": "open",
+            "subject": str(subject)[:200],
+            "first_opened": prev.get("first_opened") if prev_open else now_str,
+            "last_opened": now_str,
+            "open_count": _episode_int(prev.get("open_count")) + 1,
+            "last_recovered": prev.get("last_recovered"),
+        }
+        _episode_save(state)
+
+
+def _recover_episode_cli(args) -> int:
+    """CLI --recover-key: open 事件才补 [恢复]; 交给 send() 并入当日摘要。"""
+    key = args.recover_key
+    if key not in RECOVERABLE_CRITICAL_KEYS:
+        print(f"[notify][episode] {key} 不在可恢复键白名单, 拒绝", file=sys.stderr)
+        return _finish(1, "failed", f"unknown recover key {key}", dedup_key=key)
+    if _episode_disabled():
+        print(f"[notify][episode] ALERT_EPISODE_DISABLE=1, 不补恢复({key})", file=sys.stderr)
+        return _finish(0, "noop", "episode disabled", dedup_key=key)
+    with _episode_lock():
+        state = _episode_load()
+        ep = state.get(key)
+        if not isinstance(ep, dict) or ep.get("status") != "open":
+            print(f"[notify][episode] {key} 无 open 事件, 不补恢复", file=sys.stderr)
+            return _finish(0, "noop", "no open critical episode", dedup_key=key)
+        subject = args.subject or f"[恢复] {key} 告警条件已消失"
+        body = args.body or (
+            f"{key} 已恢复。此前 critical 告警: {ep.get('subject', '')}<br>"
+            f"首次告警: {ep.get('first_opened')} / 最近告警: {ep.get('last_opened')}<br>"
+            "本行并入当日摘要，不单独发送恢复邮件。"
+        )
+        if args.dry_run:
+            print(f"[notify][episode][dry-run] 将补恢复: {subject}", file=sys.stderr)
+            return _finish(0, "dry_run", "recover dry-run", dedup_key=key)
+        results = send(subject, body, severe=False, dry_run=False, from_prefix="[恢复]")
+        if not any(results.get(ch) for ch in ("email", "telegram", "feishu")) and not results.get("digested"):
+            print(f"[notify][episode] {key} 恢复消息未处置(保留 open 下轮重试): {results}",
+                  file=sys.stderr)
+            return _finish(1, "failed", "recovery delivery failed", dedup_key=key)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ep["status"] = "recovered"
+        ep["last_recovered"] = now_str
+        ep["last_recovered_day"] = now_str[:10]
+        state[key] = ep
+        _episode_save(state)
+    print(f"[notify][episode] {key} 已恢复(并入当日摘要)", file=sys.stderr)
+    status = "digested" if results.get("digested") else "sent"
+    return _finish(0, status, "critical recovery routed", dedup_key=key, channels=results)
 
 
 def notify_agent_done(agent_name: str, summary: str, dry_run: bool = False,
@@ -4329,7 +4501,8 @@ def _flush_digest_locked(dry_run: bool = False) -> dict:
                                from_prefix="[告警·摘要]", feishu_group="report",
                                feishu_only=not first, feishu_post=part,
                                ledger_tier="digest", ledger_key="alert_digest",
-                               merged_count=n if logical_first else 0)
+                               merged_count=n if logical_first else 0,
+                               ledger_part=f"{index + 1}/{len(pending['parts'])}")
                 pending["other_attempted"] = True
                 if any(results.get(ch) for ch in ("email", "telegram", "feishu")):
                     pending["first_attempted"] = True
@@ -4411,6 +4584,11 @@ def send_tiered(subject: str, body: str, tier: str = TIER_CRITICAL,
                reply_to_message_id=reply_to_message_id,
                ledger_tier=tier, ledger_key=ledger_key, ledger_group=feishu_group,
                budget_exempt=(tier == TIER_CRITICAL), dedup_window=dedup_window)
+    # 2026-11-30 体检 P1-3: in-process critical 调用方同样登记 open 事件。
+    if (tier == TIER_CRITICAL and not dry_run and not res.get("suppressed")
+            and ledger_key
+            and any(res.get(ch) for ch in ("email", "telegram", "feishu"))):
+        mark_critical_episode_open(ledger_key, subject)
     return {"tier": tier, **res}
 
 
@@ -4502,9 +4680,15 @@ def _main_impl(argv: list[str] | None = None) -> int:
                              "noop/dry_run + detail + tier + channels + dedup_key）。"
                              "调用方据此判「真发出」, 不再解析 stderr 字符串（2026-10-21）")
     parser.add_argument("--ops-event-refs", default=None, help="Single operations event JSON reference; source_run nullable")
+    parser.add_argument("--recover-key", default=None, metavar="KEY",
+                        help="critical 事件恢复: open 事件才补一条 [恢复](并入当日摘要, 不单独发邮件);"
+                             "生产脚本成功路径调用, 无 open 事件则 noop rc=0")
     args = parser.parse_args(argv)
     global _RESULT_FILE
     _RESULT_FILE = args.result_file
+
+    if args.recover_key:
+        return _recover_episode_cli(args)
 
     # warning 聚合批发模式（schedule_monitor/monitor_72h 每轮尾部调用）
     if args.ops_event_refs is not None:
@@ -4867,6 +5051,11 @@ def _main_impl(argv: list[str] | None = None) -> int:
                    ledger_tier=("critical" if args.severe else "notice"),
                    ledger_key=args.dedup_key, ledger_group=args.feishu_group,
                    dedup_window=args.dedup_window, digest_only=args.digest_only)
+    # 2026-11-30 体检 P1-3: critical 事件登记 open, 供生产脚本成功路径 --recover-key 闭环。
+    if (not args.dry_run and args.severe and not results.get("suppressed")
+            and args.dedup_key
+            and any(results.get(ch) for ch in ("email", "telegram", "feishu"))):
+        mark_critical_episode_open(args.dedup_key, args.subject)
     # #245 批2: gate 已把本条并入摘要 buffer(digested=True) → 不打印「已发出」、不 update_dedup、
     # 不 write_alert(未外发消息不该占窗/不该在最新告警页); rc 恒 0 契约不变。
     # 2026-10-22 审查 BLOCK-2: 独立态 `digested`(不再借用 noop) —— 摘要吸收 = 已处置(23:25 摘要

@@ -85,6 +85,11 @@ if echo "$R2_UPLOAD_OUT" | grep -q "SKIPPED_LOCKED"; then
   echo "⚠ schedule_stats R2 上传锁忙, 本轮跳过(SKIPPED_LOCKED, 下轮重试; 缺口由 deploy 17:50 upload-all-data 兜底), 非上传成功" | tee -a "$LOG"
 else
   echo "✓ schedule_stats.json R2 上传完成" | tee -a "$LOG"
+  # 2026-11-30 体检 P1-3: 真上传成功(非锁跳过) ⇒ 补一条 [恢复] 并入当日摘要。
+  "$PY" "$REPO/scripts/notify.py" --recover-key schedule_stats_r2_fail \
+    "[恢复] schedule_stats_r2_fail 已恢复" \
+    "schedule_stats.json R2 上传本轮成功, 此前上传失败事件已恢复。" \
+    --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
 fi
 
 echo "=== push_schedule_stats.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=0 ===" | tee -a "$LOG"

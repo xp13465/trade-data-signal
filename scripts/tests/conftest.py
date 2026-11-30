@@ -53,6 +53,12 @@ for _p in (str(SCRIPTS), str(ROOT)):
 
 os.environ.setdefault("REPO", str(ROOT))
 
+# F7(2026-11-30 审查/L48): 全量测试默认关死生产告警状态写入与恢复外发。
+# 不设时, 生产者脚本/notify 在带真实配置的树里可能写真实 data/alerts 状态甚至 fail-open 发送。
+# 需要测真实机制的用例自行 monkeypatch.delenv 打开(本仓 test_alert_batch1 即如此)。
+os.environ.setdefault("ALERT_EPISODE_DISABLE", "1")
+os.environ.setdefault("FE_ERR_GUARD_DISABLE", "1")
+
 # ③ 未安装的第三方库注入 stub(本地已装则保持真库)。
 #   实现已抽到 scripts/tests/_ci_stubs.py(**单一事实源**,2026-10-09 CI #727 红修复):
 #   pytest 进程内由本 conftest 调用;**裸子进程**里 import app.collector 生产链的脚本

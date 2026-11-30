@@ -1030,7 +1030,18 @@ fi
 if [ "$MAP_STALE" -eq 1 ]; then
   echo "⚠ board_etf_map 用旧版兜底(build_board_etf_map.py 失败), 收尾统一告警" | tee -a "$LOG"
   "$PY" "$REPO/scripts/notify.py" "[告警] board_etf_map 旧版兜底" "deploy.sh build_board_etf_map.py 构建失败(14 宽基校验未过/东财+新浪+腾讯行情源均失败), board_etf_map 已用旧版兜底, deploy 其余产物照常生成(rc=0)。<br>旧版兜底期间前端 ETF 联动 tag 可能落后, 需人工核查行情数据源(东财 fund_etf_spot_em 被反爬 + 新浪/腾讯兜底均失败? / build 脚本): 脚本: $REPO/scripts/build_board_etf_map.py<br>日志: $LOG" --severe --from-prefix "[告警]" --dedup-key board_etf_map_stale --dedup-window 21600 2>&1 | tee -a "$LOG" || true
+else
+  # 2026-11-30 体检 P1-3: 本轮 map 正常 ⇒ 补 [恢复](no open 则 noop), 并入当日摘要。
+  "$PY" "$REPO/scripts/notify.py" --recover-key board_etf_map_stale \
+    "[恢复] board_etf_map_stale 已恢复" "deploy 本轮 build_board_etf_map 成功, 不再用旧版兜底。" \
+    --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
 fi
+
+# 2026-11-30 体检 P1-3: 走到这里 = 阻断级校验未触发(rc=0/3 已放行) ⇒ 恢复部署校验失败事件。
+"$PY" "$REPO/scripts/notify.py" --recover-key deploy_check_data_integrity_fail \
+  "[恢复] deploy_check_data_integrity_fail 已恢复" \
+  "deploy 数据产物校验本轮无阻断级失败, 此前校验失败事件已恢复。" \
+  --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
 
 echo "=== deploy.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=0 ===" | tee -a "$LOG"
 exit 0

@@ -697,6 +697,52 @@ def _defer_digest(repo, subject, body):
             pass
 
 
+def _episode_is_open(repo, key: str) -> bool:
+    """F1(审查): 读 notify 的 open 事件状态, 决定健康轮是否要重试恢复(无 open 不 spawn)。"""
+    path = Path(repo) / "data" / "alerts" / "critical_episode_state.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return False
+    ep = state.get(key) if isinstance(state, dict) else None
+    return isinstance(ep, dict) and ep.get("status") == "open"
+
+
+def _send_critical_recovery(repo, key: str, note: str) -> bool:
+    """2026-11-30 体检 P1-3: critical 事件恢复通知(并入当日摘要, 不单独发邮件)。
+
+    F1(审查): 带 --result-file 判真处置; 失败返回 False 且打 stderr(调用方 rc=0 也会转发),
+    只要 open 仍在, 下一健康轮会再次重试, 不再"只触发一次"。
+    """
+    fd, rf = tempfile.mkstemp(prefix="cfu_recover_", suffix=".json")
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "notify.py"),
+             f"[恢复] {key} 已恢复", note,
+             "--recover-key", key, "--from-prefix", "[恢复]", "--result-file", rf],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        try:
+            status = json.loads(Path(rf).read_text(encoding="utf-8")).get("status")
+        except Exception:  # noqa: BLE001
+            status = None
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        ok = status in ("sent", "digested", "suppressed", "noop", "dry_run")
+        if not ok:
+            print(f"[failed-units][recovery] {key} 未处置(status={status}): {out[-200:]}",
+                  file=sys.stderr)
+        return ok
+    except Exception as e:  # noqa: BLE001
+        print(f"[failed-units][recovery] {key} 调用失败(下轮重试): {e}", file=sys.stderr)
+        return False
+    finally:
+        try:
+            os.unlink(rf)
+        except OSError:
+            pass
+
+
 def _check_d1_sync(repo, do_notify):
     """消费 D1 同步失败状态(#275, 2026-10-22)。返回通道 rc: 0=无待报 / 1=已报或按设计静默 / 4=告警未送达。
 
@@ -937,10 +983,20 @@ def _main_impl() -> int:
         # 并打 1 行 stderr(微写+日志, 无害)。原注释「仅在曾观测到非空集合时写一次」与实态不符, 已订正。
         if do_notify and (_prev_state.get("items") or _prev_state.get("prev_signature")
                           or _prev_state.get("signature")):
+            # 上一轮观测到的成员非空 = 此前确有 failed unit/巡检者异常。
+            _prev_had_items = bool(_prev_state.get("items"))
             _write_sig_state(_sig_state_path, _prev_state, sent=False, reason="empty",
                              observed_sig="", observed_items=[],
                              today_str=today_str, now_str=now_str)
             print("[failed-units] 记录「集合已空」观测(供方向判定)", file=sys.stderr)
+            # 2026-11-30 体检 P1-3: 此前报过 failed_units_patrol, 现在健康 ⇒ 补一条
+            # [恢复] 并入当日摘要。F1(审查): 只要 notify 侧该键仍 open(恢复上次没处置成功)
+            # 本健康轮就重试, 不再"只触发一次"; 无 open 时省掉子进程。
+            for _rk in ("failed_units_patrol", "failed_units_patrol_escalated"):
+                if _prev_had_items or _episode_is_open(repo, _rk):
+                    _send_critical_recovery(
+                        repo, _rk,
+                        f"云上 failed-unit 巡检本轮无异常(failed=0, 巡检者 {len(WATCHMAN_UNITS)} 个 timer 全部在跑)")
         if observed_problems:
             print("[ops-unit] failed observations retained; legacy candidates=0")
         else:

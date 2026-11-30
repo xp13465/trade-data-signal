@@ -70,8 +70,18 @@ def test_v4_fe_err_stats_above_threshold_writes_ledger_and_notifies():
                   "total": 1, "generated_at": "2026-10-31T00:00:00Z"}
     notify_calls = []
     ledger_writes = []
+
+    def fake_run(*a, **k):
+        cmd = list(a[0])
+        notify_calls.append((a, k))
+        # F0: 本轮改为 --result-file 判真送达; 打桩写出 sent, 才能进台账。
+        if "--result-file" in cmd:
+            Path(cmd[cmd.index("--result-file") + 1]).write_text(
+                json.dumps({"status": "sent"}), encoding="utf-8")
+        return 0
+
     with mock.patch.object(mod, "fetch_stats", return_value=fake_stats), \
-         mock.patch.object(mod.subprocess, "run", side_effect=lambda *a, **k: notify_calls.append((a, k)) or 0), \
+         mock.patch.object(mod.subprocess, "run", side_effect=fake_run), \
          mock.patch.object(mod, "_write_ledger", side_effect=lambda *a, **k: ledger_writes.append(a)):
         rc = mod.run(["--admin-pwd", "t", "--dry-run", "0", "--notify-bin", "/bin/true"])
     assert rc == 0
@@ -81,7 +91,10 @@ def test_v4_fe_err_stats_above_threshold_writes_ledger_and_notifies():
     cmd = args[0]
     assert "--severe" in cmd
     assert any("fe-err|" in c for c in cmd)
-    # 写台账一次
+    # F0: notify CLI 没有 --subject 选项, 必须用 positional subject/body
+    assert "--subject" not in cmd
+    assert any(str(x).startswith("[前端错误汇总]") for x in cmd)
+    # 写台账一次（仅真送达后）
     assert len(ledger_writes) == 1
     md5, count, date_str = ledger_writes[0]
     assert count == 30
