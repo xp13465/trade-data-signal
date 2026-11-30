@@ -102,7 +102,7 @@ def case(tmp_path, monkeypatch):
 
     source = tmp_path / "app/collector"
     source.mkdir(parents=True)
-    for name in ("fetchers", "runner", "index_backfill", "etf_national_team", "mootdx_daily"):
+    for name in ("fetchers", "runner", "index_backfill", "etf_national_team", "mootdx_daily", "db_common"):
         shutil.copyfile(ROOT / f"app/collector/{name}.py", source / f"{name}.py")
     (tmp_path / "config").mkdir()
     namespace = "_codex_qvix_test"

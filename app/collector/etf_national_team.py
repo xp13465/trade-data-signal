@@ -53,6 +53,7 @@ from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威
 
 # 必须先 import base，应用 trust_env=False 全局补丁（绕 Clash 代理直连东财/上交所）
 from . import base  # noqa: F401
+from . import db_common
 import akshare as ak
 
 from .base import em_get, safe_call, throttle
@@ -579,24 +580,16 @@ CREATE INDEX IF NOT EXISTS idx_nth_type ON national_team_holders(holder_type);
 
 
 def get_conn() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA busy_timeout=30000;")
-    return conn
+    return db_common.connect(
+        DB_PATH, timeout=10.0, row_factory=True, synchronous=False, busy_timeout_ms=30000
+    )
 
 
 def init_db() -> None:
-    conn = get_conn()
-    conn.executescript(SCHEMA)
-    _migrate_etf_daily_ohlc(conn)
-    conn.commit()
     # 强制 checkpoint 把 ALTER TABLE DDL 持久化到主 DB
     # (WAL 损坏会回滚未 checkpoint 的数据,DDL 也不例外;阶段2 事故:任务跑 530 只时
     #  WAL 损坏致 open/high/low 列丢失,后续 INSERT 报 no such column: open)
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    conn.close()
+    db_common.init_schema(get_conn, SCHEMA, migrate=_migrate_etf_daily_ohlc, checkpoint=True)
 
 
 def _migrate_etf_daily_ohlc(conn) -> None:

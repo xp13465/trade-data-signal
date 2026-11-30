@@ -31,6 +31,8 @@ import pandas as pd
 
 from app.db import get_conn
 
+from .db_common import now_iso as _now
+
 # ── 路径 ──────────────────────────────────────────────────────────────────────
 _DATA_DIR = Path(__file__).absolute().parent.parent.parent / "data"
 STOCK_DB_PATH = _DATA_DIR / "stock_daily.db"
@@ -331,8 +333,6 @@ def validate_cross_source() -> dict:
 # ═════════════════════════════════════════════════════════════════════════════
 # 补 D2 换手率分布（用 BaoStock turnover）
 # ═════════════════════════════════════════════════════════════════════════════
-def _now():
-    return dt.datetime.now().isoformat()
 
 
 def _last_turnover_date() -> str | None:

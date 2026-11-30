@@ -571,22 +571,29 @@ def test_other_index_batches_share_deadline_and_stop_followup(isolated, monkeypa
     assert len({c['deadline'] for c in calls}) == 1
 
 
-def test_connection_setup_lock_obeys_remaining_budget_and_closes(tmp_path):
+def test_connection_setup_lock_obeys_remaining_budget_and_closes(tmp_path, monkeypatch):
     import sqlite3
+    from app.collector import db_common as _db_common
     db = tmp_path / 'locked.db'
-    with sqlite3.connect(db) as conn:
+    real_connect = sqlite3.connect
+    with real_connect(db) as conn:
         conn.execute('CREATE TABLE fixture(x)')
-    holder = sqlite3.connect(db)
+    holder = real_connect(db)
     holder.execute('BEGIN EXCLUSIVE')
     tree = ast.parse((ROOT / 'app/collector/public_fund.py').read_text())
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'get_conn')
     opened = []
+
     def connect(*args, **kwargs):
-        conn = sqlite3.connect(*args, **kwargs)
+        conn = real_connect(*args, **kwargs)
         opened.append(conn)
         return conn
+
+    # get_conn 现为薄包装,真实建连逻辑在 db_common.connect;打桩它的 sqlite3.connect
+    # 仍走生产同一条代码路径(参数/PRAGMA/失败关闭全在 db_common 内)。
+    monkeypatch.setattr(sqlite3, 'connect', connect)
     ns = {'sqlite3': SimpleNamespace(connect=connect, Row=sqlite3.Row, Connection=sqlite3.Connection),
-          'DB_PATH': db}
+          'db_common': _db_common, 'DB_PATH': db}
     exec(compile(ast.Module(body=[fn], type_ignores=[]), '<get_conn>', 'exec'), ns)
     try:
         started = time.monotonic()

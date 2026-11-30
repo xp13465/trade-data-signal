@@ -13,12 +13,11 @@ import datetime as dt
 from .fetchers import fetch_futures_position
 from ..db import get_conn
 from ..calendar import is_trading_day
+from .db_common import now_iso as _now
 
 VARIETIES = ['IF', 'IC', 'IH', 'IM']
 
 
-def _now():
-    return dt.datetime.now().isoformat()
 
 
 def _upsert(conn, date: str, variety: str, role: str,

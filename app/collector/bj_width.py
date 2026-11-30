@@ -51,6 +51,8 @@ import pandas as pd
 
 from app.db import get_conn
 
+from .db_common import now_iso as _now
+
 # ── 路径 ──────────────────────────────────────────────────────────────────────
 _DATA_DIR = Path(__file__).absolute().parent.parent.parent / "data"
 STOCK_DB_PATH = _DATA_DIR / "stock_daily.db"
@@ -148,8 +150,6 @@ def compute_bj_width(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ── 写库 ──────────────────────────────────────────────────────────────────────
-def _now():
-    return dt.datetime.now().isoformat()
 
 
 def upsert_bj_width(g: pd.DataFrame, *, dry_run: bool = False) -> dict:

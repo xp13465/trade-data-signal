@@ -38,6 +38,7 @@ from pathlib import Path
 
 # 必须先 import base，应用 trust_env=False 全局补丁（绕 Clash 代理）
 from . import base  # noqa: F401
+from . import db_common
 import akshare as ak
 
 from .base import safe_call
@@ -96,21 +97,14 @@ CREATE INDEX IF NOT EXISTS idx_stock_daily_code ON stock_daily_raw(code);
 
 
 def get_conn() -> sqlite3.Connection:
-    STOCK_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(STOCK_DB_PATH, timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    # 与 mootdx/baostock 并发写同库不同表时写锁串行化自动重试。
-    conn.execute("PRAGMA busy_timeout=10000;")
-    return conn
+    # 与 mootdx/baostock 并发写同库不同表时写锁串行化自动重试(busy_timeout=10000)。
+    return db_common.connect(
+        STOCK_DB_PATH, timeout=10.0, row_factory=True, synchronous=True, busy_timeout_ms=10000
+    )
 
 
 def init_db() -> None:
-    conn = get_conn()
-    conn.executescript(SCHEMA)
-    conn.commit()
-    conn.close()
+    db_common.init_schema(get_conn, SCHEMA)
 
 
 # ── 进度持久化 ────────────────────────────────────────────────────────────────

@@ -68,6 +68,8 @@ import numpy as np
 import pyarrow.parquet as pq
 import requests
 
+from . import db_common
+
 BASE = "https://fuyao.aicubes.cn"
 DUMP_10D = "daily-k-10d"
 DUMP_FULL = "daily-k"
@@ -129,19 +131,14 @@ def load_key() -> str:
 
 
 def get_conn() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH, timeout=10.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=10000;")
-    return conn
+    # 原版不设 row_factory(返回 tuple 行),保留。
+    return db_common.connect(
+        DB_PATH, timeout=10.0, row_factory=False, synchronous=True, busy_timeout_ms=10000
+    )
 
 
 def init_db() -> None:
-    conn = get_conn()
-    conn.executescript(SCHEMA)
-    conn.commit()
-    conn.close()
+    db_common.init_schema(get_conn, SCHEMA)
 
 
 def get_download_url(key: str, dump: str = DUMP_10D) -> str:

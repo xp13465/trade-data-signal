@@ -61,6 +61,8 @@ from pathlib import Path
 import pandas as pd
 from mootdx.quotes import Quotes
 
+from . import db_common
+
 # ── 路径 ──────────────────────────────────────────────────────────────────────
 _DATA_DIR = Path(__file__).absolute().parent.parent.parent / "data"
 STOCK_DB_PATH = _DATA_DIR / "stock_daily.db"
@@ -159,20 +161,14 @@ CREATE INDEX IF NOT EXISTS idx_mootdx_daily_code ON mootdx_daily_raw(code);
 
 
 def get_conn() -> sqlite3.Connection:
-    STOCK_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(STOCK_DB_PATH, timeout=10.0)  # busy_timeout 10s，与 worker-D3 并发写
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=10000;")
-    return conn
+    # busy_timeout 10s，与 worker-D3 并发写
+    return db_common.connect(
+        STOCK_DB_PATH, timeout=10.0, row_factory=True, synchronous=True, busy_timeout_ms=10000
+    )
 
 
 def init_db() -> None:
-    conn = get_conn()
-    conn.executescript(SCHEMA)
-    conn.commit()
-    conn.close()
+    db_common.init_schema(get_conn, SCHEMA)
 
 
 # ── 进度持久化 ────────────────────────────────────────────────────────────────
