@@ -32,7 +32,7 @@ signal-backup large-json/ 每日备份」。
   python large_json_excludes.py --print --repo <staticdata仓库>    # 输出待上传清单
   python large_json_excludes.py --check --repo <staticdata仓库>    # 机检 tracked 大文件(非零=FAIL)
   python large_json_excludes.py --check-staged --repo <仓库>       # 判定待提交变更是否超阈值(rc 0/1/2)
-  # --repo 缺省用 env STATICDATA_REPO, 再缺省用 /Users/linhuichen/code/trade-data-signal-staticdata,
+  # --repo 缺省用 env STATICDATA_REPO, 再缺省用代码根兄弟目录 trade-data-signal-staticdata,
   # 末尾带云上单仓回退(与 staticdata_backup_async.sh L50-52 同款)。
 
 测试(严禁写生产 staticdata 仓库): STATICDATA_REPO=/tmp/xxx(git clone 克隆)或 --repo 指向克隆。
