@@ -150,3 +150,14 @@
 - **合并硬约束(审查 P0)**:该分支基线落后 main 5 个 commit,同一文件 main 侧有 222 行体检修复 ⇒ **必须三方合并,禁止整文件覆盖**;合并后断言 `git diff origin/main HEAD -- scripts/check_fe_err_stats.py` 仅 +1 行,否则 `--guard` 参数会报错并断 23:25 链路。
 
 **待核(非本次范围)**:①`fund_nav_async_upload_fail` 仍 open(239/250 失败后 selfheal 回写 261 confirmed,但 rc=1 未闭环);②`deploy_check_version_fail` 为台账历史首次(21:30 部署被版本一致性校验真实阻断),需回核后续部署是否已补齐。
+> 以上两项已于 12-01 上午核清,见 6.7。
+
+### 6.7 12-01 上午三笔遗留核验(只读,2 项已定性/1 项待修)
+
+| 事 | 结论 | 关键证据 |
+|---|---|---|
+| cross_market 71.78 vs 基线 72.08(-0.30)/fear_greed 73.0 vs 73.04 | **成因已验证:夜间自愈重算,非数据回退** | 自愈审计 02:22/02:52/03:22 三次判 log_anomaly 重跑 backfill_evening;三次备份快照 cross=72.08(21:40)→71.88(02:27)→71.78(02:57),对应 global 分组 53.62→52.58→52.06;其余 8 组(a_width/a_fund/a_sentiment/hk/lhb/unlock/ipo/cov)三轮逐位不变;daily_metric 中 global 组 6 个源指标(gold/oil/wti_oil/comex_silver/cn10y/brent)updated_at 被改写为 12-01 03:22–03:24;fear=8 项等权均值,Δ=-0.30/8≈-0.04 算术自洽。**单指标级归因未验证**(daily_metric 无历史表、WAL 0 字节,旧值已覆盖) |
+| fund_nav_async_upload_fail(台账仍 open) | **数据已实际恢复,台账未销账** | 日志 6906 行“上传完成 239/250”、6908 行 11 个失败桶、6911 行 rc=1;6933 行 recover-protected rc=0、6943 行“256 个桶回写 state”、6944 行“恢复后 {"confirmed": 261}”;journal 11-30 全部 256 桶 confirmed=True;state count=256、reconcile_source=recover-protected。**根因**:最终确认状态已全覆盖,但主链仍按 rc=1 走失败分支,不发恢复通知⇒台账无闭合记录 |
+| deploy_check_version_fail(台账历史首次) | **并发部署瞬时误报,已被后续部署补齐** | 失败明细 deploy_20261130_2130.log:736-741(min 与 HEAD 重建比对不一致,head=4b070977a);同时 21:20 那路部署 21:44 仍在跑、21:34 那路重写了 app.min.js.gz ⇒ 检查窗口被并发改写;此后 22:36、12-01 02:04/02:11/02:28/02:58/03:28/05:00 全部“版本一致性校验通过”;线上三站 build_id=20261130-a675、CACHE_VERSION=v6-20261130-a675、首页引用同版本串 |
+
+**处置**:fund_nav 告警闭环缺陷按「该修的都修」立项修复(分支 feat/fund-nav-ack-close-20261201,判据:最终 confirmed 覆盖全集⇒rc=0 并发恢复通知;仍有未确认⇒rc=1 不变);另两项无需改动,仅记录。cross_market 的 post-17:50 再漂移风险属推断未实测,留观察。
