@@ -119,6 +119,41 @@ if [ "$rc" -eq 0 ]; then
   rm -f "$FAILED_LIST"   # 全成功 → 失败桶清单使命结束(覆盖 FUND_NAV_UPLOAD_CMD 演练路径)
 fi
 
+# B 批(2026-11-14) journal 自愈步 + 2026-12-01 rc 闭环修复(体检遗留: 数据已恢复但告警不闭环)。
+# 位置 = 主链 rc 判定之后、失败告警/exit 之前(设计报告 D3「rc 判定后」不变; 告警前移为闭环让路)。
+# 病灶(11-30 23:20 实例): 上传两轮后 11 个桶 FAILED_FILES、rc=1, selfheal 的 recover-protected
+#   把这 11 个桶补成 confirmed(state 261/261, reconcile_source=recover-protected), 但主链仍按
+#   上传 rc=1 走失败分支 ⇒ 失败告警照发、[恢复] 不发、台账不闭环。
+# 现口径: rc!=0 且本轮日志有 FAILED_FILES ⇒ 把清单交给自愈步; 恢复后逐键核对「journal
+#   state=confirmed 且 .r2_fund_nav_state.json 记账 md5 == 本地当前文件 md5」(P3-3 回写证据)
+#   ⇒ rc 1→0, 跳过失败告警、清失败桶清单, 走成功路径补发既有 [恢复](--recover-key, 同 dedup 键);
+#   仍有任一失败桶未确认 ⇒ rc 不变、失败告警照发(禁止无条件 rc=0 / 禁止吞真失败)。
+# 本轮无 FAILED_FILES(锁/路径类失败)⇒ 无目标桶可判定, rc 保持原值。自愈步内部失败不阻断主链。
+SELFHEAL_ARGS=(--root "$REPO")
+SELFHEAL_FAILED_NOW=""
+if [ "$rc" -ne 0 ]; then
+  SELFHEAL_FAILED_NOW="$(last_failed_files)"
+  if [ -n "$SELFHEAL_FAILED_NOW" ]; then
+    SELFHEAL_ARGS+=(--ack-files "$SELFHEAL_FAILED_NOW")
+  else
+    echo "  (本轮无 FAILED_FILES, 自愈步无法按失败桶判定闭环, 主链 rc 保持 ${rc})" | tee -a "$LOG"
+  fi
+fi
+"$PY" "$REPO/scripts/nav_journal_selfheal.py" "${SELFHEAL_ARGS[@]}" >> "$LOG" 2>&1 || \
+  echo "⚠ nav journal 自愈步失败(不阻断主链, 不改主链 rc)" | tee -a "$LOG"
+
+if [ "$rc" -ne 0 ]; then
+  ACK_JSON="$(grep -o 'NAV_SELFHEAL_ACK: .*' "$LOG" 2>/dev/null | tail -1 | sed 's/^NAV_SELFHEAL_ACK: //')"
+  if [ -n "$ACK_JSON" ] && printf '%s' "$ACK_JSON" \
+      | "$PY" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("recovered") else 1)' 2>/dev/null; then
+    echo "✓ 自愈 recover 后本轮失败桶已全部 confirmed(原 FAILED_FILES: $SELFHEAL_FAILED_NOW), 主链 rc ${rc}→0; 失败告警不发, 失败桶清单清除" | tee -a "$LOG"
+    rc=0
+    rm -f "$FAILED_LIST"
+  else
+    echo "✗ 自愈 recover 后仍有未确认失败桶, 主链 rc 保持 ${rc}(失败告警照发)" | tee -a "$LOG"
+  fi
+fi
+
 if [ "$rc" -ne 0 ]; then
   write_failed_list "$rc"
   FAILED_NOW="$(last_failed_files)"
@@ -135,22 +170,15 @@ if [ "$rc" -ne 0 ]; then
     ${NOTIFY_DRY_ARGS[@]+"${NOTIFY_DRY_ARGS[@]}"} 2>&1 | tee -a "$LOG" || true
 fi
 
-# B 批(2026-11-14) journal 自愈步: 主链 rc 判定之后、exit 之前(设计报告 D3)。
-# 只读扫描 .r2-protected journal; 存在 unknown 才调用既有 recover-protected(自动模式:
-# 幂等/全走锁/每对象重试上限 3/超龄只报不试); preparing 留给下一轮正常上传自愈;
-# 积压超期发恰一条可行动事件(dedup 6h)。本步任何失败不阻断主链、不改主链 rc。
-"$PY" "$REPO/scripts/nav_journal_selfheal.py" --root "$REPO" >> "$LOG" 2>&1 || \
-  echo "⚠ nav journal 自愈步失败(不阻断主链, 不改主链 rc)" | tee -a "$LOG"
-
 if [ "$rc" -ne 0 ]; then
   exit "$rc"
 fi
 echo "✓ upload-fund-nav 异步上传完成 $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$LOG"
-# 2026-11-30 体检 P1-3: 上传成功 ⇒ 补一条 [恢复] 并入当日摘要(no open 则 noop)。
+# 2026-11-30 体检 P1-3: 上传成功(含自愈 recover 后闭环) ⇒ 补一条 [恢复] 并入当日摘要(no open 则 noop)。
 "$PY" "$REPO/scripts/notify.py" --recover-key fund_nav_async_upload_fail \
   "[恢复] fund_nav_async_upload_fail 已恢复" \
-  "fund_nav 异步上传本轮成功, 此前 fund-nav R2 上传失败事件已恢复。" \
-  --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
+  "fund_nav 异步上传本轮成功(含 journal 自愈 recover 闭环), 此前 fund-nav R2 上传失败事件已恢复。" \
+  --from-prefix "[恢复]" ${NOTIFY_DRY_ARGS[@]+"${NOTIFY_DRY_ARGS[@]}"} >> "$LOG" 2>&1 || true
 
 # 可选元数据回读位于异步任务尾部，不增加采集/主链等待，不把上传 rc0 当发布凭证。
 # 只 GET 固定公开路径，默认 60s/64MiB；不足可手动对同轮续验，未知不发恢复通知。
