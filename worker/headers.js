@@ -196,7 +196,12 @@ async function r2ProxyHandler(request, env, ctx, url) {
       // 2026-08-11 补: 旧缓存响应(ACAO 部署前写入)可能缺 ACAO 头, 返回前补上, 根治"部署改头后 1h 内旧缓存缺 ACAO 备站跨域挂"
       const h = new Headers(cached.headers);
       h.set('Access-Control-Allow-Origin', '*');
-      return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: h });
+      // encodeBody:'manual'(2026-12-01 gzip 透传修复): 缓存里存的就是已编码字节(gzip 对象带 content-encoding),
+      // 重建响应默认 'automatic' 会"按 content-encoding 头再压一次"⇒ 双编码,前端拿到的 gzip 解一次仍是 gzip。
+      // 'manual' = 字节原样透传。无 content-encoding 的缓存命中不受影响(automatic 只在有该头时才压缩,
+      // Cloudflare 文档原话: "Workers have to compress data according to the content-encoding header when
+      // transmitting, to serve data that is already compressed, this property has to be set to 'manual'")。
+      return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: h, encodeBody: 'manual' });
     }
   }
   // 2. R2 读取
@@ -216,7 +221,15 @@ async function r2ProxyHandler(request, env, ctx, url) {
     : (isBootstrapDataKey(key) ? `public, max-age=${BOOTSTRAP_CLOSED_TTL}` : 'public, max-age=3600'));
   headers.set('Access-Control-Allow-Origin', '*');
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
-  const response = new Response(object.body, { headers });
+  // gzip 透传(2026-12-01): R2 对象若带 httpMetadata.contentEncoding(如 gzip), 显式写回响应头,
+  // 并用 encodeBody:'manual' 让 R2 body 字节原样透传。默认 'automatic' 会按 content-encoding 头
+  // 对 body 再压一次 ⇒ 双编码(响应体是 gzip 但 header 指向的"一次解压"结果仍是 gzip),
+  // 前端 res.json() 解析失败。显式 set 而非只依赖 object.writeHttpMetadata() 上叠加:
+  // 一是让意图可读(后人一眼看出这里就是要透传编码), 二是与下方 manual 成对出现, 防后人只改一处。
+  // 无 enc 的对象: 不设该头 ⇒ 'automatic' 也不会压缩(见 CF 文档 encodeBody 段), 行为与改前逐位一致。
+  const enc = object.httpMetadata && object.httpMetadata.contentEncoding;
+  if (enc) headers.set('content-encoding', enc);
+  const response = new Response(object.body, { headers, encodeBody: 'manual' });
   // 4. 写边缘缓存（后台，不阻塞响应；noEdgeCache 跳过防旧版残留）
   if (!noEdgeCache) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
   return response;
@@ -286,7 +299,9 @@ async function dataRewriteHandler(request, env, ctx, url) {
       // 2026-08-11 补（同 r2ProxyHandler）：旧缓存响应可能缺 ACAO 头, 返回前补上, 防"部署改头 1h 内旧缓存缺 ACAO 备站跨域挂"
       const h = new Headers(cached.headers);
       h.set('Access-Control-Allow-Origin', '*');
-      return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: h });
+      // encodeBody:'manual' 同 r2ProxyHandler 缓存命中分支(2026-12-01 gzip 透传): 缓存存的是已编码字节,
+      // 默认 'automatic' 按 content-encoding 头二次压缩 ⇒ 双编码。无 enc 的缓存命中字节不受影响。
+      return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: h, encodeBody: 'manual' });
     }
   }
   // 2. R2 读取，404/错误回退 ASSETS（静态文件兜底）
@@ -301,7 +316,12 @@ async function dataRewriteHandler(request, env, ctx, url) {
       // 2026-08-11 方案A：加 ACAO:* ——备站兜底改走主站 /data/ rewrite 需跨域读，同源请求不受影响
       headers.set('Access-Control-Allow-Origin', '*');
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
-      response = new Response(object.body, { headers });
+      // gzip 透传 同 r2ProxyHandler 主路径(2026-12-01): 显式写回 R2 元数据的 contentEncoding,
+      // 并 encodeBody:'manual' 防默认 'automatic' 按该头二次压缩(双编码 ⇒ 前端 res.json() 解析失败)。
+      // 说明: 正常对象无 contentEncoding ⇒ 不设头, 无头时 'automatic' 不做压缩, 行为与改前逐位一致。
+      const enc = object.httpMetadata && object.httpMetadata.contentEncoding;
+      if (enc) headers.set('content-encoding', enc);
+      response = new Response(object.body, { headers, encodeBody: 'manual' });
     }
   } catch (e) {
     // R2 错误，下面回退 ASSETS
