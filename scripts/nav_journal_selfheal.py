@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """NAV 发布 journal 自愈步(2026-11-14 B 批, NAV 发布自动恢复接线)。
 
-挂在 scripts/fund_nav_upload_async.sh 主链 rc 判定之后、exit 之前, 只做三件事:
+挂在 scripts/fund_nav_upload_async.sh 主链 rc 判定之后、失败告警/exit 之前, 做四件事:
 
   ① 状态可见: 只读扫描 data/.r2-protected/*.json(SafeWriter 主 journal, 不新造第二套
      状态库), 输出状态分布摘要 + 未决键投影(对象域/业务日期/来源轮次/代次/hash/失败阶段/
@@ -14,6 +14,13 @@
      可行动事件(notify.py --dedup-key nav_pending_overdue --dedup-window 21600, 6h 窗内
      不重复首报); 同一事件不按尝试次数刷屏。恢复判据 = journal 全部 confirmed(unknown
      不得直接清绿; rc=0/HTTP 200 只是过程信号), 恢复后只对已通知事件发一次恢复通知。
+  ④ rc 闭环判定(2026-12-01, --ack-files 显式给本轮 FAILED_FILES 时): 恢复后逐键核对
+     「本轮失败桶是否都已 confirmed」(journal state + 状态账目 $REPO/data/.r2_fund_nav_state.json
+     记账 md5 == 本地当前文件 md5), 打一行 `NAV_SELFHEAL_ACK: {...}` 供调用方把主链 rc 收敛为 0。
+     只报告不退出非零(本脚本退出码契约仍是恒 0); 判定口径与结论写在该行 JSON,
+     调用方 fund_nav_upload_async.sh 据此决定 rc 与是否补发 [恢复]。
+
+不阻断主链: 本脚本任何内部失败只打日志, 退出码恒 0(主链 rc 由调用方保留)。
 
 不阻断主链: 本脚本任何内部失败只打日志, 退出码恒 0(主链 rc 由调用方保留)。
 不做的: 不重写 upload_r2 主流程 / 不改 SafeWriter 协议 / 不扩大单次超时 / 不新增无限重试。
@@ -41,7 +48,7 @@ preparing 跨日常驻(审查 F16, 人工处置路径): 自动模式永不重试
 人工模式核验(不限次数), 或让该通道下一轮上传把它覆盖为 confirmed; 事件正文「需人工动作」
 一行给出同一命令。
 
-工作预算(审查 P1-3): 自动恢复子进程注入 R2_UPLOAD_WORK_TIMEOUT(默认 600s, 见
+工作预算(审查 P1-3): 自动恢复子进程注入 R2_UPLOAD_WORK_TIMEOUT(默认 900s, 见
 RECOVER_WORK_BUDGET; 与 upload_r2 内层工作预算同一套机制), R2 大面积不可达时自愈步有界
 退出(rc=124), 不占满下一轮上传锁等待窗口; 自愈步自身仍恒 0, 不改主链 rc。
 
@@ -52,6 +59,7 @@ RECOVER_WORK_BUDGET; 与 upload_r2 内层工作预算同一套机制), R2 大面
 --dry-run(零外发, L48); invoke_recover/send_event/send_recovery 为模块级函数可 monkeypatch。
 """
 import datetime
+import hashlib
 import json
 import os
 import subprocess
@@ -66,7 +74,11 @@ RECOVERY_DEDUP_KEY = "nav_pending_overdue_recovered"
 DEDUP_WINDOW = 21600  # 6h, 与 with_lock 排队超时同档(设计报告 D3)
 STATE_FILE = "data/.nav_autorecover_state.json"  # 运行时状态(已通知事件), 不进 git
 OVERDUE_UNRESOLVED_HOURS = 24
-RECOVER_WORK_BUDGET = "600"   # 自愈步内层工作预算秒(P1-3): upload_r2 的 R2_UPLOAD_WORK_TIMEOUT 同一机制
+RECOVER_WORK_BUDGET = "900"   # 自愈步内层工作预算秒(P1-3): upload_r2 的 R2_UPLOAD_WORK_TIMEOUT 同一机制
+# 2026-12-01 复审修正(原 600): 云上 11-30 实测 11 个失败桶确认跨 460s、recover 全量 ≈540s,
+# 600 紧贴上限且降级态(server_500/old_read 重试)更慢 ⇒ 留余量取 900。调用方
+# fund_nav_upload_async.sh 亦默认注入 900(FUND_NAV_SELFHEAL_BUDGET 可覆盖)。
+# 本预算只防内部挂死, 不覆盖 upload 侧锁等待(R2_UPLOAD_LOCK_TIMEOUT=1800s 在其之前)。
 
 
 def _now():
@@ -149,7 +161,7 @@ def log_distribution(tag, rows):
 def invoke_recover(repo):
     """调用既有 recover-protected(自动模式)。单点函数, 供测试 monkeypatch。
 
-    工作预算(P1-3): 注入 R2_UPLOAD_WORK_TIMEOUT(默认 600s; 调用方若已设别的值则沿用,
+    工作预算(P1-3): 注入 R2_UPLOAD_WORK_TIMEOUT(默认 900s; 调用方若已设别的值则沿用,
     setdefault 不覆盖), 由 upload_r2 内层预算在同一套拦截点上到期退出(rc=124),
     防 R2 大面积不可达时自愈步长时间占锁/拖到下一轮。
     """
@@ -204,6 +216,62 @@ def overdue_rows(rows, now):
                       else "journal_mtime_over_24h")
             out.append((r, reason))
     return out
+
+
+def _state_md5(value):
+    """状态文件 files 值归一化(与 upload_r2._norm_state_val 同口径): dict→md5, 旧字符串→原值。"""
+    if isinstance(value, dict):
+        return value.get("md5")
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def ack_failed_nav(repo, rows, failed_files):
+    """rc 闭环判定(2026-12-01): 本轮失败桶 recover 后是否已全部确认。
+
+    目标全集口径 = 本轮上传引擎 ETag 对账后仍未确认的桶(`FAILED_FILES`, 由调用方从
+    本轮日志提取), 不是「journal 里所有历史未决键」——不在本轮的旧未决键由超期事件
+    单独治理, 不得拖累本轮 rc。每个失败桶要同时满足两件:
+      ① journal 里该键 state == confirmed(recover 后 SafeWriter 的既有确认凭证);
+      ② `.r2_fund_nav_state.json` 记账 md5 == 本地当前文件 md5(证明 R2 上是本轮内容,
+         防把「上一版已 confirmed」误当本轮恢复)。
+    任一失败桶不满足 ⇒ 不算恢复(禁止无条件清绿)。返回 (recovered, unresolved 列表)。
+    """
+    failed = [f.strip() for f in str(failed_files or "").split(",") if f.strip()]
+    if not failed:
+        return False, ["<no FAILED_FILES>"]
+    # P0(2026-12-01 审查): 状态账目在 $REPO/data/ 而非 static-site/data/ —— 唯一写方
+    # upload_r2._sync_nav_state_from_recovered 写 STATIC_DIR.parent/"data"/...(STATIC_DIR
+    # =$REPO/static-site); 云上实查 static-site/data/ 无此文件。写错路径 ⇒ 生产恒
+    # state-unreadable ⇒ ack 恒 False。
+    state_path = Path(repo) / "data" / ".r2_fund_nav_state.json"
+    nav_dir = Path(repo) / "static-site" / "data" / "nav_bucket"
+    try:
+        state = json.loads(state_path.read_text())
+    except (OSError, ValueError) as exc:
+        return False, [f"state-unreadable: {type(exc).__name__}"]
+    state_files = state.get("files") if isinstance(state.get("files"), dict) else {}
+    journal = {}
+    for r in rows:
+        key = str(r.get("key") or "")
+        if key.startswith("nav_bucket/"):
+            journal[key] = r.get("state")
+    unresolved = []
+    for name in failed:
+        key = f"nav_bucket/{name}"
+        jstate = journal.get(key)
+        if jstate != "confirmed":
+            unresolved.append(f"{key}:journal={jstate}")
+            continue
+        try:
+            raw = (nav_dir / name).read_bytes()
+        except OSError:
+            unresolved.append(f"{key}:local-missing")
+            continue
+        if _state_md5(state_files.get(name)) != hashlib.md5(raw).hexdigest():
+            unresolved.append(f"{key}:state-md5-mismatch")
+    return (not unresolved), unresolved
 
 
 def _notify_cmd(repo, subject, body, dedup_key, severe, prefix, alert_issue):
@@ -263,6 +331,10 @@ def main(argv=None):
     repo = REPO
     if "--root" in argv:
         repo = Path(argv[argv.index("--root") + 1])
+    ack_files = ""
+    if "--ack-files" in argv:
+        _i = argv.index("--ack-files")
+        ack_files = argv[_i + 1] if _i + 1 < len(argv) else ""
     now = _now()
     try:
         rows = scan_journal(repo)
@@ -282,6 +354,14 @@ def main(argv=None):
             log_distribution("恢复后", rows)
         else:
             print("[nav-journal-selfheal] 无 unknown 键, 零调用(门控生效)")
+        if ack_files:
+            # ④ rc 闭环判定: 只报告给调用方(本脚本退出码仍恒 0), 调用方据此收敛主链 rc。
+            recovered, unresolved = ack_failed_nav(repo, rows, ack_files)
+            print("NAV_SELFHEAL_ACK: " + json.dumps(
+                {"recovered": recovered,
+                 "failed_files": ack_files,
+                 "unresolved": unresolved[:20],
+                 "unresolved_count": len(unresolved)}, ensure_ascii=False, sort_keys=True))
         overdue = overdue_rows(rows, now)
         state = _load_state(repo)
         if overdue:
