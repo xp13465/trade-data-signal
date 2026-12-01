@@ -128,3 +128,25 @@
 
 - O-1 CI 提速(pytest 拆 shard)、O-4 云上 unit env 覆盖率机检、C P2-1 ind_turn 时序。
 - 第四波杂项:collector 重复脚手架残余、旧文档死链注记、sim 弹窗陈旧断言、冻结缺失专项、告警残余恢复等(见 `docs/ops/session-20261130-summary.md` §四)。
+
+### 6.5 12-01 早晨只读核验(6/6 PASS,2026-12-01 早晨)
+
+| 项 | 实测值 |
+|---|---|
+| FX 四评分与激活 | cross_market=71.78 / fear_greed=73.0 / high_alert=41.4526 / low_alert=66.1828,全 available、is_freeze=0、`_fx_activation=active`、date=20261130;ss 与 ssd 的 `/data/overview.json` md5 均为 `ba21655338dd7da6ddffd48cfa77c299`(字节级一致) |
+| as-of 与 alert 历史 | overview `collected_at=20261201 03:37:02`、date=20261130;alert.json date=20261130、`fx_contract=fx-cnh-verified-v1`;history 12 点日期降序无重复,与 low_alert_6m 对账 12/12 一致 |
+| sentiment-6m 末点 | ss 与 ssd md5 均为 `1b45a46a02f52623f501bd68661ccefc`,末点 20261130(a_sentiment=84.27) |
+| 三站版本串 | build_id 三站均 `20261130-a675`,index 的 meta build-id 同值 |
+| 公募报告期 | `/r2/public_fund/` 8 个 JSON report_date 8/8=20260930(summary/holdings/industry/top20/asset_alloc/industry_fund_map/manuf_subind/sw_industry_alloc) |
+| CI | main head `8b042d6fa`:`CI Quality Gate` success(run 46490476542)、`Deploy to GitHub Pages` success(run 46490476452);`Operations monitoring checks` 最近一次 success 在 `b570c1a17`(run 46486382733,该 head 无此 workflow 属路径触发) |
+
+**偏差(标未验证,不阻断)**:cross_market 实测 71.78 vs 基线 72.08(-0.30)、fear_greed 73.0 vs 73.04(-0.04),high/low 与基线逐位一致。疑似夜间补数后 global 组分重算,具体成因**未验证**,待串行任务清完后派调研。
+
+### 6.6 12-01 补合:fe-err 日报 UA 修复(昨夜集成分支漏合)
+
+- **现象**:11-30 23:25 fe-err 日报首跑仍失败,403 Forbidden + Cloudflare `error code: 1010`;失败被「不阻塞」吞掉,exit 0、台账 0 行(假绿)。
+- **根因(实测)**:Cloudflare WAF 按 User-Agent 拦截——同一 URL 同一密码,`Python-urllib/3.11` UA 返回 403/1010,浏览器 UA 返回 200 真 JSON。修复代码早在分支 `feat/feerr-ua-fix-20261130`(f523c4c68),但昨夜集成分支遗漏,未进 main。
+- **修复**:`scripts/check_fe_err_stats.py` 的 `fetch_stats()` 请求头增加浏览器 User-Agent(仅 +1 行);审查 PASS,实测正负对照只差 UA 一个变量(403→200),14 个 fe_err 测试全绿。
+- **合并硬约束(审查 P0)**:该分支基线落后 main 5 个 commit,同一文件 main 侧有 222 行体检修复 ⇒ **必须三方合并,禁止整文件覆盖**;合并后断言 `git diff origin/main HEAD -- scripts/check_fe_err_stats.py` 仅 +1 行,否则 `--guard` 参数会报错并断 23:25 链路。
+
+**待核(非本次范围)**:①`fund_nav_async_upload_fail` 仍 open(239/250 失败后 selfheal 回写 261 confirmed,但 rc=1 未闭环);②`deploy_check_version_fail` 为台账历史首次(21:30 部署被版本一致性校验真实阻断),需回核后续部署是否已补齐。
