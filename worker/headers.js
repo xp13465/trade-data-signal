@@ -196,11 +196,14 @@ async function r2ProxyHandler(request, env, ctx, url) {
       // 2026-08-11 补: 旧缓存响应(ACAO 部署前写入)可能缺 ACAO 头, 返回前补上, 根治"部署改头后 1h 内旧缓存缺 ACAO 备站跨域挂"
       const h = new Headers(cached.headers);
       h.set('Access-Control-Allow-Origin', '*');
-      // encodeBody:'manual'(2026-12-01 gzip 透传修复): 缓存里存的就是已编码字节(gzip 对象带 content-encoding),
-      // 重建响应默认 'automatic' 会"按 content-encoding 头再压一次"⇒ 双编码,前端拿到的 gzip 解一次仍是 gzip。
-      // 'manual' = 字节原样透传。无 content-encoding 的缓存命中不受影响(automatic 只在有该头时才压缩,
+      // encodeBody:'manual' 只是防御(2026-12-02 方案 B 后此处的语义已变, 别再按旧注释理解):
+      // 新写入的缓存条目永远是「明文、无 content-encoding」——冷路径已把 gzip 解开再缓存(见下方方案 B 注释),
+      // 明文响应 'automatic' 也不会二次压缩, 所以这一步不影响新条目。
+      // 仍然保留 'manual' 有两个理由: ①历史旧缓存可能是「gzip 字节 + content-encoding 头」形态(上一版 1f3a45880),
+      // 'manual' 让它们原样透传, 不会被 'automatic' 按 CE 头再压一次(否则双重编码);
+      // ②防未来有人在冷路径把编码字节重新写进缓存时, 这条老防线静默消失。
       // Cloudflare 文档原话: "Workers have to compress data according to the content-encoding header when
-      // transmitting, to serve data that is already compressed, this property has to be set to 'manual'")。
+      // transmitting, to serve data that is already compressed, this property has to be set to 'manual'"。
       return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: h, encodeBody: 'manual' });
     }
   }
@@ -221,17 +224,39 @@ async function r2ProxyHandler(request, env, ctx, url) {
     : (isBootstrapDataKey(key) ? `public, max-age=${BOOTSTRAP_CLOSED_TTL}` : 'public, max-age=3600'));
   headers.set('Access-Control-Allow-Origin', '*');
   for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
-  // gzip 透传(2026-12-01): R2 对象若带 httpMetadata.contentEncoding(如 gzip), 显式写回响应头,
-  // 并用 encodeBody:'manual' 让 R2 body 字节原样透传。默认 'automatic' 会按 content-encoding 头
-  // 对 body 再压一次 ⇒ 双编码(响应体是 gzip 但 header 指向的"一次解压"结果仍是 gzip),
-  // 前端 res.json() 解析失败。显式 set 而非只依赖 object.writeHttpMetadata() 上叠加:
-  // 一是让意图可读(后人一眼看出这里就是要透传编码), 二是与下方 manual 成对出现, 防后人只改一处。
-  // 无 enc 的对象: 不设该头 ⇒ 'automatic' 也不会压缩(见 CF 文档 encodeBody 段), 行为与改前逐位一致。
+  // R2 对象自带 contentEncoding 时的处理（方案 B，2026-12-02 替换 12-01 的 CE 透传）：
+  //   背景：R2 里部分对象是预压缩 gzip 字节（上传时设了 httpMetadata.contentEncoding='gzip'）。
+  //   上一版（1f3a45880）直接透传 content-encoding + encodeBody:'manual'，冷 MISS 正确；
+  //   但 CF 缓存 HIT 往返只保留 body 字节、把 content-encoding 丢了 ⇒ 边缘按客户端 Accept-Encoding
+  //   再压一次 ⇒ 客户端收到 br(gzip)，res.json() 解析失败（根因报告 /tmp/rca-gzip-hit.md）。
+  //   结论：不能依赖 content-encoding 在 CF 缓存里存活。
+  //   方案 B：Worker 全程不输出 content-encoding —— 冷路径把 gzip 解开、缓存明文，命中时原样返回，
+  //   由 CF 边缘按客户端 Accept-Encoding 压缩。响应其余头（cache-control/CORS/安全头）照旧。
+  //   ⚠️ 因此「缓存条目永远是明文、无 CE」，HIT 分支的 encodeBody:'manual' 只是防御，不是透传预压缩字节。
   const enc = object.httpMetadata && object.httpMetadata.contentEncoding;
-  if (enc) headers.set('content-encoding', enc);
-  const response = new Response(object.body, { headers, encodeBody: 'manual' });
-  // 4. 写边缘缓存（后台，不阻塞响应；noEdgeCache 跳过防旧版残留）
-  if (!noEdgeCache) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
+  const encLower = enc ? String(enc).toLowerCase() : '';
+  let body = object.body;
+  let cacheable = !noEdgeCache;
+  if (encLower === 'gzip') {
+    // 解压响应体：DecompressionStream('gzip') 把预压缩字节还原成明文。
+    // 删除 content-encoding：响应已是明文，留着会让 CF/浏览器误解码。
+    // 删除 etag：R2 的 httpEtag 按「压缩字节」计算，体变了强 ETag 已失效，留着会让客户端拿到错误的校验值。
+    body = object.body.pipeThrough(new DecompressionStream('gzip'));
+    headers.delete('content-encoding');
+    headers.delete('etag');
+  } else if (encLower) {
+    // 方案 C 止血：br/zstd 等编码——当前 Workers 运行时没有对应的 DecompressionStream，Worker 内解不开。
+    // 不缓存这类对象（不缓存就不会踩「CF 缓存往返丢 CE ⇒ 双重编码」），每次回源 R2 原样透传：
+    // 头保留 CE，encodeBody:'manual' 防 Worker 层按 CE 再压一次。
+    // 代价是这类对象无边缘缓存，但当前数据产物只会是 gzip 或无编码，属兜底路径。
+    headers.set('content-encoding', enc);
+    headers.set('Cache-Control', 'no-store, max-age=0');
+    cacheable = false;
+  }
+  const response = new Response(body, { headers, encodeBody: 'manual' });
+  // 4. 写边缘缓存（后台，不阻塞响应；noEdgeCache / 非 gzip 编码对象跳过）
+  //    写的是与返回同一份头：gzip 分支此时该头已无 content-encoding ⇒ 缓存的就是明文；命中时原样返回。
+  if (cacheable) ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
   return response;
 }
 
@@ -299,13 +324,16 @@ async function dataRewriteHandler(request, env, ctx, url) {
       // 2026-08-11 补（同 r2ProxyHandler）：旧缓存响应可能缺 ACAO 头, 返回前补上, 防"部署改头 1h 内旧缓存缺 ACAO 备站跨域挂"
       const h = new Headers(cached.headers);
       h.set('Access-Control-Allow-Origin', '*');
-      // encodeBody:'manual' 同 r2ProxyHandler 缓存命中分支(2026-12-01 gzip 透传): 缓存存的是已编码字节,
-      // 默认 'automatic' 按 content-encoding 头二次压缩 ⇒ 双编码。无 enc 的缓存命中字节不受影响。
+      // encodeBody:'manual' 只是防御（2026-12-02 方案 B，同 r2ProxyHandler 注释）：
+      // 新写入的缓存条目永远是「明文、无 content-encoding」（冷路径已解压后缓存），明文响应不受影响；
+      // 保留是为了让「历史旧缓存(gzip 字节 + CE 头)」原样透传不被二次压缩，并防未来改动把编码字节写回缓存。
       return new Response(cached.body, { status: cached.status, statusText: cached.statusText, headers: h, encodeBody: 'manual' });
     }
   }
   // 2. R2 读取，404/错误回退 ASSETS（静态文件兜底）
   let response;
+  // 非 gzip 编码对象不写缓存（方案 C 止血，同 r2ProxyHandler）；其余沿用 noEdgeCache 判定。
+  let cacheable = !noEdgeCache;
   try {
     const object = await env.R2_BUCKET.get(key);
     if (object) {
@@ -316,18 +344,29 @@ async function dataRewriteHandler(request, env, ctx, url) {
       // 2026-08-11 方案A：加 ACAO:* ——备站兜底改走主站 /data/ rewrite 需跨域读，同源请求不受影响
       headers.set('Access-Control-Allow-Origin', '*');
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
-      // gzip 透传 同 r2ProxyHandler 主路径(2026-12-01): 显式写回 R2 元数据的 contentEncoding,
-      // 并 encodeBody:'manual' 防默认 'automatic' 按该头二次压缩(双编码 ⇒ 前端 res.json() 解析失败)。
-      // 说明: 正常对象无 contentEncoding ⇒ 不设头, 无头时 'automatic' 不做压缩, 行为与改前逐位一致。
+      // 编码处理同 r2ProxyHandler 主路径（方案 B，2026-12-02）：gzip 解开后缓存明文、删 CE 与 etag；
+      // br/zstd 等 Worker 解不开 ⇒ 不缓存、原样透传 CE（方案 C 止血）。无 enc 的行为与改前逐位一致。
       const enc = object.httpMetadata && object.httpMetadata.contentEncoding;
-      if (enc) headers.set('content-encoding', enc);
-      response = new Response(object.body, { headers, encodeBody: 'manual' });
+      const encLower = enc ? String(enc).toLowerCase() : '';
+      let body = object.body;
+      if (encLower === 'gzip') {
+        body = object.body.pipeThrough(new DecompressionStream('gzip'));
+        headers.delete('content-encoding');
+        headers.delete('etag');
+      } else if (encLower) {
+        headers.set('content-encoding', enc);
+        headers.set('Cache-Control', 'no-store, max-age=0');
+        cacheable = false;
+      }
+      response = new Response(body, { headers, encodeBody: 'manual' });
     }
   } catch (e) {
     // R2 错误，下面回退 ASSETS
   }
   if (!response) {
     // R2 404 或错误：回退 ASSETS 静态文件（如 fund_score_top.json R2 key 在 fund_score/ 前缀）
+    // ASSETS 响应为明文（无预压缩 CE），缓存判定回到 noEdgeCache 原口径。
+    cacheable = !noEdgeCache;
     const assetsResponse = await env.ASSETS.fetch(request);
     const headers = new Headers(assetsResponse.headers);
     headers.set('Cache-Control', cc);
@@ -340,8 +379,9 @@ async function dataRewriteHandler(request, env, ctx, url) {
       headers,
     });
   }
-  // 3. 写边缘缓存（后台，不阻塞响应；只缓存 200 响应；noEdgeCache 跳过防旧版残留）
-  if (response.status === 200 && !noEdgeCache) {
+  // 3. 写边缘缓存（后台，不阻塞响应；只缓存 200 响应；noEdgeCache / 非 gzip 编码对象跳过）
+  //    gzip 分支此处头已无 content-encoding ⇒ 缓存的是明文，命中时原样返回（方案 B）。
+  if (response.status === 200 && cacheable) {
     ctx.waitUntil(caches.default.put(cacheKey, response.clone()));
   }
   return response;
