@@ -69,8 +69,15 @@ run_upload() {  # $1(可选) = 定向重传桶(逗号分隔; 空=正常整轮增
   fi
 }
 
+# P2-1(2026-12-01 审查): FAILED_FILES 只在**当前轮**段落内取。原实现对整个 $LOG tail -1,
+# 若首轮有 FAILED_FILES、重试轮失败但无该行(锁/路径类), 会取到首轮清单误判恢复、翻 0
+# 掩盖重试轮系统性失败。轮次边界 = 每轮上传前写入的 mark 行(本脚本独占该前缀)。
+ROUND_MARK_PREFIX="== FUNDNAV_ROUND "
+mark_round() { echo "${ROUND_MARK_PREFIX}$1 ==" >> "$LOG"; }
 last_failed_files() {
-  grep -o 'FAILED_FILES: .*' "$LOG" 2>/dev/null | tail -1 | sed 's/^FAILED_FILES: //'
+  awk -v p="$ROUND_MARK_PREFIX" 'index($0, p) == 1 { start = NR } { line[NR] = $0 }
+       END { for (i = (start ? start : 1); i <= NR; i++) print line[i] }' "$LOG" 2>/dev/null \
+    | grep -o 'FAILED_FILES: .*' | tail -1 | sed 's/^FAILED_FILES: //'
 }
 
 write_failed_list() {  # $1 = 退出码; 取本次日志最后一条 FAILED_FILES 落盘(空则 files=[])
@@ -97,6 +104,7 @@ PYEOF
   fi
 }
 
+mark_round first
 run_upload
 rc=$?
 if [ "$rc" -ne 0 ] && [ "${FUND_NAV_UPLOAD_RETRY:-1}" != "0" ]; then
@@ -108,6 +116,7 @@ if [ "$rc" -ne 0 ] && [ "${FUND_NAV_UPLOAD_RETRY:-1}" != "0" ]; then
     echo "↻ upload-fund-nav 首轮失败 rc=$rc 且日志无 FAILED_FILES(如锁/路径类失败), ${RETRY_DELAY}s 后按正常增量重试一次" | tee -a "$LOG"
   fi
   sleep "$RETRY_DELAY"
+  mark_round retry
   run_upload "$RETRY_ONLY"
   rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -139,12 +148,20 @@ if [ "$rc" -ne 0 ]; then
     echo "  (本轮无 FAILED_FILES, 自愈步无法按失败桶判定闭环, 主链 rc 保持 ${rc})" | tee -a "$LOG"
   fi
 fi
-"$PY" "$REPO/scripts/nav_journal_selfheal.py" "${SELFHEAL_ARGS[@]}" >> "$LOG" 2>&1 || \
+# P2-2(2026-12-01 审查): 自愈步内层 recover 工作预算默认 120s(原 600s), 把「失败告警最坏
+# 延迟」从 ~10min 压到 ≤2min; FUND_NAV_SELFHEAL_BUDGET 可显式放宽。外层 systemd-run 的
+# TimeoutStartSec 属 update_all.sh/fund_nav_selfheal.sh 点火侧, 本分支不改(需主控定)。
+SELFHEAL_BUDGET="${FUND_NAV_SELFHEAL_BUDGET:-120}"
+case "$SELFHEAL_BUDGET" in ''|*[!0-9]*) SELFHEAL_BUDGET=120 ;; esac
+env R2_UPLOAD_WORK_TIMEOUT="$SELFHEAL_BUDGET" \
+  "$PY" "$REPO/scripts/nav_journal_selfheal.py" "${SELFHEAL_ARGS[@]}" >> "$LOG" 2>&1 || \
   echo "⚠ nav journal 自愈步失败(不阻断主链, 不改主链 rc)" | tee -a "$LOG"
 
 if [ "$rc" -ne 0 ]; then
   ACK_JSON="$(grep -o 'NAV_SELFHEAL_ACK: .*' "$LOG" 2>/dev/null | tail -1 | sed 's/^NAV_SELFHEAL_ACK: //')"
-  if [ -n "$ACK_JSON" ] && printf '%s' "$ACK_JSON" \
+  if [ -z "$ACK_JSON" ]; then
+    echo "✗ 无自愈 ACK 判定依据(本轮 FAILED_FILES 为空或自愈步内部失败), 主链 rc 保持 ${rc}(失败告警照发)" | tee -a "$LOG"
+  elif printf '%s' "$ACK_JSON" \
       | "$PY" -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("recovered") else 1)' 2>/dev/null; then
     echo "✓ 自愈 recover 后本轮失败桶已全部 confirmed(原 FAILED_FILES: $SELFHEAL_FAILED_NOW), 主链 rc ${rc}→0; 失败告警不发, 失败桶清单清除" | tee -a "$LOG"
     rc=0

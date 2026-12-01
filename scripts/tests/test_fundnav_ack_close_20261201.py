@@ -43,7 +43,13 @@ def _write_bucket(repo: Path, name: str, body: bytes) -> str:
 
 
 def _write_state(repo: Path, entries: dict) -> None:
-    p = repo / "static-site" / "data" / ".r2_fund_nav_state.json"
+    """按**生产布局**写状态账目(P0 2026-12-01 审查修正)。
+
+    唯一写方 upload_r2._sync_nav_state_from_recovered 写的是
+    STATIC_DIR.parent/"data"/".r2_fund_nav_state.json" = $REPO/data/...(STATIC_DIR=REPO/static-site)。
+    原先测试与实现都错用 static-site/data/ ⇒ 互相假绿; 此处钉死生产路径。
+    """
+    p = repo / "data" / ".r2_fund_nav_state.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps({"files": entries, "count": len(entries)}), encoding="utf-8")
 
@@ -118,6 +124,35 @@ def test_ack_accepts_legacy_string_state_value(tmp_path):
     assert ok, unresolved
 
 
+def test_ack_true_under_production_layout(tmp_path):
+    """P0(2026-12-01 审查): 生产布局下(state 在 $REPO/data/...)ack 必须为 True。
+
+    与 test_ack_recovered_* 一起防「测试与实现共用同一个错路径互相假绿」:
+    本用例显式断言读的就是 $REPO/data/.r2_fund_nav_state.json。
+    """
+    mod = _load_selfheal()
+    m12 = _write_bucket(tmp_path, "12.json", b'{"p":1}')
+    _write_state(tmp_path, {"12.json": {"size": 7, "md5": m12}})
+    assert (tmp_path / "data" / ".r2_fund_nav_state.json").exists()
+    rows = [_row("nav_bucket/12.json", "confirmed")]
+    ok, unresolved = mod.ack_failed_nav(tmp_path, rows, "12.json")
+    assert ok, unresolved
+
+
+def test_ack_false_when_state_only_in_wrong_site_path(tmp_path):
+    """反向守卫: state 只放在旧错路径 static-site/data/ 时**不得**判恢复。"""
+    mod = _load_selfheal()
+    m12 = _write_bucket(tmp_path, "12.json", b'{"q":1}')
+    wrong = tmp_path / "static-site" / "data" / ".r2_fund_nav_state.json"
+    wrong.parent.mkdir(parents=True, exist_ok=True)
+    wrong.write_text(json.dumps({"files": {"12.json": {"size": 7, "md5": m12}},
+                                 "count": 1}), encoding="utf-8")
+    rows = [_row("nav_bucket/12.json", "confirmed")]
+    ok, unresolved = mod.ack_failed_nav(tmp_path, rows, "12.json")
+    assert not ok
+    assert any("state-unreadable" in u for u in unresolved)
+
+
 # ── 端到端: 真 shell 编排(假上传命令 + dry-run 通知) ─────────────────────
 
 def _make_repo(tmp_path: Path) -> Path:
@@ -162,13 +197,13 @@ def _journal_confirmed(repo: Path, names) -> None:
             {"key": key, "state": "confirmed", "confirmed": True}), encoding="utf-8")
 
 
-def _run(repo: Path) -> subprocess.CompletedProcess:
+def _run(repo: Path, retry: str = "0", retry_delay: str = None) -> subprocess.CompletedProcess:
     env = {
         **os.environ,
         "REPO": str(repo), "GIT_REPO": str(repo),
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "FUND_NAV_UPLOAD_CMD": f"bash {repo / 'fake_upload.sh'}",
-        "FUND_NAV_UPLOAD_RETRY": "0",          # 单次尝试, 避免 90s 等待
+        "FUND_NAV_UPLOAD_RETRY": retry,        # 默认单次尝试, 避免 90s 等待
         "FUND_NAV_NOTIFY_DRY_RUN": "1",        # §18 L48: 零外发
         "FUND_NAV_UPLOAD_LOCK": str(repo / "upload.lock"),
         "WITH_LOCK_NOTIFY_DRY_RUN": "1",
@@ -177,6 +212,8 @@ def _run(repo: Path) -> subprocess.CompletedProcess:
         # 子进程里显式打开 episode 读写(dry-run 下不发送、不写状态, 仍零外发 L48)。
         "ALERT_EPISODE_DISABLE": "0",
     }
+    if retry_delay is not None:
+        env["FUND_NAV_RETRY_DELAY"] = retry_delay
     return subprocess.run(["bash", str(SCRIPTS / "fund_nav_upload_async.sh")],
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
                           timeout=120, env=env, cwd=str(repo))
@@ -237,3 +274,94 @@ def test_e2e_full_success_notifies_recovery_once(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "fund-nav R2 异步上传失败" not in log
     assert log.count("[notify][episode][dry-run] 将补恢复") == 1
+
+
+# ── P2-1(2026-12-01 审查): 轮次边界, 不得用首轮清单掩盖重试轮失败 ───────────
+
+def _write_fake_upload_retry_blind(repo: Path) -> Path:
+    """首轮给 FAILED_FILES 并失败; 重试轮失败但**无** FAILED_FILES 行(锁/路径类形态)。"""
+    f = repo / "fake_upload.sh"
+    f.write_text(
+        "#!/usr/bin/env bash\n"
+        "n=$(cat \"$COUNT_FILE\" 2>/dev/null || echo 0); n=$((n+1)); echo \"$n\" > \"$COUNT_FILE\"\n"
+        "echo \"[fake-upload] attempt $n\"\n"
+        "if [ \"$n\" -eq 1 ]; then echo \"FAILED_FILES: 12.json, 3.json\"; exit 1; fi\n"
+        "echo '重试轮锁/路径类失败(本轮日志无 FAILED_FILES 行)'\n"
+        "exit 2\n",
+        encoding="utf-8")
+    f.chmod(0o755)
+    return f
+
+
+def test_e2e_retry_round_without_failed_line_does_not_flip_rc(tmp_path):
+    """P2-1: 首轮桶已 confirmed、重试轮无 FAILED_FILES ⇒ rc 保持非零, 不得被首轮清单翻 0。"""
+    repo = _make_repo(tmp_path)
+    _write_fake_upload_retry_blind(repo)
+    m12 = _write_bucket(repo, "12.json", b'{"r":1}')
+    m3 = _write_bucket(repo, "3.json", b'{"s":2}')
+    _write_state(repo, {"12.json": {"size": 7, "md5": m12},
+                        "3.json": {"size": 7, "md5": m3}})
+    _journal_confirmed(repo, ["12.json", "3.json"])   # 旧逻辑会把首轮清单交给 ack → 误翻 0
+    _open_episode(repo)
+
+    r = _run(repo, retry="1", retry_delay="0")
+    log = _log(repo)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert "无自愈 ACK 判定依据" in log
+    assert "主链 rc 1→0" not in log
+    assert "fund-nav R2 异步上传失败" in log
+
+
+# ── P2-2: 自愈步内层工作预算有界(外层 systemd TimeoutStartSec 另案) ────────
+
+def _replace_py_with_recorder(repo: Path) -> None:
+    py = repo / ".venv" / "bin" / "python"
+    py.unlink()
+    py.write_text(
+        "#!/usr/bin/env bash\n"
+        "printf '%s\\t%s\\n' \"$(basename \"${1:-}\")\" \"${R2_UPLOAD_WORK_TIMEOUT:-}\" >> \"$BUDGET_LOG\"\n"
+        "exit 0\n", encoding="utf-8")
+    py.chmod(0o755)
+
+
+def _run_recorder(repo: Path, budget_log: Path, extra_env: dict = None) -> subprocess.CompletedProcess:
+    env = {
+        **os.environ,
+        "REPO": str(repo), "GIT_REPO": str(repo),
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "FUND_NAV_UPLOAD_LOCKED": "1",          # 跳过 with_lock(它也会走 $PY)
+        "FUND_NAV_UPLOAD_CMD": "true",          # 上传恒成功, 只观察自愈步预算
+        "BUDGET_LOG": str(budget_log),
+    }
+    env.update(extra_env or {})
+    return subprocess.run(["bash", str(SCRIPTS / "fund_nav_upload_async.sh")],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace",
+                          timeout=60, env=env, cwd=str(repo))
+
+
+def _budget_of(budget_log: Path, script_name: str):
+    vals = [line.split("\t")[1] for line in budget_log.read_text().splitlines()
+            if line.split("\t")[0] == script_name]
+    return vals
+
+
+def test_selfheal_work_budget_bounded_by_default(tmp_path):
+    """P2-2 最小改法: 自愈步内层 recover 预算默认 ≤120s(原 600s), 失败告警最坏延迟有界。"""
+    repo = _make_repo(tmp_path)
+    _replace_py_with_recorder(repo)
+    budget_log = repo / "budget.tsv"
+    r = _run_recorder(repo, budget_log)
+    assert r.returncode == 0, r.stdout + r.stderr
+    vals = _budget_of(budget_log, "nav_journal_selfheal.py")
+    assert vals, budget_log.read_text()
+    assert vals[0].isdigit() and 0 < int(vals[0]) <= 120
+
+
+def test_selfheal_work_budget_env_override(tmp_path):
+    """预算可用 FUND_NAV_SELFHEAL_BUDGET 显式覆盖(排障/大积压时放宽)。"""
+    repo = _make_repo(tmp_path)
+    _replace_py_with_recorder(repo)
+    budget_log = repo / "budget.tsv"
+    r = _run_recorder(repo, budget_log, {"FUND_NAV_SELFHEAL_BUDGET": "45"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _budget_of(budget_log, "nav_journal_selfheal.py") == ["45"]

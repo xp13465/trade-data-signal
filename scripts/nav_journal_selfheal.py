@@ -15,8 +15,8 @@
      不重复首报); 同一事件不按尝试次数刷屏。恢复判据 = journal 全部 confirmed(unknown
      不得直接清绿; rc=0/HTTP 200 只是过程信号), 恢复后只对已通知事件发一次恢复通知。
   ④ rc 闭环判定(2026-12-01, --ack-files 显式给本轮 FAILED_FILES 时): 恢复后逐键核对
-     「本轮失败桶是否都已 confirmed」(journal state + .r2_fund_nav_state.json 记账 md5
-     == 本地当前文件 md5), 打一行 `NAV_SELFHEAL_ACK: {...}` 供调用方把主链 rc 收敛为 0。
+     「本轮失败桶是否都已 confirmed」(journal state + 状态账目 $REPO/data/.r2_fund_nav_state.json
+     记账 md5 == 本地当前文件 md5), 打一行 `NAV_SELFHEAL_ACK: {...}` 供调用方把主链 rc 收敛为 0。
      只报告不退出非零(本脚本退出码契约仍是恒 0); 判定口径与结论写在该行 JSON,
      调用方 fund_nav_upload_async.sh 据此决定 rc 与是否补发 [恢复]。
 
@@ -237,7 +237,11 @@ def ack_failed_nav(repo, rows, failed_files):
     failed = [f.strip() for f in str(failed_files or "").split(",") if f.strip()]
     if not failed:
         return False, ["<no FAILED_FILES>"]
-    state_path = Path(repo) / "static-site" / "data" / ".r2_fund_nav_state.json"
+    # P0(2026-12-01 审查): 状态账目在 $REPO/data/ 而非 static-site/data/ —— 唯一写方
+    # upload_r2._sync_nav_state_from_recovered 写 STATIC_DIR.parent/"data"/...(STATIC_DIR
+    # =$REPO/static-site); 云上实查 static-site/data/ 无此文件。写错路径 ⇒ 生产恒
+    # state-unreadable ⇒ ack 恒 False。
+    state_path = Path(repo) / "data" / ".r2_fund_nav_state.json"
     nav_dir = Path(repo) / "static-site" / "data" / "nav_bucket"
     try:
         state = json.loads(state_path.read_text())
