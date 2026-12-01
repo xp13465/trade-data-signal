@@ -148,11 +148,16 @@ if [ "$rc" -ne 0 ]; then
     echo "  (本轮无 FAILED_FILES, 自愈步无法按失败桶判定闭环, 主链 rc 保持 ${rc})" | tee -a "$LOG"
   fi
 fi
-# P2-2(2026-12-01 审查): 自愈步内层 recover 工作预算默认 120s(原 600s), 把「失败告警最坏
-# 延迟」从 ~10min 压到 ≤2min; FUND_NAV_SELFHEAL_BUDGET 可显式放宽。外层 systemd-run 的
-# TimeoutStartSec 属 update_all.sh/fund_nav_selfheal.sh 点火侧, 本分支不改(需主控定)。
-SELFHEAL_BUDGET="${FUND_NAV_SELFHEAL_BUDGET:-120}"
-case "$SELFHEAL_BUDGET" in ''|*[!0-9]*) SELFHEAL_BUDGET=120 ;; esac
+# P2-2(2026-12-01 复审修正): 自愈步内层 recover 工作预算默认 900s(原 600s)。
+#   依据(云上 11-30 实测): 11 个失败桶确认跨 23:47:18→23:54:58 = 460s; recover 全量 261 行
+#   23:46–23:54 ≈540s, 原 600s 预算刚好贴顶(rc=0 与此吻合)。目标场景恰是降级态
+#   (server_500/old_read 重试), 比健康态更慢 ⇒ 600s 不够留余量, 取 900s。
+#   注意: 本预算只防自愈步内部挂死, **不覆盖锁等待** —— upload 侧 R2_UPLOAD_LOCK_TIMEOUT
+#   =1800s 发生在自愈之前; 失败告警最坏延迟 ≈ 锁等待 1800s + 自愈 900s ≈ 45min。
+#   外层 systemd-run 无运行时长上限(simple 型; DefaultTimeoutStartUSec=1min30s 只约束启动相,
+#   实测 11-30 selfheal unit 连续跑 2h23m 未被杀) ⇒ 外层 > 内层梯度成立, 无需改云上 unit。
+SELFHEAL_BUDGET="${FUND_NAV_SELFHEAL_BUDGET:-900}"
+case "$SELFHEAL_BUDGET" in ''|*[!0-9]*) SELFHEAL_BUDGET=900 ;; esac
 env R2_UPLOAD_WORK_TIMEOUT="$SELFHEAL_BUDGET" \
   "$PY" "$REPO/scripts/nav_journal_selfheal.py" "${SELFHEAL_ARGS[@]}" >> "$LOG" 2>&1 || \
   echo "⚠ nav journal 自愈步失败(不阻断主链, 不改主链 rc)" | tee -a "$LOG"

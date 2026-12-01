@@ -346,7 +346,8 @@ def _budget_of(budget_log: Path, script_name: str):
 
 
 def test_selfheal_work_budget_bounded_by_default(tmp_path):
-    """P2-2 最小改法: 自愈步内层 recover 预算默认 ≤120s(原 600s), 失败告警最坏延迟有界。"""
+    """P2-2(复审): 默认 900s —— 11-30 实测失败桶确认 460s、recover 全量 ≈540s, 600 贴顶且
+    降级态更慢, 900 留余量; 120 只够 2-3 桶, 会让目标场景原样回归。"""
     repo = _make_repo(tmp_path)
     _replace_py_with_recorder(repo)
     budget_log = repo / "budget.tsv"
@@ -354,7 +355,17 @@ def test_selfheal_work_budget_bounded_by_default(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     vals = _budget_of(budget_log, "nav_journal_selfheal.py")
     assert vals, budget_log.read_text()
-    assert vals[0].isdigit() and 0 < int(vals[0]) <= 120
+    assert vals[0] == "900"
+
+
+def test_selfheal_work_budget_invalid_falls_back_to_default(tmp_path):
+    """非法值(非数字)回退默认 900, 不得把 0/空预算传下去。"""
+    repo = _make_repo(tmp_path)
+    _replace_py_with_recorder(repo)
+    budget_log = repo / "budget.tsv"
+    r = _run_recorder(repo, budget_log, {"FUND_NAV_SELFHEAL_BUDGET": "abc"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _budget_of(budget_log, "nav_journal_selfheal.py") == ["900"]
 
 
 def test_selfheal_work_budget_env_override(tmp_path):

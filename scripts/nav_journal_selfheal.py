@@ -48,7 +48,7 @@ preparing 跨日常驻(审查 F16, 人工处置路径): 自动模式永不重试
 人工模式核验(不限次数), 或让该通道下一轮上传把它覆盖为 confirmed; 事件正文「需人工动作」
 一行给出同一命令。
 
-工作预算(审查 P1-3): 自动恢复子进程注入 R2_UPLOAD_WORK_TIMEOUT(默认 600s, 见
+工作预算(审查 P1-3): 自动恢复子进程注入 R2_UPLOAD_WORK_TIMEOUT(默认 900s, 见
 RECOVER_WORK_BUDGET; 与 upload_r2 内层工作预算同一套机制), R2 大面积不可达时自愈步有界
 退出(rc=124), 不占满下一轮上传锁等待窗口; 自愈步自身仍恒 0, 不改主链 rc。
 
@@ -74,7 +74,11 @@ RECOVERY_DEDUP_KEY = "nav_pending_overdue_recovered"
 DEDUP_WINDOW = 21600  # 6h, 与 with_lock 排队超时同档(设计报告 D3)
 STATE_FILE = "data/.nav_autorecover_state.json"  # 运行时状态(已通知事件), 不进 git
 OVERDUE_UNRESOLVED_HOURS = 24
-RECOVER_WORK_BUDGET = "600"   # 自愈步内层工作预算秒(P1-3): upload_r2 的 R2_UPLOAD_WORK_TIMEOUT 同一机制
+RECOVER_WORK_BUDGET = "900"   # 自愈步内层工作预算秒(P1-3): upload_r2 的 R2_UPLOAD_WORK_TIMEOUT 同一机制
+# 2026-12-01 复审修正(原 600): 云上 11-30 实测 11 个失败桶确认跨 460s、recover 全量 ≈540s,
+# 600 紧贴上限且降级态(server_500/old_read 重试)更慢 ⇒ 留余量取 900。调用方
+# fund_nav_upload_async.sh 亦默认注入 900(FUND_NAV_SELFHEAL_BUDGET 可覆盖)。
+# 本预算只防内部挂死, 不覆盖 upload 侧锁等待(R2_UPLOAD_LOCK_TIMEOUT=1800s 在其之前)。
 
 
 def _now():
@@ -157,7 +161,7 @@ def log_distribution(tag, rows):
 def invoke_recover(repo):
     """调用既有 recover-protected(自动模式)。单点函数, 供测试 monkeypatch。
 
-    工作预算(P1-3): 注入 R2_UPLOAD_WORK_TIMEOUT(默认 600s; 调用方若已设别的值则沿用,
+    工作预算(P1-3): 注入 R2_UPLOAD_WORK_TIMEOUT(默认 900s; 调用方若已设别的值则沿用,
     setdefault 不覆盖), 由 upload_r2 内层预算在同一套拦截点上到期退出(rc=124),
     防 R2 大面积不可达时自愈步长时间占锁/拖到下一轮。
     """

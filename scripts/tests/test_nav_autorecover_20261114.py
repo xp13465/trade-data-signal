@@ -320,7 +320,8 @@ def test_f16_preparing_only_withheld_prints_manual_hint(selfheal, capsys):
 
 
 def test_p1_3_recover_work_budget_wired_and_non_blocking(selfheal, monkeypatch):
-    """P1-3: invoke_recover 注入 R2_UPLOAD_WORK_TIMEOUT(默认 600; 已设则沿用),
+    """P1-3: invoke_recover 注入 R2_UPLOAD_WORK_TIMEOUT(默认 900, 2026-12-01 复审由 600 上调:
+    云上 11-30 实测失败桶确认 460s / recover 全量 ≈540s, 600 贴顶且降级态更慢; 已设则沿用),
     预算到期(rc=124)时自愈步仍退 0、不刷事件、不改主链 rc。"""
     mod, rec, repo = selfheal
     write_row(repo, "nav_bucket/2e.json", state="unknown")
@@ -333,12 +334,12 @@ def test_p1_3_recover_work_budget_wired_and_non_blocking(selfheal, monkeypatch):
     real = load_selfheal()                       # fixture 已把 mod.invoke_recover 换成桩
     monkeypatch.setattr(real.subprocess, "run", fake_run)
     real.invoke_recover(repo)
-    assert captured["R2_UPLOAD_WORK_TIMEOUT"] == "600"
+    assert captured["R2_UPLOAD_WORK_TIMEOUT"] == "900"
     assert captured["R2_RECOVER_AUTO"] == "1"
     captured.clear()
-    monkeypatch.setenv("R2_UPLOAD_WORK_TIMEOUT", "900")   # 显式设值不覆盖(setdefault)
+    monkeypatch.setenv("R2_UPLOAD_WORK_TIMEOUT", "1200")   # 显式设值不覆盖(setdefault)
     real.invoke_recover(repo)
-    assert captured["R2_UPLOAD_WORK_TIMEOUT"] == "900"
+    assert captured["R2_UPLOAD_WORK_TIMEOUT"] == "1200"
     # 预算到期: 子进程 rc=124 → 自愈步照旧退 0, 不发事件/恢复
     mod.invoke_recover = lambda r: types.SimpleNamespace(returncode=124, stdout="预算到期", stderr="")
     rc = mod.main(["--root", str(repo)])
