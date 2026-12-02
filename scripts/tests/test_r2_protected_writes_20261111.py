@@ -26,8 +26,14 @@ class Transport:
         self.race = False
 
     def put(self, bucket, key, body, headers=None):
-        self.objects[bucket, key] = (body, {'ETag': '"' + hashlib.md5(body).hexdigest() + '"',
-            'Content-Length': str(len(body)), **{k: v for k, v in (headers or {}).items() if k.startswith('x-amz-meta-')}})
+        stored = {'ETag': '"' + hashlib.md5(body).hexdigest() + '"',
+            'Content-Length': str(len(body)), **{k: v for k, v in (headers or {}).items() if k.startswith('x-amz-meta-')}}
+        # 2026-12-02: overfit 主/ext 以 content-encoding:gzip 存 R2, GET 会带回该元数据。
+        # 夹具照实保留, 否则 SafeWriter.get() 无法按 CE 解压, 与真实 R2 行为不一致。
+        for k, v in (headers or {}).items():
+            if k.lower() == 'content-encoding':
+                stored['content-encoding'] = v
+        self.objects[bucket, key] = (body, stored)
 
     def request(self, method, uri, body, headers):
         parsed = urlsplit(uri)
@@ -923,6 +929,15 @@ def _pair_payloads(m):
     return d, new
 
 
+def _public_plain(f, key):
+    """R2 主对象实际字节 → 明文。2026-12-02 起 overfit 主/ext 以 gzip 存储(CE=gzip)。"""
+    import gzip
+    body, headers = f.objects['public', key]
+    if (headers.get('content-encoding') or '').lower() == 'gzip':
+        return gzip.decompress(body)
+    return body
+
+
 def _empty_backup_readback(f, monkeypatch):
     original = f.request
     def empty(method, uri, body, headers):
@@ -956,7 +971,7 @@ def test_pair_backup_readback_empty_defers_and_main_publishes(client, monkeypatc
         assert row['state'] == 'confirmed'
         assert row['backup_state'] == 'deferred'
         assert row.get('pair_manifest_backup_state') == 'deferred'
-        assert f.objects['public', key][0] == new[key]
+        assert _public_plain(f, key) == new[key]
         assert (safe.root / 'payloads' / row['old_sha256']).is_file()
 
 
@@ -969,7 +984,7 @@ def test_cmd_upload_data_files_exits_zero_on_pair_backup_deferral(client, monkey
     _empty_backup_readback(f, monkeypatch)
     m.cmd_upload_data_files(['overfit_monitor.json'])   # 不应抛 SystemExit
     for key in m._OVERFIT_PAIR:
-        assert f.objects['public', key][0] == new[key]
+        assert _public_plain(f, key) == new[key]
 
 
 def test_pair_backup_transport_exception_defers_instead_of_blocking(client, monkeypatch):
@@ -993,7 +1008,7 @@ def test_pair_backup_transport_exception_defers_instead_of_blocking(client, monk
         row = safe.load(key)
         assert row['state'] == 'confirmed'
         assert row['backup_state'] == 'deferred'
-        assert f.objects['public', key][0] == new[key]
+        assert _public_plain(f, key) == new[key]
 
 
 def test_backup_catchup_heals_deferred_without_alert(client, monkeypatch):
