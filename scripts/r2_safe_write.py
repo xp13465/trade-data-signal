@@ -368,7 +368,10 @@ class SafeWriter:
         # 解压成明文 —— 上层 sha256 契约、备份、公开自验、verify-r2 protected 分支全部继续按
         # 明文口径工作。ETag/Content-Length 的强校验仍按 wire(压缩件)口径, 不变。
         if key in PAIR and self._is_gzip(self.a['_header_lookup'](headers, 'content-encoding')):
-            body = gzip.decompress(body)
+            try:
+                body = gzip.decompress(body)
+            except OSError as exc:
+                raise UnsafeWrite(f'GET {key}: invalid gzip body') from exc
         return body, etag, headers
 
     @staticmethod
@@ -376,17 +379,15 @@ class SafeWriter:
         return bool(content_encoding) and 'gzip' in [
             t.strip().lower() for t in content_encoding.split(',')]
 
-    def _wire(self, row, payload):
+    def _wire(self, key, payload):
         """把明文 payload 变成真实上线字节 + 请求头。
 
-        content_encoding='gzip' 的键(当前只有 PAIR 两件)压缩后上传, 其余键逐字返回原 payload;
-        明文 sha256/备份桶/公开自验口径不受影响。mtime=0 保证压缩字节与 ETag 可复现。
+        仅 PAIR(overfit 主/ext)压缩后上传, 其余键逐字返回原 payload(零影响); 明文
+        sha256/备份桶/公开自验口径不受影响。mtime=0 保证压缩字节与 ETag 可复现。
         """
-        if row.get('content_encoding') == 'gzip':
-            headers = dict(row['headers'])
-            headers['content-encoding'] = 'gzip'
-            return gzip.compress(payload, mtime=0), headers
-        return payload, row['headers']
+        if key in PAIR:
+            return gzip.compress(payload, mtime=0), {'content-encoding': 'gzip'}
+        return payload, {}
 
     def immutable(self, key, body, deferrable=False):
         """备份桶不可变写入(内容寻址键)。传输层失败有界重放: 键含内容 sha, 重放同一 bytes 幂等;
@@ -524,8 +525,12 @@ class SafeWriter:
                 if sha(payload) != row['sha256']:
                     raise UnsafeWrite('recovery payload SHA256 mismatch')
                 # 显式恢复命令只重放原 write-id/bytes/条件，不创建新的覆盖许可。
+                # 2026-12-02: 重放同样走 wire(PAIR=gzip), 否则恢复会把明文盖回 gzip 对象。
+                wire, wire_headers = self._wire(row['key'], payload)
+                headers = dict(row.get('headers') or {})
+                headers.update(wire_headers)
                 try:
-                    self.a['_put_bytes'](row['key'], payload, extra_headers=row['headers'])
+                    self.a['_put_bytes'](row['key'], wire, extra_headers=headers)
                 except Exception:
                     pass
             if not self.confirm(row):
@@ -590,10 +595,22 @@ class SafeWriter:
     def prepare(self, key, payload):
         with self.phase(key, 'prepare_hash'):
             digest = sha(payload)
+        # 2026-12-02: 仅 PAIR 上 R2 走 gzip。content_encoding 参与幂等判断 —— 明文↔gzip
+        # 切换时即使明文 sha256 相同也必须重发, 否则回滚会被判「已发布」而跳过 PUT。
+        # 旧 journal 没有该字段 ⇒ None, 与 gzip 不等 ⇒ 触发一次重写(明文升级为 gzip)。
+        encoding = 'gzip' if key in PAIR else None
+        wire_md5 = wire_size = None
+        if encoding == 'gzip':
+            wire = gzip.compress(payload, mtime=0)
+            wire_md5 = hashlib.md5(wire).hexdigest()
+            wire_size = len(wire)
+        same_encoding = None
         prev = self.load(key)
         if prev:
+            same_encoding = prev.get('content_encoding') == encoding
             self.recover(prev)
-            if prev['sha256'] == digest and prev['state'] == 'failed' and prev.get('pair_id'):
+            if (prev['sha256'] == digest and prev['state'] == 'failed' and prev.get('pair_id')
+                    and same_encoding):
                 current = self.get(key)
                 if (current and sha(current[0]) == prev['old_sha256'] and
                         current[1] == prev['headers'].get('if-match')) or (
@@ -602,14 +619,14 @@ class SafeWriter:
                     self.save(prev)
                 else:
                     raise UnsafeWrite('partial pair conflicts with another writer; recovery pair retained')
-            if prev['sha256'] == digest and prev['state'] == 'prepared':
+            if prev['sha256'] == digest and prev['state'] == 'prepared' and same_encoding:
                 if prev.get('backup_key'):
                     old_bytes = (self.root / 'payloads' / prev['old_sha256']).read_bytes()
                     if sha(old_bytes) != prev['old_sha256']:
                         raise UnsafeWrite('saved old bytes SHA256 mismatch')
                     self._store_old_backup(prev, old_bytes)
                 return prev
-            if prev['sha256'] == digest and prev['state'] == 'confirmed':
+            if prev['sha256'] == digest and prev['state'] == 'confirmed' and same_encoding:
                 obj = self.get(key)
                 if obj and sha(obj[0]) == digest:
                     return prev
@@ -639,6 +656,12 @@ class SafeWriter:
             row['backup_key'] = f'protected-versions/v1/{self.bucket}/{key}/{sha(old[0])}'
             row['old_generation'] = self.generation(old[0]) if key in PAIR else None
             row['old_publication_run_id'] = self.publication_token(old[0]) if key in PAIR else None
+        if encoding:
+            # 只 PAIR 写这三个字段; 非 PAIR journal 逐位保持不变。sha256/size 仍是明文口径,
+            # 公开自验与备份契约不动; wire_* 仅记录真实上线字节, 供 commit 冻结校验与排障。
+            row['content_encoding'] = encoding
+            row['wire_md5'] = wire_md5
+            row['wire_size'] = wire_size
         row['headers'] = {'if-match': old[1]} if old else {'if-none-match': '*'}
         row['headers']['x-amz-meta-write-id'] = row['write_id']
         # preparing 未发主对象请求；先持久引用，再存固定 bytes，GC 才能安全并发。
