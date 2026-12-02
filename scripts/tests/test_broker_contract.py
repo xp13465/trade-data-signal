@@ -52,6 +52,7 @@ class StubState:
         self.seq = 0
         self.fail_plan: dict[str, list[int]] = {}
         self.calls: list[str] = []
+        self.headers: list[tuple[str, dict]] = []
         self.lock = threading.Lock()
 
     def next_entrust(self) -> str:
@@ -78,6 +79,7 @@ class StubHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         with state.lock:
             state.calls.append(path)
+            state.headers.append((path, {key.lower(): value for key, value in self.headers.items()}))
             planned = state.fail_plan.get(path) or []
             forced_status = planned.pop(0) if planned else None
         if forced_status is not None:
@@ -335,6 +337,19 @@ def test_scenario_07b_4xx_not_retried(stub):
     assert exc_info.value.code == "http_error"
     assert exc_info.value.retryable is False
     assert stub.state.calls.count("/buy") == 1
+
+
+def test_easytrader_idempotency_header_passed(stub):
+    client = EasyTraderClient(
+        stub.url,
+        STUB_TOKEN,
+        min_interval=0.0,
+        sleep=lambda _seconds: None,
+    )
+    result = client.buy("159023", 1.123, 8900, client_order_id="20260907-159023-1")
+    assert result.client_order_id == "20260907-159023-1"
+    buy_headers = [headers for path, headers in stub.state.headers if path == "/buy"]
+    assert buy_headers and buy_headers[0]["x-client-order-id"] == "20260907-159023-1"
 
 
 def test_scenario_08_cancel_success_then_failure(tmp_path):

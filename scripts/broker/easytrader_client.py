@@ -163,6 +163,7 @@ class EasyTraderClient(BrokerClient):
         path: str,
         payload: Mapping[str, Any] | None,
         auth: bool,
+        extra_headers: Mapping[str, str] | None = None,
     ) -> Any:
         url = self.base_url + path
         headers = {"Accept": "application/json"}
@@ -172,6 +173,8 @@ class EasyTraderClient(BrokerClient):
             headers["Content-Type"] = "application/json; charset=utf-8"
         if auth:
             headers["X-Token"] = self.token
+        if extra_headers:
+            headers.update(extra_headers)
         request = urllib.request.Request(url, data=data, headers=headers, method=http_method)
         self.call_count += 1
         try:
@@ -226,17 +229,20 @@ class EasyTraderClient(BrokerClient):
         self,
         name: str,
         payload: Mapping[str, Any] | None = None,
+        *,
+        client_order_id: str | None = None,
     ) -> Any:
         try:
             http_method, path, auth = ENDPOINTS[name]
         except KeyError as exc:  # pragma: no cover - 编程错误
             raise BrokerError("invalid_request", f"未知端点 {name}") from exc
+        extra_headers = {"X-Client-Order-Id": client_order_id} if client_order_id else None
 
         last_error: BrokerError | None = None
         for attempt in range(1, self.max_attempts + 1):
             self._throttle()
             try:
-                return self._http_once(http_method, path, payload, auth)
+                return self._http_once(http_method, path, payload, auth, extra_headers)
             except BrokerError as exc:
                 last_error = exc
                 if not exc.retryable or attempt >= self.max_attempts:
@@ -407,7 +413,11 @@ class EasyTraderClient(BrokerClient):
         client_order_id: str | None = None,
     ) -> OrderResult:
         return self._order_result(
-            self._request("buy", {"security": security, "price": price, "amount": amount}),
+            self._request(
+                "buy",
+                {"security": security, "price": price, "amount": amount},
+                client_order_id=client_order_id,
+            ),
             security=security,
             side="buy",
             amount=amount,
@@ -423,7 +433,11 @@ class EasyTraderClient(BrokerClient):
         client_order_id: str | None = None,
     ) -> OrderResult:
         return self._order_result(
-            self._request("sell", {"security": security, "price": price, "amount": amount}),
+            self._request(
+                "sell",
+                {"security": security, "price": price, "amount": amount},
+                client_order_id=client_order_id,
+            ),
             security=security,
             side="sell",
             amount=amount,
@@ -438,7 +452,11 @@ class EasyTraderClient(BrokerClient):
         client_order_id: str | None = None,
     ) -> OrderResult:
         return self._order_result(
-            self._request("market_buy", {"security": security, "amount": amount}),
+            self._request(
+                "market_buy",
+                {"security": security, "amount": amount},
+                client_order_id=client_order_id,
+            ),
             security=security,
             side="buy",
             amount=amount,
@@ -453,7 +471,11 @@ class EasyTraderClient(BrokerClient):
         client_order_id: str | None = None,
     ) -> OrderResult:
         return self._order_result(
-            self._request("market_sell", {"security": security, "amount": amount}),
+            self._request(
+                "market_sell",
+                {"security": security, "amount": amount},
+                client_order_id=client_order_id,
+            ),
             security=security,
             side="sell",
             amount=amount,
