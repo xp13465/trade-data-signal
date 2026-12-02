@@ -27,21 +27,15 @@ ROOT = Path(__file__).resolve().parent.parent.parent.parent
 REPO = Path(os.environ.get("REPO", str(ROOT)))
 STEPS_PATH = REPO / "static-site" / "data" / "auto_trade_steps.json"
 
-STATUS_TEXT = {
-    "pending": "待执行", "submitted": "已挂单", "filled": "已成交",
-    "partial_filled": "部分成交", "cancelled": "已撤销", "tailback": "已兜底",
-    "skipped": "已跳过", "done": "已完成", "failed": "执行失败",
-}
-# 允许流转白名单(§6.3 状态机); None = 任意
-TRANSITIONS = {
-    "pending":     {"submitted", "skipped"},
-    "submitted":   {"filled", "partial_filled", "cancelled", "skipped", "failed"},
-    "partial_filled": {"filled", "cancelled", "tailback", "skipped"},
-    "cancelled":   {"tailback", "skipped", "failed"},
-    "tailback":    {"done", "failed"},
-    "filled":      {"done"},
-    "skipped":     set(), "failed": set(), "done": set(),
-}
+# 状态机单源(批 3a G8,2026-12-03):与自动执行器 scripts/nextday_exec.py 共用
+# scripts/exec_steps.py,不再本文件另存一份白名单(防两套状态机漂移,§22 一致性)。
+sys.path.insert(0, str(ROOT / "scripts"))
+from exec_steps import (  # noqa: E402
+    STATUS_TEXT,
+    StateTransitionError,
+    apply_transition,
+    atomic_write_json,
+)
 
 def load_doc():
     if os.path.exists(STEPS_PATH):
@@ -56,9 +50,7 @@ def load_doc():
     return doc
 
 def save_doc(doc):
-    os.makedirs(os.path.dirname(STEPS_PATH), exist_ok=True)
-    with open(STEPS_PATH, "w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=2)
+    atomic_write_json(STEPS_PATH, doc)
 
 def find_step(doc, date, seq):
     for st in doc["steps"]:
@@ -80,24 +72,13 @@ def cmd_status(doc, date, seq, new_status, price, shares, note):
         print(f"FAIL: date={date} seq={seq} 不存在于 auto_trade_steps.json", file=sys.stderr)
         return 1
     old = st.get("status")
-    allowed = TRANSITIONS.get(old, set())
-    if new_status not in allowed:
-        print(f"FAIL: 非法流转 {old} -> {new_status}(白名单={sorted(allowed) or '终态'})", file=sys.stderr)
-        return 1
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    history = st.get("_history", [])
-    history.append({"from": old, "to": new_status, "at": now,
-                    "note": note or "", "actor": "manual"})
-    st["_history"] = history
-    st["status"] = new_status
-    st["status_text"] = STATUS_TEXT.get(new_status, new_status)
-    if price is not None:
-        st["actual_price"] = price
-    if shares is not None:
-        st["actual_shares"] = shares
-    st["updated_at"] = now
-    if note:
-        st["remark"] = note
+    try:
+        apply_transition(st, new_status, actor="manual", note=note or "", now=now,
+                         price=price, shares=shares)
+    except StateTransitionError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
     save_doc(doc)
     print(f"OK: {date}/{seq} {old} -> {new_status} ({STATUS_TEXT.get(new_status)}) @ {now}")
     return 0

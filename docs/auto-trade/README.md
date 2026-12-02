@@ -11,6 +11,7 @@
 | nextday-plan-signal-daily-design-20260910.md | **方案A根治**(用户拍板): 生成器改走首页 AI建议 1:1 同一条选取链(signal_daily 当日信号 + 冻结表 top1 + _ai_macro_hit_filters ∩ S06 基座, 不再读 trades); 数据就绪 gate(etf_daily<T → exit 2); 20260910 真跑 513080 与首页逐位对账; 复现段 | 2026-09-10 已实施并真跑验证 |
 | sim-trade-trigger-design-20261120.md | 模拟交易账本第一阶段设计(四表/三视图/append-only/四阶段 timer/页面五区块) | 2026-11-20 已实施 |
 | sim-trade-trigger-log-design-20261130.md | **触发器日志设计与实施**: 新增 `sim_trade_trigger`(5 表/10 触发器)+ `sim_trade_fill.trigger_id` 迁移(历史 NULL=legacy 不伪造)+ 四阶段 22 个状态写入点 + DB 权威/按日 JSONL 镜像 + `simtrade.json` triggers/双向关联 + admin 成交↔触发器详情 + 未来真实客户端字段占位 + 一致性闸门挂 22:55 发布脚本 | 2026-11-30 已实施(见同文件末「实施状态」) |
+| broker-adapter-contract.md | **券商适配层契约(批 2 G5-G7)**: 统一 `BrokerClient` 接口(下单/撤单/查询/持仓/资金)、错误码与 `retryable` 语义、幂等键 `client_order_id`、`EXECUTOR=sim\|real\|dryrun` 开关(real 缺配置 fail-closed)、MockBroker 10 场景矩阵 | 2026-12-03 已实施(mock 干跑) |
 
 ## 计划生成器(scripts/ 根, 生产链路)
 
@@ -29,7 +30,10 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 | nextday_buy_execution_backtest.py | 挂单折扣档位扫(E[综合买入价] 口径, 昨收基准, tail/skip 两 miss_action, 按年分解) | `python3 docs/auto-trade/scripts/nextday_buy_execution_backtest.py` |
 | nextday_buy_full_loop_backtest.py | 完整环路对比(S0-baseline / 挂昨收 / 折扣 skip / 折扣 tail, 接入 A 模式卖出价) | `python3 docs/auto-trade/scripts/nextday_buy_full_loop_backtest.py` |
 | nextday_buy_stability.py | 按年/分半稳定性 + 用户假设验证 | `python3 docs/auto-trade/scripts/nextday_buy_stability.py` |
-| nextday_exec_manual.py | 实操步骤表格手动状态更新(阶段一跟单工具: --list / --status 状态机白名单校验) | `python3 docs/auto-trade/scripts/nextday_exec_manual.py --status <date> <seq> <new_status>` |
+| nextday_exec_manual.py | 实操步骤表格手动状态更新(阶段一跟单工具: --list / --status 状态机白名单校验;状态机单源=`scripts/exec_steps.py`) | `python3 docs/auto-trade/scripts/nextday_exec_manual.py --status <date> <seq> <new_status>` |
+| `scripts/nextday_exec.py` | **自动执行器骨架(批 3a G8/G9)**: place/confirm/tail/summary/sell 五阶段按 PRD §6.6 decision A/B/C/C2/D 机械执行; 默认 MockBroker,`--dry-run` 零写入,`data/auto_exec.json` 总开关默认关,`--cancel-all`/`--toggle`/`--reset-breaker` | `python3 scripts/nextday_exec.py --stage place --date 20260907 --mock --dry-run` |
+| `scripts/exec_risk.py` | **风控/熔断纯函数库(批 3a G10)**: 单笔上限/当日委托数/可用资金/重复建仓/涨跌停/涨跌停开盘不可成交/连续失败熔断/最低资金 8 条; 熔断状态 `data/exec_breaker.json` | `pytest -q scripts/tests/test_exec_risk.py` |
+| `scripts/exec_steps.py` | 行为状态机单源(PRD §6.3 白名单 + `_history` + 原子写),自动执行器与手动工具共用 | `pytest -q scripts/tests/test_nextday_exec.py` |
 
 ## 数据产物
 
