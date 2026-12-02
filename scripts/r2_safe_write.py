@@ -370,7 +370,9 @@ class SafeWriter:
         if key in PAIR and self._is_gzip(self.a['_header_lookup'](headers, 'content-encoding')):
             try:
                 body = gzip.decompress(body)
-            except OSError as exc:
+            except (OSError, EOFError) as exc:
+                # 截断的 gzip 流抛 EOFError(非 OSError 子类), 与坏魔数(BadGzipFile/OSError)
+                # 同样归入 UnsafeWrite 契约, 并带上 key 便于排障。
                 raise UnsafeWrite(f'GET {key}: invalid gzip body') from exc
         return body, etag, headers
 

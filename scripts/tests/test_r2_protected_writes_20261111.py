@@ -1161,6 +1161,17 @@ def test_overfit_get_invalid_gzip_raises_unsafe_write(client):
         m.SafeWriter(m.__dict__).get(key)
 
 
+def test_overfit_get_truncated_gzip_raises_unsafe_write(client):
+    """F2: R2 对象是截断的 gzip(抛 EOFError, 非 OSError 子类) ⇒ 同样归入 UnsafeWrite 并带 key。"""
+    m, f = client
+    key = m._OVERFIT_PAIR[0]
+    truncated = gzip.compress(b'{"generated_at":"new"}' * 50, mtime=0)[:-8]
+    f.put('public', key, truncated)
+    f.objects['public', key][1]['content-encoding'] = 'gzip'
+    with pytest.raises(m.UnsafeWrite, match=f'GET {key}: invalid gzip body'):
+        m.SafeWriter(m.__dict__).get(key)
+
+
 def test_legacy_plain_journal_upgrades_to_gzip_and_puts(client):
     """旧 journal(无 content_encoding) + 明文对象 ⇒ prepare 判编码切换, 必须重新 PUT 成 gzip。"""
     m, f = client
