@@ -11,21 +11,26 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from broker import easytrader_client as easytrader_module
 from broker.base import (
     REAL_REQUIRED_ENV,
     STATUS_CANCELLED,
     STATUS_FILLED,
     STATUS_PARTIAL,
+    STATUS_REJECTED,
     STATUS_SUBMITTED,
+    STATUS_UNKNOWN,
     Balance,
     BrokerError,
     Entrust,
@@ -38,11 +43,29 @@ from broker.base import (
     normalize_status,
     resolve_executor,
 )
-from broker.easytrader_client import EasyTraderClient
+from broker.easytrader_client import ENDPOINTS, EasyTraderClient
 from broker.mock_client import MockBroker
 
 ROOT = Path(__file__).resolve().parents[2]
 STUB_TOKEN = "stub-token"
+
+# 真实服务端方法表(easytrader_server_auth.py / easytrader_api_doc.md):
+# stub 按 (method, path) 路由,方法不符返回 405 —— 端点方法写错必须测红。
+STUB_ROUTES: dict[str, set[str]] = {
+    "/health": {"GET"},
+    "/prepare": {"POST"},
+    "/balance": {"GET"},
+    "/position": {"GET"},
+    "/today_entrusts": {"GET"},
+    "/today_trades": {"GET"},
+    "/buy": {"POST"},
+    "/sell": {"POST"},
+    "/market_buy": {"POST"},
+    "/market_sell": {"POST"},
+    "/cancel_entrust": {"POST"},
+    "/cancel_all_entrusts": {"GET"},
+    "/switch": {"GET"},
+}
 
 
 # ---------------------------------------------------------------- 本地 HTTP stub
@@ -54,6 +77,9 @@ class StubState:
         self.fail_plan: dict[str, list[int]] = {}
         self.calls: list[str] = []
         self.headers: list[tuple[str, dict]] = []
+        self.switch_targets: list[str] = []
+        self.switch_override_active: str | None = None  # 模拟切换后读回与目标不一致
+        self.order_reject: dict | None = None  # 非空时下单返回 200+{"ok": false}
         self.lock = threading.Lock()
 
     def next_entrust(self) -> str:
@@ -77,10 +103,23 @@ class StubHandler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         state: StubState = self.server.stub_state  # type: ignore[attr-defined]
-        path = self.path.split("?", 1)[0]
+        parsed_url = urllib.parse.urlsplit(self.path)
+        path = parsed_url.path
+        query = urllib.parse.parse_qs(parsed_url.query)
         with state.lock:
             state.calls.append(path)
             state.headers.append((path, {key.lower(): value for key, value in self.headers.items()}))
+
+        allowed = STUB_ROUTES.get(path)
+        if allowed is None:
+            self._send(404, {"ok": False, "error": f"unknown path {path}"})
+            return
+        if method not in allowed:
+            # 真实服务端按 methods=[...] 注册,方法不符由框架返回 405。
+            self._send(405, {"ok": False, "error": f"method {method} not allowed on {path}"})
+            return
+
+        with state.lock:
             planned = state.fail_plan.get(path) or []
             forced_status = planned.pop(0) if planned else None
         if forced_status is not None:
@@ -97,6 +136,14 @@ class StubHandler(BaseHTTPRequestHandler):
                 self._send(200, {"ok": True, "service": "easytrader-stub"})
             elif path == "/prepare":
                 self._send(200, {"ok": True, "account_id": "STUB-001"})
+            elif path == "/switch":
+                account = (query.get("account") or [""])[0]
+                state.switch_targets.append(account)
+                if account in ("STUB-001", "STUB-002"):
+                    active = account if state.switch_override_active is None else state.switch_override_active
+                    self._send(200, {"msg": "switched", "active_account": active})
+                else:
+                    self._send(404, {"ok": False, "error": f"account '{account}' not found"})
             elif path == "/balance":
                 self._send(
                     200,
@@ -115,6 +162,9 @@ class StubHandler(BaseHTTPRequestHandler):
             elif path == "/today_trades":
                 self._send(200, {"data": state.fills})
             elif path in ("/buy", "/sell", "/market_buy", "/market_sell"):
+                if state.order_reject is not None:
+                    self._send(200, {"ok": False, **state.order_reject})
+                    return
                 entrust_no = state.next_entrust()
                 order = {
                     "entrust_no": entrust_no,
@@ -129,10 +179,13 @@ class StubHandler(BaseHTTPRequestHandler):
                 state.orders.append(order)
                 self._send(200, {"ok": True, **order})
             elif path == "/cancel_entrust":
+                if state.order_reject is not None:
+                    self._send(200, {"ok": False, **state.order_reject})
+                    return
                 self._send(200, {"ok": True, "entrust_no": payload.get("entrust_no")})
             elif path == "/cancel_all_entrusts":
                 self._send(200, {"ok": True, "cancelled": 1})
-            else:
+            else:  # pragma: no cover - STUB_ROUTES 已覆盖
                 self._send(404, {"ok": False, "error": f"unknown path {path}"})
 
     def do_GET(self) -> None:  # noqa: N802
@@ -210,7 +263,15 @@ def test_contract_balance_and_positions(broker_impl):
     assert all(isinstance(item, Position) for item in positions)
 
 
+def test_contract_switch_account(broker_impl):
+    result = broker_impl.switch_account()
+    assert result["active_account"] == broker_impl.account_id
+    with pytest.raises(BrokerError):
+        broker_impl.switch_account("NOPE-999")
+
+
 def test_contract_order_lifecycle(broker_impl):
+    broker_impl.prepare()  # 写操作前的就绪检查(配置账户时含切账户核验)
     result = broker_impl.buy("159023", 1.10, 100)
     assert isinstance(result, OrderResult)
     assert result.status == STATUS_SUBMITTED
@@ -285,11 +346,14 @@ def test_scenario_03_high_open_no_pullback_tailback(tmp_path):
 
 def test_scenario_04_limit_up_rejected(tmp_path):
     broker = make_mock(tmp_path, "limit_up_reject")
-    with pytest.raises(BrokerError) as exc_info:
-        broker.buy("159023", 1.2353, 8900)
-    assert exc_info.value.code == "limit_up_reject"
-    assert exc_info.value.retryable is False
-    assert broker.today_entrusts() == []
+    result = broker.buy("159023", 1.2353, 8900)
+    assert isinstance(result, OrderResult)
+    assert result.status == STATUS_REJECTED
+    assert result.reject_reason == "limit_up_reject"
+    assert result.filled_amount == 0
+    entrusts = broker.today_entrusts()
+    assert len(entrusts) == 1 and entrusts[0].status == STATUS_REJECTED
+    assert broker.today_trades() == []
 
 
 def test_scenario_05_partial_fill(tmp_path):
@@ -303,14 +367,13 @@ def test_scenario_05_partial_fill(tmp_path):
 
 def test_scenario_06_insufficient_funds(tmp_path):
     broker = make_mock(tmp_path, "insufficient_funds")
-    with pytest.raises(BrokerError) as exc_info:
-        broker.buy("159023", 1.1230, 200000)
-    assert exc_info.value.code == "insufficient_funds"
-    assert exc_info.value.retryable is False
-    assert broker.today_entrusts() == []
+    result = broker.buy("159023", 1.1230, 200000)
+    assert result.status == STATUS_REJECTED
+    assert result.reject_reason == "insufficient_funds"
+    assert broker.today_trades() == []
 
 
-def test_scenario_07_http_5xx_retry(stub):
+def test_scenario_07_http_5xx_retry_with_idempotency_key(stub):
     stub.state.fail_plan["/buy"] = [500, 500]
     client = EasyTraderClient(
         stub.url,
@@ -319,9 +382,72 @@ def test_scenario_07_http_5xx_retry(stub):
         sleep=lambda _seconds: None,
         max_attempts=3,
     )
-    result = client.buy("159023", 1.123, 8900)
+    result = client.buy("159023", 1.123, 8900, client_order_id="20260907-159023-1")
     assert result.status == STATUS_SUBMITTED
     assert stub.state.calls.count("/buy") == 3
+    buy_headers = [headers for path, headers in stub.state.headers if path == "/buy"]
+    assert len(buy_headers) == 3
+    assert all(headers.get("x-client-order-id") == "20260907-159023-1" for headers in buy_headers)
+
+
+@pytest.mark.parametrize(
+    "path,name",
+    [
+        ("/buy", "buy"),
+        ("/sell", "sell"),
+        ("/market_buy", "market_buy"),
+        ("/market_sell", "market_sell"),
+    ],
+)
+def test_post_without_idempotency_key_not_retried(stub, path, name):
+    """下单 POST 无幂等键 → 5xx 只发 1 次(盲重试 = 重复下单)。"""
+    stub.state.fail_plan[path] = [500, 500, 500]
+    client = EasyTraderClient(
+        stub.url,
+        STUB_TOKEN,
+        min_interval=0.0,
+        sleep=lambda _seconds: None,
+        max_attempts=3,
+    )
+    with pytest.raises(BrokerError) as exc_info:
+        if name == "buy":
+            client.buy("159023", 1.123, 8900)
+        elif name == "sell":
+            client.sell("159023", 1.123, 8900)
+        elif name == "market_buy":
+            client.market_buy("159023", 8900)
+        else:
+            client.market_sell("159023", 8900)
+    assert exc_info.value.retryable is True  # 交给执行器决策
+    assert stub.state.calls.count(path) == 1
+
+
+def test_post_cancel_entrust_without_key_not_retried(stub):
+    stub.state.fail_plan["/cancel_entrust"] = [500, 500, 500]
+    client = EasyTraderClient(
+        stub.url,
+        STUB_TOKEN,
+        min_interval=0.0,
+        sleep=lambda _seconds: None,
+        max_attempts=3,
+    )
+    with pytest.raises(BrokerError):
+        client.cancel_entrust("E000001")
+    assert stub.state.calls.count("/cancel_entrust") == 1
+
+
+def test_get_requests_retried(stub):
+    stub.state.fail_plan["/balance"] = [500, 500]
+    client = EasyTraderClient(
+        stub.url,
+        STUB_TOKEN,
+        min_interval=0.0,
+        sleep=lambda _seconds: None,
+        max_attempts=3,
+    )
+    balance = client.balance()
+    assert balance.available_cash == pytest.approx(100000.0)
+    assert stub.state.calls.count("/balance") == 3
 
 
 def test_scenario_07b_4xx_not_retried(stub):
@@ -353,6 +479,202 @@ def test_easytrader_idempotency_header_passed(stub):
     assert buy_headers and buy_headers[0]["x-client-order-id"] == "20260907-159023-1"
 
 
+def _plain_client(stub, account_id: str | None = None) -> EasyTraderClient:
+    return EasyTraderClient(
+        stub.url,
+        STUB_TOKEN,
+        account_id=account_id,
+        min_interval=0.0,
+        sleep=lambda _seconds: None,
+    )
+
+
+# ---------------------------------------------------------------- F2 业务拒绝语义
+@pytest.fixture(params=["mock", "easytrader"])
+def reject_impl(request, tmp_path, stub):
+    if request.param == "mock":
+        yield make_mock(tmp_path, "limit_up_reject")
+        return
+    stub.state.order_reject = {"error": "涨停无法买入"}
+    yield _plain_client(stub)
+
+
+def test_contract_business_rejection_is_order_result(reject_impl):
+    """两侧同一契约:券商拒单 = OrderResult(status=rejected,reject_reason=...),不抛错。"""
+    result = reject_impl.buy("159023", 1.2353, 8900)
+    assert isinstance(result, OrderResult)
+    assert result.status == STATUS_REJECTED
+    assert result.reject_reason
+    assert result.filled_amount == 0
+
+
+def test_easytrader_rejection_keeps_message_and_raw(stub):
+    stub.state.order_reject = {"error": "insufficient funds"}
+    client = _plain_client(stub)
+    result = client.buy("159023", 1.123, 8900)
+    assert result.status == STATUS_REJECTED
+    assert "insufficient funds" in result.message
+    assert result.raw.get("ok") is False
+
+
+def test_mock_sell_without_position_rejected(tmp_path):
+    broker = make_mock(tmp_path, "low_open")
+    result = broker.sell("159023", 1.20, 100)
+    assert result.status == STATUS_REJECTED
+    assert result.reject_reason == "position_insufficient"
+
+
+# ---------------------------------------------------------------- F3 stub 方法表
+def test_stub_route_table_matches_endpoints():
+    for name, (method, path, _auth) in ENDPOINTS.items():
+        assert path in STUB_ROUTES, f"{name} 路径 {path} 不在 stub 路由表"
+        assert method in STUB_ROUTES[path], f"{name} 方法 {method} 与真实服务端方法表不符"
+
+
+def test_cancel_all_uses_get_endpoint(stub):
+    client = _plain_client(stub)
+    assert client.cancel_all() == 1
+    assert stub.state.calls.count("/cancel_all_entrusts") == 1
+
+
+def test_wrong_http_method_for_cancel_all_is_detected(stub, monkeypatch):
+    """方法写错必红:把 cancel_all 改回 POST,严格 stub 返回 405。"""
+    monkeypatch.setitem(
+        easytrader_module.ENDPOINTS, "cancel_all", ("POST", "/cancel_all_entrusts", True)
+    )
+    client = _plain_client(stub)
+    with pytest.raises(BrokerError) as exc_info:
+        client.cancel_all()
+    assert exc_info.value.code == "http_error"
+    assert exc_info.value.raw["status"] == 405
+    assert stub.state.calls.count("/cancel_all_entrusts") == 1
+
+
+# ---------------------------------------------------------------- R2 多账户 /switch
+def test_easytrader_prepare_switches_and_verifies_account(stub):
+    client = _plain_client(stub, "STUB-001")
+    prepared = client.prepare()
+    assert prepared["account_verified"] is True
+    assert prepared["active_account"] == "STUB-001"
+    assert stub.state.switch_targets == ["STUB-001"]
+    assert client.buy("159023", 1.10, 100).status == STATUS_SUBMITTED
+
+
+def test_easytrader_switch_failure_fail_closed(stub):
+    stub.state.fail_plan["/switch"] = [500, 500, 500]
+    client = _plain_client(stub, "STUB-001")
+    with pytest.raises(BrokerError) as exc_info:
+        client.prepare()
+    assert exc_info.value.code == "http_error"
+    with pytest.raises(BrokerError) as order_exc:
+        client.buy("159023", 1.10, 100)
+    assert order_exc.value.code == "account_unverified"
+    assert "/buy" not in stub.state.calls
+
+
+def test_easytrader_switch_mismatch_fail_closed(stub):
+    stub.state.switch_override_active = "STUB-002"
+    client = _plain_client(stub, "STUB-001")
+    with pytest.raises(BrokerError) as exc_info:
+        client.switch_account("STUB-001")
+    assert exc_info.value.code == "account_mismatch"
+
+
+def test_easytrader_switch_response_without_active_fail_closed(stub):
+    stub.state.switch_override_active = ""  # 200 但无 active_account
+    client = _plain_client(stub, "STUB-001")
+    with pytest.raises(BrokerError) as exc_info:
+        client.prepare()
+    assert exc_info.value.code == "account_unverified"
+
+
+def test_easytrader_no_account_prepare_declares_unverified(stub):
+    client = _plain_client(stub)  # 未配置 EXECUTOR_BROKER_ACCOUNT
+    prepared = client.prepare()
+    assert prepared["account_verified"] is False
+    assert "account_note" in prepared
+    assert stub.state.switch_targets == []  # 不切账户
+
+
+def test_easytrader_order_before_prepare_fail_closed(stub):
+    client = _plain_client(stub, "STUB-001")
+    with pytest.raises(BrokerError) as exc_info:
+        client.buy("159023", 1.10, 100)
+    assert exc_info.value.code == "account_unverified"
+    assert "/buy" not in stub.state.calls
+
+
+# ---------------------------------------------------------------- 低分项
+def test_unknown_side_rejected(stub):
+    stub.state.orders.append(
+        {"entrust_no": "E000001", "security": "159023", "side": "weird", "amount": 100, "status": "已报"}
+    )
+    client = _plain_client(stub)
+    with pytest.raises(BrokerError) as exc_info:
+        client.today_entrusts()
+    assert exc_info.value.code == "invalid_side"
+
+
+def test_missing_fill_id_in_trades_rejected(stub):
+    stub.state.fills.append(
+        {"entrust_no": "E000001", "security": "159023", "side": "buy", "price": 1.1, "amount": 100}
+    )
+    client = _plain_client(stub)
+    with pytest.raises(BrokerError) as exc_info:
+        client.today_trades()
+    assert exc_info.value.code == "missing_fill_id"
+
+
+def test_dedupe_fills_requires_fill_id():
+    with pytest.raises(BrokerError) as exc_info:
+        dedupe_fills([Fill(fill_id="", security="159023", side="buy", price=1.1, amount=100)])
+    assert exc_info.value.code == "missing_fill_id"
+
+
+def test_order_status_missing_is_unknown(stub):
+    client = _plain_client(stub)
+    result = client._order_result(
+        {"ok": True, "filled_amount": 100},
+        security="159023",
+        side="buy",
+        amount=100,
+        client_order_id=None,
+    )
+    assert result.status == STATUS_UNKNOWN
+
+
+def test_easytrader_rejected_reason_from_ok_false(stub):
+    client = _plain_client(stub)
+    result = client._order_result(
+        {"ok": False, "error": "insufficient funds"},
+        security="159023",
+        side="buy",
+        amount=100,
+        client_order_id=None,
+    )
+    assert result.status == STATUS_REJECTED
+    assert result.reject_reason == "broker_rejected"
+    assert "insufficient funds" in result.message
+
+
+@pytest.mark.parametrize("bad_price", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_price_rejected_mock(tmp_path, bad_price):
+    broker = make_mock(tmp_path, "low_open")
+    with pytest.raises(BrokerError) as exc_info:
+        broker.buy("159023", bad_price, 100)
+    assert exc_info.value.code == "invalid_request"
+    assert broker.today_entrusts() == []
+
+
+@pytest.mark.parametrize("bad_price", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_price_rejected_easytrader(stub, bad_price):
+    client = _plain_client(stub)
+    with pytest.raises(BrokerError) as exc_info:
+        client.buy("159023", bad_price, 100)
+    assert exc_info.value.code == "invalid_request"
+    assert "/buy" not in stub.state.calls
+
+
 def test_scenario_08_cancel_success_then_failure(tmp_path):
     broker = make_mock(tmp_path, "cancel_success_failure")
     result = broker.buy("159023", 1.1230, 8900)
@@ -361,13 +683,13 @@ def test_scenario_08_cancel_success_then_failure(tmp_path):
     cancelled = broker.cancel_entrust(result.entrust_no)
     assert cancelled.status == STATUS_CANCELLED
 
-    with pytest.raises(BrokerError) as exc_info:
-        broker.cancel_entrust(result.entrust_no)
-    assert exc_info.value.code == "cancel_rejected"
+    again = broker.cancel_entrust(result.entrust_no)
+    assert again.status == STATUS_REJECTED
+    assert again.reject_reason == "cancel_rejected"
 
-    with pytest.raises(BrokerError) as missing:
-        broker.cancel_entrust("MB_NOT_EXIST")
-    assert missing.value.code == "entrust_not_found"
+    missing = broker.cancel_entrust("MB_NOT_EXIST")
+    assert missing.status == STATUS_REJECTED
+    assert missing.reject_reason == "entrust_not_found"
 
 
 def test_scenario_09_duplicate_reports_deduped(tmp_path):

@@ -10,7 +10,11 @@
 ----
 - 金额单位:人民币元(float);数量单位:ETF 份额(int,整手由调用方保证)。
 - ``amount`` 在所有买卖方法里都表示「委托份额」,不是金额。
-- 所有方法失败抛 ``BrokerError``,不吞异常、不返回 None 表示失败。
+- **失败语义分两类**:
+  ① 券商**明确拒单/拒绝撤单**(业务拒绝,如涨停、资金不足、持仓不足、废单、撤单被拒)
+     → 返回 ``OrderResult(status="rejected", reject_reason=<code>)``,**不抛异常**;
+  ② 本地参数校验、传输/网络、超时、鉴权、协议(非 JSON)、配置错误
+     → 抛 ``BrokerError``,不吞异常、不返回 None 表示失败。
 - 返回的 dataclass 同时保留 ``raw``(券商原始响应),供对账与排障。
 - 字段命名对齐账本未来列:``executor_order_id/executor_fill_id/client_status``
   分别对应 ``OrderResult.broker_order_id / Fill.fill_id / *.client_status``。
@@ -125,6 +129,7 @@ class OrderResult:
     entrust_no: str | None = None
     client_status: str | None = None
     client_order_id: str | None = None
+    reject_reason: str | None = None
     message: str = ""
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
@@ -184,14 +189,24 @@ class Balance:
 
 
 def dedupe_fills(fills: list[Fill]) -> list[Fill]:
-    """按 fill_id 去重(应对券商重复回报)。首次出现者保留,顺序不变。"""
+    """按 fill_id 去重(应对券商重复回报)。首次出现者保留,顺序不变。
+
+    缺 ``fill_id`` 时**显式报错**,不用「列表下标」等不稳定键兜底 —— 下标会随
+    回报顺序变化,静默去重漏单/重单都是对账事故。调用方要先去修数据源。
+    """
     seen: set[str] = set()
     out: list[Fill] = []
     for fill in fills:
-        key = fill.fill_id or f"{fill.entrust_no}|{fill.security}|{fill.price}|{fill.amount}"
-        if key in seen:
+        if not (fill.fill_id or "").strip():
+            raise BrokerError(
+                "missing_fill_id",
+                "成交回报缺 fill_id,无法稳定去重",
+                retryable=False,
+                raw={"entrust_no": fill.entrust_no, "security": fill.security},
+            )
+        if fill.fill_id in seen:
             continue
-        seen.add(key)
+        seen.add(fill.fill_id)
         out.append(fill)
     return out
 
@@ -202,7 +217,19 @@ class BrokerClient(ABC):
 
     @abstractmethod
     def prepare(self) -> dict[str, Any]:
-        """就绪检查(登录态/账户可用性)。返回诊断 dict,不可用抛 BrokerError。"""
+        """就绪检查(登录态/账户可用性)。返回诊断 dict,不可用抛 BrokerError。
+
+        配置了目标账户(``EXECUTOR_BROKER_ACCOUNT``)时,实现必须在此完成
+        「切到目标账户 + 读回核验」;切换失败或无法核验 = fail-closed 抛 BrokerError。
+        """
+
+    @abstractmethod
+    def switch_account(self, account: str | None = None) -> dict[str, Any]:
+        """切换到指定资金账号并读回核验(真实客户端对应 ``GET /switch``)。
+
+        ``account`` 缺省用构造时的 ``account_id``。返回券商的切换结果 dict;
+        切换失败、目标账户不存在、或读回账户与目标不一致 → 抛 BrokerError。
+        """
 
     @abstractmethod
     def health(self) -> dict[str, Any]:
@@ -268,7 +295,7 @@ class BrokerClient(ABC):
 
     @abstractmethod
     def cancel_entrust(self, entrust_no: str) -> OrderResult:
-        """按委托号撤单。失败(不存在/已成交)抛 BrokerError。"""
+        """按委托号撤单。券商拒绝(不存在/已成交/已撤)→ ``OrderResult(status=rejected)``。"""
 
     @abstractmethod
     def cancel_all(self) -> int:

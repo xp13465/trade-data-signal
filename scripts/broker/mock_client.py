@@ -8,7 +8,9 @@
 - 限价买 ``price``:O <= price → 按 O 成交(decision A);否则 L <= price → 按 price
   成交(decision B);否则保持 submitted(等 14:55 market_buy 兜底,decision C)。
 - 市价买/卖:按场景 ``tail_price``(14:55 价)成交。
-- 涨停(``limit_up_price``)拒买;资金不足拒单;``fill_cap_shares`` 模拟部分成交。
+- 涨停(``limit_up_price``)拒买、资金不足、持仓不足 → **业务拒绝**:落一条
+  ``status=rejected`` 的委托并返回 ``OrderResult(status=rejected, reject_reason=<code>)``,
+  不抛异常(与 EasyTraderClient 同语义);``fill_cap_shares`` 模拟部分成交。
 - 状态持久化到 ``data/mock_broker_state.json``(可用 ``--reset`` 回到初始 10 万)。
 
 确定性
@@ -27,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import sys
 import tempfile
@@ -133,7 +136,10 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _round_price(value: float) -> float:
-    return round(float(value), 4)
+    value = float(value)
+    if not math.isfinite(value):
+        raise BrokerError("invalid_request", f"price 必须为有限数,收到 {value!r}")
+    return round(value, 4)
 
 
 class MockBroker(BrokerClient):
@@ -227,10 +233,23 @@ class MockBroker(BrokerClient):
         return {
             "ok": True,
             "account_id": self.account_id,
+            "account_verified": True,  # Mock 单账户,构造即绑定,无需切换
             "scenario": self.scenario_name,
             "date": self.date,
             "state_path": str(self.state_path),
         }
+
+    def switch_account(self, account: str | None = None) -> dict[str, Any]:
+        """Mock 单账户:只接受自身账户号,其他账户显式拒绝(fail-closed)。"""
+        target = str(account if account is not None else self.account_id).strip()
+        if target != self.account_id:
+            raise BrokerError(
+                "account_mismatch",
+                f"MockBroker 固定账户 {self.account_id},拒绝切到 {target!r}",
+                retryable=False,
+                raw={"target": target, "account_id": self.account_id},
+            )
+        return {"ok": True, "msg": "switched", "active_account": self.account_id}
 
     def health(self) -> dict[str, Any]:
         return {
@@ -318,24 +337,50 @@ class MockBroker(BrokerClient):
     def _validate_order(self, security: str, amount: int, price: float | None = None) -> None:
         if not (security or "").strip():
             raise BrokerError("invalid_request", "security 不能为空")
-        if int(amount) <= 0:
-            raise BrokerError("invalid_request", f"amount 必须为正份额,收到 {amount}")
-        if price is not None and float(price) <= 0:
-            raise BrokerError("invalid_request", f"price 必须为正数,收到 {price}")
+        try:
+            amount_int = int(amount)
+        except (TypeError, ValueError) as exc:
+            raise BrokerError("invalid_request", f"amount 非整数: {amount!r}") from exc
+        if amount_int <= 0:
+            raise BrokerError("invalid_request", f"amount 必须为正份额,收到 {amount!r}")
+        if price is not None:
+            try:
+                price_float = float(price)
+            except (TypeError, ValueError) as exc:
+                raise BrokerError("invalid_request", f"price 非数值: {price!r}") from exc
+            if not math.isfinite(price_float) or price_float <= 0:
+                raise BrokerError("invalid_request", f"price 必须为有限正数,收到 {price!r}")
 
-    def _reject_reason(self, side: str, price: float | None) -> None:
-        reason = self.scenario.get("buy_rejected") if side == "buy" else None
-        if reason == "limit_up":
-            raise BrokerError(
-                "limit_up_reject",
-                "涨停无法买入",
-                retryable=False,
-                raw={
-                    "limit_up_price": self.scenario.get("limit_up_price"),
-                    "price": price,
-                    "security": self.scenario_name,
-                },
-            )
+    def _buy_reject_reason(self, side: str) -> str | None:
+        """返回券商业务拒绝码(=OrderResult.reject_reason),None 表示可继续。"""
+        if side == "buy" and self.scenario.get("buy_rejected") == "limit_up":
+            return "limit_up_reject"
+        return None
+
+    def _reject(
+        self,
+        *,
+        security: str,
+        side: str,
+        price: float | None,
+        amount: int,
+        client_order_id: str | None,
+        code: str,
+        message: str,
+    ) -> OrderResult:
+        """券商业务拒绝:落一条 status=rejected 的委托并返回 OrderResult(不抛错)。"""
+        return self._record(
+            security=security,
+            side=side,
+            price=price,
+            amount=amount,
+            status=STATUS_REJECTED,
+            filled_amount=0,
+            filled_price=None,
+            client_order_id=client_order_id,
+            message=message,
+            reject_reason=code,
+        )
 
     def _cap_fill(self, amount: int) -> tuple[int, str]:
         cap = self.scenario.get("fill_cap_shares")
@@ -343,15 +388,8 @@ class MockBroker(BrokerClient):
             return int(cap), STATUS_PARTIAL
         return int(amount), STATUS_FILLED
 
-    def _check_cash(self, required: float) -> None:
-        cash = float(self.state.get("cash", 0.0))
-        if required > cash + 1e-9:
-            raise BrokerError(
-                "insufficient_funds",
-                f"可用资金不足: 需要 {required:.2f}, 可用 {cash:.2f}",
-                retryable=False,
-                raw={"required": round(required, 4), "available": round(cash, 4)},
-            )
+    def _has_cash(self, required: float) -> bool:
+        return required <= float(self.state.get("cash", 0.0)) + 1e-9
 
     def _apply_buy_fill(self, security: str, fill_price: float, fill_amount: int) -> None:
         cost = fill_price * fill_amount
@@ -406,6 +444,7 @@ class MockBroker(BrokerClient):
         filled_price: float | None,
         client_order_id: str | None,
         message: str = "",
+        reject_reason: str | None = None,
     ) -> OrderResult:
         entrust_no = self._next_id("MB")
         now = _now()
@@ -421,6 +460,7 @@ class MockBroker(BrokerClient):
             "filled_price": None if filled_price is None else _round_price(filled_price),
             "status": status,
             "client_order_id": client_order_id,
+            "reject_reason": reject_reason,
             "message": message,
             "created_at": now,
             "updated_at": now,
@@ -458,6 +498,7 @@ class MockBroker(BrokerClient):
             entrust_no=str(order["entrust_no"]),
             client_status=str(order.get("status", "")),
             client_order_id=order.get("client_order_id"),
+            reject_reason=order.get("reject_reason"),
             message=str(order.get("message") or ""),
         )
 
@@ -495,8 +536,29 @@ class MockBroker(BrokerClient):
         existing = self._find_idempotent(client_order_id)
         if existing:
             return self._order_result(existing)
-        self._reject_reason("buy", float(price))
-        self._check_cash(float(price) * int(amount))
+        reject_code = self._buy_reject_reason("buy")
+        if reject_code:
+            return self._reject(
+                security=security,
+                side="buy",
+                price=float(price),
+                amount=int(amount),
+                client_order_id=client_order_id,
+                code=reject_code,
+                message="涨停无法买入",
+            )
+        required = float(price) * int(amount)
+        if not self._has_cash(required):
+            cash = float(self.state.get("cash", 0.0))
+            return self._reject(
+                security=security,
+                side="buy",
+                price=float(price),
+                amount=int(amount),
+                client_order_id=client_order_id,
+                code="insufficient_funds",
+                message=f"可用资金不足: 需要 {required:.2f}, 可用 {cash:.2f}",
+            )
         fill_price, status = self._limit_fill_price("buy", float(price))
         filled_amount = 0
         if fill_price is not None:
@@ -527,11 +589,15 @@ class MockBroker(BrokerClient):
             return self._order_result(existing)
         position = self.state["positions"].get(security)
         if not position or int(position.get("available_amount", 0)) < int(amount):
-            raise BrokerError(
-                "position_insufficient",
-                f"{security} 可用持仓不足",
-                retryable=False,
-                raw={"security": security, "amount": int(amount)},
+            available = int((position or {}).get("available_amount", 0))
+            return self._reject(
+                security=security,
+                side="sell",
+                price=float(price),
+                amount=int(amount),
+                client_order_id=client_order_id,
+                code="position_insufficient",
+                message=f"{security} 可用持仓 {available} < 卖出 {int(amount)}",
             )
         fill_price, status = self._limit_fill_price("sell", float(price))
         filled_amount = 0
@@ -562,18 +628,43 @@ class MockBroker(BrokerClient):
             return self._order_result(existing)
         tail_price = float(self.scenario.get("tail_price") or self.scenario["close"])
         if side == "buy":
-            self._reject_reason("buy", None)
-            self._check_cash(tail_price * int(amount))
+            reject_code = self._buy_reject_reason("buy")
+            if reject_code:
+                return self._reject(
+                    security=security,
+                    side="buy",
+                    price=tail_price,
+                    amount=int(amount),
+                    client_order_id=client_order_id,
+                    code=reject_code,
+                    message="涨停无法买入",
+                )
+            required = tail_price * int(amount)
+            if not self._has_cash(required):
+                cash = float(self.state.get("cash", 0.0))
+                return self._reject(
+                    security=security,
+                    side="buy",
+                    price=tail_price,
+                    amount=int(amount),
+                    client_order_id=client_order_id,
+                    code="insufficient_funds",
+                    message=f"可用资金不足: 需要 {required:.2f}, 可用 {cash:.2f}",
+                )
             filled_amount, status = self._cap_fill(int(amount))
             self._apply_buy_fill(security, tail_price, filled_amount)
         else:
             position = self.state["positions"].get(security)
             if not position or int(position.get("available_amount", 0)) < int(amount):
-                raise BrokerError(
-                    "position_insufficient",
-                    f"{security} 可用持仓不足",
-                    retryable=False,
-                    raw={"security": security, "amount": int(amount)},
+                available = int((position or {}).get("available_amount", 0))
+                return self._reject(
+                    security=security,
+                    side="sell",
+                    price=tail_price,
+                    amount=int(amount),
+                    client_order_id=client_order_id,
+                    code="position_insufficient",
+                    message=f"{security} 可用持仓 {available} < 卖出 {int(amount)}",
                 )
             filled_amount, status = self._cap_fill(int(amount))
             self._apply_sell_fill(security, tail_price, filled_amount)
@@ -615,21 +706,32 @@ class MockBroker(BrokerClient):
                 continue
             status = str(order.get("status", ""))
             if status in (STATUS_FILLED, STATUS_CANCELLED, STATUS_REJECTED):
-                raise BrokerError(
-                    "cancel_rejected",
-                    f"委托 {entrust_no} 状态 {status},不可撤",
-                    retryable=False,
-                    raw={"entrust_no": entrust_no, "status": status},
+                # 券商拒绝撤单 = 业务拒绝,用 rejected 承载(与 EasyTraderClient 一致)。
+                return OrderResult(
+                    security=str(order.get("security") or ""),
+                    side="cancel",
+                    status=STATUS_REJECTED,
+                    amount=int(order.get("amount", 0)),
+                    price=order.get("price"),
+                    broker_account=self.account_id,
+                    broker_order_id=str(order.get("broker_order_id") or entrust_no),
+                    entrust_no=entrust_no,
+                    reject_reason="cancel_rejected",
+                    message=f"委托 {entrust_no} 状态 {status},不可撤",
                 )
             order["status"] = STATUS_CANCELLED
             order["updated_at"] = _now()
             self._save()
             return self._order_result(order)
-        raise BrokerError(
-            "entrust_not_found",
-            f"未找到委托 {entrust_no}",
-            retryable=False,
-            raw={"entrust_no": entrust_no},
+        return OrderResult(
+            security="",
+            side="cancel",
+            status=STATUS_REJECTED,
+            amount=0,
+            broker_account=self.account_id,
+            entrust_no=entrust_no,
+            reject_reason="entrust_not_found",
+            message=f"未找到委托 {entrust_no}",
         )
 
     def cancel_all(self) -> int:

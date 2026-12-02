@@ -10,7 +10,11 @@ PRD §1.1/§4.5 的端点表与 Node/HTTP 常规约定落地,字段兼容层见�
 - 节流:两次 HTTP 调用间隔 ≥ ``min_interval``(默认 1.0s,对齐同花顺 GUI 节流)。
 - 超时:单次请求 ``timeout`` 秒(默认 10s)。
 - 有界重试:仅 ``retryable`` 错误(网络/超时/5xx/429)重试,默认最多 3 次,
-  指数退避 ``backoff * 2**(n-1)``;4xx/业务拒绝不重试。
+  指数退避 ``backoff * 2**(n-1)``;4xx 不重试。**POST 写操作默认不自动重试**
+  (下单非幂等,超时/5xx 时服务端可能已受理,盲重试 = 重复下单);仅当请求带
+  ``X-Client-Order-Id``(幂等键)且端点属于 ``RETRY_WITH_IDEMPOTENCY_KEY`` 时才允许有界重试。
+- 多账户:配置 ``account_id`` 时 ``prepare()`` 先 ``GET /switch`` 切目标账户并读回核验,
+  失败/无法核验 fail-closed;核验前拒绝任何写操作(下单/撤单)。
 - 零外部依赖:只用标准库 urllib(7 级阶梯:标准库优先;CI 未装 requests)。
 
 测试纪律:单测一律用 127.0.0.1 本地 HTTP stub,绝不向真实券商地址发请求。
@@ -18,9 +22,11 @@ PRD §1.1/§4.5 的端点表与 Node/HTTP 常规约定落地,字段兼容层见�
 from __future__ import annotations
 
 import json
+import math
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Mapping
 
@@ -53,8 +59,13 @@ ENDPOINTS: dict[str, tuple[str, str, bool]] = {
     "market_buy": ("POST", "/market_buy", True),
     "market_sell": ("POST", "/market_sell", True),
     "cancel_entrust": ("POST", "/cancel_entrust", True),
-    "cancel_all": ("POST", "/cancel_all_entrusts", True),
+    # 真实服务端只注册 GET(easytrader_server_auth.py:2848 + api_doc §4.8.2)
+    "cancel_all": ("GET", "/cancel_all_entrusts", True),
+    "switch": ("GET", "/switch", True),
 }
+
+# 只有带幂等键时才允许重试的 POST 写端点(其余 POST 一律单发,防重复下单)。
+RETRY_WITH_IDEMPOTENCY_KEY = frozenset({"buy", "sell", "market_buy", "market_sell"})
 
 
 def _first(payload: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -83,10 +94,18 @@ def _as_int(value: Any, default: int = 0) -> int:
 
 
 def _as_side(value: Any) -> str:
+    """买卖方向归一。未知方向**显式报错**,绝不默认 sell(方向反转 = 事故)。"""
     text = str(value or "").strip().lower()
-    if text in {"buy", "b", "1", "买入", "买"}:
+    if text in {"buy", "b", "1", "买入", "买", "证券买入"}:
         return "buy"
-    return "sell"
+    if text in {"sell", "s", "2", "卖出", "卖", "证券卖出"}:
+        return "sell"
+    raise BrokerError(
+        "invalid_side",
+        f"无法识别的买卖方向 {value!r}",
+        retryable=False,
+        raw={"side": value},
+    )
 
 
 def _rows(payload: Any, *keys: str) -> list[dict[str, Any]]:
@@ -145,6 +164,7 @@ class EasyTraderClient(BrokerClient):
         self._clock = clock
         self._sleep = sleep
         self._last_request_at: float | None = None
+        self._account_verified = False
         self.call_count = 0  # 测试观测用:真实 HTTP 尝试次数
 
     # ------------------------------------------------------------ HTTP 基础
@@ -231,12 +251,21 @@ class EasyTraderClient(BrokerClient):
         payload: Mapping[str, Any] | None = None,
         *,
         client_order_id: str | None = None,
+        query: Mapping[str, Any] | None = None,
     ) -> Any:
         try:
             http_method, path, auth = ENDPOINTS[name]
         except KeyError as exc:  # pragma: no cover - 编程错误
             raise BrokerError("invalid_request", f"未知端点 {name}") from exc
+        if query:
+            path = f"{path}?{urllib.parse.urlencode(query)}"
         extra_headers = {"X-Client-Order-Id": client_order_id} if client_order_id else None
+
+        # 写操作幂等策略:GET 可重试;POST 只有带幂等键且端点在白名单才允许重试,
+        # 其余 POST 单发(超时/5xx 交给执行器决策,不在适配层盲重试)。
+        retry_allowed = http_method == "GET" or (
+            client_order_id is not None and name in RETRY_WITH_IDEMPOTENCY_KEY
+        )
 
         last_error: BrokerError | None = None
         for attempt in range(1, self.max_attempts + 1):
@@ -245,7 +274,7 @@ class EasyTraderClient(BrokerClient):
                 return self._http_once(http_method, path, payload, auth, extra_headers)
             except BrokerError as exc:
                 last_error = exc
-                if not exc.retryable or attempt >= self.max_attempts:
+                if not exc.retryable or not retry_allowed or attempt >= self.max_attempts:
                     raise
                 self._sleep(self.backoff * (2 ** (attempt - 1)))
         assert last_error is not None
@@ -253,9 +282,10 @@ class EasyTraderClient(BrokerClient):
 
     # ------------------------------------------------------------ 查询
     def prepare(self) -> dict[str, Any]:
+        """就绪检查;配置了目标账户时切账户并读回核验(fail-closed)。"""
         parsed = self._request("prepare", {})
         if not isinstance(parsed, dict):
-            return {"ok": True, "raw": parsed}
+            parsed = {"ok": True, "raw": parsed}
         if parsed.get("ok") is False or parsed.get("success") is False:
             raise BrokerError(
                 "prepare_failed",
@@ -263,7 +293,75 @@ class EasyTraderClient(BrokerClient):
                 retryable=False,
                 raw=parsed,
             )
-        return parsed
+        result = dict(parsed)
+        if self.account_id:
+            switched = self.switch_account(self.account_id)
+            result["account_verified"] = True
+            result["active_account"] = switched.get("active_account")
+        else:
+            result.setdefault("account_verified", False)
+            result["account_note"] = (
+                "未配置 EXECUTOR_BROKER_ACCOUNT:跳过账户切换/核验,调用方须自行保证活跃账户正确"
+            )
+        return result
+
+    def switch_account(self, account: str | None = None) -> dict[str, Any]:
+        """``GET /switch?account=...`` 切目标资金账号,并读回 ``active_account`` 核验。"""
+        target = str(account if account is not None else (self.account_id or "")).strip()
+        if not target:
+            raise BrokerError(
+                "config_missing",
+                "switch_account 需要资金账号",
+                retryable=False,
+                raw={"missing": ["EXECUTOR_BROKER_ACCOUNT"]},
+            )
+        parsed = self._request("switch", query={"account": target})
+        row = parsed if isinstance(parsed, dict) else {}
+        active = str(_first(row, "active_account", "account", default="") or "").strip()
+        if not active:
+            raise BrokerError(
+                "account_unverified",
+                f"切账户 {target} 的响应缺 active_account,无法核验",
+                retryable=False,
+                raw=row,
+            )
+        if active != target:
+            raise BrokerError(
+                "account_mismatch",
+                f"切账户目标 {target},读回 {active}",
+                retryable=False,
+                raw={"target": target, "active": active},
+            )
+        self._account_verified = self.account_id is not None and target == self.account_id
+        return dict(row, active_account=active)
+
+    def _require_verified_account(self) -> None:
+        """配置了目标账户但未经 prepare()/switch_account() 读回核验时,拒绝写操作。"""
+        if self.account_id and not self._account_verified:
+            raise BrokerError(
+                "account_unverified",
+                "目标账户未经 prepare()/switch_account() 读回核验,拒绝下单/撤单(fail-closed)",
+                retryable=False,
+                raw={"account_id": self.account_id},
+            )
+
+    def _validate_order(self, security: str, amount: int, price: float | None = None) -> None:
+        """本地参数校验:空代码、非正份额、非正/非有限价格(NaN/Infinity)一律拒绝。"""
+        if not (security or "").strip():
+            raise BrokerError("invalid_request", "security 不能为空")
+        try:
+            amount_int = int(amount)
+        except (TypeError, ValueError) as exc:
+            raise BrokerError("invalid_request", f"amount 非整数: {amount!r}") from exc
+        if amount_int <= 0:
+            raise BrokerError("invalid_request", f"amount 必须为正份额,收到 {amount!r}")
+        if price is not None:
+            try:
+                price_float = float(price)
+            except (TypeError, ValueError) as exc:
+                raise BrokerError("invalid_request", f"price 非数值: {price!r}") from exc
+            if not math.isfinite(price_float) or price_float <= 0:
+                raise BrokerError("invalid_request", f"price 必须为有限正数,收到 {price!r}")
 
     def health(self) -> dict[str, Any]:
         parsed = self._request("health")
@@ -329,7 +427,7 @@ class EasyTraderClient(BrokerClient):
                 Entrust(
                     entrust_no=str(_first(row, "entrust_no", "委托编号", "合同编号", "order_id", default="")),
                     security=str(_first(row, "security", "证券代码", "stock_code", "code", default="")),
-                    side=_as_side(_first(row, "side", "买卖标志", "entrust_bs", "type", default="buy")),
+                    side=_as_side(_first(row, "side", "买卖标志", "entrust_bs", "type", default=None)),
                     price=_as_float(_first(row, "price", "委托价格", "entrust_price")),
                     amount=_as_int(_first(row, "amount", "委托数量", "entrust_amount", default=0)),
                     filled_amount=_as_int(
@@ -346,17 +444,23 @@ class EasyTraderClient(BrokerClient):
     def today_trades(self) -> list[Fill]:
         parsed = self._request("today_trades")
         out: list[Fill] = []
-        for index, row in enumerate(_rows(parsed, "trades")):
+        for row in _rows(parsed, "trades"):
             fill_id = _first(row, "fill_id", "成交编号", "trade_id", "deal_no")
             entrust_no = _first(row, "entrust_no", "委托编号", "order_id")
             if not fill_id:
-                fill_id = f"{entrust_no or 'NA'}-{index}"
+                # 不拿「列表下标」兜底:顺序一变去重就失效(漏单/重单)。
+                raise BrokerError(
+                    "missing_fill_id",
+                    "成交回报缺 fill_id,无法稳定去重",
+                    retryable=False,
+                    raw={"entrust_no": entrust_no, "row": row},
+                )
             out.append(
                 Fill(
                     fill_id=str(fill_id),
                     entrust_no=None if entrust_no is None else str(entrust_no),
                     security=str(_first(row, "security", "证券代码", "stock_code", "code", default="")),
-                    side=_as_side(_first(row, "side", "买卖标志", "entrust_bs", "type", default="buy")),
+                    side=_as_side(_first(row, "side", "买卖标志", "entrust_bs", "type", default=None)),
                     price=_as_float(_first(row, "price", "成交价格", "trade_price")) or 0.0,
                     amount=_as_int(_first(row, "amount", "成交数量", "trade_amount", default=0)),
                     filled_at=_first(row, "filled_at", "成交时间", "trade_time"),
@@ -374,15 +478,18 @@ class EasyTraderClient(BrokerClient):
         ok = row.get("ok", row.get("success", True))
         raw_status = _first(row, "status", "委托状态", "entrust_status", default=None)
         status = normalize_status(raw_status)
+        reject_reason: str | None = None
         if status == STATUS_UNKNOWN:
             if ok is False:
+                # 券商明确拒单 = 业务拒绝,统一用 status=rejected 承载(不抛错)。
                 status = STATUS_REJECTED
-            elif _as_int(_first(row, "filled_amount", "成交数量", "entrust_done_amount", default=0)) > 0:
-                status = STATUS_FILLED
-            else:
-                status = STATUS_SUBMITTED
+                reject_reason = str(row.get("code") or row.get("error_code") or "broker_rejected")
+            # 状态缺失(ok 也不为 False)时保持 unknown:不拿 filled_amount 反推 filled,
+            # 部分成交/以成交回报为准,避免误报「全部成交」。
         if status == STATUS_REJECTED and ok is False and not row.get("message"):
             row = dict(row, message=row.get("error") or row.get("msg") or "broker rejected")
+        if status == STATUS_REJECTED and reject_reason is None:
+            reject_reason = str(row.get("code") or row.get("error_code") or "broker_rejected")
         entrust_no = _first(row, "entrust_no", "委托编号", "order_id", "contract_no")
         broker_order_id = _first(row, "broker_order_id", "order_id", "委托编号", "entrust_no", default=entrust_no)
         return OrderResult(
@@ -400,7 +507,8 @@ class EasyTraderClient(BrokerClient):
             entrust_no=None if entrust_no is None else str(entrust_no),
             client_status=None if raw_status is None else str(raw_status),
             client_order_id=client_order_id,
-            message=str(row.get("message") or row.get("msg") or ""),
+            reject_reason=reject_reason,
+            message=str(row.get("message") or row.get("msg") or row.get("error") or ""),
             raw=row,
         )
 
@@ -412,6 +520,8 @@ class EasyTraderClient(BrokerClient):
         *,
         client_order_id: str | None = None,
     ) -> OrderResult:
+        self._validate_order(security, amount, price)
+        self._require_verified_account()
         return self._order_result(
             self._request(
                 "buy",
@@ -432,6 +542,8 @@ class EasyTraderClient(BrokerClient):
         *,
         client_order_id: str | None = None,
     ) -> OrderResult:
+        self._validate_order(security, amount, price)
+        self._require_verified_account()
         return self._order_result(
             self._request(
                 "sell",
@@ -451,6 +563,8 @@ class EasyTraderClient(BrokerClient):
         *,
         client_order_id: str | None = None,
     ) -> OrderResult:
+        self._validate_order(security, amount)
+        self._require_verified_account()
         return self._order_result(
             self._request(
                 "market_buy",
@@ -470,6 +584,8 @@ class EasyTraderClient(BrokerClient):
         *,
         client_order_id: str | None = None,
     ) -> OrderResult:
+        self._validate_order(security, amount)
+        self._require_verified_account()
         return self._order_result(
             self._request(
                 "market_sell",
@@ -485,13 +601,22 @@ class EasyTraderClient(BrokerClient):
     def cancel_entrust(self, entrust_no: str) -> OrderResult:
         if not (entrust_no or "").strip():
             raise BrokerError("invalid_request", "cancel_entrust 需要 entrust_no")
+        self._require_verified_account()
         parsed = self._request("cancel_entrust", {"entrust_no": entrust_no})
         row = parsed if isinstance(parsed, dict) else {}
         if row.get("ok") is False or row.get("success") is False:
-            raise BrokerError(
-                "cancel_rejected",
-                str(row.get("message") or row.get("msg") or "撤单被拒绝"),
-                retryable=False,
+            # 券商拒绝撤单 = 业务拒绝,用 rejected 承载(与 MockBroker 一致)。
+            return OrderResult(
+                security=str(_first(row, "security", "证券代码", default="")),
+                side="cancel",
+                status=STATUS_REJECTED,
+                amount=_as_int(_first(row, "amount", "委托数量", default=0)),
+                price=_as_float(_first(row, "price", "委托价格")),
+                broker_account=self.account_id,
+                broker_order_id=str(_first(row, "broker_order_id", "entrust_no", default=entrust_no)),
+                entrust_no=str(_first(row, "entrust_no", default=entrust_no)),
+                reject_reason=str(row.get("code") or row.get("error_code") or "cancel_rejected"),
+                message=str(row.get("message") or row.get("msg") or row.get("error") or "撤单被拒绝"),
                 raw=row,
             )
         return OrderResult(
@@ -508,12 +633,18 @@ class EasyTraderClient(BrokerClient):
         )
 
     def cancel_all(self) -> int:
-        parsed = self._request("cancel_all", {})
+        """GET /cancel_all_entrusts。返回撤单数。
+
+        注意:返回 int 无法承载 rejected;券商整体拒绝撤单时仍抛
+        ``BrokerError(cancel_rejected)``(契约 §2.3 已写明该例外)。
+        """
+        self._require_verified_account()
+        parsed = self._request("cancel_all")
         if isinstance(parsed, dict):
             if parsed.get("ok") is False or parsed.get("success") is False:
                 raise BrokerError(
                     "cancel_rejected",
-                    str(parsed.get("message") or "全部撤单被拒绝"),
+                    str(parsed.get("message") or parsed.get("error") or "全部撤单被拒绝"),
                     retryable=False,
                     raw=parsed,
                 )
