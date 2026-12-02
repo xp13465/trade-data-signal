@@ -380,6 +380,15 @@ def stage_confirm(args, config, today, doc, plan, broker, prices, *, write: bool
             amount = sum(int(getattr(f, "amount", 0) or 0) for f in trades)
             value = sum(float(getattr(f, "price", 0) or 0) * int(getattr(f, "amount", 0) or 0) for f in trades)
             avg = round(value / amount, 4) if amount else None
+            planned = int(step2.get("shares_planned")
+                          or (find_step(doc, today, 1, etf) or {}).get("shares_planned") or 0)
+            if planned and amount < planned:
+                log(f"[decision A] {etf} 部分成交 amount={amount}/{planned} avg_price={avg} → 等尾盘兜底")
+                if write:
+                    _mark_step(doc, step2, "partial_filled", note="confirm: 部分成交,待 14:55 兜底",
+                               price=avg, shares=amount, stage="confirm")
+                    updated += 1
+                continue
             log(f"[decision A] {etf} 已成交 amount={amount} avg_price={avg} → filled")
             if write:
                 _mark_step(doc, step2, "filled", note="confirm: 查 today_trades 已成交",
@@ -419,6 +428,8 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             continue
         if active.get("status") in ("filled", "done", "tailback", "failed", "skipped"):
             log(f"[decision C] {etf} 已终态({active.get('status')}) → 无事")
+            if write and step3 is not None and step3.get("status") == "pending":
+                _mark_step(doc, step3, "skipped", note="已成交/已终态,尾盘无需兜底", stage="tail")
             continue
         if active.get("status") not in ("submitted", "partial_filled"):
             log(f"[decision C] {etf} 未挂单(status={active.get('status')}) → 不兜底")
@@ -426,18 +437,22 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
 
         if broker is not None:
             trades = [f for f in broker.today_trades() if getattr(f, "security", None) == etf]
-            if trades and active.get("status") != "filled":
-                log(f"[decision C] {etf} 已成交 → 无事")
+            filled_amount = sum(int(getattr(f, "amount", 0) or 0) for f in trades)
+            filled_value = sum(float(getattr(f, "price", 0) or 0) * int(getattr(f, "amount", 0) or 0)
+                               for f in trades)
+            planned = int(active.get("shares_planned") or 0)
+            if trades and (not planned or filled_amount >= planned):
+                log(f"[decision C] {etf} 已全部成交 → 无事")
                 if write:
-                    amount = sum(int(getattr(f, "amount", 0) or 0) for f in trades)
-                    value = sum(float(getattr(f, "price", 0) or 0) * int(getattr(f, "amount", 0) or 0) for f in trades)
-                    avg = round(value / amount, 4) if amount else None
-                    _mark_step(doc, active, "filled", note="tail: 已成交", price=avg, shares=amount, stage="tail")
-                    if step3 is not None:
-                        _mark_step(doc, step3, "submitted", note="尾盘兜底前已成交", stage="tail")
-                        _mark_step(doc, step3, "cancelled", note="已成交,无需兜底", stage="tail")
+                    avg = round(filled_value / filled_amount, 4) if filled_amount else None
+                    _mark_step(doc, active, "filled", note="tail: 已成交", price=avg,
+                               shares=filled_amount, stage="tail")
+                    if step3 is not None and step3.get("status") == "pending":
+                        _mark_step(doc, step3, "skipped", note="尾盘兜底前已全部成交", stage="tail")
                     updated += 1
                 continue
+            if trades:
+                log(f"[decision C] {etf} 部分成交 {filled_amount}/{planned} → 撤余单市价兜底剩余")
 
             ents = [e for e in broker.today_entrusts() if getattr(e, "security", None) == etf]
             entrust_no = (ents[0].entrust_no if ents else None) or active.get("entrust_no")
@@ -463,7 +478,15 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                     _mark_step(doc, step3, "skipped", note="撤单失败", stage="tail")
                 updated += 1
                 continue
-            qty = int(active.get("actual_shares") or active.get("shares_planned") or 0)
+            planned_qty = int(active.get("shares_planned") or active.get("actual_shares") or 0)
+            qty = max(0, planned_qty - filled_amount)
+            if qty <= 0:
+                log(f"[decision C2] {etf} 无剩余份额可兜底 → tailback")
+                if write:
+                    _mark_step(doc, active, "cancelled", note="已无剩余份额", stage="tail")
+                    _mark_step(doc, active, "tailback", note="部分成交已了结", stage="tail")
+                updated += 1
+                continue
             try:
                 balance = broker.balance()
                 risk = check_min_balance(balance.available_cash, min_balance=min_balance)
@@ -472,29 +495,57 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                     _mark_step(doc, active, "failed", note=risk.reason, stage="tail")
                     updated += 1
                     continue
-                order = broker.market_buy(etf, qty, client_order_id=idem_key(today, etf, 3))
             except Exception as exc:
-                log(f"[decision C2] 市价兜底异常 {exc} → failed")
-                _mark_step(doc, active, "failed", note=f"市价兜底异常: {exc}", stage="tail")
+                log(f"[decision C2] 余额读取异常 {exc} → failed")
+                _mark_step(doc, active, "failed", note=f"余额读取异常: {exc}", stage="tail")
                 updated += 1
                 continue
-            status = str(getattr(order, "status", "") or "")
-            log(f"[decision C2] 市价兜底 {status} filled={order.filled_amount}@{order.filled_price}")
-            if status in ("filled", "partial"):
+
+            # 市价兜底可能被券商分笔撮合(部分成交):剩余份额继续补单,最多 3 次,不静默丢量。
+            remaining = qty
+            total_shares = filled_amount
+            total_value = filled_value
+            last_order = None
+            failed_reason = ""
+            for attempt in range(1, 4):
+                if remaining <= 0:
+                    break
+                key = idem_key(today, etf, 3) if attempt == 1 else f"{idem_key(today, etf, 3)}-b{attempt}"
+                try:
+                    order = broker.market_buy(etf, remaining, client_order_id=key)
+                except Exception as exc:
+                    failed_reason = f"市价兜底异常: {exc}"
+                    break
+                last_order = order
+                status = str(getattr(order, "status", "") or "")
+                log(f"[decision C2] 市价兜底 第{attempt}笔 {status} "
+                    f"filled={order.filled_amount}@{order.filled_price} 剩余={remaining}")
+                if status not in ("filled", "partial"):
+                    failed_reason = f"市价兜底拒单: {getattr(order, 'reject_reason', '') or order.message}"
+                    break
+                got = min(remaining, int(order.filled_amount or 0))
+                total_shares += got
+                total_value += float(order.filled_price or 0) * got
+                remaining -= got
+                if status == "filled" and got <= 0:
+                    break
+
+            if last_order is not None and remaining <= 0:
                 target = "tailback"
+                avg = round(total_value / total_shares, 4) if total_shares else last_order.filled_price
                 _mark_step(doc, active, "cancelled", note="14:55 撤单成功", stage="tail")
                 _mark_step(doc, active, target, note="尾盘市价兜底成交",
-                           price=order.filled_price, shares=order.filled_amount, stage="tail")
+                           price=avg, shares=total_shares, stage="tail")
                 if step3 is not None and step3 is not active:
                     _mark_step(doc, step3, "submitted", note="14:55 尾盘兜底", stage="tail")
                     _mark_step(doc, step3, "cancelled", note="撤单成功", stage="tail")
                     _mark_step(doc, step3, target, note="尾盘市价兜底成交",
-                               price=order.filled_price, shares=order.filled_amount, stage="tail")
+                               price=avg, shares=total_shares, stage="tail")
             else:
-                log(f"[decision C2] 兜底拒单 {getattr(order, 'reject_reason', '')} → failed")
+                reason = failed_reason or f"市价兜底未完成: 剩余 {remaining} 份"
+                log(f"[decision C2] {reason} → failed")
                 _mark_step(doc, active, "cancelled", note="14:55 撤单成功", stage="tail")
-                _mark_step(doc, active, "failed", note=f"市价兜底拒单: {order.reject_reason or order.message}",
-                           stage="tail")
+                _mark_step(doc, active, "failed", note=reason, stage="tail")
             updated += 1
         else:
             log("[decision C/C2] DRY_RUN 未成交将撤单市价兜底(零写入)")
@@ -521,6 +572,9 @@ def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool
                 for s in rows:
                     if s.get("status") in ("filled", "tailback"):
                         _mark_step(doc, s, "done", note="15:05 汇总: 买入完成·持有中", stage="summary")
+                    elif s.get("status") == "pending":
+                        _mark_step(doc, s, "skipped", note="15:05 汇总: 买入已完成,该时点动作无需执行",
+                                   stage="summary")
                 done += 1
             continue
         log(f"[decision] summary: {etf} 未完成(status={sorted(statuses)}) → failed")

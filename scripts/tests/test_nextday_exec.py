@@ -125,6 +125,20 @@ def test_tail_decision_c2_tailback(tmp_path, capsys):
     assert env.step(3)["status"] == "tailback"
 
 
+def test_partial_fill_tail_covers_remaining(tmp_path, capsys):
+    env = Env(tmp_path, scenario="partial_fill")
+    env.run("place")
+    assert env.step(1)["status"] == "partial_filled"  # 3000/8900
+    capsys.readouterr()
+    env.run("confirm")
+    assert "部分成交" in capsys.readouterr().out
+    assert env.run("tail") == 0
+    capsys.readouterr()
+    st = env.step(1)
+    assert st["status"] == "tailback"
+    assert st["actual_shares"] == 8900  # 3000 已成交 + 5900 尾盘兜底
+
+
 def test_summary_done_after_fill(tmp_path, capsys):
     env = Env(tmp_path, scenario="low_open")
     env.run("place")
@@ -161,6 +175,8 @@ def test_switch_off_zero_write_and_zero_order(tmp_path, capsys):
     for stage in ("place", "confirm", "tail", "summary"):
         assert env.run(stage) == 0
         assert env.steps.read_text(encoding="utf-8") == before
+    assert env.run("sell", date=SELL_DATE) == 0
+    assert env.steps.read_text(encoding="utf-8") == before
     out = capsys.readouterr().out
     assert "enabled=false" in out
     assert not env.mock_state.exists()
