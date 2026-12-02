@@ -60,20 +60,25 @@ def make_repo(tmp_path: Path, *, full: bool = True) -> Path:
     return tmp_path / "repo"
 
 
-def make_backups(tmp_path: Path) -> Path:
+def make_backups(tmp_path: Path, dates: dict | None = None) -> Path:
     import sqlite3
 
     import backup_source_proof
     bdir = tmp_path / "backups"
     bdir.mkdir()
+    overrides = dates or {}
     for name in bsc.DB_LEG_NAMES:
         p = bdir / f"{name}_{STAMP}.db"
         con = sqlite3.connect(p)
-        # 用各库关键表清单里的第一张(带 date 列), 否则 db_max_date 读不到 MAX(date),
-        # db_cutoff 的「所有库共同覆盖日」就没有独立锚(N1)。
+        # 用各库关键表清单里的第一张(带业务日期列), 否则 db_max_date 读不到 MAX(...),
+        # db_cutoff 的「共同覆盖日」就没有独立锚(N1)。
+        # F2 复审: sim_trade 真实日期列是 signal_date(不是 date), 夹具必须同形, 否则
+        # 「signal_date 只在有信号日推进」这类语义回归无法在夹具层复现。
         table = backup_source_proof.TABLES[name][0]
-        con.execute(f'CREATE TABLE "{table}"(date TEXT, score REAL)')
-        con.execute(f'INSERT INTO "{table}" VALUES(\'20261113\', 1.0)')
+        dcol = "signal_date" if name == "sim_trade" else "date"
+        con.execute(f'CREATE TABLE "{table}"({dcol} TEXT, score REAL)')
+        con.execute(f'INSERT INTO "{table}" VALUES(?, 1.0)',
+                    (overrides.get(name, "20261113"),))
         con.commit()
         con.close()
     return bdir
@@ -638,9 +643,10 @@ def test_upload_state_capture_rejects_non_set_dir(tmp_path):
 # ---- N1/N2(2026-11-15 审查三轮) ----
 
 def test_n1_db_cutoff_takes_min_of_db_max_dates():
-    """N1 样例(构造): DB 截止 11-13/11-13/11-12 + 文件 mtime 兜底 11-14 ⇒
-    db_cutoff=2026-11-12(所有库共同覆盖到哪天, 取 min), common_business_cutoff=2026-11-14
-    (集合最新触点, 含 mtime)。变异「db_cutoff 改取 max」后本用例必红。"""
+    """N1 样例(构造): 日期型三库截止 11-13/11-13/11-12 + 文件 mtime 兜底 11-14 ⇒
+    db_cutoff=2026-11-12(三库共同覆盖到哪天, 取 min), common_business_cutoff=2026-11-14
+    (集合最新触点, 含 mtime)。sim_trade 账本 11-10 更旧也**不得**拉低 cutoff(只 reference)。
+    变异「db_cutoff 改取 max」或「把 sim_trade 算进最小值」后本用例必红。"""
     m = {
         "files": [{"rel": "alert_state.json", "business_date": "2026-11-14",
                    "business_date_method": "mtime_fallback"}],
@@ -648,7 +654,7 @@ def test_n1_db_cutoff_takes_min_of_db_max_dates():
             "sentiment": {"status": "ok", "max_date": "20261113"},
             "etf_national_team": {"status": "ok", "max_date": "2026-11-13"},
             "stock_daily": {"status": "ok", "max_date": "20261112"},
-            "sim_trade": {"status": "ok", "max_date": "20261113"},  # F2: DB_LEG_NAMES 含账本
+            "sim_trade": {"status": "ok", "max_date": "20261110"},  # 账本更旧, 仅参考
             "public_fund": {"status": "reference_only"},
         }},
     }
@@ -657,7 +663,12 @@ def test_n1_db_cutoff_takes_min_of_db_max_dates():
     assert c["evidence"] == "db:stock_daily"
     assert c["all_databases_covered"] is True
     assert c["databases"] == {"sentiment": "2026-11-13", "etf_national_team": "2026-11-13",
-                              "stock_daily": "2026-11-12", "sim_trade": "2026-11-13"}
+                              "stock_daily": "2026-11-12"}
+    assert "sim_trade" not in c["databases"]  # F2: 账本不进 cutoff 最小值
+    assert c["reference_only"]["sim_trade"] == {
+        "status": "ok", "max_date": "2026-11-10", "role": "reference_only",
+        "reason": "非每日推进日期源(账本只在有信号日写 signal_date), 仅作完整性证据, "
+                  "不参与 db_cutoff 最小值"}
     assert "public_fund" not in c["databases"]  # 大库只引用, 不参与共同覆盖日
     assert bsc.common_cutoff(m)["date"] == "2026-11-14"  # 原义保留: 集合最新触点
 
@@ -707,6 +718,73 @@ def test_n1_db_cutoff_unknown_without_full_db_leg(tmp_path):
     assert partial["date"] == "2026-11-13"
     assert partial["all_databases_covered"] is False
     assert partial["databases"]["etf_national_team"] is None
+
+
+def test_f2_db_cutoff_not_lowered_by_sim_trade_signal_date(tmp_path):
+    """F2 复审回归(真实形态): 日期型三库 12-01、sim_trade 账本停在 11-27(11-30/12-01
+    无买入信号 ⇒ signal 表不写行) ⇒ db_cutoff 必须仍是 12-01, 不被账本拉低。
+    变异「sim_trade 重新算进 cutoff 最小值」或「cutoff 取 max」后本用例必红。"""
+    case_a = tmp_path / "case-a"
+    repo_a = make_repo(case_a)
+    backups = make_backups(case_a, dates={
+        "sentiment": "20261201", "etf_national_team": "20261201",
+        "stock_daily": "20261201", "sim_trade": "20261127"})
+    result = run_capture(repo_a, backups, tmp_path / "capture-sets")
+    m = result["manifest"]
+    assert m["db_cutoff"]["date"] == "2026-12-01"
+    assert m["db_cutoff"]["evidence"].startswith("db:")
+    assert m["db_cutoff"]["all_databases_covered"] is True
+    assert m["db_cutoff"]["reference_only"]["sim_trade"]["max_date"] == "2026-11-27"
+    assert m["db_cutoff"]["reference_only"]["sim_trade"]["role"] == "reference_only"
+    # 账本仍在完整性证据里(db_leg 记录 ok + 行数), 只是不进 cutoff
+    assert m["db_leg"]["databases"]["sim_trade"]["status"] == "ok"
+    assert m["db_leg"]["databases"]["sim_trade"]["max_date"] == "20261127"
+    assert m["complete"] is True
+
+    # 正常推进(三库与账本同为 12-01)时行为不变
+    case_b = tmp_path / "case-b"
+    repo_b = make_repo(case_b)
+    normal_backups = make_backups(case_b, dates={
+        "sentiment": "20261201", "etf_national_team": "20261201",
+        "stock_daily": "20261201", "sim_trade": "20261201"})
+    normal = run_capture(repo_b, normal_backups,
+                         tmp_path / "capture-sets-normal")
+    assert normal["manifest"]["db_cutoff"]["date"] == "2026-12-01"
+    assert normal["manifest"]["db_cutoff"]["reference_only"]["sim_trade"]["max_date"] == "2026-12-01"
+
+
+def test_f2_sim_trade_missing_keeps_cutoff_but_marks_incomplete(tmp_path):
+    """F2: sim_trade 只在同步文件/完整性证据必需 —— 它缺失时 cutoff 仍由三库算出,
+    但 complete 必须为 false(账本缺失不得宣称完整可接管)。"""
+    repo = make_repo(tmp_path)
+    backups = make_backups(tmp_path, dates={
+        "sentiment": "20261201", "etf_national_team": "20261201",
+        "stock_daily": "20261201", "sim_trade": "20261201"})
+    (backups / f"sim_trade_{STAMP}.db").unlink()
+    result = run_capture(repo, backups, tmp_path / "capture-sets")
+    m = result["manifest"]
+    assert m["db_cutoff"]["date"] == "2026-12-01"
+    assert m["db_cutoff"]["all_databases_covered"] is True
+    assert m["db_cutoff"]["reference_only"]["sim_trade"]["status"] == "missing"
+    assert m["db_leg"]["databases"]["sim_trade"]["status"] == "missing"
+    assert m["complete"] is False
+
+
+def test_f2_db_registry_sets_pinned_and_consistent():
+    """F2 集合一致性机检: 防未来有人删 sim_trade 而夹具跟着缩、测试仍绿。
+    DB_LEG_NAMES(捕获证据) == standby REQUIRED_DBS(同步文件) == 证明表全量-{public_fund};
+    sim_trade 显式 pin 在两处常量内; DB_CUTOFF_NAMES 固定为每日推进三库(不含账本)。"""
+    import backup_source_proof
+    import standby_manifest
+
+    expected = set(backup_source_proof.TABLES) - {"public_fund"}
+    assert set(bsc.DB_LEG_NAMES) == expected
+    assert tuple(standby_manifest.REQUIRED_DBS) == tuple(bsc.DB_LEG_NAMES)
+    assert "sim_trade" in bsc.DB_LEG_NAMES
+    assert "sim_trade" in standby_manifest.REQUIRED_DBS
+    assert bsc.DB_CUTOFF_NAMES == ("sentiment", "etf_national_team", "stock_daily")
+    assert "sim_trade" not in bsc.DB_CUTOFF_NAMES
+    assert set(bsc.DB_CUTOFF_NAMES) <= set(bsc.DB_LEG_NAMES)
 
 
 def test_n2_backup_db_process_logs_declared_excluded():

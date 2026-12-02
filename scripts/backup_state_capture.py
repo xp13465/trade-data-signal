@@ -223,10 +223,16 @@ DECLARED_EXCLUDES = [
 ]
 
 # DB 腿: 引用同轮 backup_db.sh 热备产物(不重复复制, 任务书「预算」条)。
-# 2026-12-03 F2 返修: 补 sim_trade —— 它已在 backup_db.sh 同轮热备、且进 upload-db 与
-# standby manifest(恢复范围必需), 必须一并进 db_leg/db_cutoff, 否则:
-#   ① 状态集 manifest 不证明账本的完整性/业务日期; ② db_cutoff「所有库共同覆盖日」不含账本,
-#      宣称可接管时会漏掉它。与 standby_manifest.REQUIRED_DBS 保持同一集合(§22)。
+# 2026-12-03 F2 返修(复审): sim_trade 保留在 DB_LEG_NAMES 做完整性/截断证据(sha256/
+# integrity_check/关键表行数 + 与 standby_manifest.REQUIRED_DBS 同集合, 灾备同步不少文件),
+# 但**不参与 db_cutoff 的最小值**: 它的 max_date 来自 sim_trade_signal.signal_date, 只在
+# 「有买入信号日」写行(无信号日空计划不写), 连续无信号日会把「所有库共同覆盖日」拉低
+# (真实账本 11-30/12-01 无信号 ⇒ 21:00 备份 cutoff 退到 11-27), 备用机按交易日判龄即误报
+# stale(复审已用真实数据复现)。故 cutoff 只取每日推进的日期型三库(DB_CUTOFF_NAMES),
+# sim_trade 在 db_cutoff.reference_only 里如实留 max_date/status 作证据(与 public_fund
+# 「只引用不参与共同覆盖日」同口径)。集合一致性由测试钉死:
+#   DB_LEG_NAMES == standby_manifest.REQUIRED_DBS == set(backup_source_proof.TABLES)-{public_fund}
+DB_CUTOFF_NAMES = ("sentiment", "etf_national_team", "stock_daily")
 DB_LEG_NAMES = ("sentiment", "etf_national_team", "stock_daily", "sim_trade")
 
 # ---- secret 拒绝面(文件名 deny-list + 内容嗅探; 任务书「绝不含」条) ----
@@ -701,23 +707,43 @@ def common_cutoff(manifest: dict) -> dict:
 
 
 def db_cutoff(manifest: dict) -> dict:
-    """数据业务截止点 = DB 各库 MAX(date) 的**最小值**(「所有库共同覆盖到哪一天」)。
+    """数据业务截止点 = 每日推进的日期型三库 MAX(date) 的**最小值**(「共同覆盖到哪一天」)。
 
     N1(2026-11-15 审查三轮): common_business_cutoff 会被 sidecar 的 mtime 兜底(运行日)抬高,
-    不能回答「数据到哪天了」。本字段只取 DB 腿(sentiment/etf_national_team/stock_daily/sim_trade,
-    见 DB_LEG_NAMES)的归一化 MAX(date), 取最小; 任一库读不到 ⇒ all_databases_covered=false(不冒充全覆盖)。
-    DB 腿缺失(调试 --no-db-leg)或全部无 date ⇒ date=None, 不得据此宣称可接管。
+    不能回答「数据到哪天了」。本字段只取 DB 腿里每日推进的库(DB_CUTOFF_NAMES =
+    sentiment/etf_national_team/stock_daily)的归一化 MAX(date), 取最小; 任一库读不到 ⇒
+    all_databases_covered=false(不冒充全覆盖)。
+
+    F2 返修(2026-12-03 复审): sim_trade **不进 cutoff 最小值**——它的日期来自
+    sim_trade_signal.signal_date, 只在有买入信号日写行, 连续无信号日会拉低共同覆盖日并让
+    备用机误报 stale。它仍进 DB_LEG_NAMES 做完整性证据, 并在 `reference_only` 里如实记录
+    status/max_date/原因(与 public_fund 只引用同口径)。DB 腿缺失(调试 --no-db-leg)或
+    三库全部无 date ⇒ date=None, 不得据此宣称可接管。
     """
     dbs = manifest.get("db_leg", {}).get("databases", {})
     per_db = {}
-    for name in DB_LEG_NAMES:
+    for name in DB_CUTOFF_NAMES:
         rec = dbs.get(name) or {}
         per_db[name] = (normalize_business_date(rec.get("max_date"))
                         if rec.get("status") == "ok" else None)
+    reference_only = {}
+    for name in DB_LEG_NAMES:
+        if name in DB_CUTOFF_NAMES:
+            continue
+        rec = dbs.get(name) or {}
+        reference_only[name] = {
+            "status": rec.get("status"),
+            "max_date": normalize_business_date(rec.get("max_date")),
+            "role": "reference_only",
+            "reason": "非每日推进日期源(账本只在有信号日写 signal_date), 仅作完整性证据, "
+                      "不参与 db_cutoff 最小值",
+        }
     covered = bool(dbs) and all(per_db.values())
     known = sorted((d, name) for name, d in per_db.items() if d)
     base = {"databases": per_db, "all_databases_covered": covered,
-            "note": "DB 各库 MAX(date) 的最小值(所有库共同覆盖到该日); 不含文件 mtime 触点"}
+            "reference_only": reference_only,
+            "note": "每日推进的日期型三库 MAX(date) 的最小值(共同覆盖到该日); "
+                    "sim_trade 账本仅作完整性证据、不参与最小值; 不含文件 mtime 触点"}
     if not known:
         return {"date": None, "evidence": "none", **base}
     return {"date": known[0][0], "evidence": f"db:{known[0][1]}", **base}

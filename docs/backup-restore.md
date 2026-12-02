@@ -325,7 +325,8 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
 - **DB 腿只引用不复制**：manifest 记同轮 `backup_db.sh` 热备产物的 sha256/`PRAGMA
   integrity_check`/关键表行数/MAX(date)（只读）；DB 腿集合 = `DB_LEG_NAMES`
   （sentiment/etf_national_team/stock_daily/sim_trade，2026-12-03 F2 补账本，与
-  `standby_manifest.REQUIRED_DBS` 同集合）；public_fund 大库只记源身份（归档走既有
+  `standby_manifest.REQUIRED_DBS` 同集合；其中 **db_cutoff 最小值只取前三库，sim_trade
+  仅 reference_only 不参与**）；public_fund 大库只记源身份（归档走既有
   `upload-db` R2 链，不重复复制）
 - **sidecar 一致性**：每文件读前后 stat 复查 + 全部复制完 finalize 前 stat+hash 复查；捕获期间
   被修改 ⇒ **整体重试一次**（2026-11-17 起间隔为**正的 2 秒**，并受 **90 秒总窗口**上限约束，
@@ -399,7 +400,11 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
 `declared_inventory`（捕获前声明的恢复清单）/ `declared_excludes`（声明排除）/ `files`（逐文件
 sha256+业务日期+来源 stat）/ `missing` / `skipped`（含原因）/ `db_leg`（同轮热备引用）/
 **`db_cutoff`（数据业务截止点 = DB 各库 `MAX(date)` 的最小值，即「所有库共同覆盖到哪一天」；
-`all_databases_covered` 标是否每个库都读到了日期；恢复/接管以它为准）** /
+**只取每日推进的日期型三库 `sentiment`/`etf_national_team`/`stock_daily`**；`sim_trade` 账本
+仅在 `reference_only` 记 `status`/`max_date` 作完整性证据、**不参与该最小值**——其日期源
+`sim_trade_signal.signal_date` 只在有买入信号日写行，连续无信号日会把 cutoff 拉低、让备用机
+误报 stale（2026-12-03 F2 复审用真实账本复现并修复）；`all_databases_covered` 标三库是否都
+读到了日期；恢复/接管以它为准）** /
 `common_business_cutoff`（共同业务截止点 = 集合内最新触点：文件内业务日期优先、mtime 兜底、
 方法逐项记录；**含文件 mtime 触点，云上 `alert_state.json`/`unit_exit_ledger.json` 的 mtime 是
 运行日 ⇒ 该字段会被抬成运行日，不等于数据业务截止日**，不得用于判定数据覆盖到哪天）/
@@ -430,6 +435,7 @@ payloads 声明排除 / 瞬态锁记账 / **出根与 C4 分离(F1)** / **超预
 - 通知状态**不得恢复成全绿或清空历史**（alert_state/notify_dedup/ledger 原样带回，已自愈的
   告警去重状态随集合恢复，避免已通知事件重发）
 - **数据业务截止点以 `db_cutoff` 为准**（DB 各库 `MAX(date)` 的最小值 = 所有库共同覆盖到哪一天；
+  **只取每日推进的日期型三库，`sim_trade` 账本仅作完整性证据（`reference_only`）不参与最小值**；
   `all_databases_covered=false` 或 `date` 为空即「无法对应」⇒ 不宣称完整可接管）。历史集合
   （2026-11-15 前产出、无 `db_cutoff` 字段）按 `db_leg.databases[].max_date` 取最小值作等价口径
 - `common_business_cutoff` 只表示「集合内最新触点」（含 sidecar 的 mtime 兜底，可能是运行日），

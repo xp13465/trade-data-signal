@@ -9,8 +9,9 @@ business_date), 且 R2 上没有任何生产者 ⇒ 备用机首次同步拿到 
 (backup_db.sh → upload_r2.py standby-manifest → 本模块, upload-db 之后), 不新开进程/定时任务。
 
 设计要点(逐条对应任务书 G3/G4):
-- `business_date` **只取捕获集合 manifest 的 `db_cutoff.date`**(N1 口径: DB 各库 MAX(date)
-  的最小值 = 所有库共同覆盖到哪天); `common_business_cutoff`(含文件 mtime 触点, 可能是运行日)
+- `business_date` **只取捕获集合 manifest 的 `db_cutoff.date`**(N1 口径: 每日推进的日期型
+  三库 MAX(date) 的最小值 = 共同覆盖到哪天; sim_trade 账本仅 reference_only, 不参与);
+  `common_business_cutoff`(含文件 mtime 触点, 可能是运行日)
   不得当业务日期。`all_databases_covered=false` / date 缺失 ⇒ 拒绝写(不宣称可接管)。
 - 不编造字段: DB 对象的 `size`/`sha256_gz`/`sha256_uncompressed` 全部取自同轮 upload-db
   receipt 里对**实际上传字节**算出的 gzip/raw 指纹; 状态集 tar.gz 的 gzip sha/size 与解压体
@@ -40,9 +41,12 @@ LATEST_KEY = "standby/manifest_latest.json"
 TMP_PREFIX = "standby/manifest_tmp_"      # 临时对象前缀(发布成功后删除)
 SCHEMA_VERSION = 1
 CAPTURE_SCHEMA = "trade-state-capture-v1"
-# 恢复范围必需的小库(db_cutoff 也由这几个库推出, 见 backup_state_capture.db_cutoff)。
+# 恢复范围必需的小库(与 backup_state_capture.DB_LEG_NAMES 同集合, 测试钉死)。
 # 2026-12-03 F2 返修: 补 sim_trade —— 模拟交易账本已进 backup_db/upload-db(历史不可重算),
 # 备用机恢复清单若不列它, 灾备接管会静默缺整个账本(§22 同一事实多处登记点必须一致)。
+# 注意: sim_trade 只是**同步文件**必需, **不参与 business_date/db_cutoff 最小值**
+# (其日期源 signal_date 只在有信号日写, 连续无信号日会误报 stale; 见
+# backup_state_capture.db_cutoff 的 DB_CUTOFF_NAMES/reference_only 口径)。
 REQUIRED_DBS = ("sentiment", "etf_national_team", "stock_daily", "sim_trade")
 PUBLIC_FUND_EXCLUSION = {
     "name": "public_fund",
