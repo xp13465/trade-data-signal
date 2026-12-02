@@ -1,4 +1,5 @@
 """R2 关键键覆盖协议。仅由 upload_r2 在既有锁域内调用，不是多对象事务。"""
+import gzip
 import hashlib
 import json
 import os
@@ -363,7 +364,29 @@ class SafeWriter:
             raise UnsafeWrite('missing/invalid strong ETag on GET')
         if length is None or int(length) != len(body):
             raise UnsafeWrite('GET length mismatch')
+        # 2026-12-02: overfit 主/ext pair 上 R2 时按 gzip 存(commit 侧压缩)。读回统一在这里
+        # 解压成明文 —— 上层 sha256 契约、备份、公开自验、verify-r2 protected 分支全部继续按
+        # 明文口径工作。ETag/Content-Length 的强校验仍按 wire(压缩件)口径, 不变。
+        if key in PAIR and self._is_gzip(self.a['_header_lookup'](headers, 'content-encoding')):
+            body = gzip.decompress(body)
         return body, etag, headers
+
+    @staticmethod
+    def _is_gzip(content_encoding):
+        return bool(content_encoding) and 'gzip' in [
+            t.strip().lower() for t in content_encoding.split(',')]
+
+    def _wire(self, row, payload):
+        """把明文 payload 变成真实上线字节 + 请求头。
+
+        content_encoding='gzip' 的键(当前只有 PAIR 两件)压缩后上传, 其余键逐字返回原 payload;
+        明文 sha256/备份桶/公开自验口径不受影响。mtime=0 保证压缩字节与 ETag 可复现。
+        """
+        if row.get('content_encoding') == 'gzip':
+            headers = dict(row['headers'])
+            headers['content-encoding'] = 'gzip'
+            return gzip.compress(payload, mtime=0), headers
+        return payload, row['headers']
 
     def immutable(self, key, body, deferrable=False):
         """备份桶不可变写入(内容寻址键)。传输层失败有界重放: 键含内容 sha, 重放同一 bytes 幂等;
