@@ -5079,6 +5079,8 @@ def cmd_upload_db():
     etf_national_team.db 同上(<name>=etf_national_team)。
     stock_daily.db 同上(<name>=stock_daily,2026-10-28 补入:本地两份重复副本停档后
     它是唯一没有异地备份的库)。
+    sim_trade.db 同上(<name>=sim_trade,2026-12-03 G4 补入:模拟交易账本历史不可重算,
+    冻结信号/成交/审计事件丢失即不可恢复; 缺文件=跳过, 不虚构对象)。
     public_fund.db 同一套三层前缀, 但走大库链路(快照+gzip+流式 multipart, 保留期更短,
     见 _PUBLIC_FUND_RETENTION_DAYS 与 _backup_public_fund_db)。
 
@@ -5109,6 +5111,9 @@ def cmd_upload_db():
         # 2026-10-28 补入: 代码仓 data/*.db 与 staticdata/db 两份本地副本停档后, stock_daily.db
         # 只剩主库一份 ⇒ 必须进 R2 异地备份链(与 etf_national_team 同形态, 走默认 14/28/365 保留)。
         ("stock_daily.db", "stock_daily"),
+        # 2026-12-03 G4 补入: 模拟交易账本(历史不可重算 —— 冻结信号/成交/审计事件),
+        # 与其它库同走日/周/月三层(backup/ weekly/ monthly/), 保留期同默认 14/28/365。
+        ("sim_trade.db", "sim_trade"),
     ]
     ok = 0
     degraded = []   # 远端上传降级(本地热备仍成功): 临时空间不足等环境原因, 不是数据损坏

@@ -6,6 +6,7 @@
 #   1. 从 R2 signal-backup 桶下载最新 backup/<name>_YYYYMMDD.db[.gz]
 #      - sentiment + etf_national_team（日频，download-db）
 #      - stock_daily（日频，download-db；2026-10-29 才有第一份备份 ⇒ 无 key 时 SKIP，不告警）
+#      - sim_trade（日频，download-db；2026-12-03 G4 起进备份链，模拟交易账本历史不可重算）
 #      - public_fund（周频/周日，2.76GiB 大库：download-db 是整对象 GET 进内存，云上 RAM
 #        3719MB 必 OOM ⇒ 走 docs/scripts/restore_r2_db_backup.py 6 线程 Range GET 流式拉回）
 #      注:只校验 backup/ 日备份(最新可恢复点)。weekly/ monthly/ 是归档层
@@ -185,6 +186,7 @@ download_backups() {
   ETF_BACKUP=""
   STOCK_BACKUP=""
   STOCK_STATUS=""
+  SIM_BACKUP=""
   DOWNLOAD_FAILURES=""
   local rc=0 st
   if ! SENT_BACKUP=$(download_one sentiment "$TMPDIR" 2>>"$LOG"); then
@@ -195,6 +197,14 @@ download_backups() {
   if ! ETF_BACKUP=$(download_one etf_national_team "$TMPDIR" 2>>"$LOG"); then
     echo "✗ etf_national_team 下载失败" | tee -a "$LOG"
     DOWNLOAD_FAILURES="${DOWNLOAD_FAILURES:+$DOWNLOAD_FAILURES;}etf_national_team=FAIL(下载/来源证明失败)"
+    rc=1
+  fi
+  # sim_trade（2026-12-03 G4）：与 sentiment/etf 同口径 —— R2 上必须有可恢复备份；
+  # 缺 key / 下载失败即本轮演练失败(备份链刚接入, 不留"永远 SKIP"的盲区)。
+  if ! SIM_BACKUP=$(download_one sim_trade "$TMPDIR" 2>>"$LOG"); then
+    echo "✗ sim_trade 下载失败(备份 key 缺失或 GET 失败)" | tee -a "$LOG"
+    SIM_BACKUP=""
+    DOWNLOAD_FAILURES="${DOWNLOAD_FAILURES:+$DOWNLOAD_FAILURES;}sim_trade=FAIL(下载/来源证明失败)"
     rc=1
   fi
   # stock_daily（#338）：先判存在性 ⇒ SKIP 是设计内过渡态（不告警不 FAIL）
@@ -426,6 +436,7 @@ echo "下载完成：" | tee -a "$LOG"
 echo "  sentiment:         $SENT_BACKUP" | tee -a "$LOG"
 echo "  etf_national_team: $ETF_BACKUP" | tee -a "$LOG"
 echo "  stock_daily:       ${STOCK_BACKUP:-${STOCK_STATUS:-未执行}}" | tee -a "$LOG"
+echo "  sim_trade:         ${SIM_BACKUP:-未执行}" | tee -a "$LOG"
 echo "  public_fund:       ${PF_BACKUP:-${PF_STATUS:-未执行}}" | tee -a "$LOG"
 
 # 跳过/失败的库（结论行必须点名，防 L49 假绿：只写"全 ok"而实际漏验）
@@ -437,9 +448,9 @@ case "${LEDGER_STATUS:-}" in
 esac
 
 # ---- 2-5. integrity_check + 新鲜度 + 行数对比（python 一次完成，只读 mode=ro）----
-# 参数(6 个)：备份sent 备份etf 备份stock 备份pf 本地库目录 data/ 跳过项说明(name=STATUS;...)
+# 参数(7 个)：备份sent 备份etf 备份stock 备份sim 备份pf 本地库目录 data/ 跳过项说明(name=STATUS;...)
 # 输出：报告到 stdout，首行 VERIFY_OK=0/1 供 bash 解析
-VERIFY_REPORT=$(VERIFY_SOURCE_MODULE="$GIT_REPO/scripts" VERIFY_TODAY="$TODAY" "$PY" - "$SENT_BACKUP" "$ETF_BACKUP" "$STOCK_BACKUP" "$PF_BACKUP" "$DBDIR" "$SKIP_NOTES" 2>>"$LOG" <<'PYEOF'
+VERIFY_REPORT=$(VERIFY_SOURCE_MODULE="$GIT_REPO/scripts" VERIFY_TODAY="$TODAY" "$PY" - "$SENT_BACKUP" "$ETF_BACKUP" "$STOCK_BACKUP" "$SIM_BACKUP" "$PF_BACKUP" "$DBDIR" "$SKIP_NOTES" 2>>"$LOG" <<'PYEOF'
 import datetime
 import html
 import json
@@ -448,7 +459,7 @@ import re
 import sqlite3
 import sys
 
-backup_sent, backup_etf, backup_stock, backup_pf, dbdir, notes = sys.argv[1:7]
+backup_sent, backup_etf, backup_stock, backup_sim, backup_pf, dbdir, notes = sys.argv[1:8]
 TODAY = os.environ.get("VERIFY_TODAY", "")
 
 # (名称, 备份db, 关键表清单, 行数容差下限)
@@ -467,6 +478,9 @@ for name, bdb, tables, ratio in (
      ["etf_daily", "etf_signal", "etf_holder_quarterly", "national_team_holders"], None),
     ("stock_daily", backup_stock,
      ["baostock_daily_raw", "fapi_daily_raw", "mootdx_daily_raw"], None),
+    ("sim_trade", backup_sim,
+     ["sim_trade_signal", "sim_trade_order", "sim_trade_fill",
+      "sim_trade_event", "sim_trade_trigger"], None),
     ("public_fund", backup_pf,
      ["fund_daily_nav", "fund_purchase_status", "fund_performance",
       "fund_rating", "fund_basic"], 0.95),
@@ -474,7 +488,8 @@ for name, bdb, tables, ratio in (
     if bdb:
         CHECKS.append((name, bdb, os.path.join(dbdir, name + ".db"), tables, ratio))
 
-# stock_daily / public_fund 要求"最新备份日期 >= 今天-1"（sentiment/etf 由日频上传即时校验）
+# stock_daily / public_fund 要求"最新备份日期 >= 今天-1"（sentiment/etf 由日频上传即时校验；
+# 绑定来源证明模式 source_bound 下**所有**库都走新鲜度，sim_trade 生产走该模式即自动覆盖）
 FRESH_CHECKS = {"stock_daily", "public_fund"}
 
 

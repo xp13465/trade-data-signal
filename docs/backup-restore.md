@@ -1,6 +1,6 @@
 # DB 备份与恢复手册（backup-restore.md）
 
-sentiment.db / etf_national_team.db / public_fund.db 的备份机制 + 事故恢复流程。
+sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fund.db 的备份机制 + 事故恢复流程。
 三层备份 + 在线热备 + R2 异地 + 每日恢复演练，确保任意单点失效都能恢复。
 
 > 本文档为 DB 灾备唯一权威文档（合并原 `docs/restore-db.md`，A7 2026-07-20 整理）。
@@ -18,7 +18,7 @@ sentiment.db / etf_national_team.db / public_fund.db 的备份机制 + 事故恢
    - 产出 `data/backups/<name>_YYYYMMDD_HHMM.db`，保留 **7 天**滚动（`RETAIN_DAYS` 默认 7，云上 unit `Environment=RETAIN_DAYS=7`；`find -mtime +"$RETAIN_DAYS" -delete`）
 2. **R2 异地备份**（`backup_db.sh` L82-88 调 `upload_r2.py upload-db`）：
    - gzip 压缩上传（102MB→30MB），私有桶 `signal-backup2`（独立 CF 账号；#178 2026-10-05 起的新写入桶，老桶 `signal-backup` 为迁移前 legacy 存量、只读不搬）
-   - 覆盖 sentiment.db + etf_national_team.db + **public_fund.db**（2026-10-25 补入；2.9GB 大库走「SQLite 在线 backup 快照 → 4MiB 分块流式 gzip → 64MiB 分片流式上传」，不整库进内存；源文件 size+mtime 未变时跳过上传，台账 `data/.r2_db_backup_state.json`）
+   - 覆盖 sentiment.db + etf_national_team.db + stock_daily.db + **sim_trade.db**（2026-12-03 G4 补入：模拟交易账本含冻结信号/成交/审计事件，历史不可重算）+ **public_fund.db**（2026-10-25 补入；2.9GB 大库走「SQLite 在线 backup 快照 → 4MiB 分块流式 gzip → 64MiB 分片流式上传」，不整库进内存；源文件 size+mtime 未变时跳过上传，台账 `data/.r2_db_backup_state.json`）
    - 三层保留：日 `backup/` 14 天 + 周 `weekly/` 28 天 + 月 `monthly/` 365 天（日备份 2026-10-03 由 30 天缩减至 14 天，方案见 docs/ops/r2-backup-bucket-capacity-20261002.md）；public_fund 因单份约 0.79GB（790,650,717 B，2026-10-25 实测），单独缩短为 7/28/180 天
    - `_prune_r2_backup` 分层清理（代码为主；R2 lifecycle 是否在位未实测——GetBucketLifecycleConfiguration 403，需 CF 控制台/更高权限 token 确认）
    - **断点续传（2026-11-28 起；2026-11-29 返修 BLOCK-1）**：multipart 上传每完成一片即把 `upload_id` + 已传分片 ETag 落盘 `data/.r2_multipart_resume.json`（7 天过期），下轮先 ListParts 与服务端对账，只补缺片。**public_fund 大库的上传落在稳定 staging key `backup_db/public_fund.db.gz`（不按日期轮换），身份取源库 `public_fund.db` 的 size+mtime_ns，台账按稳定链名归档；完成后同桶服务端复制到当日 `backup/public_fund_<YYYYMMDD>.db.gz`（复制失败回退直传本地 gz）**——原因是 multipart `upload_id` 绑定创建时的 key，若直接把「日轮换 key」当续传键，隔夜 ListParts 必然 404，续传命中率为 0。源库真变了（身份变）才作废旧 `upload_id` 重开。**ListParts 瞬时网络失败（SSL/EOF/超时/5xx/408/429）只返回 503，保留 upload_id 与台账，不 DELETE**；只有确认不存在（404/NoSuchUpload）或身份变更才 DELETE 重开。网络类失败按现有 5 次有界退避重试，返回分类 `network`；数据类（4xx 非 429/403 等）返回 `data`；未分类记 `unknown`。成功/放弃后才清理台账。
@@ -27,7 +27,7 @@ sentiment.db / etf_national_team.db / public_fund.db 的备份机制 + 事故恢
    - 从 R2 下载最新 → `PRAGMA integrity_check` → 关键表 `COUNT(*)` 与本地对比
    - 全程只读 `mode=ro`，不动真实 `data/*.db`
    - 失败由 backup_db 传 `VERIFY_NOTIFY_SUPPRESS=1` 抑制自告警，结果并入本轮统一告警（单独跑 verify 时仍自行告警，行为不变）
-   - 拉回范围：**sentiment / etf_national_team / stock_daily** 每日拉回（`stock_daily` 2026-10-29 21:00 首备，首备日之前无 key 记 SKIP、过了首备日仍无 key 记 FAIL 告警）；**public_fund 周频**（默认仅周日跑，`VERIFY_PUBLIC_FUND=auto|1|0` 门控），因单份 0.79GB gz / 解压 2.76GiB，`download-db` 整对象进内存会在云上 OOM，改走 `docs/scripts/restore_r2_db_backup.py` 6 线程 32MiB Range GET 流式拉回 → gunzip → `integrity_check` → 关键表行数比对（口径见 docs/ops/backup-drill-20261028.md；2026-10-25 首备份实测见 docs/ops/pfdb-r2-backup-20261025.md）
+   - 拉回范围：**sentiment / etf_national_team / stock_daily / sim_trade** 每日拉回（`stock_daily` 2026-10-29 21:00 首备，首备日之前无 key 记 SKIP、过了首备日仍无 key 记 FAIL 告警；`sim_trade` 2026-12-03 起进链，缺 key/下载失败即演练失败，不留「永远 SKIP」盲区）；**public_fund 周频**（默认仅周日跑，`VERIFY_PUBLIC_FUND=auto|1|0` 门控），因单份 0.79GB gz / 解压 2.76GiB，`download-db` 整对象进内存会在云上 OOM，改走 `docs/scripts/restore_r2_db_backup.py` 6 线程 32MiB Range GET 流式拉回 → gunzip → `integrity_check` → 关键表行数比对（口径见 docs/ops/backup-drill-20261028.md；2026-10-25 首备份实测见 docs/ops/pfdb-r2-backup-20261025.md）
 4. **失败告警（2026-11-28 起合并）**：每轮**最多一条**，把本地热备 / R2 上传（含降级）/ 恢复演练三路结果合并进同一正文；本地热备成功 + 远端失败只报「降级」一条，不说成三库全失败；三路全成功 = 零告警。
    - 首轮失败 `--tier warning`（进聚合，不立即 critical）；**连续 2 轮**失败才 `--severe`（升级轮用独立 dedup-key，防首轮去重窗吞掉升级）
    - dedup keys：`backup_chain_failure`（warning）/ `backup_chain_failure_severe`（升级），窗 21600s；连败台账 `data/logs/.backup_alert_streak.json`，任一成功轮清零；决策脚本 `scripts/lib/backup_alert_state.py`
@@ -58,6 +58,23 @@ sentiment.db / etf_national_team.db / public_fund.db 的备份机制 + 事故恢
 注意：`download-db` 默认只取 `backup/` 最新（日备份层）；周/月归档如需恢复，用 `upload_r2.py list` 查 key 后手动 GET。
 
 本地还有 `data/backups/` 7 天热备（`RETAIN_DAYS` 默认 7、云上 unit 注入同为 7；`backup_db.sh` 直接 `.db` 不压缩，路径更直接，优先尝试本地再上 R2）。
+
+### 模拟交易账本与 5 年日志留存（2026-12-03 G4）
+
+- **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 14 天 + `weekly/` 28 天 + `monthly/` 365 天 → 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
+- **留存巡检**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续 / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。本批次未装云上 timer，建议批次1验收后并入 `trade-schedule-monitor` 或独立 23:05 timer：
+  ```bash
+  # 独立 timer 样例(未安装; 安装前先登记 unit 台账/机检)
+  # /etc/systemd/system/trade-sim-retention-check.timer
+  # [Timer] OnCalendar=*-*-* 23:05:00  Persistent=true
+  # /etc/systemd/system/trade-sim-retention-check.service
+  # ExecStart=/home/ubuntu/code/trade-data-signal/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sim_trade_retention.py --repo /home/ubuntu/code/trade-data
+  ```
+- **日志 5 年留存（只归档不删本地）**：`scripts/archive_sim_trade_logs.py` 把已结束整月的 `data/logs/sim_trade_*.jsonl` 打成 `sim_trade_logs/YYYYMM/sim_trade_logs_YYYYMM.tar.gz`（含 MANIFEST.txt：文件名 + sha256 + 大小）上传私有桶 signal-backup2；幂等（已有对象默认跳过，`--force` 覆盖）、上传后 HEAD 核对大小、**绝不删除本地日志**。默认只归档上一个自然月（当月还在写）；历史补档用 `--month YYYYMM`。本批次**未接生产定时**，建议每月 1 日 23:10 跑一次：
+  ```bash
+  python3 scripts/archive_sim_trade_logs.py --repo /home/ubuntu/code/trade-data --dry-run   # 先看计划
+  python3 scripts/archive_sim_trade_logs.py --repo /home/ubuntu/code/trade-data             # 真归档
+  ```
 
 ---
 

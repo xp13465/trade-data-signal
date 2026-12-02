@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# backup_db.sh - 每日 SQLite 热备 sentiment.db + etf_national_team.db + stock_daily.db 到独立路径。
+# backup_db.sh - 每日 SQLite 热备 sentiment.db + etf_national_team.db + stock_daily.db + sim_trade.db 到独立路径。
 #   stock_daily.db 2026-10-28 补入: 代码仓/staticdata 两份本地 DB 副本停掉后, 它是唯一没有
 #   R2 备份的库(只剩主库一份), 盘毁即全失; 故与 etf_national_team 同样进本地热备 + R2 上传链。
 #
@@ -14,6 +14,7 @@
 # 日志：data/logs/backup_db_YYYYMMDD_HHMM.log
 #
 # 用法：bash scripts/backup_db.sh
+#       bash scripts/backup_db.sh --dry-run [--only sim_trade]   # 只打印计划, 零副作用
 # 退出码：0=全部成功；1=部分/全部失败（仍继续跑完所有 DB，最后报）。
 set -u
 
@@ -21,10 +22,50 @@ source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib/repo_paths.sh" |
 resolve_repo "${BASH_SOURCE[0]}"
 export REPO GIT_REPO   # #75 显式导出,确保 upload_r2.py 子进程继承 REPO(防缺省回退读 trade 旧库)
 PY="$REPO/.venv/bin/python"
+
+# --dry-run / --only（2026-12-03 G4 补,验收/排查用）：
+#   --dry-run 只打印「哪些库会备份到哪」, 不建目录/不备份/不上传/不清理;
+#   --only 仅与 --dry-run 搭配(缩小计划展示范围); 生产链没有「只备份一部分」的语义
+#   (R2 上传与恢复演练都是全量契约), 故 --only 不带 --dry-run 直接拒绝, 防半链误用。
+DRY_RUN=0
+ONLY=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1 ;;
+    --only) ONLY="${2:-}"; [ -n "$ONLY" ] || { echo "FATAL: --only 需要库名(sentiment/etf_national_team/stock_daily/sim_trade)" >&2; exit 2; }; shift ;;
+    -h|--help) sed -n '1,12p' "$0"; exit 0 ;;
+    *) echo "FATAL: 未知参数 $1(支持 --dry-run / --only <name>)" >&2; exit 2 ;;
+  esac
+  shift
+done
+if [ -n "$ONLY" ] && [ "$DRY_RUN" != "1" ]; then
+  echo "FATAL: --only 只用于 --dry-run 计划预览; 生产备份/上传/演练必须全量" >&2
+  exit 2
+fi
+wanted() { [ -z "$ONLY" ] || [ "$ONLY" = "$1" ]; }
+DB_PAIRS="sentiment:sentiment.db etf_national_team:etf_national_team.db stock_daily:stock_daily.db sim_trade:sim_trade.db"
 DBDIR="$REPO/data"
 BACKUP_DIR="${BACKUP_DIR:-$DBDIR/backups}"
 RETAIN_DAYS="${RETAIN_DAYS:-7}"
 STAMP=$(date +%Y%m%d_%H%M)
+
+# --dry-run 计划预览：在任何 mkdir/日志/备份/上传/清理之前退出(零副作用)。
+if [ "$DRY_RUN" = "1" ]; then
+  echo "=== backup_db.sh --dry-run(仅计划; 不写盘/不上传/不清理) ==="
+  echo "REPO=$REPO BACKUP_DIR=$BACKUP_DIR RETAIN_DAYS=$RETAIN_DAYS ONLY=${ONLY:-<全部>}"
+  for pair in $DB_PAIRS; do
+    name=${pair%%:*}; f=${pair#*:}
+    wanted "$name" || continue
+    if [ -f "$DBDIR/$f" ]; then
+      echo "PLAN backup $name <- $DBDIR/$f -> ${BACKUP_DIR}/${name}_${STAMP}.db"
+    else
+      echo "PLAN skip   $name <- $DBDIR/$f (源库不存在)"
+    fi
+  done
+  echo "PLAN (生产全量链另含: R2 upload-db 日/周/月三层 + verify_backup 恢复演练)"
+  exit 0
+fi
+
 LOGDIR="$REPO/data/logs"
 LOG="$LOGDIR/backup_db_${STAMP}.log"
 
@@ -80,6 +121,9 @@ FAILED_DBS=""
 backup_one "$DBDIR/sentiment.db"        sentiment       || RC=1
 backup_one "$DBDIR/etf_national_team.db" etf_national_team || RC=1
 backup_one "$DBDIR/stock_daily.db"       stock_daily      || RC=1   # 2026-10-28 补入(唯一无 R2 备份的库)
+# 2026-12-03 G4 补入: 模拟交易账本(信号/成交/审计事件), 盘毁即历史不可恢复;
+# 与其它库同机制(本地热备 + upload-db 日/周/月三层 R2 归档 + 恢复演练 leg)。
+backup_one "$DBDIR/sim_trade.db"         sim_trade        || RC=1
 
 # C4 opt-in sidecar export only. This is a separate matched local set, NOT the
 # upload-db objects below. No new R2 channel; missing archive proof stays unknown.
