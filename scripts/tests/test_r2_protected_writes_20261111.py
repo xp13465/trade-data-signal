@@ -1,5 +1,6 @@
 """真实 uploader + HTTPS transport fake。禁真实网络、凭据、通知，临时 REPO。"""
 import ast
+import gzip
 import hashlib
 import io
 import json
@@ -1109,3 +1110,106 @@ def test_old_read_uses_local_journal_head_hit_not_full_get(client):
     assert len(gets) == 1   # 只剩 confirm 的读回; old_read 走本地 journal
     row = m.SafeWriter(m.__dict__).load(KEY)
     assert row['old_sha256'] == hashlib.sha256(b'new').hexdigest()
+
+
+# ---- 2026-12-02 overfit 主/ext pair 改 gzip 上传(仅 PAIR 两键) ----
+
+def test_overfit_pair_upload_is_gzip_while_journal_stays_plain(client):
+    """PAIR 主对象以 gzip 上线, journal 的 sha256/size 仍是明文口径, wire_* 只描述真实字节。"""
+    m, f = client
+    d, new = _pair_payloads(m)
+    for key in m._OVERFIT_PAIR:
+        f.put('public', key, b'{"generated_at":"old"}')
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    safe = m.SafeWriter(m.__dict__)
+    for key in m._OVERFIT_PAIR:
+        wire, headers = f.objects['public', key]
+        assert headers.get('content-encoding') == 'gzip'
+        assert wire != new[key]                       # 线上字节确实是压缩件
+        assert gzip.decompress(wire) == new[key]      # 解压回来逐字节等于明文
+        assert headers['ETag'] == '"' + hashlib.md5(wire).hexdigest() + '"'
+        row = safe.load(key)
+        assert row['state'] == 'confirmed'
+        assert row['content_encoding'] == 'gzip'
+        assert row['wire_md5'] == hashlib.md5(wire).hexdigest()
+        assert row['wire_size'] == len(wire)
+        # 公开自验/备份契约不动: sha256=明文 sha, size=明文长度
+        assert row['sha256'] == hashlib.sha256(new[key]).hexdigest()
+        assert row['size'] == len(new[key])
+        # get() 对 PAIR 统一解压成明文(confirm/prepare/备份/verify-r2 都按这个口径工作)
+        assert safe.get(key)[0] == new[key]
+
+
+def test_overfit_get_plain_object_without_ce_is_unchanged(client):
+    """历史明文对象(无 content-encoding)读回不触发解压, 升级前/回滚后都兼容。"""
+    m, f = client
+    key = m._OVERFIT_PAIR[0]
+    plain = b'{"generated_at":"legacy"}'
+    f.put('public', key, plain)
+    body, etag, headers = m.SafeWriter(m.__dict__).get(key)
+    assert body == plain
+    assert etag == f.objects['public', key][1]['ETag']
+
+
+def test_overfit_get_invalid_gzip_raises_unsafe_write(client):
+    """R2 声明 CE=gzip 但字节不是 gzip ⇒ 拒绝按明文放行(不静默吞损坏)。"""
+    m, f = client
+    key = m._OVERFIT_PAIR[0]
+    f.put('public', key, b'not-gzip')
+    f.objects['public', key][1]['content-encoding'] = 'gzip'
+    with pytest.raises(m.UnsafeWrite, match='invalid gzip body'):
+        m.SafeWriter(m.__dict__).get(key)
+
+
+def test_legacy_plain_journal_upgrades_to_gzip_and_puts(client):
+    """旧 journal(无 content_encoding) + 明文对象 ⇒ prepare 判编码切换, 必须重新 PUT 成 gzip。"""
+    m, f = client
+    d, new = _pair_payloads(m)
+    key = m._OVERFIT_PAIR[0]
+    payload = new[key]
+    plain = b'{"generated_at":"legacy"}'
+    f.put('public', key, plain)   # 旧版线上对象=明文无 CE
+    safe = m.SafeWriter(m.__dict__)
+    # confirmed journal 的 payload 引用必须落盘(gc 对 confirmed 行做存在性硬校验);
+    # 用 durable 直写, 不走 store()——store 会先跑 GC, 无引用时把刚写的 payload 当垃圾删掉。
+    import r2_safe_write as rsw
+    rsw.durable(safe.root / 'payloads' / hashlib.sha256(payload).hexdigest(), payload)
+    safe.save({'version': 1, 'bucket': 'public', 'key': key,
+               'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload),
+               'write_id': '0' * 32, 'state': 'confirmed', 'confirmed': True,
+               'pending_purge': False, 'headers': {'if-match': f.objects['public', key][1]['ETag']},
+               'old_sha256': None, 'backup_key': None, 'run_id': 'legacy'})
+    puts_before = len(public_writes(f))
+    row = safe.prepare(key, payload)
+    assert row['content_encoding'] == 'gzip' and row['state'] == 'prepared'
+    safe.commit(row, payload)
+    assert len(public_writes(f)) == puts_before + 1   # 编码切换必须真发 PUT(不能被 sha 相同短路)
+    wire, headers = f.objects['public', key]
+    assert headers.get('content-encoding') == 'gzip' and gzip.decompress(wire) == payload
+
+
+def test_prepare_same_encoding_and_sha_skips_put(client):
+    """已 confirmed 的 gzip 对象 + 同明文 sha/同编码 ⇒ prepare 幂等返回, 不发 PUT。"""
+    m, f = client
+    d, new = _pair_payloads(m)
+    assert m._upload_glob(d, ['overfit*.json'], 'data')[:2] == (2, 2)
+    key = m._OVERFIT_PAIR[0]
+    safe = m.SafeWriter(m.__dict__)
+    puts_before = len(public_writes(f))
+    row = safe.prepare(key, new[key])
+    assert row['state'] == 'confirmed' and row['content_encoding'] == 'gzip'
+    assert len(public_writes(f)) == puts_before
+
+
+def test_non_pair_upload_bytes_and_journal_unchanged(client):
+    """非 PAIR 受保护键: 字节/请求头/journal 都不出现 gzip 字段(逐位零影响)。"""
+    m, f = client
+    f.put('public', KEY, b'old')
+    assert upload(m)[0] == 1
+    body, headers = f.objects['public', KEY]
+    assert body == b'new'
+    assert 'content-encoding' not in headers
+    row = m.SafeWriter(m.__dict__).load(KEY)
+    assert 'content_encoding' not in row
+    assert 'wire_md5' not in row and 'wire_size' not in row
+    assert row['sha256'] == hashlib.sha256(b'new').hexdigest()

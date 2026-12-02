@@ -172,3 +172,42 @@ def test_real_subprocess_with_fake_curl_and_timeout_reaping(tmp_path, monkeypatc
     assert pidfile.exists()
     with pytest.raises(ProcessLookupError):
         os.kill(int(pidfile.read_text()), 0)
+
+
+# ---- 2026-12-02 overfit 主/ext 上 R2 后带 content-encoding:gzip, urllib 不自动解压 ----
+
+class _FakeResponse:
+    def __init__(self, body, headers):
+        self._body = body
+        self.headers = headers
+
+    def read(self, n=-1):
+        return self._body if n is None or n < 0 else self._body[:n]
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_read_public_decompresses_content_encoding_gzip(monkeypatch):
+    """ssd 直连返回 CE=gzip 的压缩字节 ⇒ 先解压再交给 len/sha256 公开比对。"""
+    import gzip
+    ns = load_functions()
+    plain = b'{"generated_at":"2026-12-02"}'
+    wire = gzip.compress(plain, mtime=0)
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout: _FakeResponse(wire, {"Content-Encoding": "gzip"}))
+    url = "https://ssd.fx8.store/data/overfit_monitor.json"
+    assert ns["_read_overfit_public"](url, len(plain), timeout=5) == plain
+
+
+def test_read_public_without_content_encoding_is_unchanged(monkeypatch):
+    """无 CE 对象(worker 明文路径)读取行为逐字不变。"""
+    ns = load_functions()
+    plain = b'{"generated_at":"2026-12-02"}'
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout: _FakeResponse(plain, {}))
+    url = "https://ss.fx8.store/data/overfit_monitor.json"
+    assert ns["_read_overfit_public"](url, len(plain), timeout=5) == plain
