@@ -90,6 +90,7 @@ from signal_kelly_backtest import PSEUDO_GAP_EXCLUDE  # noqa: E402  (伪跳空�
 from notify_sent import notify_state  # noqa: E402  (#241 Pattern B/W2: 三态判据, 同 notify_sent 唯一实现)
 from delivery_evidence import (evidence_stage, capture_loaded, capture_event, capture_identity, capture_write, capture_sql_rows)
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
+from exec_steps import merge_doc_extras  # noqa: E402  (F5: 保留 executor 追加的 events, append-only)
 def _fallback_lock_paths_from_env(include_domains=False):  # noqa: D401
     return []
 
@@ -1454,16 +1455,21 @@ def main():
     # ---- auto_trade_steps.json 处理(加载 → 当日计划追加 → 历史回填 → 迁移; 全内存计算后统一落盘) ----
     steps_doc = {"schema_version": "v1", "steps": []}
     steps_paths = [data_dir / "auto_trade_steps.json", GIT_REPO / "static-site" / "data" / "auto_trade_steps.json"]
+    _existing_step_docs: list = []
     for sp in steps_paths:
         if sp.exists():
             try:
                 with sp.open("r", encoding="utf-8") as f:
                     existing = capture_loaded("day_snapshot_and_steps", json.load(f))
-                if isinstance(existing, dict) and isinstance(existing.get("steps"), list):
-                    steps_doc["steps"] = existing["steps"]
-                    break
+                if isinstance(existing, dict):
+                    _existing_step_docs.append(existing)
+                    if not steps_doc["steps"] and isinstance(existing.get("steps"), list):
+                        steps_doc["steps"] = existing["steps"]
             except Exception:
                 pass
+    # F5: executor 往 doc.events 追加审计事件(append-only);生成器落盘只重建 steps 会把它抹掉。
+    # 这里把两树既有文档的非 steps 顶层键(至少 events,按事件键去重)合并回来,只追加不覆盖。
+    merge_doc_extras(steps_doc, _existing_step_docs)
     # 幂等(2026-09-17 升级 buy_date+seq1 → buy_date+seq1+etf_code, 根治过时快照不自愈):
     # 执行日 buy_date 已有 seq1 且 etf_code 与本次重算 top1 一致 → 跳过; 漂移 → 删旧行重写。
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

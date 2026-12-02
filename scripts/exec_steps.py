@@ -221,3 +221,55 @@ def append_event(doc: dict[str, Any], event: Mapping[str, Any]) -> None:
         events = []
     events.append(dict(event))
     doc["events"] = events
+
+
+_EVENT_IDENTITY_KEYS = ("date", "etf", "seq", "at", "stage", "from", "to", "path")
+
+
+def _event_key(event: Mapping[str, Any]) -> tuple[str, ...]:
+    """事件去重键:date+etf+seq 身份前缀 + at/stage/from/to/path 区分同一步的多跳。
+
+    同一步(同 date+etf+seq)在一日内会有多条事件(place 的 pending→submitted、
+    confirm 的 submitted→filled…),只按 date+etf+seq 去重会把真实流转吞掉。
+    """
+    return tuple(str(event.get(k) if event.get(k) is not None else "") for k in _EVENT_IDENTITY_KEYS)
+
+
+def merge_doc_extras(doc: dict[str, Any], existing_docs: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """把既有 steps 文档的「非 steps/schema_version」顶层键合并回 doc(生成器落盘前调用)。
+
+    背景(批 3a 审查 F5):executor 往 ``doc.events`` 追加审计事件(append-only),但生成器
+    每日重建 steps 文档时只保留 schema_version+steps,下一次生成即把 events 抹掉。本函数
+    保留既有 events(按事件键去重合并,只追加不覆盖)以及其它未知顶层键(如 date)。
+    """
+    merged_events: list[dict[str, Any]] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def _add(event: Any) -> None:
+        if not isinstance(event, Mapping):
+            return
+        key = _event_key(event)
+        if key in seen:
+            return
+        seen.add(key)
+        merged_events.append(dict(event))
+
+    for existing in existing_docs or []:
+        if not isinstance(existing, Mapping):
+            continue
+        for key, value in existing.items():
+            if key in ("schema_version", "steps"):
+                continue
+            if key == "events":
+                if isinstance(value, list):
+                    for event in value:
+                        _add(event)
+            else:
+                doc.setdefault(key, value)
+    for event in doc.get("events") or []:
+        _add(event)
+    if merged_events:
+        doc["events"] = merged_events
+    elif "events" not in doc:
+        doc["events"] = []
+    return doc
