@@ -95,6 +95,7 @@ def repo_dir(tmp_path):
     _make_db(data / "sentiment.db")
     _make_db(data / "etf_national_team.db")
     _make_db(data / "stock_daily.db")      # 2026-10-28 起进 upload-db 清单(与生产同形态)
+    _make_db(data / "sim_trade.db")        # 2026-12-03 起进 upload-db 清单(G4)
     _make_db(data / "public_fund.db", rows=5)
     return tmp_path
 
@@ -182,8 +183,9 @@ def test_missing_public_fund_not_counted_as_failure(repo_dir, monkeypatch, quiet
     monkeypatch.setenv("REPO", str(repo_dir))
 
     ur.cmd_upload_db()  # 不应 sys.exit(1)
-    # 2026-10-28: 小库由 2 个变 3 个(sentiment/etf_national_team/stock_daily), 分母 3
-    assert "DB 上传 3/3" in capsys.readouterr().out
+    # 2026-10-28: 小库由 2 → 3(sentiment/etf_national_team/stock_daily);
+    # 2026-12-03 G4: 再 +sim_trade ⇒ 分母 4; public_fund 缺失不计分母
+    assert "DB 上传 4/4" in capsys.readouterr().out
 
 
 # ── ⑧ 上传失败: 非零退出 + 不写台账 ─────────────────────────────────────────
