@@ -10,9 +10,18 @@
 """
 import json
 import os
+import sys
 from datetime import datetime
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 补仓库根进 sys.path(2026-12-03 告警降噪批 A): deploy.sh 用 `$PY $REPO/scripts/gen_rss.py`
+# 直接执行时 sys.path[0]=scripts/ 不含仓库根, `_desc()` 里的
+# `from app.fx_contract import active_score_version` 抛
+# ModuleNotFoundError: No module named 'app'(每次 deploy 复现, 3 个任务的 log_anomaly 警告)。
+# 同款先例: gen_daily_brief.py(2026-11-12 同根因)。用 abspath 不 resolve: 经
+# trade-data/scripts symlink 跑时仍指向 trade-data(其 app/ 为 symlink), 与 app.db 读主库同口径。
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
 SRC = os.path.join(REPO, "static-site", "data", "summary_history.json")
 DST = os.path.join(REPO, "static-site", "data", "feed.xml")
 SITE = "https://ss.fx8.store/"

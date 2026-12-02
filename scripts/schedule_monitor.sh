@@ -3792,8 +3792,10 @@ try:
         for base in domains:
             url = f"{base}/data/overview.json"
             try:
+                # --compressed 同第 6) 节 _curl_r2_json(2026-12-03): 同一 3.63MB
+                # overview 走 Worker 路径不压缩也慢, 压缩后 ~265KB; 自动解压语义不变。
                 result = subprocess.run(
-                    ["/usr/bin/curl", "-sS", "--max-time", "25", url],
+                    ["/usr/bin/curl", "-sS", "--compressed", "--max-time", "25", url],
                     capture_output=True, text=True, timeout=30,
                 )
             except subprocess.TimeoutExpired:
@@ -3913,11 +3915,17 @@ try:
         return None
 
     def _curl_r2_json(filename, timeout=20):
-        """curl R2 直连获取 JSON body, 返回 (data_dict, error_str)"""
+        """curl R2 直连获取 JSON body, 返回 (data_dict, error_str)
+
+        2026-12-03 告警降噪批 A: 加 --compressed。overview.json 3.63MB 跨境未压缩
+        实测抖动 2.55~19.70s(10 次), 偶发 >20s 即被判「R2 直连不可达」; 加压缩后
+        CF 回 gzip 约 265KB、实测 2.37/2.41/3.76s。curl 自动解压, stdout 仍是明文
+        JSON, json.loads 语义不变。
+        """
         url = f"{R2_BASE}/data/{filename}"
         try:
             result = subprocess.run(
-                ["/usr/bin/curl", "-sS", "--max-time", str(timeout), url],
+                ["/usr/bin/curl", "-sS", "--compressed", "--max-time", str(timeout), url],
                 capture_output=True, text=True, timeout=timeout + 4,
             )
         except subprocess.TimeoutExpired:

@@ -50,6 +50,8 @@ SELF_JOURNAL = ('/usr/bin/journalctl', '--no-pager', '--quiet', '--boot=0',
 ALLOWED_HOSTS = frozenset({'ss.fx8.store', 's.fx8.store', 'sss.sugas.site', 's.sugas.site'})
 HEAD_PATHS = frozenset({'/', '/__build', '/__build.json', '/data/schedule_stats.json'})
 UNIT_RE = re.compile(r'^trade-[A-Za-z0-9_-]{1,90}\.service$')
+# 云上专属 unit 族可含模板实例占位符 `@`(如 trade-sim-trade@.service)。
+CLOUD_UNIT_RE = re.compile(r'^trade-[A-Za-z0-9@_-]{1,90}\.(?:service|timer)$')
 SAFE_PROPS = ('Id', 'LoadState', 'ActiveState', 'SubState', 'Type', 'Result',
               'ExecMainCode', 'ExecMainStatus', 'ExecMainStartTimestamp',
               'ExecMainExitTimestamp', 'UnitFileState', 'TimersCalendar',
@@ -192,6 +194,35 @@ REGISTRY_BUILDER = '''def _mk_registry():
         rows.append({**s, "kind": "self_monitor", "include": False, "display": s["name"]})
     return rows
 '''
+
+
+def load_cloud_managed_units(code_root):
+    """Read `gen_schedule_stats.CLOUD_MANAGED_UNITS` as pure data (no import/exec).
+
+    2026-12-03 告警降噪批 A: 该常量是「云上专属、故意不入 UNIT_REGISTRY」的 unit 族
+    (sim-trade 模板 + 4 个实例 timer, 见 gen_schedule_stats.py 注释)。monitor:unit-registration
+    原先只拿 UNIT_REGISTRY 比 systemctl, 把这 4 个 timer 永久判成 extra=4 警告。
+    这里与 load_registry 同款「只读源码 + ast.literal_eval」, 不 import 任何业务模块
+    (契约: 采集器不导入 gen_schedule_stats/unit_truth, 不执行模块语句)。
+    源码缺该常量 = 登记源回退, 直接 ContractError 让检查变 unknown 而不是静默放过。
+    """
+    path = source_path(code_root, 'scripts/gen_schedule_stats.py')
+    tree = ast.parse(read_bytes(path, 512 * 1024))
+    units = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == 'CLOUD_MANAGED_UNITS':
+                    if units is not None:
+                        raise ContractError('cloud managed reassignment')
+                    units = ast.literal_eval(node.value)
+    if units is None:
+        raise ContractError('cloud managed contract missing')
+    if (not isinstance(units, (list, tuple)) or not units or len(units) > MAX_UNITS
+            or any(not isinstance(u, str) or not CLOUD_UNIT_RE.fullmatch(u) for u in units)
+            or len(set(units)) != len(units)):
+        raise ContractError('cloud managed unit set')
+    return tuple(units)
 
 
 def load_registry(code_root):
@@ -572,13 +603,34 @@ class Collector:
             seen = set()
             for line in raw.splitlines():
                 parts = line.split()
-                if parts and re.fullmatch(r'trade-[A-Za-z0-9_-]{1,90}\.(service|timer)', parts[0]):
+                # 2026-12-03: 允许 `@`(模板 unit `trade-sim-trade@.service` 也真实存在),
+                # 与 CLOUD_UNIT_RE 同款字符集。
+                if parts and re.fullmatch(r'trade-[A-Za-z0-9@_-]{1,90}\.(service|timer)', parts[0]):
                     seen.add(parts[0])
             wanted = set(names + timers)
-            self.add(check('monitor:unit-registration', 'monitor', 'ok' if seen == wanted else 'warning',
-                           'Registered and installed unit sets compared',
-                           {'registered_count': len(wanted), 'installed_count': len(seen),
-                            'missing_count': len(wanted - seen), 'extra_count': len(seen - wanted)}))
+            # 云上专属 unit 族是「已登记但不在 UNIT_REGISTRY」的合法安装项, 并入 allowed;
+            # missing 仍只按 UNIT_REGISTRY 口径算(该族缺失由 check_unit_registry_drift 闸门覆盖),
+            # 这样既消掉 sim-trade 4 timer 的永久 extra 警告, 又保留真正未登记漂移的报出能力。
+            cloud_err = None
+            try:
+                cloud_managed = set(load_cloud_managed_units(self.cfg.code_root))
+            except Exception as exc:
+                self.counts['source_errors'] += 1
+                cloud_managed = set()
+                cloud_err = type(exc).__name__[:64]
+            allowed = wanted | cloud_managed
+            evidence = {'registered_count': len(wanted), 'installed_count': len(seen),
+                        'missing_count': len(wanted - seen), 'extra_count': len(seen - allowed),
+                        'cloud_managed_count': len(cloud_managed),
+                        'cloud_missing_count': len(cloud_managed - seen)}
+            if cloud_err:
+                evidence['error_kind'] = cloud_err
+                status = 'unknown'
+                summary = 'Cloud managed unit declaration unavailable'
+            else:
+                status = 'ok' if seen == allowed else 'warning'
+                summary = 'Registered and installed unit sets compared'
+            self.add(check('monitor:unit-registration', 'monitor', status, summary, evidence))
         except Exception as exc:
             self.counts['source_errors'] += 1
             self.add(check('monitor:unit-registration', 'monitor', 'unknown', 'Installed unit enumeration unavailable',

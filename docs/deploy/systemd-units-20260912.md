@@ -864,6 +864,7 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/daily_summary_supplement_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/daily_summary_supplement_launchd.err
+Environment=FX_ACTIVATION_ENABLED=1
 ```
 
 ### 2.19 brief-push(20:45)
