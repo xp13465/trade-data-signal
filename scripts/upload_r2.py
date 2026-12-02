@@ -932,7 +932,7 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
     raise last_exc  # 不可达,防 mypy
 
 
-def s3_head(key, bucket=None, keep_alive=False, with_len=False):
+def s3_head(key, bucket=None, keep_alive=False, with_len=False, timeout=None, attempts=5):
     """HEAD 对象取 ETag(不下载 body)。返回 (status, etag_str_or_None) 或 with_len 时 (status, etag, content_length_or_None)。
 
     R2 单 PUT 的 ETag=内容 md5(本项目 upload_r2.py 单 PUT 走此判定; multipart 上传的对象
@@ -942,10 +942,15 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
     网络异常/5xx 退避重试 5 次, 最终失败返回 (0, None) —— 调用方按「不一致/缺失」处理
     (补传方向安全, 宁多传不漏传)。
     keep_alive=True(2026-09-21 R2 根治): 复用线程本地连接连续 HEAD, 省跨境握手(~1s/次)。
+    timeout(2026-12-03 G12 返修): 单次请求超时上限(秒), 取 min(timeout, 配置的 R2_UPLOAD_HTTP_TIMEOUT);
+      默认 None = 沿用配置值(行为逐字不变)。核对场景传短超时, 不得继承云上 600s 的
+      R2_UPLOAD_HTTP_TIMEOUT(否则 3 个文件核验就可能吞掉整个 systemd 预算)。
+    attempts(2026-12-03 G12 返修): 总尝试次数, 默认 5 = 原语义(逐字不变)。核对场景传 1,
+      失败即按「未核验」处理(补传方向安全), 不让 5 次重试+15s 退避叠爆总预算。
     """
     bkt = bucket or BUCKET
     host, ak, sk = _route_bucket(bkt)   # #178: 按目标桶选端点/凭据(备份桶→独立新账号)
-    for attempt in range(5):
+    for attempt in range(attempts):
         conn = None
         # #364: HEAD 也是该轮内请求, 同样受内层预算约束(未启用时逐字不变)。
         _work_budget_check("s3_head-attempt")
@@ -982,7 +987,10 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
                 conn = _get_keepalive_conn(host)
                 _set_conn_timeout(conn)
             else:
-                conn = http.client.HTTPSConnection(host, timeout=_effective_request_timeout(), context=_CTX)
+                _req_timeout = _effective_request_timeout()
+                if timeout is not None:
+                    _req_timeout = max(0.001, min(_req_timeout, float(timeout)))
+                conn = http.client.HTTPSConnection(host, timeout=_req_timeout, context=_CTX)
             conn.request("HEAD", path, headers=headers)
             resp = conn.getresponse()
             etag = resp.getheader("ETag")
@@ -993,7 +1001,7 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
                 conn.close()
             # 429/408 同 s3_request(P1, 2026-11-30): HEAD 回读 429 曾被误判为「对象不存在」;
             # 425 归 network 但本层不重试(同 s3_request 注释, 审查低危① 订正口径)。
-            if (status in (408, 429) or status >= 500) and attempt < 4:
+            if (status in (408, 429) or status >= 500) and attempt < attempts - 1:
                 wait = 2 ** attempt
                 if keep_alive:
                     _drop_keepalive_conn(host)
@@ -1007,7 +1015,7 @@ def s3_head(key, bucket=None, keep_alive=False, with_len=False):
         except (ssl.SSLError, OSError, http.client.HTTPException) as e:
             if keep_alive:
                 _drop_keepalive_conn(host)
-            if attempt < 4:
+            if attempt < attempts - 1:
                 wait = 2 ** attempt
                 print(f"  ⚠ HEAD {key} attempt {attempt+1} 失败({type(e).__name__}: {e}), {wait}s 后重试", file=sys.stderr)
                 _work_budget_check("s3_head-backoff")

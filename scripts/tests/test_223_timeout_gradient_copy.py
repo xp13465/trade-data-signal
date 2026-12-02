@@ -162,11 +162,18 @@ def test_223_timeout_gradient_and_copy():
     ck("✗ upload-data-files 超时(600s)" not in s, "旧硬编码消息已消失")
 
     print("\n[C] ① / ② / gap_check 契约值(② 已随 #223② 300→480; ①/gap_check 未改值)")
-    for f, old in ((ROOT / "scripts" / "gen_daily_brief.py", "timeout=120"),
-                   (ROOT / "scripts" / "nextday_plan_generator.py", "timeout=480"),  # #223②(2026-10-07 拍板) 300→480: 契约值同步(该链唯一 CI 契约点)
-                   (ROOT / "scripts" / "nextday_gap_check.py", "timeout=300")):
+    # 2026-12-03 F1: ② 的批量超时由字面 `timeout=480` 改为常量 `_R2_BATCH_TIMEOUT_S = 480`
+    # + `min(常量, stage 剩余)` 夹紧(只会更小, 不会越过 600s 外墙)。契约值仍是 480。
+    contracts = (
+        (ROOT / "scripts" / "gen_daily_brief.py", ("timeout=120",)),
+        (ROOT / "scripts" / "nextday_plan_generator.py",
+         ("_R2_BATCH_TIMEOUT_S = 480", "timeout=_batch_timeout")),
+        (ROOT / "scripts" / "nextday_gap_check.py", ("timeout=300",)),
+    )
+    for f, olds in contracts:
         t = _src(f)
-        ck(old in t, f"{f.name}: {old} 契约值在位")
+        for old in olds:
+            ck(old in t, f"{f.name}: {old} 契约值在位")
         ck("#223" in t, f"{f.name}: 已加 #223 结构性注释")
 
     print("\n[D] A) 文案:AST 抽 notify.send 正文 + 真渲染")

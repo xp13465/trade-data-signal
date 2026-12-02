@@ -45,7 +45,7 @@ def test_b1_diag_raises_alert_still_sent_and_flow_continues(monkeypatch, capsys)
     monkeypatch.setattr(m, "_severe_alert", lambda s, b: alerts.append((s, b)))
     # G12(2026-12-03): 超时后先核验 R2 实际到位情况; 本用例只测诊断兜底, 核验打成不可用
     # (零网络), 保持「诊断抛异常仍告警 rc=1」的既有不变式。
-    monkeypatch.setattr(m, "_r2_verify_files", lambda _f: ({}, "单测不打桩网络"))
+    monkeypatch.setattr(m, "_r2_verify_files", lambda _f, **k: ({}, "单测不打桩网络"))
 
     # 如果异常逃逸, 这里会直接抛 RuntimeError 让用例失败(= 修复前的坏行为)
     r2_rc = m._uphold_plan_r2_upload(["nextday_plan.json"], "20261023")
@@ -69,7 +69,7 @@ def test_b1_diag_ok_single_alert(monkeypatch, capsys):
     monkeypatch.setattr(m.subprocess, "run", lambda *_a, **_k: (_ for _ in ()).throw(_timeout_exc()))
     monkeypatch.setattr(m, "build_lock_timeout_diag",
                         lambda *a, **k: ("DIAG-LOG", "[告警] 等锁超时 20261023", "DIAG-BODY"))
-    monkeypatch.setattr(m, "_r2_verify_files", lambda _f: ({}, "单测不打桩网络"))
+    monkeypatch.setattr(m, "_r2_verify_files", lambda _f, **k: ({}, "单测不打桩网络"))
     alerts = []
     monkeypatch.setattr(m, "_severe_alert", lambda s, b: alerts.append((s, b)))
 
