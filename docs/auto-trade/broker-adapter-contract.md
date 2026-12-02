@@ -93,8 +93,8 @@
 ## 4. 幂等键与对账
 
 - **幂等键** = `交易日 + 标的 + 计划 seq`(例 `20260907-159023-1`),通过 `client_order_id` 传入。
-  Mock 对同一键重复下单返回**同一委托号、不重复成交**;真实客户端未来通过 `X-Client-Order-Id` 头透传
-  (本批未对真实服务端启用,见 §8)。
+  Mock 对同一键重复下单返回**同一委托号、不重复成交**;`EasyTraderClient` 四个下单方法已透传
+  `X-Client-Order-Id` 请求头(真实服务端是否识别需按 §7.3 回放确认)。
 - **对账字段**:`entrust_no`(券商委托号)、`broker_order_id`、`fill_id`、`client_status`、`broker_account`、
   成交价/数量、委托价/数量。
 - **重复回报**:`today_trades` 同一 `fill_id` 重复推送时,调用方用 `dedupe_fills()` 收敛(保留首条)。
@@ -176,8 +176,8 @@ EXECUTOR=real   python3 -m scripts.broker --check-executor   # 缺配置 exit 2,
 3. **接口回放**:对真服务端逐个执行 §2 表 12 个接口,记录真实请求/响应样本,更新
    `easytrader_client.py` 字段兼容层;有差异先补测试再上线(禁"上线后看看")。
 4. **限流**:保持 ≥1s 节流;确认查询类接口触发验证码的兜底(EasyOCR)可用;单工作线程串行。
-5. **幂等**:`client_order_id` 透传(`X-Client-Order-Id`);真实服务端若不支持,执行器必须在本地
-   按「日期+标的+seq」查重,不能重复下单。
+5. **幂等**:`client_order_id` 已透传(`X-Client-Order-Id`);回放确认真实服务端是否识别。
+   若不识别,执行器必须在本地按「日期+标的+seq」查重,不能重复下单。
 6. **日志留存(5 年)**:每次下单/撤单/查询的请求摘要、响应原文、`entrust_no/fill_id/client_status`
    落库/落 JSONL;敏感字段(Token/账号密码)脱敏。
 7. **对账**:每日收盘用 `today_entrusts/today_trades` 与本地账本逐笔核对委托号/成交号/价格/数量;

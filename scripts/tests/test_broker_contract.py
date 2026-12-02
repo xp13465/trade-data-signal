@@ -35,6 +35,7 @@ from broker.base import (
     build_broker,
     dedupe_fills,
     load_executor_settings,
+    normalize_status,
     resolve_executor,
 )
 from broker.easytrader_client import EasyTraderClient
@@ -460,6 +461,75 @@ def test_build_broker_sim_returns_mock(tmp_path):
         state_path=tmp_path / "build.json",
     )
     assert isinstance(broker, MockBroker)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("已成", STATUS_FILLED),
+        ("部分成交", STATUS_PARTIAL),
+        ("已撤", STATUS_CANCELLED),
+        ("废单", "rejected"),
+        ("奇怪状态", "unknown"),
+        (None, "unknown"),
+    ],
+)
+def test_normalize_status(raw, expected):
+    assert normalize_status(raw) == expected
+
+
+def test_invalid_order_inputs_rejected_before_state_change(tmp_path):
+    broker = make_mock(tmp_path, "low_open")
+    cases = [
+        ("", 1.1260, 100),
+        ("159023", 0, 100),
+        ("159023", 1.1260, 0),
+        ("159023", 1.1260, -100),
+    ]
+    for security, price, amount in cases:
+        with pytest.raises(BrokerError) as exc_info:
+            broker.buy(security, price, amount)
+        assert exc_info.value.code == "invalid_request"
+    assert broker.today_entrusts() == []
+    assert broker.today_trades() == []
+
+
+def test_unknown_scenario_lists_available(tmp_path):
+    with pytest.raises(BrokerError) as exc_info:
+        MockBroker(scenario="no_such", date="20260907", state_path=tmp_path / "x.json")
+    assert exc_info.value.code == "unknown_scenario"
+    assert "low_open" in exc_info.value.raw["available"]
+
+
+def test_scenario_mismatch_requires_reset(tmp_path):
+    path = tmp_path / "state.json"
+    MockBroker(scenario="low_open", date="20260907", state_path=path).buy("159023", 1.1260, 8800)
+    with pytest.raises(BrokerError) as exc_info:
+        MockBroker(scenario="high_open_pullback", date="20260907", state_path=path)
+    assert exc_info.value.code == "scenario_mismatch"
+    broker = MockBroker(
+        scenario="high_open_pullback",
+        date="20260907",
+        state_path=path,
+        reset=True,
+    )
+    assert broker.balance().available_cash == pytest.approx(100000.0)
+
+
+def test_corrupt_state_file_is_loud(tmp_path):
+    path = tmp_path / "corrupt.json"
+    path.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(BrokerError) as exc_info:
+        MockBroker(scenario="low_open", date="20260907", state_path=path)
+    assert exc_info.value.code == "bad_state"
+
+
+def test_executor_value_case_and_space_tolerated():
+    assert resolve_executor({"EXECUTOR": " SIM "}) == "sim"
+    with pytest.raises(BrokerError) as exc_info:
+        load_executor_settings({"EXECUTOR": "real", "EXECUTOR_BROKER_URL": "http://x"})
+    assert exc_info.value.code == "config_missing"
+    assert exc_info.value.raw["missing"] == ["EXECUTOR_BROKER_TOKEN", "EXECUTOR_BROKER_ACCOUNT"]
 
 
 def test_executor_cli_real_fail_closed_and_sim_ok():
