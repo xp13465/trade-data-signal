@@ -32,6 +32,9 @@ PENDING = {'queued', 'in_progress', 'waiting', 'pending', 'requested'}
 # 发现窗口永远取 min(timeout, DISCOVERY_SECONDS)，所以 `--timeout 0` 的临发布复核
 # 仍是「立即判当前结论」，自定义短 timeout 也不会被发现窗口拖长。
 DISCOVERY_SECONDS = 300
+# 最近列表最多抓 3 页 / 300 条。目标 run 是 push 刚创建的，必在最近区间内；
+# 无上限翻页会把拉取对象变成整个仓库历史，既慢又无必要。
+MAX_PAGES = 3
 RECOVERY = ('在 Actions 重跑该 SHA 的 CI Quality Gate；Ops 缺运行时，'
             '在 main 手动运行 Operations monitoring checks，成功后重跑部署。'
             'main 已前进则只发布新 main，不能用旧 SHA 补跑发布。')
@@ -149,14 +152,15 @@ def latest_run(api, workflow, sha, observed=None):
     runs = []
     page = 1
     while True:
-        query = urlencode({'head_sha': sha, 'per_page': 100, 'page': page})
+        # 不用服务端 head_sha 过滤：2026-12 实测 GitHub 对部分 workflow（ci.yml 等）
+        # 的 head_sha 过滤会返回 total_count=0，而同一 run 明明在最近列表里
+        # （run 46933086581, head_sha 一致, event=push, head_branch=main）。
+        # 改为拉最近列表 + 本地 trusted() 过滤，过滤条件本身不弱化。
+        query = urlencode({'per_page': 100, 'page': page})
         response = api.get(f'/actions/workflows/{workflow}/runs?{query}')
         batch, total = response.get('workflow_runs'), response.get('total_count')
-        require(isinstance(batch, list) and isinstance(total, int) and 0 <= total < 1000,
+        require(isinstance(batch, list) and isinstance(total, int) and total >= 0,
                 'workflow runs 列表不完整')
-        if observed is not None:
-            # 诊断用：最后一次 API 观测到的该 SHA 运行数（0 = API 还没索引到）。
-            observed[workflow] = total
         require(all(isinstance(run, dict) and
                     all(key in run for key in ('id', 'run_attempt', 'workflow_id', 'head_sha',
                                               'head_branch', 'event', 'repository',
@@ -166,9 +170,15 @@ def latest_run(api, workflow, sha, observed=None):
         if len(runs) >= total:
             require(len(runs) == total, 'workflow runs 分页不一致')
             break
-        require(len(batch) == 100 and page < 10, 'workflow runs 分页缺失')
+        require(len(batch) == 100, 'workflow runs 分页缺失')
+        if page >= MAX_PAGES:
+            break
         page += 1
     candidates = [run for run in runs if trusted(run, sha, workflow)]
+    if observed is not None:
+        # 诊断用：最近列表抓到的条数 / 本地过滤后命中该 SHA 的候选数
+        # （都为 0 或候选 0 = API 还没索引到目标 run，或列表里没有可信记录）。
+        observed[workflow] = f'最近列表 {len(runs)} 条/候选 {len(candidates)} 条'
     if not candidates:
         return None
     require(all(type(run.get('id')) is int and type(run.get('run_attempt')) is int
@@ -196,7 +206,7 @@ def current_main(api, sha):
 def discovery_error(sha, missing, elapsed, budget, observed):
     counts = '，'.join(f'{workflow}={observed.get(workflow, "未观测")}' for workflow in missing)
     return (f'同 SHA CI 运行缺失，发现等待超时：workflow={"、".join(missing)} sha={sha} '
-            f'已等 {elapsed}s（发现预算 {budget}s；最后一次 API 观测该 SHA 的 runs 数：{counts}），'
+            f'已等 {elapsed}s（发现预算 {budget}s；最后一次 API 观测：{counts}），'
             '需补跑后重试')
 
 

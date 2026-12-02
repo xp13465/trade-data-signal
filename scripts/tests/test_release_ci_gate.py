@@ -48,7 +48,10 @@ class API:
         if '/workflows/' in path:
             workflow = path.split('/')[3]
             query = parse_qs(urlsplit(path).query)
-            assert query['head_sha'] == [HEAD]
+            # 2026-12 修复：不再依赖服务端 head_sha 过滤（对 ci.yml 会异常返回 0），
+            # 改为拉最近列表并按 trusted() 本地过滤。
+            assert 'head_sha' not in query
+            assert query['per_page'] == ['100']
             page = int(query['page'][0])
             runs = self.runs[workflow]
             return {'total_count': len(runs), 'workflow_runs': deepcopy(runs[(page-1)*100:page*100])}
@@ -334,7 +337,8 @@ def test_cli_discovery_timeout_prints_diagnostics_without_token(monkeypatch, tmp
     assert gate.main() == 1
     error = capsys.readouterr().err
     assert 'BLOCKED' in error and f'workflow={gate.QUALITY}' in error and HEAD in error
-    assert '已等' in error and 'runs 数' in error and f'{gate.QUALITY}=0' in error
+    assert '已等' in error and '最近列表 0 条/候选 0 条' in error
+    assert f'{gate.QUALITY}=最近列表 0 条/候选 0 条' in error
     assert 'fixture-never-log-token' not in error
 
 
@@ -359,7 +363,8 @@ def test_discovery_timeout_lists_every_missing_workflow():
         check(API(quality=[], ops=[]), True, timeout=2100, now=lambda: clock[0], sleep=advance)
     message = str(error.value)
     assert f'workflow={gate.QUALITY}、{gate.OPS}' in message
-    assert f'{gate.QUALITY}=0' in message and f'{gate.OPS}=0' in message
+    assert f'{gate.QUALITY}=最近列表 0 条/候选 0 条' in message
+    assert f'{gate.OPS}=最近列表 0 条/候选 0 条' in message
     assert clock[0] == gate.DISCOVERY_SECONDS
 
 
@@ -412,13 +417,14 @@ def test_discovery_timeout_reports_workflow_sha_elapsed_and_observed_runs():
     assert clock[0] == gate.DISCOVERY_SECONDS
     assert f'workflow={gate.QUALITY}' in message and HEAD in message
     assert '已等 300s' in message and '发现预算 300s' in message
-    assert f'{gate.QUALITY}=1' in message
+    # 有记录但本地过滤后候选为 0：诊断要能和「列表本身就是空」区分开。
+    assert f'{gate.QUALITY}=最近列表 1 条/候选 0 条' in message
     # 观测数为 0（真没索引到）同样要打出来。
     empty = API(quality=[])
     clock = [0]
     with pytest.raises(gate.GateError) as error:
         check(empty, timeout=2100, now=lambda: clock[0], sleep=advance)
-    assert f'{gate.QUALITY}=0' in str(error.value)
+    assert f'{gate.QUALITY}=最近列表 0 条/候选 0 条' in str(error.value)
 
 
 def test_existing_queued_run_can_wait_longer_than_discovery_budget():
@@ -430,6 +436,45 @@ def test_existing_queued_run_can_wait_longer_than_discovery_budget():
             api.runs[gate.QUALITY][0].update(status='completed', conclusion='success')
     assert check(api, timeout=2100, now=lambda: clock[0], sleep=advance).startswith('quality=success')
     assert clock[0] == 135
+
+
+def test_recent_list_recovers_run_hidden_by_server_side_head_sha_filter():
+    """线上故障形态（2026-12）：workflow 的 head_sha 过滤返回 0，但最近列表里有该 run。"""
+    api = API()
+    original = api.get
+    def get(path):
+        if '/workflows/' in path and 'head_sha' in parse_qs(urlsplit(path).query):
+            return {'total_count': 0, 'workflow_runs': []}
+        return original(path)
+    api.get = get
+    assert check(api).startswith('quality=success')
+    assert any('/workflows/' in call and 'head_sha=' not in call for call in api.calls)
+
+
+def test_recent_list_without_target_sha_still_times_out():
+    clock = [0]
+    def advance(seconds):
+        clock[0] += seconds
+    # 最近列表有记录，但没有一条属于目标 SHA ⇒ 必须按发现超时处理，不能静默放过。
+    api = API(quality=[run(head_sha=NEW)])
+    with pytest.raises(gate.GateError, match='需补跑'):
+        check(api, timeout=2100, now=lambda: clock[0], sleep=advance)
+    assert clock[0] == gate.DISCOVERY_SECONDS
+
+
+def test_recent_list_page_cap_finds_run_within_three_pages_but_not_beyond():
+    # 目标 run 在最近列表第 2 页：3 页上限内必须找到。
+    api = API(quality=[run(id=i + 1, head_sha=NEW) for i in range(150)] + [run(id=999)])
+    assert check(api).startswith('quality=success')
+    assert any('page=2' in call for call in api.calls)
+    # 目标 run 在第 4 页：超出 3 页上限，只能按发现超时处理（不静默放过）。
+    clock = [0]
+    def advance(seconds):
+        clock[0] += seconds
+    api = API(quality=[run(id=i + 1, head_sha=NEW) for i in range(300)] + [run(id=999)])
+    with pytest.raises(gate.GateError, match='需补跑'):
+        check(api, timeout=2100, now=lambda: clock[0], sleep=advance)
+    assert clock[0] == gate.DISCOVERY_SECONDS
 
 
 # Exact incident interval from the parent, fixed full SHAs (read-only git, no API).
