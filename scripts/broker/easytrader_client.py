@@ -259,13 +259,14 @@ class EasyTraderClient(BrokerClient):
             raise BrokerError("invalid_request", f"未知端点 {name}") from exc
         if query:
             path = f"{path}?{urllib.parse.urlencode(query)}"
-        extra_headers = {"X-Client-Order-Id": client_order_id} if client_order_id else None
+        # 幂等键统一归一:空串/纯空白视同「没带键」,header 与重试判定共用同一个 key,
+        # 杜绝「判为有键并重试、实际却没发头」的绕过。
+        key = (client_order_id or "").strip()
+        extra_headers = {"X-Client-Order-Id": key} if key else None
 
         # 写操作幂等策略:GET 可重试;POST 只有带幂等键且端点在白名单才允许重试,
         # 其余 POST 单发(超时/5xx 交给执行器决策,不在适配层盲重试)。
-        retry_allowed = http_method == "GET" or (
-            client_order_id is not None and name in RETRY_WITH_IDEMPOTENCY_KEY
-        )
+        retry_allowed = http_method == "GET" or (bool(key) and name in RETRY_WITH_IDEMPOTENCY_KEY)
 
         last_error: BrokerError | None = None
         for attempt in range(1, self.max_attempts + 1):
@@ -283,6 +284,8 @@ class EasyTraderClient(BrokerClient):
     # ------------------------------------------------------------ 查询
     def prepare(self) -> dict[str, Any]:
         """就绪检查;配置了目标账户时切账户并读回核验(fail-closed)。"""
+        # 入口先撤销核验状态:prepare 中途失败(切换/读回异常)后不得沿用旧核验继续下单。
+        self._account_verified = False
         parsed = self._request("prepare", {})
         if not isinstance(parsed, dict):
             parsed = {"ok": True, "raw": parsed}
@@ -307,6 +310,8 @@ class EasyTraderClient(BrokerClient):
 
     def switch_account(self, account: str | None = None) -> dict[str, Any]:
         """``GET /switch?account=...`` 切目标资金账号,并读回 ``active_account`` 核验。"""
+        # 入口先撤销核验状态:切换失败/读回不一致时不得沿用旧核验继续下单(fail-closed)。
+        self._account_verified = False
         target = str(account if account is not None else (self.account_id or "")).strip()
         if not target:
             raise BrokerError(

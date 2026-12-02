@@ -422,6 +422,26 @@ def test_post_without_idempotency_key_not_retried(stub, path, name):
     assert stub.state.calls.count(path) == 1
 
 
+@pytest.mark.parametrize("empty_key", ["", "  "])
+def test_post_empty_idempotency_key_not_retried(stub, empty_key):
+    """空串/纯空白幂等键视同没带键:不重试,也不发 X-Client-Order-Id 头。"""
+    stub.state.fail_plan["/buy"] = [500, 500, 200]
+    client = EasyTraderClient(
+        stub.url,
+        STUB_TOKEN,
+        min_interval=0.0,
+        sleep=lambda _seconds: None,
+        max_attempts=3,
+    )
+    with pytest.raises(BrokerError) as exc_info:
+        client.buy("159023", 1.123, 8900, client_order_id=empty_key)
+    assert exc_info.value.code == "http_error"
+    assert stub.state.calls.count("/buy") == 1
+    buy_headers = [headers for path, headers in stub.state.headers if path == "/buy"]
+    assert len(buy_headers) == 1
+    assert "x-client-order-id" not in buy_headers[0]
+
+
 def test_post_cancel_entrust_without_key_not_retried(stub):
     stub.state.fail_plan["/cancel_entrust"] = [500, 500, 500]
     client = EasyTraderClient(
@@ -566,6 +586,34 @@ def test_easytrader_switch_failure_fail_closed(stub):
     with pytest.raises(BrokerError) as exc_info:
         client.prepare()
     assert exc_info.value.code == "http_error"
+    with pytest.raises(BrokerError) as order_exc:
+        client.buy("159023", 1.10, 100)
+    assert order_exc.value.code == "account_unverified"
+    assert "/buy" not in stub.state.calls
+
+
+def test_easytrader_switch_failure_after_success_revokes_verification(stub):
+    """prepare 成功后再次切换失败 → 核验状态必须撤销,后续下单被 account_unverified 拒且零 /buy 请求。"""
+    client = _plain_client(stub, "STUB-001")
+    assert client.prepare()["account_verified"] is True
+    stub.state.fail_plan["/switch"] = [500, 500, 500]
+    with pytest.raises(BrokerError) as switch_exc:
+        client.switch_account("STUB-001")
+    assert switch_exc.value.code == "http_error"
+    with pytest.raises(BrokerError) as order_exc:
+        client.buy("159023", 1.10, 100)
+    assert order_exc.value.code == "account_unverified"
+    assert "/buy" not in stub.state.calls
+
+
+def test_easytrader_prepare_failure_after_success_revokes_verification(stub):
+    """prepare 入口即撤销核验:成功后 prepare 里 /prepare 又失败 → 下单被拒且零 /buy 请求。"""
+    client = _plain_client(stub, "STUB-001")
+    assert client.prepare()["account_verified"] is True
+    stub.state.fail_plan["/prepare"] = [500, 500, 500]
+    with pytest.raises(BrokerError) as prepare_exc:
+        client.prepare()
+    assert prepare_exc.value.code == "http_error"
     with pytest.raises(BrokerError) as order_exc:
         client.buy("159023", 1.10, 100)
     assert order_exc.value.code == "account_unverified"
