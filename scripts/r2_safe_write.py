@@ -771,6 +771,15 @@ class SafeWriter:
         row.update(state='unknown', pending_purge=True)
         self.save(row)  # 先存 unknown+purge，进程在 HTTP 后崩溃仍可恢复。
 
+        # 2026-12-02: overfit 主/ext pair 主对象上 R2 按 gzip 存(仅 PAIR, 见 _wire)。
+        # journal sha256/size 仍是明文口径, 公开自验/备份契约不变; wire_* 只描述真实上线字节。
+        # 非 PAIR 逐字返回原 payload 与空头更新, 行为与改动前完全一致。
+        wire, wire_headers = self._wire(row['key'], payload)
+        if row.get('wire_md5') and hashlib.md5(wire).hexdigest() != row['wire_md5']:
+            raise UnsafeWrite('wire bytes do not match frozen permit')
+        headers = dict(row.get('headers') or {})
+        headers.update(wire_headers)
+
         def before_complete(query, body):
             row['complete'] = {'query': query, 'body': body.decode()}
             self.save(row)
@@ -782,11 +791,11 @@ class SafeWriter:
             started = time.monotonic()
             with self.phase(row['key'], 'upload' if attempt == 1 else 'upload_retry'):
                 try:
-                    st, _ = self.a['_put_bytes'](row['key'], payload, extra_headers=row['headers'],
+                    st, _ = self.a['_put_bytes'](row['key'], wire, extra_headers=headers,
                                                 before_complete=before_complete)
                 except (OSError, self.a['http'].client.HTTPException):
                     st = 0
-            if len(payload) >= self.a['_MULTIPART_THRESHOLD'] and not row.get('complete') and st != 200:
+            if len(wire) >= self.a['_MULTIPART_THRESHOLD'] and not row.get('complete') and st != 200:
                 # multipart 中途未 complete = 无对象落地; 沿用既有语义直接判失败, 不新开 upload-id 重放。
                 row.update(state='failed', pending_purge=False, status=st)
                 self.save(row)
