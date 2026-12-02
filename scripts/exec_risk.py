@@ -13,7 +13,7 @@
   ④ 同 etf 无未平仓(禁止重复建仓)         check_no_open_position
   ⑤ 委托价在涨跌停内                       check_price_limit
   ⑥ 涨/跌停开盘无法成交 → skip+reason      check_unfillable_open
-  ⑦ 连续 N 个交易日失败 → 熔断 M 日        record_day / breaker_active / reset_breaker
+  ⑦ 连续 N 个交易日失败 → 熔断 M 个交易日  record_day / breaker_active / reset_breaker
   ⑧ 账户资金 < 1000 停单                   check_min_balance
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ DEFAULT_FEE_RATE = 0.0003      # 佣金万三(买卖双向)
 DEFAULT_MIN_FEE = 5.0          # 单笔最低佣金 5 元
 DEFAULT_MIN_BALANCE = 1000.0   # 账户资金低于此值停单
 DEFAULT_FAIL_THRESHOLD = 3     # 连续失败 3 个交易日触发熔断
-DEFAULT_BREAKER_DAYS = 3       # 熔断默认 3 个自然日
+DEFAULT_BREAKER_DAYS = 3       # 熔断默认 3 个交易日(传交易日历按交易日计,缺日历回落自然日并标注)
 
 
 @dataclass(frozen=True)
@@ -145,15 +145,29 @@ def _parse_date(value: str | None) -> datetime.date | None:
         return None
 
 
-def breaker_active(state: Mapping[str, Any] | None, date: str) -> bool:
-    """熔断期内(含到期日)返回 True。"""
+def _nth_trading_day_after(trading_days: Iterable[str] | None, start: str, n: int) -> str | None:
+    """start 之后第 n 个交易日(不含 start);日历缺该日/不足 n 个 → None。"""
+    if not trading_days or int(n) <= 0:
+        return None
+    days = sorted({str(d) for d in trading_days if str(d)})
+    future = [d for d in days if d > str(start)]
+    if len(future) < int(n):
+        return None
+    return future[int(n) - 1]
+
+
+def breaker_active(state: Mapping[str, Any] | None, date: str | None = None) -> bool:
+    """熔断是否生效(PRD §5 L237/L511:到期不自动恢复,必须人工 reset)。
+
+    ``breaker_until`` 一旦被写入(非 None)就一直生效,直到 ``reset_breaker`` 显式清除;
+    ``breaker_until`` 值损坏/格式非法也**视为熔断生效**(安全装置坏了必须 fail-closed)。
+    ``date`` 参数保留兼容,不参与判定。
+    """
     if not state:
         return False
-    until = _parse_date(state.get("breaker_until"))
-    today = _parse_date(date)
-    if until is None or today is None:
+    if "breaker_until" not in state:
         return False
-    return today <= until
+    return state.get("breaker_until") is not None
 
 
 def record_day(
@@ -163,10 +177,13 @@ def record_day(
     *,
     threshold: int = DEFAULT_FAIL_THRESHOLD,
     breaker_days: int = DEFAULT_BREAKER_DAYS,
+    trading_days: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """登记当日执行结果(同日幂等:重复调用不重复计数)。返回新状态 dict。
 
-    连续失败 >= threshold → breaker_until = 当日 + breaker_days。
+    连续失败 >= threshold → breaker_until = 当日之后第 breaker_days 个交易日
+    (传 ``trading_days`` 交易日历;缺日历/不足 → 回落自然日,并标 breaker_basis 便于对账)。
+    到期不自动恢复,需 ``reset_breaker`` 人工确认(PRD §5)。
     """
     new_state: dict[str, Any] = dict(state or {})
     if new_state.get("last_date") == str(date):
@@ -177,10 +194,15 @@ def record_day(
         new_state["consecutive_failures"] = streak
         new_state["last_failure_date"] = str(date)
         if streak >= int(threshold):
-            today = _parse_date(date)
-            until = (today + datetime.timedelta(days=int(breaker_days))).strftime("%Y%m%d") \
-                if today else None
+            until = _nth_trading_day_after(trading_days, str(date), int(breaker_days))
+            basis = "trading_days"
+            if until is None:
+                today = _parse_date(date)
+                until = (today + datetime.timedelta(days=int(breaker_days))).strftime("%Y%m%d") \
+                    if today else None
+                basis = "natural_days_fallback"
             new_state["breaker_until"] = until
+            new_state["breaker_basis"] = basis
             new_state["breaker_set_at"] = str(date)
     else:
         new_state["consecutive_failures"] = 0

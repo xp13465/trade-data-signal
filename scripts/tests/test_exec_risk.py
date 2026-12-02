@@ -110,9 +110,13 @@ def test_breaker_triggers_after_three_failed_days():
         assert state["consecutive_failures"] >= 1
     assert state["consecutive_failures"] == 3
     assert state["breaker_until"] == "20260912"
+    assert state["breaker_basis"] == "natural_days_fallback"  # 未传交易日历 → 自然日
     assert breaker_active(state, "20260909")
     assert breaker_active(state, "20260912")
-    assert not breaker_active(state, "20260913")
+    # PRD §5:到期不自动恢复,必须人工 --reset-breaker
+    assert breaker_active(state, "20260913")
+    assert breaker_active(state, "20261231")
+    assert not breaker_active(reset_breaker(state, "20260913"), "20260913")
 
 
 def test_breaker_not_active_below_threshold():
@@ -148,3 +152,25 @@ def test_reset_breaker():
 def test_risk_decision_as_dict():
     d = RiskDecision(False, "amount_cap", "too big")
     assert d.as_dict() == {"ok": False, "rule": "amount_cap", "reason": "too big"}
+
+
+# ⑦ 熔断按交易日计 + 坏值 fail-closed(批 3a 审查 F2/待拍板 PRD)
+def test_breaker_counts_trading_days():
+    days = ["20260909", "20260910", "20260911", "20260914", "20260915", "20260916"]
+    state = {}
+    for day in ("20260907", "20260908", "20260909"):
+        state = record_day(state, day, True, threshold=3, breaker_days=3, trading_days=days)
+    assert state["breaker_until"] == "20260914"  # 跳过周末,第 3 个交易日
+    assert state["breaker_basis"] == "trading_days"
+
+
+def test_breaker_bad_until_value_fails_closed():
+    # 格式坏的 breaker_until 不得当成「未熔断」照常下单
+    assert breaker_active({"breaker_until": "2026-09-12"}, "20260913")
+    assert breaker_active({"breaker_until": "not-a-date"}, "20260913")
+    assert breaker_active({"breaker_until": ""}, "20260913")
+
+
+def test_breaker_missing_until_not_active():
+    assert not breaker_active({"consecutive_failures": 2}, "20260909")
+    assert not breaker_active({}, "20260909")
