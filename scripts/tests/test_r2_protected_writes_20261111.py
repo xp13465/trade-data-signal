@@ -1190,6 +1190,41 @@ def test_legacy_plain_journal_upgrades_to_gzip_and_puts(client):
     assert headers.get('content-encoding') == 'gzip' and gzip.decompress(wire) == payload
 
 
+def test_prepare_confirmed_plain_object_with_same_sha_upgrades_to_gzip(client):
+    """真实升级场景(F1 判别力): 线上明文对象 == 当前 payload(明文 sha 一致), 旧 journal 无
+    content_encoding。此时「编码切换必须重发 PUT」只能靠 content_encoding 判定 —— 若 confirmed
+    分支漏掉 same_encoding 条件, prepare 会直接返回 confirmed、静默保持明文, 线上升级永不生效。
+    """
+    m, f = client
+    d, new = _pair_payloads(m)
+    key = m._OVERFIT_PAIR[0]
+    payload = new[key]
+    f.put('public', key, payload)   # 线上对象明文 == payload, ETag=明文 md5, 无 content-encoding
+    safe = m.SafeWriter(m.__dict__)
+    import r2_safe_write as rsw
+    # 旧版 journal 直接落盘(写引用先于 payload, 避开 store 的 GC 竞态, 同既有用例)。
+    rsw.durable(safe.path(key), json.dumps({
+        'version': 1, 'bucket': 'public', 'key': key,
+        'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload),
+        'write_id': '0' * 32, 'state': 'confirmed', 'confirmed': True,
+        'pending_purge': False, 'headers': {'if-match': f.objects['public', key][1]['ETag']},
+        'old_sha256': None, 'backup_key': None, 'run_id': 'legacy'}, sort_keys=True).encode())
+    rsw.durable(safe.root / 'payloads' / hashlib.sha256(payload).hexdigest(), payload)
+    puts_before = len(public_writes(f))
+    row = safe.prepare(key, payload)
+    # 明确返回值: 不能是 confirmed 幂等返回, 必须是重新准备的 prepared + gzip 编码。
+    assert row['state'] == 'prepared' and row['content_encoding'] == 'gzip'
+    safe.commit(row, payload)
+    assert len(public_writes(f)) == puts_before + 1   # 编码切换必须真发 PUT
+    wire, headers = f.objects['public', key]
+    assert headers.get('content-encoding') == 'gzip' and gzip.decompress(wire) == payload
+    # 对照: 升级完成后编码与 sha 均相同 ⇒ 再 prepare 幂等跳过 PUT。
+    puts_after = len(public_writes(f))
+    again = safe.prepare(key, payload)
+    assert again['state'] == 'confirmed' and again['content_encoding'] == 'gzip'
+    assert len(public_writes(f)) == puts_after
+
+
 def test_prepare_same_encoding_and_sha_skips_put(client):
     """已 confirmed 的 gzip 对象 + 同明文 sha/同编码 ⇒ prepare 幂等返回, 不发 PUT。"""
     m, f = client
