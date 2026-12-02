@@ -1,0 +1,230 @@
+# -*- coding: utf-8 -*-
+"""G4: sim_trade 备份链 + 留存巡检 + 月度归档 用例。
+
+- check_sim_trade_retention.py: 三层判定(备份存在/JSONL 月份连续/行数单调)正反例; --dump 纯判定。
+- archive_sim_trade_logs.py: 月度收集/打包清单/幂等跳过/上传后大小核对(全走假 S3, 零网络)。"""
+import hashlib
+import json
+import sqlite3
+import sys
+import tarfile
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import archive_sim_trade_logs as arch  # noqa: E402
+import check_sim_trade_retention as ret  # noqa: E402
+
+TODAY = "20261203"
+
+
+# ---------------------------------------------------------------- retention judge
+def _ev(**kw):
+    base = {"today": TODAY, "max_age_days": 2, "db_present": True,
+            "live_counts": {t: 10 for t in ret.TABLES},
+            "backup_counts": {t: 9 for t in ret.TABLES},
+            "backup_file": "sim_trade_20261202_2100.db",
+            "log_dates": ["20261130", "20261201", "20261202"],
+            "r2_keys": ["backup/sim_trade_20261202.db.gz"], "r2_error": None}
+    base.update(kw)
+    return base
+
+
+def test_all_layers_ok():
+    rc, ok, fails = ret.judge(_ev())
+    assert rc == 0 and not fails and len(ok) == 3
+
+
+def test_no_r2_backup_is_fail_not_green():
+    rc, _ok, fails = ret.judge(_ev(r2_keys=[]))
+    assert rc == 1 and any("无备份" in f for f in fails)
+
+
+def test_stale_backup_is_fail():
+    rc, _ok, fails = ret.judge(_ev(r2_keys=["backup/sim_trade_20261120.db.gz"]))
+    assert rc == 1 and any("落后" in f for f in fails)
+
+
+def test_r2_error_is_unknown():
+    rc, _ok, fails = ret.judge(_ev(r2_error="TimeoutError: x"))
+    assert rc == 2 and any("无法判定" in f for f in fails)
+
+
+def test_skip_r2_is_unknown_not_pass():
+    rc, _ok, fails = ret.judge(_ev(r2_keys=None))
+    assert rc == 2 and any("未验证" in f for f in fails)
+
+
+def test_no_logs_is_fail():
+    rc, _ok, fails = ret.judge(_ev(log_dates=[]))
+    assert rc == 1 and any("无日志" in f for f in fails)
+
+
+def test_month_gap_is_fail():
+    rc, _ok, fails = ret.judge(_ev(log_dates=["20261031", "20261201"]))
+    assert rc == 1 and any("缺 202611" in f for f in fails)
+
+
+def test_stale_newest_log_month_is_fail():
+    """F4: 日志整体停写(最新月远旧于上一自然月)必须 FAIL, 不能因「中间连续」判绿。"""
+    rc, _ok, fails = ret.judge(_ev(log_dates=["20260101", "20260201"]))
+    assert rc == 1 and any("落后于上一自然月" in f for f in fails)
+
+
+def test_stale_check_silent_without_today():
+    """无 today 注入时不做最新月断言(按已有证据判定), 不因缺时钟误报。"""
+    rc, _ok, fails = ret.judge(_ev(log_dates=["20260101", "20260201"], today=None))
+    assert rc == 0 and not any("落后于上一自然月" in f for f in fails)
+
+
+def test_prev_month_helper():
+    assert ret.prev_month("20261203") == "202611"
+    assert ret.prev_month("20260105") == "202512"
+    assert ret.prev_month("bad") is None
+
+
+def test_no_local_backup_is_fail():
+    rc, _ok, fails = ret.judge(_ev(backup_counts={}))
+    assert rc == 1 and any("无备份" in f for f in fails)
+
+
+def test_definitive_failure_outranks_unknown():
+    """R2 未验证(2) + 本地无备份(1) ⇒ 必须报 1(确有缺失), 不许被「未知」掩盖。"""
+    rc, _ok, fails = ret.judge(_ev(r2_keys=None, backup_counts={}))
+    assert rc == 1 and any("无备份" in f for f in fails)
+
+
+def test_row_regression_fails():
+    live = {t: 10 for t in ret.TABLES}
+    live["sim_trade_fill"] = 3
+    rc, _ok, fails = ret.judge(_ev(live_counts=live))
+    assert rc == 1 and any("行数回退" in f and "sim_trade_fill" in f for f in fails)
+
+
+def test_missing_table_counts_unknown_fail():
+    live = {t: 10 for t in ret.TABLES}
+    live["sim_trade_event"] = None
+    rc, _ok, fails = ret.judge(_ev(live_counts=live))
+    assert rc == 1 and any("表缺失" in f for f in fails)
+
+
+def test_missing_months_helper():
+    assert ret.missing_months(["20260101", "20260301"]) == ["202602"]
+    assert ret.missing_months(["20261201"]) == []
+
+
+# ---------------------------------------------------------------- retention CLI
+def test_cli_dump_roundtrip(tmp_path, capsys):
+    ev = tmp_path / "ev.json"
+    ev.write_text(json.dumps(_ev()), encoding="utf-8")
+    rc = ret.main(["--dump", str(ev), "--today", TODAY])
+    out = capsys.readouterr().out
+    assert rc == 0 and "SIM_RETENTION_OK" in out
+
+
+def test_cli_real_db_without_backups(tmp_path):
+    (tmp_path / "data").mkdir()
+    con = sqlite3.connect(tmp_path / "data" / "sim_trade.db")
+    for t in ret.TABLES:
+        con.execute(f'CREATE TABLE "{t}" (id INTEGER)')
+    con.commit(); con.close()
+    (tmp_path / "data" / "logs").mkdir()
+    (tmp_path / "data" / "logs" / "sim_trade_run_20261202.jsonl").write_text("{}\n")
+    rc = ret.main(["--repo", str(tmp_path), "--skip-r2", "--today", TODAY])
+    assert rc in (1, 2)  # 无本地备份 ⇒ FAIL; R2 未验证 ⇒ 至少 2, 绝不当 0
+
+
+# ---------------------------------------------------------------- archive
+def _logs(log_dir: Path, dates):
+    log_dir.mkdir(parents=True, exist_ok=True)
+    for d in dates:
+        (log_dir / f"sim_trade_run_{d}.jsonl").write_text('{"stage": "signal"}\n')
+        (log_dir / f"sim_trade_trigger_{d}.jsonl").write_text('{"trigger_id": "t"}\n')
+
+
+def test_collect_month_files_only_completed_month(tmp_path):
+    log_dir = tmp_path / "logs"
+    _logs(log_dir, ["20261129", "20261130", "20261201"])
+    files = arch.collect_month_files(log_dir, "202611")
+    assert len(files) == 4 and all("202611" in p.name for p in files)
+    assert arch.collect_month_files(log_dir, "202610") == []
+
+
+def test_build_archive_manifest_and_content(tmp_path):
+    log_dir = tmp_path / "logs"
+    _logs(log_dir, ["20261129", "20261130"])
+    files = arch.collect_month_files(log_dir, "202611")
+    out = tmp_path / "a.tar.gz"
+    manifest = arch.build_archive(files, out)
+    assert manifest["count"] == 4
+    with tarfile.open(out) as tar:
+        names = set(tar.getnames())
+        assert "MANIFEST.txt" in names and files[0].name in names
+        data = tar.extractfile("MANIFEST.txt").read()
+    m = json.loads(data)
+    assert m["count"] == 4
+    rec = next(x for x in m["files"] if x["name"] == files[0].name)
+    assert rec["sha256"] == hashlib.sha256(files[0].read_bytes()).hexdigest()
+
+
+def test_archive_dry_run_never_uploads(tmp_path, monkeypatch, capsys):
+    log_dir = tmp_path / "logs"
+    _logs(log_dir, ["20261129"])
+    called = []
+    monkeypatch.setattr(arch, "object_exists", lambda key: called.append(key) or False)
+    rc = arch.main(["--repo", str(tmp_path), "--log-dir", str(log_dir),
+                    "--month", "202611", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "ARCHIVE_DRY_RUN" in out and not called
+
+
+def test_archive_no_logs_returns_nonzero(tmp_path, capsys):
+    """F4: 空月 = 留存断档, 必须非零让调用方告警(旧实现 rc=0 判绿)。"""
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    rc = arch.main(["--repo", str(tmp_path), "--log-dir", str(log_dir), "--month", "202611"])
+    assert rc == 1 and "ARCHIVE_NO_LOGS" in capsys.readouterr().out
+
+
+def test_archive_idempotent_skip(tmp_path, monkeypatch, capsys):
+    log_dir = tmp_path / "logs"
+    _logs(log_dir, ["20261129"])
+    monkeypatch.setattr(arch, "object_exists", lambda key: True)
+    rc = arch.main(["--repo", str(tmp_path), "--log-dir", str(log_dir), "--month", "202611"])
+    assert rc == 0 and "ARCHIVE_SKIP" in capsys.readouterr().out
+
+
+def test_archive_upload_verifies_size(tmp_path, monkeypatch, capsys):
+    log_dir = tmp_path / "logs"
+    _logs(log_dir, ["20261129"])
+    monkeypatch.setattr(arch, "object_exists", lambda key: False)
+    seen = {}
+
+    def fake_upload(local, key):
+        seen["key"] = key
+        seen["bytes"] = local.stat().st_size
+        return True, f"test-bucket/{key} {local.stat().st_size}B"
+
+    monkeypatch.setattr(arch, "upload_archive", fake_upload)
+    rc = arch.main(["--repo", str(tmp_path), "--log-dir", str(log_dir), "--month", "202611"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "ARCHIVE_OK" in out
+    assert seen["key"] == "sim_trade_logs/202611/sim_trade_logs_202611.tar.gz"
+
+
+def test_archive_rejects_current_month(tmp_path, capsys):
+    rc = arch.main(["--repo", str(tmp_path), "--month", "202612",
+                    "--now", "2026-12-03T23:10:00+08:00"])  # 冻结时钟(L51)
+    out = capsys.readouterr().out
+    assert rc == 2 and "ARCHIVE_ERROR" in out
+
+
+def test_archive_default_month_is_previous(tmp_path, capsys):
+    log_dir = tmp_path / "logs"
+    _logs(log_dir, ["20261115"])
+    rc = arch.main(["--repo", str(tmp_path), "--log-dir", str(log_dir), "--dry-run",
+                    "--now", "2026-12-03T23:10:00+08:00"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "month=202611" in out

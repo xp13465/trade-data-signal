@@ -25,6 +25,9 @@ TABLES = {
                   "industry_width_daily", "futures_position", "futures_accuracy", "collect_log"],
     "etf_national_team": ["etf_daily", "etf_signal", "etf_holder_quarterly", "national_team_holders"],
     "stock_daily": ["baostock_daily_raw", "fapi_daily_raw", "mootdx_daily_raw"],
+    # 2026-12-03 G4: 模拟交易账本(upload-db 新目标; 行数快照同时作为恢复同源证明)。
+    "sim_trade": ["sim_trade_signal", "sim_trade_order", "sim_trade_fill",
+                  "sim_trade_event", "sim_trade_trigger"],
     "public_fund": ["fund_daily_nav", "fund_purchase_status", "fund_performance", "fund_rating", "fund_basic"],
 }
 

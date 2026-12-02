@@ -276,7 +276,7 @@ def test_unbound_historical_counts_never_turn_green(case, rows, live):
         c.executemany("INSERT INTO signal_daily VALUES (?, 'live')", ((i,) for i in range(live)))
     script = (ROOT / "scripts/verify_backup.sh").read_text()
     block = script.split("VERIFY_REPORT=$(", 1)[1].split("<<'PYEOF'\n", 1)[1].split("\nPYEOF", 1)[0]
-    r = subprocess.run([sys.executable, "-", str(bdb), "", "", "", str(repo / "data"), "public_fund=SKIP(周频未到:非周日)"],
+    r = subprocess.run([sys.executable, "-", str(bdb), "", "", "", "", str(repo / "data"), "public_fund=SKIP(周频未到:非周日)"],
                        input=block, text=True, capture_output=True, timeout=15)
     assert "VERIFY_OK=0" in r.stdout and "unknown/not_verified" in r.stdout
 
@@ -440,10 +440,10 @@ def test_small_snapshot_space_low_uses_serialize_and_still_uploads(case, monkeyp
     assert error.value.code == 1   # public_fund 空间降级 ⇒ 非零退出
     receipt = json.loads(Path(os.environ["R2_DB_BACKUP_PROOF"]).read_text())
     assert receipt["complete"] is False
-    assert set(receipt["objects"]) == {"sentiment", "etf_national_team", "stock_daily"}
+    assert set(receipt["objects"]) == set(proof.TABLES) - {"public_fund"}
     assert [d["name"] for d in receipt["degraded"]] == ["public_fund"]
     puts = [c for c in calls if c["method"] == "PUT" and c["key"].startswith("backup/")]
-    assert len(puts) == 3
+    assert len(puts) == len(proof.TABLES) - 1
     for call in puts:
         assert _gzip.decompress(call["payload"]).startswith(b"SQLite format 3\x00")
 
@@ -513,7 +513,7 @@ def test_bad_database_does_not_cancel_healthy_upload_or_verification(case, bad):
     receipt = json.loads(Path(os.environ["R2_DB_BACKUP_PROOF"]).read_text())
     healthy = set(proof.TABLES) - {bad}
     assert receipt["complete"] is False and set(receipt["objects"]) == healthy
-    assert len(list((case[1] / "s3/backup").glob("*.db.gz"))) == 3
+    assert len(list((case[1] / "s3/backup").glob("*.db.gz"))) == len(proof.TABLES) - 1
     for name in healthy:
         restored = restore_entry(case, name)
         entry = proof.verified_entry(restored, os.environ["R2_DB_BACKUP_PROOF"], receipt["run_id"], name, ur.BACKUP_BUCKET)
@@ -535,7 +535,7 @@ def test_incomplete_run_with_all_successful_entries_still_fails_overall(case):
     r = verify(case)
     assert r.returncode == 1 and "VERIFY_OK=0" in r.stdout, r.stdout + r.stderr
     assert "receipt.complete=false" in r.stdout
-    assert r.stdout.count("source identity + SHA256 + counts [OK]") == 4
+    assert r.stdout.count("source identity + SHA256 + counts [OK]") == len(proof.TABLES)
 
 
 def test_failed_new_run_never_reuses_the_bad_databases_old_object(case, monkeypatch):
@@ -554,7 +554,7 @@ def test_failed_new_run_never_reuses_the_bad_databases_old_object(case, monkeypa
     r = verify(case)
     assert r.returncode == 1 and "sentiment=FAIL" in r.stdout
     assert "sentiment: run=" not in r.stdout
-    assert r.stdout.count("source identity + SHA256 + counts [OK]") == 3
+    assert r.stdout.count("source identity + SHA256 + counts [OK]") == len(proof.TABLES) - 1
 
 
 @pytest.mark.parametrize("stage", ["gzip", "source-integrity", "put"])
@@ -592,7 +592,7 @@ def test_bad_database_without_receipt_still_uploads_healthy_targets(case, monkey
         upload(case)
     assert error.value.code == 1
     objects = [p.name for p in (case[1] / "s3/backup").glob("*.db.gz")]
-    assert len(objects) == 3 and not any("sentiment_" in p for p in objects)
+    assert len(objects) == len(proof.TABLES) - 1 and not any("sentiment_" in p for p in objects)
     assert not Path(os.environ["VERIFY_BACKUP_SOURCE_PROOF"]).exists()
 
 
@@ -646,11 +646,11 @@ def test_real_http_response_truncation_is_isolated_in_both_upload_channels(case,
     receipt = json.loads(Path(os.environ["R2_DB_BACKUP_PROOF"]).read_text())
     healthy = set(proof.TABLES) - {bad}
     assert receipt["complete"] is False and set(receipt["objects"]) == healthy
-    assert len(list((case[1] / "s3/backup").glob("*.db.gz"))) == 3
+    assert len(list((case[1] / "s3/backup").glob("*.db.gz"))) == len(proof.TABLES) - 1
     for name in healthy:
         restored = restore_entry(case, name)
         assert proof.verified_entry(restored, os.environ["R2_DB_BACKUP_PROOF"], receipt["run_id"], name,
                                     ur.BACKUP_BUCKET) == receipt["objects"][name]
     r = verify(case)
     assert r.returncode == 1 and "receipt.complete=false" in r.stdout, r.stdout+r.stderr
-    assert r.stdout.count("source identity + SHA256 + counts [OK]") == 3
+    assert r.stdout.count("source identity + SHA256 + counts [OK]") == len(proof.TABLES) - 1

@@ -38,7 +38,7 @@ OBJECTS = {'turnover': ('trade-turnover-backfill.service', 'publication'),
            'overfit': ('trade-overfit-monitor.service', 'publication'),
            'public-fund': ('trade-public-fund-daily.service', 'publication'),
            'fof-nav': ('trade-fof-nav-collect.service', 'publication'),
-           **{'backup-' + name: ('trade-backup-db.service', 'backup') for name in ('sentiment', 'etf_national_team', 'stock_daily', 'public_fund')}}
+           **{'backup-' + name: ('trade-backup-db.service', 'backup') for name in ('sentiment', 'etf_national_team', 'stock_daily', 'sim_trade', 'public_fund')}}
 
 
 def now():

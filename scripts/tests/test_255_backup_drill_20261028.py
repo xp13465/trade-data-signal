@@ -45,12 +45,15 @@ SENT_TABLES = ["score_daily", "daily_metric", "signal_daily", "index_daily",
                "industry_width_daily", "futures_position", "futures_accuracy", "collect_log"]
 ETF_TABLES = ["etf_daily", "etf_signal", "etf_holder_quarterly", "national_team_holders"]
 STOCK_TABLES = ["baostock_daily_raw", "fapi_daily_raw", "mootdx_daily_raw"]
+SIM_TABLES = ["sim_trade_signal", "sim_trade_order", "sim_trade_fill",
+              "sim_trade_event", "sim_trade_trigger"]
 PF_TABLES = ["fund_daily_nav", "fund_purchase_status", "fund_performance",
              "fund_rating", "fund_basic"]
 ALL_TABLES = {
     "sentiment": SENT_TABLES,
     "etf_national_team": ETF_TABLES,
     "stock_daily": STOCK_TABLES,
+    "sim_trade": SIM_TABLES,
     "public_fund": PF_TABLES,
 }
 
@@ -359,7 +362,7 @@ def test_sunday_gate_enters_drill(tmp_path):
     assert r.returncode == 1 and "unknown/not_verified" in r.stdout, f"{r.stdout}\n{r.stderr}"
     _assert_only_unknown_failures(r.stdout)
     assert drill.restore_called, "周日(auto)必须进入 public_fund 演练"
-    assert "已覆盖: sentiment,etf_national_team,stock_daily,public_fund" in r.stdout
+    assert "已覆盖: sentiment,etf_national_team,stock_daily,sim_trade,public_fund" in r.stdout
 
 
 def test_non_sunday_gate_skips_drill_but_unbound_is_unknown(tmp_path):

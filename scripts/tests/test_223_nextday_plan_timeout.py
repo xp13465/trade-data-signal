@@ -54,34 +54,58 @@ def _subprocess_run_calls(tree):
     return out
 
 
+def _module_const(tree, name):
+    """取模块级常量赋值(ast, 不 exec); 找不到返回 None。"""
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == name and isinstance(node.value, ast.Constant):
+                    return node.value.value
+    return None
+
+
 def test_223_nextday_plan_timeout():
     src = SRC.read_text(encoding="utf-8")
     tree = ast.parse(src)                       # 只解析, 绝不 exec / import
     lines = src.splitlines()
     calls = _subprocess_run_calls(tree)
 
-    # ── ① 「真改了」(AST 层而非注释级): 恰有一个 subprocess.run(timeout=480)
-    to480 = [ln for ln, kw in calls if kw.get("timeout") == 480]
-    _ck(len(to480) == 1, f"应有恰 1 处 subprocess.run(timeout=480), 实得 {to480}")
-    call_ln = to480[0]
+    # ── ① 「真改了」(AST 层而非注释级): 批量上传子进程用 min(_R2_BATCH_TIMEOUT_S, 剩余)。
+    #   2026-12-03 F1 返修: 原字面 timeout=480 改为「常量 + stage deadline 夹紧」,
+    #   不变量不变 —— 批量上传仍以 480 为上限, 且结构上只会更小、绝不可能抬过 480/600。
+    batch_const = _module_const(tree, "_R2_BATCH_TIMEOUT_S")
+    _ck(batch_const == 480, f"_R2_BATCH_TIMEOUT_S 应为 480, 实得 {batch_const}")
+    stage_const = _module_const(tree, "_R2_STAGE_BUDGET_S")
+    reserve_const = _module_const(tree, "_R2_STAGE_RESERVE_S")
+    _ck(isinstance(stage_const, int) and isinstance(reserve_const, int),
+        "应声明 stage 预算与收尾预留常量")
+
+    # timeout 是变量(_batch_timeout / per_file_timeout)的调用不进 kws(只收 Constant),
+    # 这里按调用行文本定位两处上传子进程调用。
+    batch_calls = [ln for ln, _kw in calls if "timeout=_batch_timeout" in lines[ln - 1]]
+    repair_calls = [ln for ln, _kw in calls if "timeout=per_file_timeout" in lines[ln - 1]]
+    _ck(len(batch_calls) == 1, f"应有恰 1 处批量上传调用(timeout=_batch_timeout), 实得 {batch_calls}")
+    _ck(len(repair_calls) == 1, f"应有恰 1 处单文件补传调用(timeout=per_file_timeout), 实得 {repair_calls}")
+    call_ln = batch_calls[0]
     win = "\n".join(lines[max(0, call_ln - 20):call_ln + 1])
     _ck("upload_r2.py" in win and "upload-data-files" in win,
-        "timeout=480 调用点上下文应含 upload_r2.py + upload-data-files(R2 上传点)")
-
-    # 该调用点 timeout 必须是字面常量 480(无运行时表达式 ⇒ 结构上绝不可能抬过 600)
-    call_line = lines[call_ln - 1]
-    _ck(re.search(r"timeout=480\b", call_line) is not None,
-        f"调用点行应为字面 timeout=480, 实得: {call_line.strip()}")
-    _ck(re.search(r"timeout=\s*[A-Za-z_(]", call_line) is None,
-        "调用点 timeout 不应是运行时表达式(须常量, 无抬升路径)")
+        "批量上传调用点上下文应含 upload_r2.py + upload-data-files(R2 上传点)")
+    bwin = "\n".join(lines[max(0, call_ln - 5):call_ln])
+    _ck("min(_R2_BATCH_TIMEOUT_S" in bwin,
+        f"_batch_timeout 应以 _R2_BATCH_TIMEOUT_S 为上界(min), 实得上下文: {bwin!r}")
+    _ck("max(1," in bwin, "_batch_timeout 应有 max(1, ...) 下界(防负/零超时)")
 
     # ── ② 旧值已清除; 其余 subprocess.run 未误伤(防回归)
     _ck(all(kw.get("timeout") != 300 for _, kw in calls),
         "同文件不应残留任何 subprocess.run(timeout=300)")
     _ck("timeout=300" not in src, "源码文本不应残留 timeout=300")
     tos = sorted(kw["timeout"] for _, kw in calls if "timeout" in kw)
-    _ck(tos == [60, 120, 480],
-        f"同文件 subprocess.run 超时集合应为 [60,120,480](notify 60/120 未误伤), 实得 {tos}")
+    # 2026-12-03 F1 复审: notify 告警超时改为参数化(默认 60, R2 收尾传 35) ⇒ 不再有 60 字面量;
+    # 剩余字面超时只有 120(另一处子进程), 不得误伤。
+    _ck(tos == [120],
+        f"同文件 subprocess.run 字面超时应只剩 [120](notify 超时已参数化), 实得 {tos}")
+    _ck("def _severe_alert(subject, body, timeout=60)" in src,
+        "_severe_alert 默认超时应保持 60(老调用方行为不变)")
 
     # ── ③ 注释与现状一致(#223② 拍板记录, 旧「勿擅改」块已被替换, 不再矛盾)
     _ck("#223(2026-10-06) 记录(勿擅改)" not in src, "旧「勿擅改」注释块应已替换")

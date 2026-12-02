@@ -24,6 +24,7 @@
 """
 import re
 import subprocess
+import time
 
 # ps etime 形如 `MM:SS` / `HH:MM:SS` / `DD-HH:MM:SS`; 行首是 pid。
 _PS_ROW_RE = re.compile(r"^\s*(\d+)\s+([\d:-]+)\s+(.*)$")
@@ -73,11 +74,17 @@ def _etime_secs(etime: str) -> int:
     return days * 86400 + secs
 
 
-def probe_lock_holder(lock_path, max_items: int = 3, row_limit: int = 160) -> str:
-    """返回人类可读的持锁进程候选摘要(单行);探测不到返回 ""。永不抛异常。"""
+def probe_lock_holder(lock_path, max_items: int = 3, row_limit: int = 160,
+                      timeout: float = 5) -> str:
+    """返回人类可读的持锁进程候选摘要(单行);探测不到返回 ""。永不抛异常。
+
+    timeout: lsof / ps **各自**的超时上限(秒, 默认 5, 老行为不变)。超时诊断用
+    `probe_locks(deadline=...)` 把一把锁的总代价夹到剩余预算内(两段各给一半)。
+    """
+    step_timeout = max(0.1, float(timeout))
     try:
         lsof = subprocess.run(["lsof", "-t", str(lock_path)],
-                              capture_output=True, text=True, timeout=5)
+                              capture_output=True, text=True, timeout=step_timeout)
         pids = [x for x in (lsof.stdout or "").split() if x.isdigit()]
     except Exception:  # noqa: BLE001  (lsof 缺失/超时/权限不足都不阻断)
         return ""
@@ -86,7 +93,7 @@ def probe_lock_holder(lock_path, max_items: int = 3, row_limit: int = 160) -> st
     try:
         ps = subprocess.run(
             ["ps", "-ww", "-p", ",".join(pids), "-o", "pid=,etime=,args="],
-            capture_output=True, text=True, timeout=5)
+            capture_output=True, text=True, timeout=step_timeout)
         rows = [ln.strip() for ln in (ps.stdout or "").splitlines() if ln.strip()]
     except Exception:  # noqa: BLE001
         rows = []
@@ -104,22 +111,38 @@ def probe_lock_holder(lock_path, max_items: int = 3, row_limit: int = 160) -> st
     return "; ".join(out)
 
 
-def probe_locks(paths, probe=None) -> str:
+def probe_locks(paths, probe=None, deadline=None) -> str:
     """逐把锁探测并标明占用情况, 返回单行人类可读串; 永不抛异常。
 
     paths: ``[(标签, 锁路径), ...]``(一般用 ``lock_paths_from_env()``)。
     返回形如 ``全局锁(/tmp/a.lock)=无占用/探测不到; 小锁(/tmp/b.lock)=pid=123(已运行 00:42) ...``
     —— 明确回答「哪把锁被占」, 而不是只报一把(审查建议 2)。
 
+    deadline: ``time.monotonic()`` 口径的**总探测截止点**(可选)。22 把锁 × (lsof 5s +
+    ps 5s) 最坏可到 220s, 会把 systemd 收尾窗口吃穿 ⇒ 传 deadline 后: ①每把锁的
+    lsof/ps 各分到剩余预算的一半; ②预算耗尽即停, 余下锁显式标「探测预算耗尽, 未探测」
+    (不静默漏掉)。不传 = 老行为(每把锁各 5s)。
+
     ⚠ 语义边界同 probe_lock_holder: 「无占用/探测不到」既可能是确实没人打开, 也可能是
     lsof 缺失/超时, 故不写成「确定无占用」。
     """
-    fn = probe or probe_lock_holder
+    default_fn = probe or probe_lock_holder
     parts = []
     idle_domains = 0
-    for label, path in paths:
+    for idx, (label, path) in enumerate(paths):
+        remaining = None
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.2:  # 剩余预算不够一次最短路探测 ⇒ 停, 并显式记账
+                parts.append(
+                    f"其余 {len(paths) - idx} 把锁=探测预算耗尽, 未探测(按未命中处理)")
+                break
         try:
-            holder = fn(str(path))
+            if probe is not None:
+                holder = default_fn(str(path))
+            else:
+                step = 5.0 if remaining is None else min(5.0, remaining / 2.0)
+                holder = default_fn(str(path), timeout=step)
         except Exception:  # noqa: BLE001  (诊断绝不反过来把链路弄挂)
             holder = ""
         if not holder and str(label).startswith(_DOMAIN_LABEL_PREFIX):
@@ -157,7 +180,7 @@ def parse_lock_wait_secs(text: str):
 
 def build_lock_timeout_diag(exc, *, lock_path, log_path, date_tag, lock_paths=None,
                             subject_prefix="[告警]", source="", file_names=None,
-                            limit: int = 2000, probe=None) -> tuple:
+                            limit: int = 2000, probe=None, deadline=None) -> tuple:
     """超时诊断三件套:(日志文本, 告警标题, 告警正文)。纯函数(除只读 lsof), 不触发任何通知。
 
     「等锁秒数」优先取子进程心跳里的最大值;没有心跳(例如子进程还没轮到打第一行)则回落到
@@ -166,6 +189,10 @@ def build_lock_timeout_diag(exc, *, lock_path, log_path, date_tag, lock_paths=No
     lock_paths(A 方案后推荐): ``[(标签, 锁路径), ...]``, 逐把探测并标明哪把被占 ——
     上传可能走全局锁或小锁, 只探一把会在小锁被占时指错方向(审查建议 2)。
     不传则退回只探 ``lock_path`` 一把(向后兼容, 现有调用方/用例行为不变)。
+
+    deadline(可选, ``time.monotonic()`` 口径): 整段探测的总截止点, 透传给
+    ``probe_locks``(预算耗尽显式标「未探测」)。收尾告警有硬墙的调用方必须传, 防
+    22 把锁 × (lsof/ps 各 5s) 把 unit 超时窗口吃穿。
     """
     lock_path = str(lock_path)
     timeout_s = int(getattr(exc, "timeout", 0) or 0)
@@ -176,7 +203,7 @@ def build_lock_timeout_diag(exc, *, lock_path, log_path, date_tag, lock_paths=No
         waited_s = timeout_s
     if lock_paths:
         lock_desc = "; ".join(f"{label}={path}" for label, path in lock_paths)
-        holder = probe_locks(lock_paths, probe=probe) or (
+        holder = probe_locks(lock_paths, probe=probe, deadline=deadline) or (
             "未知(只读探测不到持锁进程, 可人工 `lsof` 逐个锁文件排查)")
     else:
         lock_desc = lock_path

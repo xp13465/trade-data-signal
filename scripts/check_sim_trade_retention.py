@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""check_sim_trade_retention.py — 模拟交易账本「备份 + 留存」完整性巡检(G4, 2026-12-03)。
+
+【为什么需要它(病灶)】
+  · sim_trade.db 2026-12-03 前**没有任何备份**: 盘毁 = 冻结信号/成交/审计事件全丢, 历史不可重算;
+  · `data/logs/sim_trade_*.jsonl` 无生命周期管理, NOTES §48 AO 要求日志留存 5 年;
+  · 「备份文件在不在」容易看, 但「备份是不是真的可用、台账是不是只增不减」没人机检。
+  本脚本把这三件事变成可复现的退出码, 给备份链与留存策略做每日/人工兜底。
+
+【判定口径(三层, 缺一即 FAIL)】
+  ① R2 备份存在性: signal-backup2 私有桶 `backup/sim_trade_YYYYMMDD.db.gz` 至少 1 个,
+     且最新一份日期距今天 <= --max-backup-age-days(默认 2 天, 覆盖周末/单次失败)。
+     R2 列举失败 = 无法判定(rc=2), **不当成功**。
+  ② JSONL 月份连续性: `data/logs/sim_trade_*.jsonl` 的日期覆盖月份, 从最早到最新不得缺月
+     (缺月 = 周期中间断档, 5 年留存出现黑洞)。一条日志都没有 = FAIL「无日志」。
+     且**最新日志月必须 >= 上一自然月**(2026-12-03 F4 补: 只查中间缺月会把「日志整体停写」
+     判绿; 停写同样让 5 年留存断档)。
+  ③ 台账行数单调不减: 最新本地热备 `data/backups/sim_trade_*.db` vs 活库, 5 张表逐表
+     `活库 >= 备份`; 备份库比活库多 = 本地丢数据/回滚过, FAIL。无任何本地热备 = FAIL「无备份」。
+     语义边界: 只证明「自最近一次热备以来没有变少」, 不是跨全历史的单调证明(历史单调由
+     月度归档 + append-only 触发器共同保证, 见 sim_trade_db.py TRIGGER 定义)。
+
+【输出/退出码】stdout 判定行; 0=三层全 PASS; 1=任一 FAIL; 2=无法判定(DB/日历/R2 缺失)。
+【告警】本脚本**不发通知**(新增告警面需先登记四元组); 由调用方按退出码处置,
+  建议并入 schedule_monitor 或独立 23:05 timer(安装命令见 docs, 批次1 验收后统一做)。
+【dry/离线单测】--dump <json> 直接喂证据(不读 R2/DB), 判定纯函数可测:
+  {"db_present": true, "live_counts": {...}, "backup_counts": {...},
+   "backup_file": "...", "log_dates": ["20261101", ...], "r2_keys": ["backup/sim_trade_20261202.db.gz", ...],
+   "today": "20261203", "r2_error": null}
+【用法】
+  python3 scripts/check_sim_trade_retention.py --repo /home/ubuntu/code/trade-data
+  python3 scripts/check_sim_trade_retention.py --skip-r2          # 离线: R2 层记「未验证」→ rc2
+  python3 scripts/check_sim_trade_retention.py --dump /tmp/evidence.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))
+import re
+import sqlite3
+import sys
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = Path(__file__).absolute().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from pick_repo import data_root  # noqa: E402
+
+TZ = ZoneInfo("Asia/Shanghai")
+TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill",
+          "sim_trade_event", "sim_trade_trigger")
+DEFAULT_MAX_AGE_DAYS = 2
+DATE_RE = re.compile(r"(\d{8})")
+BACKUP_DATE_RE = re.compile(r"sim_trade_(\d{8})_\d{4,6}\.db$")
+
+
+def _counts(db_path: Path) -> dict[str, int | None]:
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        existing = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        return {t: (con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] if t in existing else None)
+                for t in TABLES}
+    finally:
+        con.close()
+
+
+def _log_dates(log_dir: Path) -> list[str]:
+    dates = []
+    if not log_dir.is_dir():
+        return dates
+    for p in log_dir.glob("sim_trade_*.jsonl"):
+        m = DATE_RE.search(p.name)
+        if m:
+            dates.append(m.group(1))
+    return sorted(set(dates))
+
+
+def _newest_backup(backup_dir: Path) -> tuple[Path | None, str | None]:
+    if not backup_dir.is_dir():
+        return None, None
+    best = None
+    for p in backup_dir.glob("sim_trade_*.db"):
+        m = BACKUP_DATE_RE.search(p.name)
+        if m and (best is None or m.group(1) > best[1]):
+            best = (p, m.group(1))
+    return best if best else (None, None)
+
+
+def missing_months(dates: list[str]) -> list[str]:
+    """返回 [最早月, 最新月] 之间缺失的 YYYYMM 列表。"""
+    months = sorted({d[:6] for d in dates})
+    if len(months) < 2:
+        return []
+    y, m = int(months[0][:4]), int(months[0][4:])
+    last = months[-1]
+    out = []
+    while True:
+        cur = f"{y:04d}{m:02d}"
+        if cur == last:
+            break
+        if cur not in months:
+            out.append(cur)
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return out
+
+
+def prev_month(today: str) -> str | None:
+    """today(YYYYMMDD) 的上一自然月(YYYYMM)。today 非法返回 None。"""
+    try:
+        y, m = int(today[:4]), int(today[4:6])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not 1 <= m <= 12:
+        return None
+    y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    return f"{y:04d}{m:02d}"
+
+
+def judge(ev: dict) -> tuple[int, list[str], list[str]]:
+    """纯判定: 返回 (rc, pass_lines, fail_lines)。"""
+    ok, fails = [], []
+    today = ev.get("today")
+    # ① R2 备份
+    if ev.get("r2_error"):
+        fails.append(f"R2 列举失败,无法判定备份存在性: {ev['r2_error']}")
+        rc_r2 = 2
+    elif ev.get("r2_keys") is None:
+        fails.append("R2 层未验证(--skip-r2): 备份存在性未知")
+        rc_r2 = 2
+    else:
+        keys = ev["r2_keys"]
+        dates = sorted(m.group(1) for k in keys if (m := re.search(r"sim_trade_(\d{8})\.db(?:\.gz)?$", k)))
+        if not dates:
+            fails.append("无备份: R2 backup/ 下没有任何 sim_trade_* 备份对象")
+            rc_r2 = 1
+        else:
+            ok.append(f"R2 备份: 最新 {dates[-1]}(共 {len(dates)} 份)")
+            rc_r2 = 0
+            if today:
+                lag = (datetime.strptime(today, "%Y%m%d").date()
+                       - datetime.strptime(dates[-1], "%Y%m%d").date()).days
+                if lag > int(ev.get("max_age_days", DEFAULT_MAX_AGE_DAYS)):
+                    fails.append(f"R2 最新备份 {dates[-1]} 落后 {lag} 天(阈值 {ev.get('max_age_days')})")
+                    rc_r2 = 1
+    # ② JSONL 月份
+    dates = ev.get("log_dates") or []
+    if not dates:
+        fails.append("无日志: data/logs 下没有任何 sim_trade_*.jsonl")
+        rc_log = 1
+    else:
+        gaps = missing_months(dates)
+        # 2026-12-03 F4 返修: 月份连续只查「最早~最新」之间 ⇒ 日志整体停写(最新月很旧)仍绿。
+        # 现要求「最新日志月 >= 上一自然月」: 任一正常月都应产出日志, 更旧即留存断档。
+        stale = None
+        pm = prev_month(today) if today else None
+        if pm and dates[-1][:6] < pm:
+            stale = (dates[-1][:6], pm)
+        if gaps or stale:
+            if gaps:
+                fails.append(f"JSONL 月份断档: 缺 {','.join(gaps)}(日志范围 {dates[0]}~{dates[-1]})")
+            if stale:
+                fails.append(f"JSONL 最新日志月 {stale[0]} 落后于上一自然月 {stale[1]}"
+                             f"(日志停写? 最新一条 {dates[-1]})")
+            rc_log = 1
+        else:
+            ok.append(f"JSONL 月份连续: {dates[0][:6]}~{dates[-1][:6]}({len(dates)} 天)")
+            rc_log = 0
+    # ③ 行数单调
+    live, backup = ev.get("live_counts"), ev.get("backup_counts")
+    if not ev.get("db_present"):
+        fails.append("活库 sim_trade.db 不存在,无法判定行数单调")
+        rc_cnt = 2
+    elif not backup:
+        fails.append("无备份: 没有本地热备 data/backups/sim_trade_*.db,无法证明可恢复")
+        rc_cnt = 1
+    else:
+        bad = []
+        for t in TABLES:
+            lc, bc = live.get(t), backup.get(t)
+            if lc is None or bc is None:
+                bad.append(f"{t}(表缺失 live={lc} backup={bc})")
+            elif lc < bc:
+                bad.append(f"{t}(活库 {lc} < 备份 {bc})")
+        if bad:
+            fails.append("行数回退: " + "; ".join(bad))
+            rc_cnt = 1
+        else:
+            ok.append(f"行数单调: 活库 >= 最新热备 ({ev.get('backup_file') or '?'}, "
+                      + ",".join(f"{t}={live.get(t)}" for t in TABLES) + ")")
+            rc_cnt = 0
+    # 退出码优先级: 确定性失败(1) > 无法判定(2) > 通过(0)。
+    # 一层 FAIL + 另一层未知时必须报 1(确有缺失), 不能让「未知」把已知失败盖掉。
+    layers = [rc_r2, rc_log, rc_cnt]
+    rc = 1 if 1 in layers else (2 if 2 in layers else 0)
+    return rc, ok, fails
+
+
+def collect_evidence(repo: Path, *, skip_r2: bool, max_age_days: int, today: str) -> dict:
+    db_path = repo / "data" / "sim_trade.db"
+    log_dir = repo / "data" / "logs"
+    backup_dir = repo / "data" / "backups"
+    ev = {"today": today, "max_age_days": max_age_days, "db_present": db_path.is_file(),
+          "live_counts": {}, "backup_counts": {}, "backup_file": None,
+          "log_dates": _log_dates(log_dir), "r2_keys": None, "r2_error": None}
+    if ev["db_present"]:
+        ev["live_counts"] = _counts(db_path)
+    bak, bak_date = _newest_backup(backup_dir)
+    if bak:
+        ev["backup_file"] = f"{bak.name}({bak_date})"
+        ev["backup_counts"] = _counts(bak)
+    if not skip_r2:
+        try:
+            import upload_r2 as ur
+            ev["r2_keys"] = ur._list_keys("backup/sim_trade_", bucket=ur.BACKUP_BUCKET)
+        except Exception as exc:  # noqa: BLE001 - 凭据/网络失败 = 无法判定, 不当成功
+            ev["r2_error"] = f"{type(exc).__name__}: {exc}"
+    return ev
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="模拟交易账本备份+留存完整性巡检(G4)")
+    ap.add_argument("--repo", default=str(data_root()), help="数据仓根(含 data/)")
+    ap.add_argument("--skip-r2", action="store_true", help="不查 R2(离线); R2 层判无法判定 rc2")
+    ap.add_argument("--max-backup-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
+    ap.add_argument("--today", default=None, help="注入今天 YYYYMMDD(测试冻结时钟)")
+    ap.add_argument("--dump", default=None, help="证据 JSON 路径(离线单测; 不读真实源)")
+    args = ap.parse_args(argv)
+
+    today = args.today or datetime.now(TZ).strftime("%Y%m%d")
+    if args.dump:
+        ev = json.loads(Path(args.dump).read_text(encoding="utf-8"))
+        ev.setdefault("today", today)
+        ev.setdefault("max_age_days", args.max_backup_age_days)
+    else:
+        ev = collect_evidence(Path(args.repo), skip_r2=args.skip_r2,
+                              max_age_days=args.max_backup_age_days, today=today)
+
+    rc, ok_lines, fails = judge(ev)
+    for line in ok_lines:
+        print(f"  [OK] {line}")
+    for line in fails:
+        print(f"  [FAIL] {line}")
+    if rc == 0:
+        print(f"SIM_RETENTION_OK today={today}")
+    elif rc == 2:
+        print(f"SIM_RETENTION_UNKNOWN today={today}")
+    else:
+        print(f"SIM_RETENTION_FAIL today={today} failures={len(fails)}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

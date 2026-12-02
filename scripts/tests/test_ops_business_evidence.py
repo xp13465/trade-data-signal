@@ -82,9 +82,10 @@ def test_valid_receipt_and_bounded_collector(evidence, tmp_path, monkeypatch):
     c.business_evidence()
     snapshot = c.snapshot()
     assert m.validate_snapshot(snapshot)
-    assert len(snapshot['checks']) == 8
+    assert len(snapshot['checks']) == 9  # 4 交付对象 + 5 备份对象(2026-12-03 G4 起含 sim_trade)
     assert {c['id'] for c in snapshot['checks'] if c['status'] == 'unknown'} >= {
-        'business:public-fund', 'business:fof-nav', 'business:backup-public_fund'}
+        'business:public-fund', 'business:fof-nav', 'business:backup-public_fund',
+        'business:backup-sim_trade'}
     assert next(c for c in snapshot['checks'] if c['id']=='business:overfit')['status']=='ok'
     assert str(tmp_path) not in json.dumps(snapshot)
 

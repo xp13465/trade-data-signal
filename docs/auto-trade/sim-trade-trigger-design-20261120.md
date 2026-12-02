@@ -200,10 +200,17 @@ ABORT,行数不变)。任一不过 `pass=false` 非零退出。
      过期 provisional 也补成 confirmed;但**前提是之后至少跑过一次 settle**。
    - 卖出侧仍只认 `sell_due_date` 当天:漏了卖出日的 settle 需要手动
      `--stage sell_order --date <该卖出日>` / `--stage settle --date <该卖出日>` 重跑。
-   - 装 timer 时再评估是否加「缺日巡检」(检查每个交易日的 signal/buy_fill/settle 是否都有运行事件);
+   - **缺日巡检已补(2026-12-03 G2)**:`scripts/check_sim_trade_days.py` 断言最近交易日
+     signal/buy_fill/sell_order/settle 各有 `trigger_run` 事件(payload `{stage,date}`),缺任一已到点
+     交易日即 FAIL 并告警(schedule_monitor 以 `--strict` 运行,历史欠账不再只记 WARN;dedup key `sim_missing_{stage}_{date}`),
+     已并入 `schedule_monitor.sh` 每 15min 尾部检查(不新增 unit)。**自动补偿重跑未做**(本批只
+     检测不写账本);卖出侧漏跑仍需按上文手动 `--stage sell_order/settle --date <该日>` 重跑。
      本次不安装 timer,也不改 `Persistent`(开机晚跑会用盘中任意价冒充 09:30 开盘价,方向是错的)。
 2. **实时价边界**:盘中真实抓价(`_fetch_intraday_open_prices` / 东财 spot)本阶段只用合成数据测过,
    还没有一次真实盘中实跑;装 timer 前必须补一次真实取价验证。
+   - **解释器已修(2026-12-03 G1)**:云上 `trade-sim-trade@.service` ExecStart 由 `/usr/bin/python3`
+     (无 akshare)改为 `trade-data-signal/.venv/bin/python`(akshare 1.18.64),`daemon-reload` 后
+     `systemctl cat` 已确认,timer 时点未变;真实盘中取价仍需 09:50 实跑一次才有证据。
 3. **裸 `sqlite3.connect` 绕过 append-only**:见 §2 已知限制,所有读写必须走 `db.connect()` / `db.init_db()`。
 4. **K>1 扩展待办**:signal 的 supersede 目前只按 `exec_date` 查、不含 `etf_code`;K=1 阶段不触发,
    但启用 K>1 前必须补 `etf_code` 条件 + 多标的测试。

@@ -29,7 +29,7 @@
 | 恢复集合 | 一次捕获产出的"成套状态":清单 + 4 个压缩包 | 云上 `data/backups/state-capture-sets/<集合名>/` |
 | 版本目录 | 本机把集合校验通过后固化的目录 | `~/trade-standby/archive/versions/<版本号>/` |
 | `latest_verified` | 指向"最近一次校验通过的版本目录"的符号链接(原子切换) | `~/trade-standby/archive/latest_verified` |
-| `db_cutoff` | 三个库各自 `MAX(date)` 里**最小的那个** = 所有库共同覆盖到哪天。**判数据截止日只认它** | 集合内层 `manifest.json` |
+| `db_cutoff` | 每日推进的三个日期型库（sentiment/etf_national_team/stock_daily）各自 `MAX(date)` 里**最小的那个** = 共同覆盖到哪天。**判数据截止日只认它**。`sim_trade` 账本只作完整性证据（`reference_only`），不参与该最小值（其 `signal_date` 只在有信号日写，连续无信号日会误报 stale） | 集合内层 `manifest.json` |
 | `common_business_cutoff` | 集合里"最新触点",含文件修改时间,**不是**数据截止日 | 同上 |
 
 ---

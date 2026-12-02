@@ -5064,6 +5064,32 @@ try:
 except Exception as e:
     print(f"[warn] fof backfill 检查失败(不阻塞主流程): {e}", file=sys.stderr)
 
+# 模拟交易四阶段缺日巡检（G2，2026-12-03）：
+# 四个 sim timer 全部 Persistent=false（补跑关闭），漏跑/被杀只少一行 trigger_run 事件，
+# 无任何消费方 ⇒ 独立脚本断言「最近交易日各阶段在账本里有 trigger_run」（DB 权威）。
+# 只判「有没有跑」，业务正确性归 check_sim_trade_trigger_consistency.py / export 闸门。
+# 监控层只看退出码（同 check_s06_freshness.py 先例）；--notify 走 defer_warning 入聚合队列，
+# dedup key=sim_missing_{stage}_{date}（6h 逐项去重，防 15min 轮询轰炸）。
+# 带 --strict（2026-12-03 F/G2 返修）：任务书口径「缺任一 stage → 非零 + 告警」——
+# 非 strict 只报每个 stage 最近一个已到点交易日，监控自身停摆跨日后历史缺口会静默；
+# strict 把历史欠账(WARN)也当 FAIL。生产账本实测 warn_history=0，启用不添历史告警；
+# dedup 仍按 key/date 逐项 6h 去重，不会 15min 风暴。
+try:
+    _r_sim = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "check_sim_trade_days.py"),
+         "--repo", str(REPO), "--notify", "--strict"],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    if _r_sim.returncode == 0:
+        print(f"[sim-days] {_r_sim.stdout.strip().splitlines()[0] if _r_sim.stdout.strip() else '阶段齐全'}")
+    elif _r_sim.returncode == 1:
+        print(f"[sim-days] 四阶段缺日(已 defer_warning 入聚合队列): {_r_sim.stdout.strip()[:200]}")
+    else:
+        print(f"[warn] sim-days 无法判定 rc={_r_sim.returncode}: "
+              f"{(_r_sim.stdout + _r_sim.stderr).strip()[:200]}", file=sys.stderr)
+except Exception as e:
+    print(f"[warn] sim-days 检查失败(不阻塞主流程): {e}", file=sys.stderr)
+
 # Heartbeat：每次完整跑完都更新时间戳（主控 Claude Code cron 读此文件，
 # 超过 30 分钟未更新 = launchd 层可能挂了，立即提示用户）。
 # 文件含时间戳 + 告警数，便于主控层判断"在跑但有告警" vs "完全没跑"。

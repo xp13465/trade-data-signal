@@ -21,6 +21,9 @@ TABLES = {
                   "industry_width_daily", "futures_position", "futures_accuracy", "collect_log"],
     "etf_national_team": ["etf_daily", "etf_signal", "etf_holder_quarterly", "national_team_holders"],
     "stock_daily": ["baostock_daily_raw", "fapi_daily_raw", "mootdx_daily_raw"],
+    # 2026-12-03 G4: 参数顺序必须与 verify_backup.sh 调用一致(sent/etf/stock/sim/pf/dbdir/notes)
+    "sim_trade": ["sim_trade_signal", "sim_trade_order", "sim_trade_fill",
+                  "sim_trade_event", "sim_trade_trigger"],
     "public_fund": ["fund_daily_nav", "fund_purchase_status", "fund_performance", "fund_rating", "fund_basic"],
 }
 
@@ -201,7 +204,8 @@ def test_real_corrupt_file_keeps_diagnostics_and_checks_other_databases(sandbox,
     opened = track_sqlite_connections(sandbox)
     report = validate(sandbox, live, paths, "")
     assert report.startswith("VERIFY_OK=0\n")
-    assert len(opened) == 12 and all(c.was_closed for c in opened)
+    # 每库 integrity(备份)+行数对比(备份+本地)+额外 1 次: 随 TABLES 派生(本用例每库 3 连接), 加库不手改
+    assert len(opened) == 3 * len(TABLES) and all(c.was_closed for c in opened)
     rc, body = render_actual_body(sandbox, report)
     assert rc == 1 and "失败明细：" in body
     assert "DatabaseError: file is not a database" in body
@@ -228,7 +232,8 @@ def test_partial_sqlite_connection_failure_closes_open_backup(sandbox):
     opened = track_sqlite_connections(sandbox)
     report = validate(sandbox, live, paths, "")
     assert report.startswith("VERIFY_OK=0\n")
-    assert len(opened) == 11 and all(c.was_closed for c in opened)
+    # 本地库缺失的库少 1 次连接(连接失败即关): 随 TABLES 派生
+    assert len(opened) == 3 * len(TABLES) - 1 and all(c.was_closed for c in opened)
     rc, body = render_actual_body(sandbox, report)
     assert rc == 1 and "sentiment: ✗ 连接失败" in body
     assert any("fund_basic" in line and "[OK]" in line for line in report.splitlines())

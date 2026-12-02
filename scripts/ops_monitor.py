@@ -859,12 +859,12 @@ class Collector:
                     self.budget.remaining()
                     if i >= 1024:
                         raise LimitError('backup directory budget')
-                    m = re.fullmatch(r'(sentiment|etf_national_team|stock_daily)_\d{8}_\d{4,6}\.db', entry.name)
+                    m = re.fullmatch(r'(sentiment|etf_national_team|stock_daily|sim_trade)_\d{8}_\d{4,6}\.db', entry.name)
                     if m and entry.is_file(follow_symlinks=False):
                         s = entry.stat(follow_symlinks=False)
                         if m[1] not in latest or s.st_mtime > latest[m[1]].st_mtime:
                             latest[m[1]] = s
-            for family in ('sentiment', 'etf_national_team', 'stock_daily'):
+            for family in ('sentiment', 'etf_national_team', 'stock_daily', 'sim_trade'):
                 s = latest.get(family)
                 self.add(check('backup:local-' + family, 'backup', 'unknown',
                                'Default local backup metadata only; remote copy and restore validity unknown',
@@ -874,15 +874,15 @@ class Collector:
                                 'next_evidence': family + ':local_snapshot_hash_and_bound_restore'}))
         except Exception as exc:
             self.counts['source_errors'] += 1
-            for family in ('sentiment', 'etf_national_team', 'stock_daily'):
+            for family in ('sentiment', 'etf_national_team', 'stock_daily', 'sim_trade'):
                 self.add(check('backup:local-' + family, 'backup', 'unknown', 'Default local backup observation unavailable',
                                {'error_kind': type(exc).__name__[:64]}))
         def ledger():
             obj = read_json(source_path(self.cfg.data_root, 'data/.r2_db_backup_state.json'), 256 * 1024)
             if not isinstance(obj, dict):
                 raise ContractError('backup ledger')
-            present = sum(isinstance(obj.get(k), dict) for k in ('sentiment.db', 'etf_national_team.db', 'stock_daily.db', 'public_fund.db'))
-            self.add(check('backup:remote-ledger', 'backup', 'unknown', 'Backup ledger exists; remote objects and restoration not verified', {'known_database_entries': present, 'remote_verified': False, 'unknown_reason': 'ledger_is_not_restore_proof', 'next_evidence': 'four_source_bound_restore_receipts_same_invocation'}))
+            present = sum(isinstance(obj.get(k), dict) for k in ('sentiment.db', 'etf_national_team.db', 'stock_daily.db', 'sim_trade.db', 'public_fund.db'))
+            self.add(check('backup:remote-ledger', 'backup', 'unknown', 'Backup ledger exists; remote objects and restoration not verified', {'known_database_entries': present, 'remote_verified': False, 'unknown_reason': 'ledger_is_not_restore_proof', 'next_evidence': 'five_source_bound_restore_receipts_same_invocation'}))
         self.guarded('backup:remote-ledger', 'backup', ledger)
 
     def resources(self):
