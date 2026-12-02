@@ -159,6 +159,51 @@ def test_timeout_missing_persists_alerts_with_missing_list(logged, alerts, monke
     assert "signal_kelly_day_snapshot.json" in body
 
 
+# ── 降级占位: 模拟 r2_lock_probe 不可用 ───────────────────────────────────────
+def test_fallback_diag_accepts_deadline_without_typeerror():
+    """复审回归: 占位签名必须与真实实现对齐 —— 带 deadline= 调用不得 TypeError。"""
+    out = m._fallback_build_lock_timeout_diag(
+        _timeout_exc(),
+        lock_path="/tmp/x.lock",
+        lock_paths=[("global", "/tmp/x.lock")],
+        log_path="/tmp/x.log",
+        date_tag=T,
+        subject_prefix="[告警] 次日买入计划 R2",
+        source="nextday_plan_generator.py",
+        file_names=FILES,
+        deadline=m.time.monotonic() + 5,
+    )
+    assert len(out) == 3
+    assert "r2_lock_probe 不可用" in out[0]
+
+
+def test_import_failure_degrades_to_simple_alert_without_typeerror(logged, alerts, monkeypatch):
+    """模拟 r2_lock_probe 导入失败: 走 R2 收尾路径 ⇒ 不抛 TypeError, 简单告警照发,
+    缺失清单先落日志(便于事后对照告警)。"""
+    monkeypatch.setitem(sys.modules, "r2_lock_probe", None)  # 屏蔽模块 ⇒ from ... import 必失败
+    diag, paths = m._load_lock_probe()
+    assert diag is m._fallback_build_lock_timeout_diag
+    assert paths(include_domains=True) == []
+    monkeypatch.setattr(m, "build_lock_timeout_diag", diag)
+    monkeypatch.setattr(m, "lock_paths_from_env", paths)
+    monkeypatch.setattr(m, "subprocess", types.SimpleNamespace(
+        run=lambda *a, **k: (_ for _ in ()).throw(_timeout_exc()),
+        TimeoutExpired=subprocess.TimeoutExpired))
+    missing = "signal_kelly_day_snapshot.json"
+    monkeypatch.setattr(m, "_r2_verify_files",
+                        lambda _f, **k: (_states(**{missing: "missing"}), None))
+
+    assert m._uphold_plan_r2_upload(FILES, T) == 1
+    assert len(alerts) == 1
+    _subject, body = alerts[0]
+    assert "r2_lock_probe 未能导入" in body and missing in body
+    # 缺失清单必须先落到日志(诊断/告警路径之前), 再发简单告警
+    idx_missing = next(i for i, line in enumerate(logged)
+                       if "仍缺失" in line and missing in line)
+    idx_diag = next(i for i, line in enumerate(logged) if "r2_lock_probe 不可用" in line)
+    assert idx_missing < idx_diag
+
+
 # ── _r2_verify_files: ETag(内容 md5)/大小比对(假 upload_r2 模块) ────────────────
 def _install_fake_upload_r2(monkeypatch, remote, *, sleep_timeouts=False):
     """remote = {file: bytes} 表示 R2 上的实际内容; file 不在此字典 = 404。

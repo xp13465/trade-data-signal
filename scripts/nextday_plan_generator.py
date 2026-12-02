@@ -90,27 +90,47 @@ from signal_kelly_backtest import PSEUDO_GAP_EXCLUDE  # noqa: E402  (伪跳空�
 from notify_sent import notify_state  # noqa: E402  (#241 Pattern B/W2: 三态判据, 同 notify_sent 唯一实现)
 from delivery_evidence import (evidence_stage, capture_loaded, capture_event, capture_identity, capture_write, capture_sql_rows)
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
-try:  # C 方案(2026-10-23): 等锁超时诊断, 只读 lsof + 子进程输出尾段。
-    # A 方案后上传可能走全局锁或小锁 ⇒ 诊断逐把探测(lock_paths_from_env), 不只看全局锁。
-    # 辅助模块缺失(新文件还没同步到云上)/导入异常也不得让生成器 import 期直接崩(fail-safe),
-    # 退化为占位实现: 仍吐一句简单文案 ⇒ 超时路径照样有告警(与 upload_r2.py 同款兜底)。
-    from r2_lock_probe import build_lock_timeout_diag, lock_paths_from_env  # noqa: E402
-except Exception:  # noqa: BLE001
-    def lock_paths_from_env(include_domains=False):  # noqa: D401
-        return []
+def _fallback_lock_paths_from_env(include_domains=False):  # noqa: D401
+    return []
 
-    def build_lock_timeout_diag(exc, *, lock_path, log_path, date_tag,  # noqa: D401
-                                lock_paths=None,
-                                subject_prefix="[告警]", source="", file_names=None,
-                                limit=2000, probe=None):
-        _to = getattr(exc, "timeout", "?")
-        _src = f"{source}: " if source else ""
-        return (
-            f"⚠ {_src}R2 上传超时({_to}s); 等锁诊断模块 r2_lock_probe 不可用, 无法给出等锁/持锁细节",
-            f"{subject_prefix} 超时 {date_tag}",
-            f"{_src}R2 upload-data-files 超时({_to}s), 本地已落盘但 R2 未同步。"
-            f"等锁诊断模块不可用(r2_lock_probe 未能导入)。<br>日志: {log_path}",
-        )
+
+def _fallback_build_lock_timeout_diag(exc, *, lock_path, log_path, date_tag,  # noqa: D401
+                                      lock_paths=None,
+                                      subject_prefix="[告警]", source="", file_names=None,
+                                      limit=2000, probe=None, deadline=None):
+    """r2_lock_probe 不可用时的降级占位: 不探锁, 只吐一句简单文案。
+
+    形参必须与 r2_lock_probe.build_lock_timeout_diag 对齐(含 deadline)。
+    2026-12-03 复审: 调用点带 deadline= 而占位缺该形参 ⇒ TypeError, 被外层 except 吞成
+    「等锁诊断不可用」二次降级告警 ⇒ 占位永远走不到, 违背降级设计的本意。deadline 在本实现
+    无实际用途(不探测锁), 仅为签名兼容。
+    """
+    _to = getattr(exc, "timeout", "?")
+    _src = f"{source}: " if source else ""
+    return (
+        f"⚠ {_src}R2 上传超时({_to}s); 等锁诊断模块 r2_lock_probe 不可用, 无法给出等锁/持锁细节",
+        f"{subject_prefix} 超时 {date_tag}",
+        f"{_src}R2 upload-data-files 超时({_to}s), 本地已落盘但 R2 未同步。"
+        f"等锁诊断模块不可用(r2_lock_probe 未能导入)。<br>日志: {log_path}",
+    )
+
+
+def _load_lock_probe():
+    """C 方案(2026-10-23): 等锁超时诊断, 只读 lsof + 子进程输出尾段。
+
+    A 方案后上传可能走全局锁或小锁 ⇒ 诊断逐把探测(lock_paths_from_env), 不只看全局锁。
+    辅助模块缺失(新文件还没同步到云上)/导入异常也不得让生成器 import 期直接崩(fail-safe),
+    退化为占位实现: 仍吐一句简单文案 ⇒ 超时路径照样有告警(与 upload_r2.py 同款兜底)。
+    抽成函数是为了让「导入失败 ⇒ 占位」这一分支可被用例确定性触发(monkeypatch sys.modules)。
+    """
+    try:
+        from r2_lock_probe import build_lock_timeout_diag, lock_paths_from_env  # noqa: E402
+        return build_lock_timeout_diag, lock_paths_from_env
+    except Exception:  # noqa: BLE001
+        return _fallback_build_lock_timeout_diag, _fallback_lock_paths_from_env
+
+
+build_lock_timeout_diag, lock_paths_from_env = _load_lock_probe()
 
 K = 1                       # K 档(每日 top1, 与首页 AI仓位建议默认 K=1 一致)
 BUY_AMOUNT = 10000          # 每日资金池 1 万等分
