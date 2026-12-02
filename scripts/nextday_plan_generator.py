@@ -64,6 +64,7 @@ import re
 import subprocess
 import sys
 import sqlite3
+import time
 from datetime import datetime, date
 from pathlib import Path
 
@@ -966,8 +967,93 @@ def _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_
     return changed
 
 
+def _r2_verify_files(r2_files):
+    """逐个核验 data/<file> 在 R2 的真实大小 vs 本地文件大小。
+
+    返回 (states, error):
+      states = {file: "ok" | "missing" | "unverifiable"}（大小不一致算 missing）；
+      error  = 无法加载 upload_r2/HEAD 异常时的一句话（非 None ⇒ 整体核验不可用）。
+    边界: 只用于「上传后再确认」，绝不据此删除/覆盖任何对象(核验失败只会触发有界补传或告警)。
+    """
+    try:
+        import upload_r2 as ur  # 延迟导入: 仅核验时加载(模块级需要 R2 环境, 单测可打桩本函数)
+    except Exception as e:  # noqa: BLE001
+        return {}, f"无法加载 upload_r2 核验: {type(e).__name__}: {e}"
+    data_dir = REPO / "static-site" / "data"
+    states = {}
+    for f in r2_files:
+        local = data_dir / f
+        if not local.is_file():
+            states[f] = "missing"  # 本地都缺 = 无可上传对象, 不能算到位
+            continue
+        try:
+            status, _etag, clen = ur.s3_head(f"data/{f}", bucket=ur.BUCKET, with_len=True)
+        except Exception:  # noqa: BLE001 - 单个 HEAD 异常按缺失处理(补传幂等, 代价可控)
+            states[f] = "missing"
+            continue
+        states[f] = "ok" if status == 200 and clen is not None and int(clen) == local.stat().st_size else "missing"
+    return states, None
+
+
+def _r2_repair_missing(missing, T, budget_s, log):
+    """对缺失文件逐个走 upload-data-files 单文件小载荷通道补传(有界一次)。
+
+    返回仍缺失的文件列表。预算/锁等待取小值: 超时路径只剩 ~60s 才到 systemd 600s 硬墙。
+    """
+    still = []
+    per_file_timeout = max(10, min(40, int(budget_s)))
+    for f in missing:
+        env = dict(os.environ)
+        env.setdefault("REPO", str(REPO))
+        env["R2_UPLOAD_LOCK_DOMAIN"] = "data"
+        env["R2_UPLOAD_LOCK_TIMEOUT"] = str(max(5, min(30, per_file_timeout // 2)))
+        cmd = [PY, str(SCRIPT_DIR / "upload_r2.py"), "upload-data-files", f]
+        try:
+            log(f"R2 补传(单文件, 有界): {f} timeout={per_file_timeout}s")
+            r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=per_file_timeout)
+            log(f"R2 补传 {f} 退出码={r.returncode} out={(r.stdout or '').strip()[-300:]}")
+            if r.returncode != 0:
+                still.append(f)
+        except Exception as e:  # noqa: BLE001 - 补传异常不逃逸, 交最终缺失清单告警
+            log(f"⚠ R2 补传 {f} 异常: {type(e).__name__}: {e}")
+            still.append(f)
+    return still
+
+
+def _r2_confirm_after_upload(r2_files, T, log, *, initial_rc, budget_s):
+    """上传后核验 → 缺失则一次有界补传 → 再核验。
+
+    返回 (rc, detail):
+      rc=0: 3/3 全部到位(含补传后到位)；
+      rc=1: 仍有缺失(或核验不可用且 initial_rc!=0)；
+      detail: 给日志/告警的说明(含缺失文件清单)。
+    """
+    states, err = _r2_verify_files(r2_files)
+    if err:
+        return (0 if initial_rc == 0 else 1), f"核验不可用({err}); 按上传退出码判 rc={initial_rc}"
+    missing = [f for f, s in states.items() if s != "ok"]
+    if not missing:
+        return 0, f"{len(r2_files)}/{len(r2_files)} 已核验到位"
+    log(f"⚠ R2 核验缺失 {len(missing)}/{len(r2_files)}: {missing}; 尝试一次有界补传(budget={budget_s}s)")
+    still = _r2_repair_missing(missing, T, budget_s, log)
+    states2, err2 = _r2_verify_files(r2_files)
+    if err2:
+        return 1, f"补传后核验不可用({err2}); 缺失清单={still}"
+    still2 = [f for f, s in states2.items() if s != "ok"]
+    if not still2:
+        return 0, f"{len(r2_files)}/{len(r2_files)} 已到位(含补传 {len(missing)} 个)"
+    return 1, f"补传后仍缺失 {still2}"
+
+
 def _uphold_plan_r2_upload(r2_files, T):
     """把次日计划相关文件传 R2(upload-data-files); 返回 r2_rc(0=成功, 1=失败或超时)。
+
+    G12(2026-12-03): 2026-12-02 事故形态是「批量上传 rc=1, 但 3 个文件里 2 个已在 R2」,
+    旧实现 rc!=0(含等锁 480s 超时被 kill)一律当失败 ⇒ 线上 nextday_plan 陈旧且误报。
+    现口径: **上传结果以 R2 实际对象为准** —— 上传后逐个 HEAD 核验本地/远端大小, 缺失文件
+    走 upload-data-files 单文件小载荷通道补传一次(有界: 正常失败预算 120s, 超时路径 45s,
+    保证 480 + 45 + 收尾 < systemd 600s 硬墙), 再核验; 3/3 到位即 rc=0, 确有缺失才告警非 0
+    并把缺失清单写进告警正文。核验不可用时退回按上传退出码判(不假绿)。
 
     C 方案(2026-10-23): 480s 超时的真实原因多半是「排队等锁」而不是「上传慢」, 子进程 stderr
     每 30s 一行等锁心跳被 capture_output=True 吞掉 ⇒ 这里把尾段 + 只读 lsof 查到的持锁进程 +
@@ -1000,20 +1086,42 @@ def _uphold_plan_r2_upload(r2_files, T):
         # 仍 < 内层 HTTP 600 的倒置经拍板接受(外层优先不越墙, 保本层优雅超时先于 systemd SIGKILL)。
         r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=480)
         log(f"R2 退出码={r.returncode}\n{r.stdout}")
-        if r.returncode != 0:
-            _err = r.stderr[-2000:]
-            log(f"⚠ R2 上传失败(将告警): {_err}")
-            _severe_alert(
-                f"[告警] 次日买入计划 R2 上传失败 rc={r.returncode} {T}",
-                f"nextday_plan_generator.py: R2 upload-data-files 退出码 {r.returncode}, "
-                f"次日买入计划本地已落盘但 R2 未同步(线上 sss/s 备站可能滞后)。"
-                f"<br>R2 stderr: <pre>{_err}</pre>"
-                f"<br>日志: {REPO}/data/logs/nextday_plan_launchd.log",
-            )
-            return 1
-        return 0
+        # G12(2026-12-03): 不再「退出码非 0 = 失败」一票判死。upload-data-files 中途单个文件失败
+        # 会让整批 rc=1, 但 12-02 事故形态是「前 2 个已在 R2、第 3 个缺失」——先逐个核验真实到位
+        # 情况, 缺的走单文件小载荷通道补传一次(有界), 3/3 到位即 rc=0; 确有缺失才告警非 0。
+        confirm_rc, detail = _r2_confirm_after_upload(
+            r2_files, T, log, initial_rc=r.returncode, budget_s=120)
+        if confirm_rc == 0:
+            log(f"R2 核验通过: {detail}")
+            if r.returncode != 0:
+                log("R2 注: 首次批量上传 rc 非 0, 但核验/补传已确认全部到位(不按失败处理)")
+            return 0
+        _err = r.stderr[-2000:]
+        log(f"⚠ R2 上传失败(核验后仍缺失, 将告警): {detail}; stderr={_err}")
+        _severe_alert(
+            f"[告警] 次日买入计划 R2 上传失败 rc={r.returncode} {T}",
+            f"nextday_plan_generator.py: R2 upload-data-files 退出码 {r.returncode}, "
+            f"补传后核验仍缺失: {detail}。"
+            f"次日买入计划本地已落盘但 R2 未同步(线上 sss/s 备站可能滞后)。"
+            f"<br>R2 stderr: <pre>{_err}</pre>"
+            f"<br>日志: {REPO}/data/logs/nextday_plan_launchd.log",
+        )
+        return 1
     except subprocess.TimeoutExpired as e:
         r2_rc = 1  # 内层诊断 try/except 之外: 诊断抛任何异常都不会跳过这个赋值
+        # G12(2026-12-03): 超时不再「静默截断 → 直接判失败」。被 kill 的批次很可能前几个文件
+        # 已落到 R2(12-02 形态: 2/3 成功、第 3 个缺失) ⇒ 先核验真实到位, 缺的一次有界补传;
+        # 3/3 到位即 rc=0(超时事实仍写日志), 确有缺失才走等锁诊断 + 告警并把缺失清单写进正文。
+        # 预算 45s: 480(本层 timeout) + 45 + 收尾 ~15 = 540 < 600(systemd 硬墙)。
+        try:
+            _confirm_rc, _confirm_detail = _r2_confirm_after_upload(
+                r2_files, T, log, initial_rc=1, budget_s=45)
+        except Exception as _confirm_err:  # noqa: BLE001 - 核验自身异常不得跳过后续告警
+            _confirm_rc, _confirm_detail = 1, f"核验/补传异常: {type(_confirm_err).__name__}: {_confirm_err}"
+        if _confirm_rc == 0:
+            log(f"R2 超时但核验确认全部到位: {_confirm_detail}(不告警不失败; 等锁问题由耗时监控观察)")
+            return 0
+        log(f"⚠ R2 超时且核验后仍缺失: {_confirm_detail}")
         try:
             _diag_log, _diag_subject, _diag_body = build_lock_timeout_diag(
                 e,
@@ -1026,7 +1134,7 @@ def _uphold_plan_r2_upload(r2_files, T):
                 file_names=r2_files,
             )
             log(_diag_log)
-            _severe_alert(_diag_subject, _diag_body)
+            _severe_alert(_diag_subject, f"{_diag_body}<br>核验缺失: {_confirm_detail}")
         except Exception as _diag_err:  # noqa: BLE001
             # 诊断本身挂了也必须告警: 回落成原来那句简单告警(保证「至少一条」), 并按原控制流继续。
             log(f"⚠ 等锁诊断失败({type(_diag_err).__name__}: {_diag_err}), 回落简单告警")
@@ -1035,6 +1143,7 @@ def _uphold_plan_r2_upload(r2_files, T):
                 f"nextday_plan_generator.py: R2 upload-data-files 超时({getattr(e, 'timeout', '?')}s), "
                 f"次日买入计划本地已落盘但 R2 未同步(线上 sss/s 备站可能滞后)。"
                 f"等锁诊断不可用: {type(_diag_err).__name__}: {_diag_err}。"
+                f"<br>核验缺失: {_confirm_detail}"
                 f"<br>日志: {REPO}/data/logs/nextday_plan_launchd.log",
             )
         return r2_rc
