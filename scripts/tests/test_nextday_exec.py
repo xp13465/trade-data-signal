@@ -10,15 +10,20 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import nextday_exec as nex
+from broker.base import BrokerError, Fill
 from exec_steps import StateTransitionError, advance_to, apply_transition, load_doc, save_doc
 
 ETF = "159023"
 DATE = "20260907"
 SELL_DATE = "20260918"
+# 确定性交易日历(禁依赖真实 data/trade_dates.txt;L51 时敏用例必须注入运行日)
+TRADE_DATES = ["20260907", "20260908", "20260909", "20260910", "20260911",
+               "20260914", "20260915", "20260916", "20260917", "20260918"]
 
 
 def _steps(date=DATE, etf=ETF, prev_close=1.123, amount=10000, shares=8900,
@@ -44,6 +49,8 @@ class Env:
         self.steps = tmp_path / "auto_trade_steps.json"
         self.plan = tmp_path / "nextday_plan.json"
         self.mock_state = tmp_path / "mock_broker_state.json"
+        self.trade_dates = tmp_path / "trade_dates.txt"
+        self.trade_dates.write_text("\n".join(TRADE_DATES), encoding="utf-8")
         self.scenario = scenario
         self.config.write_text(json.dumps({
             "enabled": enabled, "executor": "sim", "daily_amount_cap": 10000,
@@ -56,7 +63,9 @@ class Env:
         argv = ["--stage", stage, "--date", date, "--scenario", self.scenario,
                 "--config-path", str(self.config), "--breaker-path", str(self.breaker),
                 "--audit-path", str(self.audit), "--steps-path", str(self.steps),
-                "--plan-path", str(self.plan), "--mock-state-path", str(self.mock_state)]
+                "--plan-path", str(self.plan), "--mock-state-path", str(self.mock_state),
+                "--trade-dates-path", str(self.trade_dates),
+                "--retry-interval-sec", "0"]
         return argv + list(extra or [])
 
     def run(self, stage: str, date: str = DATE, extra=None) -> int:
@@ -200,16 +209,26 @@ def test_breaker_blocks_place_zero_order_then_reset(tmp_path, capsys):
 
 
 def test_breaker_triggers_after_three_failed_summaries(tmp_path, capsys):
-    rows = _steps(DATE) + _steps("20260908") + _steps("20260909")
+    rows = _steps(DATE) + _steps("20260908") + _steps("20260909") + _steps("20260915")
     env = Env(tmp_path, enabled=True, scenario="low_open", step_rows=rows)
     for day in (DATE, "20260908", "20260909"):
         assert env.run("summary", date=day) == 0
     capsys.readouterr()
     breaker = json.loads(env.breaker.read_text(encoding="utf-8"))
-    assert breaker["breaker_until"] == "20260912"
+    # 2026-09-09 之后第 3 个交易日 = 2026-09-14(交易日计,非自然日 09-12)
+    assert breaker["breaker_until"] == "20260914"
+    assert breaker["breaker_basis"] == "trading_days"
     assert env.run("place", date="20260910") == 0
     out = capsys.readouterr().out
     assert "breaker=on" in out
+    # 到期也不自动恢复:20260914 之后仍拦截,必须 --reset-breaker
+    assert env.run("place", date="20260915") == 0
+    out2 = capsys.readouterr().out
+    assert "breaker=on" in out2
+    assert nex.main(["--reset-breaker", "--date", "20260915", "--breaker-path", str(env.breaker),
+                     "--audit-path", str(env.audit), "--config-path", str(env.config)]) == 0
+    assert env.run("place", date="20260915") == 0
+    assert env.step(1, date="20260915")["status"] == "filled"
 
 
 def test_cancel_all_mock(tmp_path, capsys):
@@ -281,3 +300,309 @@ def test_atomic_save_roundtrip(tmp_path):
     save_doc(p, doc)
     assert load_doc(p)["steps"][0]["status"] == "pending"
     assert not list(tmp_path.glob(".*.tmp"))  # 无残留临时文件
+
+
+# ================================================================ 批 3a 审查返修用例
+# F1 成交回报去重 / F2 fail-closed / F3 每步风控 / F4 计划权威 / PRD 重试与兜底
+
+def _write_mock_state(env: Env, mutate) -> None:
+    state = json.loads(env.mock_state.read_text(encoding="utf-8"))
+    mutate(state)
+    env.mock_state.write_text(json.dumps(state), encoding="utf-8")
+
+
+def _write_plan(env: Env, payload) -> None:
+    env.plan.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+def _order_count(env: Env) -> int:
+    if not env.mock_state.exists():
+        return 0
+    return len(json.loads(env.mock_state.read_text(encoding="utf-8")).get("orders", []))
+
+
+# ---------------- F1:成交回报去重 ----------------
+def test_confirm_dedupes_duplicate_fill_reports(tmp_path, capsys):
+    env = Env(tmp_path, scenario="duplicate_reports")
+    assert env.run("place") == 0
+    capsys.readouterr()
+    assert env.run("confirm") == 0
+    st = env.step(2)
+    assert st["status"] == "filled"
+    # 不去重会 sum 成 17800(8900×2);去重后必须等于计划 8900
+    assert st["actual_shares"] == 8900
+
+
+def test_tail_dedupes_duplicate_fill_reports(tmp_path, capsys):
+    env = Env(tmp_path, scenario="partial_fill")
+    assert env.run("place") == 0
+    capsys.readouterr()
+    # 券商把同一笔 3000 份成交回报重复推 3 次(同 fill_id):不去重会误判「已全部成交」
+    _write_mock_state(env, lambda s: s["fills"].extend([dict(s["fills"][0]), dict(s["fills"][0])]))
+    assert env.run("tail") == 0
+    st = env.step(1)
+    assert st["status"] == "tailback"
+    assert st["actual_shares"] == 8900  # 去重后 3000 + 兜底 5900,而不是 9000
+
+
+def test_confirm_missing_fill_id_fails_loud(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    assert env.run("place") == 0
+    capsys.readouterr()
+    _write_mock_state(env, lambda s: s["fills"][0].update({"fill_id": ""}))
+    assert env.run("confirm") == 1
+    err = capsys.readouterr().err
+    assert "fill_id" in err and "FAIL" in err
+
+
+def test_dedupe_buy_fills_ignores_sell_fills():
+    dup = Fill("f1", ETF, "buy", 1.123, 100)
+    sell = Fill("f2", ETF, "sell", 1.2, 100)
+    out = nex.dedupe_buy_fills([dup, dup, sell])
+    assert [f.fill_id for f in out] == ["f1"]
+
+
+# ---------------- F2:熔断/开关 fail-closed ----------------
+def test_breaker_corrupt_file_fails_closed(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    env.breaker.write_text("not-json{", encoding="utf-8")
+    before = env.steps.read_text(encoding="utf-8")
+    assert env.run("place") == 2
+    err = capsys.readouterr().err
+    assert "熔断状态文件损坏" in err
+    assert env.steps.read_text(encoding="utf-8") == before
+    assert _order_count(env) == 0
+
+
+def test_breaker_bad_until_value_blocks_orders(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    env.breaker.write_text(json.dumps({"consecutive_failures": 3,
+                                       "breaker_until": "2026-09-12"}), encoding="utf-8")
+    before = env.steps.read_text(encoding="utf-8")
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "breaker=on" in out
+    assert env.steps.read_text(encoding="utf-8") == before
+    assert _order_count(env) == 0
+
+
+def test_enabled_string_false_treated_disabled(tmp_path, capsys):
+    env = Env(tmp_path, enabled=True, scenario="low_open")
+    env.config.write_text(json.dumps({"enabled": "false", "executor": "sim",
+                                      "daily_amount_cap": 10000, "max_orders_per_day": 1,
+                                      "breaker_days": 3, "min_balance": 1000}), encoding="utf-8")
+    before = env.steps.read_text(encoding="utf-8")
+    assert env.run("place") == 0
+    captured = capsys.readouterr()
+    assert "enabled=false" in captured.out
+    assert "类型非法" in captured.err
+    assert env.steps.read_text(encoding="utf-8") == before
+    assert _order_count(env) == 0
+
+
+def test_config_bad_numeric_fails_closed(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    env.config.write_text(json.dumps({"enabled": True, "executor": "sim",
+                                      "daily_amount_cap": 10000, "max_orders_per_day": 1,
+                                      "breaker_days": "3", "min_balance": 1000}), encoding="utf-8")
+    assert env.run("place") == 2
+    assert "breaker_days" in capsys.readouterr().err
+
+
+# ---------------- F3:tail/sell 每步风控 ----------------
+def test_tail_risk_limit_up_open_blocks_market_fallback(tmp_path, capsys):
+    env = Env(tmp_path, scenario="high_open_no_pullback")
+    assert env.run("place") == 0  # 限价单挂出,未成交 → submitted
+    capsys.readouterr()
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"prices": {ETF: {"prev_close": 1.123, "open": 1.2353,
+                                                   "tail_price": 1.2353, "close": 1.2353}}}),
+                      encoding="utf-8")
+    assert env.run("tail", extra=["--prices-json", str(prices)]) == 0
+    out = capsys.readouterr().out
+    assert "unfillable_open" in out and "涨停" in out
+    assert env.step(1)["status"] == "failed"
+    assert _order_count(env) == 1  # 只有 place 的挂单,没有市价兜底单
+
+
+def test_tail_risk_insufficient_cash_blocks(tmp_path, capsys):
+    env = Env(tmp_path, scenario="high_open_no_pullback")
+    assert env.run("place") == 0
+    capsys.readouterr()
+    _write_mock_state(env, lambda s: s.update({"cash": 1200.0}))  # 过 ⑧ min_balance,但不够 ③
+    assert env.run("tail") == 0
+    out = capsys.readouterr().out
+    assert "cash=FAIL" in out
+    assert env.step(1)["status"] == "failed"
+    assert _order_count(env) == 1
+
+
+def test_sell_limit_down_open_skips_without_order(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    assert env.run("place") == 0
+    capsys.readouterr()
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"prices": {ETF: {"prev_close": 1.123, "open": 1.0107,
+                                                   "tail_price": 1.0107, "close": 1.0107}}}),
+                      encoding="utf-8")
+    assert env.run("sell", date=SELL_DATE, extra=["--prices-json", str(prices)]) == 0
+    out = capsys.readouterr().out
+    assert "跌停" in out
+    assert env.step(5)["status"] == "skipped"
+    assert _order_count(env) == 1  # 没有卖出单
+
+
+class _SubmittedSellBroker:
+    """卖出回报 submitted(未成交)的最小 broker 桩:验证不把未成交当成交。"""
+
+    scenario = {"prev_close": 1.123, "open": 1.125, "tail_price": 1.127, "close": 1.127}
+
+    def positions(self):
+        return []
+
+    def today_entrusts(self):
+        return []
+
+    def balance(self):
+        return SimpleNamespace(available_cash=100000.0)
+
+    def market_sell(self, security, amount, *, client_order_id=None):
+        return SimpleNamespace(status="submitted", filled_amount=0, filled_price=None,
+                               entrust_no="E9", reject_reason=None, message="",
+                               client_order_id=client_order_id)
+
+
+def test_sell_unfilled_branch_marks_submitted_not_filled(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SubmittedSellBroker())
+    assert env.run("sell", date=SELL_DATE) == 0
+    out = capsys.readouterr().out
+    assert "未成交" in out
+    assert env.step(5)["status"] == "submitted"
+    assert env.step(5)["status"] != "filled"
+
+
+# ---------------- F4:计划权威 ----------------
+def test_place_empty_plan_no_operation(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    _write_plan(env, {"date": DATE, "empty": True, "empty_reason": "no_buy_signal"})
+    before = env.steps.read_text(encoding="utf-8")
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "今日无操作" in out
+    assert env.steps.read_text(encoding="utf-8") == before
+    assert _order_count(env) == 0
+
+
+def test_place_plan_buy_date_mismatch_fails_closed(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    _write_plan(env, {"date": DATE, "plan": [{"etf_code": ETF, "etf_name": "养殖ETF万家",
+                                              "prev_close": 1.123, "amount": 10000,
+                                              "buy_date": "20260908"}]})
+    before = env.steps.read_text(encoding="utf-8")
+    assert env.run("place") == 2
+    err = capsys.readouterr().err
+    assert "buy_date" in err and "fail-closed" in err
+    assert env.steps.read_text(encoding="utf-8") == before
+    assert _order_count(env) == 0
+
+
+def test_place_corrupt_plan_fails_closed(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    env.plan.write_text("{broken", encoding="utf-8")
+    assert env.run("place") == 2
+    assert "次日计划文件损坏" in capsys.readouterr().err
+    assert _order_count(env) == 0
+
+
+def test_place_missing_plan_falls_back_to_steps(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")  # 不写 plan 文件
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "回退当日行为行" in out
+    assert env.step(1)["status"] == "filled"
+
+
+# ---------------- PRD §6.6 L350:9:15 重试 3 次 + 市价兜底 ----------------
+class _FlakyBroker:
+    """包一层 MockBroker,模拟限价/市价下单失败(不改 broker 层代码)。"""
+
+    def __init__(self, inner, *, limit_failures=0, market_failures=0):
+        object.__setattr__(self, "inner", inner)
+        object.__setattr__(self, "limit_failures", limit_failures)
+        object.__setattr__(self, "market_failures", market_failures)
+
+    def buy(self, *args, **kwargs):
+        if self.limit_failures != 0:
+            if self.limit_failures > 0:
+                object.__setattr__(self, "limit_failures", self.limit_failures - 1)
+            raise BrokerError("simulated", "限价挂单失败(测试)")
+        return self.inner.buy(*args, **kwargs)
+
+    def market_buy(self, *args, **kwargs):
+        if self.market_failures != 0:
+            if self.market_failures > 0:
+                object.__setattr__(self, "market_failures", self.market_failures - 1)
+            raise BrokerError("simulated", "市价兜底失败(测试)")
+        return self.inner.market_buy(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _patch_broker(monkeypatch, **kwargs):
+    original = nex.build_broker
+    monkeypatch.setattr(nex, "build_broker",
+                        lambda args, config: _FlakyBroker(original(args, config), **kwargs))
+
+
+def test_place_retries_and_succeeds_on_third_attempt(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    _patch_broker(monkeypatch, limit_failures=2)
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "第1/3次失败" in out and "第2/3次失败" in out
+    assert env.step(1)["status"] == "filled"
+    assert env.step(1)["actual_shares"] == 8900
+
+
+def test_place_market_fallback_when_three_attempts_fail(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    _patch_broker(monkeypatch, limit_failures=-1)  # 永远失败 → 转市价兜底(可成交)
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "转市价兜底" in out and "market buy" in out
+    st = env.step(1)
+    assert st["status"] == "filled"
+    state = json.loads(env.mock_state.read_text(encoding="utf-8"))
+    assert state["orders"][-1]["client_order_id"].endswith("-mkt")
+
+
+def test_place_market_fallback_failure_marks_skipped(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    _patch_broker(monkeypatch, limit_failures=-1, market_failures=-1)
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "市价兜底异常" in out
+    st = env.step(1)
+    assert st["status"] == "skipped"
+    assert "市价兜底" in st["remark"]
+
+
+# ---------------- 边界:损坏 steps / 落盘失败 必须响亮 ----------------
+def test_corrupt_steps_json_fails_loud(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    env.steps.write_text("{not-json", encoding="utf-8")
+    assert env.run("place") == 1
+    assert "FAIL" in capsys.readouterr().err
+
+
+def test_steps_write_failure_fails_loud(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+
+    def _boom(*args, **kwargs):
+        raise OSError("disk full(测试)")
+
+    monkeypatch.setattr(nex, "save_doc", _boom)
+    assert env.run("place") == 1
+    assert "落盘失败" in capsys.readouterr().err
