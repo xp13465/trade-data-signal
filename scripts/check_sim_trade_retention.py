@@ -171,7 +171,10 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
             ok.append(f"行数单调: 活库 >= 最新热备 ({ev.get('backup_file') or '?'}, "
                       + ",".join(f"{t}={live.get(t)}" for t in TABLES) + ")")
             rc_cnt = 0
-    rc = max(rc_r2, rc_log, rc_cnt) if fails else 0
+    # 退出码优先级: 确定性失败(1) > 无法判定(2) > 通过(0)。
+    # 一层 FAIL + 另一层未知时必须报 1(确有缺失), 不能让「未知」把已知失败盖掉。
+    layers = [rc_r2, rc_log, rc_cnt]
+    rc = 1 if 1 in layers else (2 if 2 in layers else 0)
     return rc, ok, fails
 
 

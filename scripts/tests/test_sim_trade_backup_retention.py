@@ -72,6 +72,12 @@ def test_no_local_backup_is_fail():
     assert rc == 1 and any("无备份" in f for f in fails)
 
 
+def test_definitive_failure_outranks_unknown():
+    """R2 未验证(2) + 本地无备份(1) ⇒ 必须报 1(确有缺失), 不许被「未知」掩盖。"""
+    rc, _ok, fails = ret.judge(_ev(r2_keys=None, backup_counts={}))
+    assert rc == 1 and any("无备份" in f for f in fails)
+
+
 def test_row_regression_fails():
     live = {t: 10 for t in ret.TABLES}
     live["sim_trade_fill"] = 3
