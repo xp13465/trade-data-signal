@@ -203,6 +203,34 @@ def test_read_public_decompresses_content_encoding_gzip(monkeypatch):
     assert ns["_read_overfit_public"](url, len(plain), timeout=5) == plain
 
 
+def test_read_public_gzip_oversize_response_is_bounded_and_fails(monkeypatch):
+    """审查 d2: gzip 分支必须带上限读取(明文上限 + 65536 wire 余量); 超限走异常失败路径。"""
+    ns = load_functions()
+    plain = b'{"generated_at":"2026-12-02"}'
+    seen = []
+
+    class OversizeResponse:
+        headers = {"Content-Encoding": "gzip"}
+
+        def read(self, n=-1):
+            seen.append(n)
+            assert n >= 0, "gzip 分支必须带上限读取"
+            return b'x' * n
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen",
+                        lambda req, timeout: OversizeResponse())
+    url = "https://ssd.fx8.store/data/overfit_monitor.json"
+    with pytest.raises(ValueError, match="响应超限"):
+        ns["_read_overfit_public"](url, len(plain), timeout=5)
+    assert seen == [len(plain) + 65536 + 1]
+
+
 def test_read_public_without_content_encoding_is_unchanged(monkeypatch):
     """无 CE 对象(worker 明文路径)读取行为逐字不变。"""
     ns = load_functions()

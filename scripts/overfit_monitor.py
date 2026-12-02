@@ -2101,7 +2101,13 @@ def _read_overfit_public(url, expected_size, timeout=30):
             headers = getattr(response, "headers", None)
             encoding = ((headers.get("Content-Encoding") if headers is not None else "") or "").lower()
             if "gzip" in [t.strip() for t in encoding.split(",")]:
-                return gzip.decompress(response.read())
+                # 有界读取(审查 d2): 明文上限 + 合理 wire 余量(gzip 头尾/分块开销), 与原明文
+                # 路径 read(expected_size + 1) 的有界契约对齐; 超限走异常失败路径(不静默接收)。
+                limit = expected_size + 65536
+                wire = response.read(limit + 1)
+                if len(wire) > limit:
+                    raise ValueError(f"公开自验响应超限(>{limit}B): {url}")
+                return gzip.decompress(wire)
             return response.read(expected_size + 1)
     except urllib.error.HTTPError as exc:
         if exc.code != 403:
