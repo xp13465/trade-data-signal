@@ -1170,15 +1170,17 @@ def test_legacy_plain_journal_upgrades_to_gzip_and_puts(client):
     plain = b'{"generated_at":"legacy"}'
     f.put('public', key, plain)   # 旧版线上对象=明文无 CE
     safe = m.SafeWriter(m.__dict__)
-    # confirmed journal 的 payload 引用必须落盘(gc 对 confirmed 行做存在性硬校验);
-    # 用 durable 直写, 不走 store()——store 会先跑 GC, 无引用时把刚写的 payload 当垃圾删掉。
+    # 旧版 journal 直接落盘模拟升级前状态: journal(含 payload 引用)必须先于 payload 存在。
+    # 不能走 save()/store()——store 先跑 GC, 此时新 journal 尚未落盘, 刚写的 payload 无引用
+    # 会被当垃圾删掉, 随后再写引用就撞「confirmed payload reference missing」。
     import r2_safe_write as rsw
+    rsw.durable(safe.path(key), json.dumps({
+        'version': 1, 'bucket': 'public', 'key': key,
+        'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload),
+        'write_id': '0' * 32, 'state': 'confirmed', 'confirmed': True,
+        'pending_purge': False, 'headers': {'if-match': f.objects['public', key][1]['ETag']},
+        'old_sha256': None, 'backup_key': None, 'run_id': 'legacy'}, sort_keys=True).encode())
     rsw.durable(safe.root / 'payloads' / hashlib.sha256(payload).hexdigest(), payload)
-    safe.save({'version': 1, 'bucket': 'public', 'key': key,
-               'sha256': hashlib.sha256(payload).hexdigest(), 'size': len(payload),
-               'write_id': '0' * 32, 'state': 'confirmed', 'confirmed': True,
-               'pending_purge': False, 'headers': {'if-match': f.objects['public', key][1]['ETag']},
-               'old_sha256': None, 'backup_key': None, 'run_id': 'legacy'})
     puts_before = len(public_writes(f))
     row = safe.prepare(key, payload)
     assert row['content_encoding'] == 'gzip' and row['state'] == 'prepared'
