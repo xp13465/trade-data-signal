@@ -36,7 +36,8 @@ def logged(monkeypatch):
 @pytest.fixture
 def alerts(monkeypatch):
     records = []
-    monkeypatch.setattr(m, "_severe_alert", lambda s, b: records.append((s, b)))
+    monkeypatch.setattr(m, "_severe_alert",
+                        lambda s, b, **kw: records.append((s, b)))
     return records
 
 
@@ -307,7 +308,8 @@ def test_confirm_total_budget_slow_repair(logged, monkeypatch):
 
 
 def test_stage_budget_leaves_systemd_wall_margin():
-    """F1 最坏路径静态断言: 批量 480 + 核验补传(≤stage-480-预留) + 收尾 ≤ 600s 硬墙。"""
+    """F1 最坏路径预算断言(统一口径, 复审 550/560/570 三处已收敛为 580):
+    上传前 10 + 批量 480 + 核验补传 40 + 等锁诊断 15 + 收尾告警 35 = 580 ≤ 600 硬墙。"""
     assert m._R2_BATCH_TIMEOUT_S == 480
     assert m._R2_STAGE_BUDGET_S < 600
     # 批量 + 预留必须能塞进 stage 预算, 否则核验/补传无预算可用
@@ -315,5 +317,13 @@ def test_stage_budget_leaves_systemd_wall_margin():
     # 批量超时后留给核验补传的预算 >0 且 < 一个补传上限, 确保能快速收口
     confirm_left = m._R2_STAGE_BUDGET_S - m._R2_BATCH_TIMEOUT_S - m._R2_STAGE_RESERVE_S
     assert 0 < confirm_left <= m._R2_REPAIR_TIMEOUT_S
-    # 上传前开销(历史实测 ≤10s) + stage 预算 <= 硬墙
-    assert 10 + m._R2_STAGE_BUDGET_S + m._R2_STAGE_RESERVE_S <= 600
+    # 收尾诊断/告警也必须有界(旧实现诊断可达 220s + notify 60s, 会吃穿硬墙)
+    assert 0 < m._R2_DIAG_BUDGET_S <= m._R2_STAGE_RESERVE_S
+    assert 0 < m._R2_ALERT_TIMEOUT_S < 60
+    # 诊断+告警必须塞进「stage 预算结束后到 systemd 硬墙」的尾段(600-540=60s)
+    assert m._R2_DIAG_BUDGET_S + m._R2_ALERT_TIMEOUT_S <= 600 - m._R2_STAGE_BUDGET_S
+    # 全链最坏路径(上传前 ≤10s + 批量 + 核验补传 + 诊断 + 告警) <= 600 硬墙
+    worst = (10 + m._R2_BATCH_TIMEOUT_S + confirm_left
+             + m._R2_DIAG_BUDGET_S + m._R2_ALERT_TIMEOUT_S)
+    assert worst == 580, f"最坏路径应统一为 580s(代码/报告/测试同口径), 实得 {worst}"
+    assert worst <= 600

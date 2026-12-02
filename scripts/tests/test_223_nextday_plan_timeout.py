@@ -100,8 +100,12 @@ def test_223_nextday_plan_timeout():
         "同文件不应残留任何 subprocess.run(timeout=300)")
     _ck("timeout=300" not in src, "源码文本不应残留 timeout=300")
     tos = sorted(kw["timeout"] for _, kw in calls if "timeout" in kw)
-    _ck(tos == [60, 120],
-        f"同文件 subprocess.run 字面超时应为 [60,120](notify 60/120 未误伤), 实得 {tos}")
+    # 2026-12-03 F1 复审: notify 告警超时改为参数化(默认 60, R2 收尾传 35) ⇒ 不再有 60 字面量;
+    # 剩余字面超时只有 120(另一处子进程), 不得误伤。
+    _ck(tos == [120],
+        f"同文件 subprocess.run 字面超时应只剩 [120](notify 超时已参数化), 实得 {tos}")
+    _ck("def _severe_alert(subject, body, timeout=60)" in src,
+        "_severe_alert 默认超时应保持 60(老调用方行为不变)")
 
     # ── ③ 注释与现状一致(#223② 拍板记录, 旧「勿擅改」块已被替换, 不再矛盾)
     _ck("#223(2026-10-06) 记录(勿擅改)" not in src, "旧「勿擅改」注释块应已替换")

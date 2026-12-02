@@ -132,6 +132,42 @@ def test_lock_timeout_diag_no_heartbeat_falls_back():
     assert "子进程输出尾段(等锁心跳):\n(空)" in log_text
 
 
+# ══════════════════════ ③b 诊断总时间上限(F1 复审, 2026-12-03) ══════════════════════
+def test_probe_locks_deadline_caps_total_time():
+    """22 把锁 × (lsof/ps 各 5s) 最坏 220s ⇒ 传 deadline 后必须提前收口并显式标「未探测」。"""
+    calls = []
+
+    def slow(_p):
+        calls.append(_p)
+        time.sleep(0.05)
+        return ""
+
+    paths = [(f"域锁{i}", f"/tmp/ttp-lock-{i}.lock") for i in range(50)]
+    started = time.monotonic()
+    out = probe.probe_locks(paths, probe=slow, deadline=started + 0.12)
+    elapsed = time.monotonic() - started
+    assert len(calls) <= 4, f"预算 0.12s/每把 0.05s 应只探 ≤4 把, 实得 {len(calls)}"
+    assert elapsed < 0.25, f"总探测耗时 {elapsed:.2f}s 应被 deadline 夹紧"
+    assert "探测预算耗尽" in out and "未探测" in out
+
+
+def test_build_lock_timeout_diag_passes_deadline():
+    """deadline 必须真透传到逐把探测: 已过期 ⇒ 一把都不探, 且文案如实标未探测。"""
+    calls = []
+    log_text, _subject, _body = probe.build_lock_timeout_diag(
+        _timeout_exc(""),
+        lock_path="/tmp/trade_r2_upload.lock",
+        lock_paths=[(f"锁{i}", f"/tmp/ttp-l{i}.lock") for i in range(5)],
+        log_path="/repo/x.log",
+        date_tag="20261203",
+        deadline=time.monotonic() - 1,
+        probe=lambda p: calls.append(p) or "",
+    )
+    assert calls == [], "deadline 已过期时不应再执行任何锁探测"
+    assert "探测预算耗尽" in log_text and "未探测" in log_text
+    assert "子进程输出尾段(等锁心跳):\n(空)" in log_text
+
+
 # ══════════════════════ ④ probe_lock_holder 只读、失败不抛 ══════════════════════
 def test_probe_lock_holder_missing_file_returns_empty():
     assert probe.probe_lock_holder("/tmp/__no_such_r2_lock_probe__.lock") == ""

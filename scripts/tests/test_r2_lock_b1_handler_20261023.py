@@ -42,7 +42,8 @@ def test_b1_diag_raises_alert_still_sent_and_flow_continues(monkeypatch, capsys)
     alerts = []
     monkeypatch.setattr(m.subprocess, "run", _boom)
     monkeypatch.setattr(m, "build_lock_timeout_diag", _diag_raises)
-    monkeypatch.setattr(m, "_severe_alert", lambda s, b: alerts.append((s, b)))
+    monkeypatch.setattr(m, "_severe_alert",
+                        lambda s, b, **kw: alerts.append((s, b)))
     # G12(2026-12-03): 超时后先核验 R2 实际到位情况; 本用例只测诊断兜底, 核验打成不可用
     # (零网络), 保持「诊断抛异常仍告警 rc=1」的既有不变式。
     monkeypatch.setattr(m, "_r2_verify_files", lambda _f, **k: ({}, "单测不打桩网络"))
@@ -71,7 +72,8 @@ def test_b1_diag_ok_single_alert(monkeypatch, capsys):
                         lambda *a, **k: ("DIAG-LOG", "[告警] 等锁超时 20261023", "DIAG-BODY"))
     monkeypatch.setattr(m, "_r2_verify_files", lambda _f, **k: ({}, "单测不打桩网络"))
     alerts = []
-    monkeypatch.setattr(m, "_severe_alert", lambda s, b: alerts.append((s, b)))
+    monkeypatch.setattr(m, "_severe_alert",
+                        lambda s, b, **kw: alerts.append((s, b)))
 
     assert m._uphold_plan_r2_upload(["nextday_plan.json"], "20261023") == 1
     assert len(alerts) == 1, "正常路径且只发 1 条"

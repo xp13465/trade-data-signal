@@ -128,7 +128,7 @@ def log(msg):
     print(f"{LOG_TAG} {msg}", flush=True)
 
 
-def _severe_alert(subject, body):
+def _severe_alert(subject, body, timeout=60):
     """严重失败告警(notify.py --severe, 带 dedup 防轰炸)。
 
     F2(2026-09-10): 生成器内 R2 上传失败/写盘失败等「会让线上停滞」的失败不再静默只 log,
@@ -136,6 +136,9 @@ def _severe_alert(subject, body):
 
     正常入口由 tracked_operation 聚合，py/sh 共享运行令牌和事件回执；包装层只补失败渠道。
     无 operation 上下文的 helper-only 历史调用保留 nextday_plan_fail 兼容路径。
+
+    timeout(2026-12-03 F1 复审): notify 子进程上限(默认 60s 老行为不变)。R2 超时收尾路径
+    传 _R2_ALERT_TIMEOUT_S(35s), 保证诊断+告警落在 systemd 600s 硬墙内。
     """
     from ops_legacy_events import operation_failure
     if operation_failure(subject, body):
@@ -146,7 +149,7 @@ def _severe_alert(subject, body):
            "--alert-issue", subject, "--alert-log", str(log_path),
            "--dedup-key", "nextday_plan_fail", "--dedup-window", "3600"]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         # #241 Pattern B / W2(2026-10-10): fire-and-forget, 仅把无判别力的 rc 换为可读三态。
         _st = notify_state((r.stdout or "") + "\n" + (r.stderr or ""))
         log(f"severe 告警 state={_st} rc={r.returncode}")
@@ -970,17 +973,24 @@ def _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_
 
 # ── G12 核验/补传预算常量(2026-12-03 返修 F1; 依据 = 审查报告 F1 + 云上
 #    trade-nextday-plan.service TimeoutStartSec=600)──────────────────────────────
-# 最坏路径算式(全部吃同一个 stage deadline, 不许各段各算):
-#   上传前开销 ≤10s + 批量上传 ≤480s + 核验/补传/再核验 ≤(540-480-20)=40s + 诊断/告警 ≤20s
-#   ⇒ ≤560s < 600s systemd 硬墙 ⇒ 超时路径也能先把「缺失清单 + 告警」写出去, 不会被 SIGKILL 吞掉。
+# 最坏路径算式(**统一口径, 代码/报告/测试同一套数字**, 审查 F1-note 三处不一致已收敛):
+#   上传前开销 ≤10s
+#   + 批量上传 ≤480s
+#   + 核验/补传/再核验 ≤(540-480-20)=40s(吃 stage deadline, 最后 20s 留作收尾起点)
+#   + 等锁诊断 ≤15s(_R2_DIAG_BUDGET_S, 22 把锁逐把 lsof/ps 的最坏 220s 必须夹紧)
+#   + 收尾告警 notify ≤35s(_R2_ALERT_TIMEOUT_S, 原默认 60s 也夹紧)
+#   ⇒ ≤580s < 600s systemd 硬墙(余 20s)
+#   ⇒ 超时路径也能先把「缺失清单 + 告警」写出去, 不会被 SIGKILL 吞掉。
 # 旧实现(审查 F1 实测): 补传按「每文件 40s × N」且核验 HEAD 继承云上 R2_UPLOAD_HTTP_TIMEOUT=600,
 #   3 个全缺时 120s+ 且单次 HEAD 可耗 600s ⇒ 必越墙。
 _R2_BATCH_TIMEOUT_S = 480     # 批量上传子进程上限(原值, 不变)
 _R2_STAGE_BUDGET_S = 540      # 进入上传阶段起的总预算(批量+核验+补传+收尾共用)
-_R2_STAGE_RESERVE_S = 20      # 预留给等锁诊断/告警发出, 核验补传不得占用
+_R2_STAGE_RESERVE_S = 20      # stage 末尾预留: 核验补传不得占用, 给收尾诊断/告警起算
 _R2_CONFIRM_BUDGET_S = 120    # 正常路径核验+补传目标预算(再被 stage deadline 夹紧)
 _R2_HEAD_TIMEOUT_S = 8        # 单次 HEAD 短超时(不得继承云上 600s)
 _R2_REPAIR_TIMEOUT_S = 40     # 单文件补传子进程上限
+_R2_DIAG_BUDGET_S = 15        # 等锁诊断(lock_paths 逐把探测)总上限, 超出显式标「未探测」
+_R2_ALERT_TIMEOUT_S = 35      # 收尾告警 notify.py 子进程上限(默认 60 太长, 会越收尾窗口)
 
 
 def _deadline_left(deadline):
@@ -1199,6 +1209,7 @@ def _uphold_plan_r2_upload(r2_files, T):
             f"次日买入计划本地已落盘但 R2 未同步(线上 sss/s 备站可能滞后)。"
             f"<br>R2 stderr: <pre>{_err}</pre>"
             f"<br>日志: {REPO}/data/logs/nextday_plan_launchd.log",
+            timeout=_R2_ALERT_TIMEOUT_S,
         )
         return 1
     except subprocess.TimeoutExpired as e:
@@ -1207,7 +1218,7 @@ def _uphold_plan_r2_upload(r2_files, T):
         # 已落到 R2(12-02 形态: 2/3 成功、第 3 个缺失) ⇒ 先核验真实到位, 缺的一次有界补传;
         # 3/3 到位即 rc=0(超时事实仍写日志), 确有缺失才走等锁诊断 + 告警并把缺失清单写进正文。
         # F1 预算: 核验+补传+再核验共用 stage deadline(批量超时后通常只剩 ~40s),
-        # 预留 _R2_STAGE_RESERVE_S 给等锁诊断/告警 ⇒ 最坏 480 + 40 + 20 < 600, 告警必先发出。
+        # 收尾诊断 ≤15s + 告警 ≤35s ⇒ 上传前 10 + 480 + 40 + 15 + 35 = 580 < 600, 告警必先发出。
         try:
             _confirm_rc, _confirm_detail = _r2_confirm_after_upload(
                 r2_files, T, log, initial_rc=1,
@@ -1219,6 +1230,9 @@ def _uphold_plan_r2_upload(r2_files, T):
             return 0
         log(f"⚠ R2 超时且核验后仍缺失: {_confirm_detail}")
         try:
+            # F1 复审残余: 22 把锁 × (lsof 5s + ps 5s) 最坏 220s, 必须夹到 _R2_DIAG_BUDGET_S;
+            # 预算耗尽由 probe_locks 显式标「未探测」, 不静默漏。告警子进程另限 35s。
+            _diag_deadline = time.monotonic() + _R2_DIAG_BUDGET_S
             _diag_log, _diag_subject, _diag_body = build_lock_timeout_diag(
                 e,
                 lock_path=os.environ.get("R2_UPLOAD_LOCK", "/tmp/trade_r2_upload.lock"),
@@ -1228,9 +1242,11 @@ def _uphold_plan_r2_upload(r2_files, T):
                 subject_prefix="[告警] 次日买入计划 R2",
                 source="nextday_plan_generator.py",
                 file_names=r2_files,
+                deadline=_diag_deadline,
             )
             log(_diag_log)
-            _severe_alert(_diag_subject, f"{_diag_body}<br>核验缺失: {_confirm_detail}")
+            _severe_alert(_diag_subject, f"{_diag_body}<br>核验缺失: {_confirm_detail}",
+                          timeout=_R2_ALERT_TIMEOUT_S)
         except Exception as _diag_err:  # noqa: BLE001
             # 诊断本身挂了也必须告警: 回落成原来那句简单告警(保证「至少一条」), 并按原控制流继续。
             log(f"⚠ 等锁诊断失败({type(_diag_err).__name__}: {_diag_err}), 回落简单告警")
@@ -1241,6 +1257,7 @@ def _uphold_plan_r2_upload(r2_files, T):
                 f"等锁诊断不可用: {type(_diag_err).__name__}: {_diag_err}。"
                 f"<br>核验缺失: {_confirm_detail}"
                 f"<br>日志: {REPO}/data/logs/nextday_plan_launchd.log",
+                timeout=_R2_ALERT_TIMEOUT_S,
             )
         return r2_rc
     except Exception as e:
@@ -1249,6 +1266,7 @@ def _uphold_plan_r2_upload(r2_files, T):
             f"[告警] 次日买入计划 R2 上传异常 {T}",
             f"nextday_plan_generator.py: R2 上传异常 {type(e).__name__}: {e}。<br>日志: "
             f"{REPO}/data/logs/nextday_plan_launchd.log",
+            timeout=_R2_ALERT_TIMEOUT_S,
         )
         return 1
 
