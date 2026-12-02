@@ -20,7 +20,8 @@
   python3 scripts/archive_sim_trade_logs.py --repo /home/ubuntu/code/trade-data --dry-run
   python3 scripts/archive_sim_trade_logs.py --repo /home/ubuntu/code/trade-data
   python3 scripts/archive_sim_trade_logs.py --repo ... --month 202611
-【退出码】0=已归档或本月无日志(打印 NO_LOGS); 1=上传/校验失败; 2=参数/环境错误。
+【退出码】0=已归档(或 dry-run/R2 已有同月对象跳过); 1=上传/校验失败 或 该月无日志
+  (2026-12-03 F4 返修: 空月 = 留存断档, 必须非零让调用方告警, 不再静默当成功); 2=参数/环境错误。
 【生产挂载】本批次不安装云上 timer; 建议每月 1 日 23:10(避开 23:00 窗口内任务)挂一次,
   安装命令见 /tmp/impl-report-sim-batch1.md 与 docs 说明。未挂载 = 本脚本不会自动跑。
 """
@@ -132,8 +133,9 @@ def main(argv: list[str] | None = None) -> int:
     key = KEY_TMPL.format(month=month)
     print(f"ARCHIVE_PLAN month={month} files={len(files)} key={key}")
     if not files:
-        print("ARCHIVE_NO_LOGS 本月没有 sim_trade 日志(不造空包)")
-        return 0
+        # F4(2026-12-03): 空月 = 该月日志缺失(停写/漏轮转), 5 年留存出现断档 ⇒ 非零交付调用方告警。
+        print(f"ARCHIVE_NO_LOGS {month} 没有 sim_trade 日志(不造空包; 空月=留存断档, rc=1)")
+        return 1
     total = sum(p.stat().st_size for p in files)
     print(f"  log_dir={log_dir} total_bytes={total}")
     for p in files[:5]:

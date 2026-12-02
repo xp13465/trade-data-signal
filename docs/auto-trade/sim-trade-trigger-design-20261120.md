@@ -201,8 +201,8 @@ ABORT,行数不变)。任一不过 `pass=false` 非零退出。
    - 卖出侧仍只认 `sell_due_date` 当天:漏了卖出日的 settle 需要手动
      `--stage sell_order --date <该卖出日>` / `--stage settle --date <该卖出日>` 重跑。
    - **缺日巡检已补(2026-12-03 G2)**:`scripts/check_sim_trade_days.py` 断言最近交易日
-     signal/buy_fill/sell_order/settle 各有 `trigger_run` 事件(payload `{stage,date}`),缺任一按
-     「每个 stage 最近一个已到点交易日」判 FAIL 并告警(dedup key `sim_missing_{stage}_{date}`),
+     signal/buy_fill/sell_order/settle 各有 `trigger_run` 事件(payload `{stage,date}`),缺任一已到点
+     交易日即 FAIL 并告警(schedule_monitor 以 `--strict` 运行,历史欠账不再只记 WARN;dedup key `sim_missing_{stage}_{date}`),
      已并入 `schedule_monitor.sh` 每 15min 尾部检查(不新增 unit)。**自动补偿重跑未做**(本批只
      检测不写账本);卖出侧漏跑仍需按上文手动 `--stage sell_order/settle --date <该日>` 重跑。
      本次不安装 timer,也不改 `Persistent`(开机晚跑会用盘中任意价冒充 09:30 开盘价,方向是错的)。

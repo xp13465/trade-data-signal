@@ -5062,11 +5062,14 @@ except Exception as e:
 # 只判「有没有跑」，业务正确性归 check_sim_trade_trigger_consistency.py / export 闸门。
 # 监控层只看退出码（同 check_s06_freshness.py 先例）；--notify 走 defer_warning 入聚合队列，
 # dedup key=sim_missing_{stage}_{date}（6h 逐项去重，防 15min 轮询轰炸）。
-# 默认非 strict：只对「每个 stage 最近一个已到点交易日」缺失告警，更早欠账只在日志可见。
+# 带 --strict（2026-12-03 F/G2 返修）：任务书口径「缺任一 stage → 非零 + 告警」——
+# 非 strict 只报每个 stage 最近一个已到点交易日，监控自身停摆跨日后历史缺口会静默；
+# strict 把历史欠账(WARN)也当 FAIL。生产账本实测 warn_history=0，启用不添历史告警；
+# dedup 仍按 key/date 逐项 6h 去重，不会 15min 风暴。
 try:
     _r_sim = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "check_sim_trade_days.py"),
-         "--repo", str(REPO), "--notify"],
+         "--repo", str(REPO), "--notify", "--strict"],
         capture_output=True, text=True, timeout=120, check=False,
     )
     if _r_sim.returncode == 0:

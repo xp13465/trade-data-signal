@@ -62,7 +62,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 ### 模拟交易账本与 5 年日志留存（2026-12-03 G4）
 
 - **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 14 天 + `weekly/` 28 天 + `monthly/` 365 天 → 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
-- **留存巡检**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续 / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。本批次未装云上 timer，建议批次1验收后并入 `trade-schedule-monitor` 或独立 23:05 timer：
+- **留存巡检**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续且**最新日志月 ≥ 上一自然月** / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、**日志停写（最新月过旧）**、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。本批次未装云上 timer，建议批次1验收后并入 `trade-schedule-monitor` 或独立 23:05 timer：
   ```bash
   # 独立 timer 样例(未安装; 安装前先登记 unit 台账/机检)
   # /etc/systemd/system/trade-sim-retention-check.timer
@@ -70,7 +70,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
   # /etc/systemd/system/trade-sim-retention-check.service
   # ExecStart=/home/ubuntu/code/trade-data-signal/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sim_trade_retention.py --repo /home/ubuntu/code/trade-data
   ```
-- **日志 5 年留存（只归档不删本地）**：`scripts/archive_sim_trade_logs.py` 把已结束整月的 `data/logs/sim_trade_*.jsonl` 打成 `sim_trade_logs/YYYYMM/sim_trade_logs_YYYYMM.tar.gz`（含 MANIFEST.txt：文件名 + sha256 + 大小）上传私有桶 signal-backup2；幂等（已有对象默认跳过，`--force` 覆盖）、上传后 HEAD 核对大小、**绝不删除本地日志**。默认只归档上一个自然月（当月还在写）；历史补档用 `--month YYYYMM`。本批次**未接生产定时**，建议每月 1 日 23:10 跑一次：
+- **日志 5 年留存（只归档不删本地）**：`scripts/archive_sim_trade_logs.py` 把已结束整月的 `data/logs/sim_trade_*.jsonl` 打成 `sim_trade_logs/YYYYMM/sim_trade_logs_YYYYMM.tar.gz`（含 MANIFEST.txt：文件名 + sha256 + 大小）上传私有桶 signal-backup2；幂等（已有对象默认跳过，`--force` 覆盖）、上传后 HEAD 核对大小、**绝不删除本地日志**。默认只归档上一个自然月（当月还在写）；历史补档用 `--month YYYYMM`。**空月（该月无日志）返回 rc=1**（2026-12-03 F4：空月 = 留存断档，必须让调用方告警，不再静默当成功）。本批次**未接生产定时**，建议每月 1 日 23:10 跑一次：
   ```bash
   python3 scripts/archive_sim_trade_logs.py --repo /home/ubuntu/code/trade-data --dry-run   # 先看计划
   python3 scripts/archive_sim_trade_logs.py --repo /home/ubuntu/code/trade-data             # 真归档
@@ -302,7 +302,8 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
 - **捕获脚本**：`scripts/backup_state_capture.py`（恢复清单 = 脚本 `DECLARED_INVENTORY`，
   **捕获前**写进 manifest，缺文件如实记 `missing`，绝不发现缺文件后缩小清单凑成功）
 - **接线**：`backup_db.sh` 新增 `STATE_CAPTURE_ENABLED=1` 开关段（默认关；部署时由主控启用），
-  在三库热备之后调捕获脚本，产出后调 `upload_r2.py upload-state-capture` 归档；捕获/上传失败
+  在全部热备（sentiment/etf_national_team/stock_daily/sim_trade）之后调捕获脚本，产出后调
+  `upload_r2.py upload-state-capture` 归档；捕获/上传失败
   **不改 backup_db.sh 既有退出码与通知契约**，本段不发任何通知（manifest 如实记失败）
 - **独立出根（F1）**：集合根 = `<BACKUP_DIR>/state-capture-sets`，与 C4 `benefit_capture`
   的 `<BACKUP_DIR>/capture-sets` **完全分离**——C4 的 `capture_admission` 只认纯 UUID 目录名，
@@ -322,7 +323,9 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
   `manifest.archive.status == uploaded`」——manifest 回写失败（磁盘满等）时集合也不会永远
   判 `not_uploaded` 无限堆积（`upload_r2.py` 收尾写失败只告警、不回溯成上传失败）
 - **DB 腿只引用不复制**：manifest 记同轮 `backup_db.sh` 热备产物的 sha256/`PRAGMA
-  integrity_check`/关键表行数/MAX(date)（只读）；public_fund 大库只记源身份（归档走既有
+  integrity_check`/关键表行数/MAX(date)（只读）；DB 腿集合 = `DB_LEG_NAMES`
+  （sentiment/etf_national_team/stock_daily/sim_trade，2026-12-03 F2 补账本，与
+  `standby_manifest.REQUIRED_DBS` 同集合）；public_fund 大库只记源身份（归档走既有
   `upload-db` R2 链，不重复复制）
 - **sidecar 一致性**：每文件读前后 stat 复查 + 全部复制完 finalize 前 stat+hash 复查；捕获期间
   被修改 ⇒ **整体重试一次**（2026-11-17 起间隔为**正的 2 秒**，并受 **90 秒总窗口**上限约束，

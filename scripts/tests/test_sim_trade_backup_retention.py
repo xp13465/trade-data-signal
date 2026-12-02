@@ -67,6 +67,24 @@ def test_month_gap_is_fail():
     assert rc == 1 and any("缺 202611" in f for f in fails)
 
 
+def test_stale_newest_log_month_is_fail():
+    """F4: 日志整体停写(最新月远旧于上一自然月)必须 FAIL, 不能因「中间连续」判绿。"""
+    rc, _ok, fails = ret.judge(_ev(log_dates=["20260101", "20260201"]))
+    assert rc == 1 and any("落后于上一自然月" in f for f in fails)
+
+
+def test_stale_check_silent_without_today():
+    """无 today 注入时不做最新月断言(按已有证据判定), 不因缺时钟误报。"""
+    rc, _ok, fails = ret.judge(_ev(log_dates=["20260101", "20260201"], today=None))
+    assert rc == 0 and not any("落后于上一自然月" in f for f in fails)
+
+
+def test_prev_month_helper():
+    assert ret.prev_month("20261203") == "202611"
+    assert ret.prev_month("20260105") == "202512"
+    assert ret.prev_month("bad") is None
+
+
 def test_no_local_backup_is_fail():
     rc, _ok, fails = ret.judge(_ev(backup_counts={}))
     assert rc == 1 and any("无备份" in f for f in fails)
@@ -162,11 +180,12 @@ def test_archive_dry_run_never_uploads(tmp_path, monkeypatch, capsys):
     assert rc == 0 and "ARCHIVE_DRY_RUN" in out and not called
 
 
-def test_archive_no_logs_returns_zero(tmp_path, capsys):
+def test_archive_no_logs_returns_nonzero(tmp_path, capsys):
+    """F4: 空月 = 留存断档, 必须非零让调用方告警(旧实现 rc=0 判绿)。"""
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     rc = arch.main(["--repo", str(tmp_path), "--log-dir", str(log_dir), "--month", "202611"])
-    assert rc == 0 and "ARCHIVE_NO_LOGS" in capsys.readouterr().out
+    assert rc == 1 and "ARCHIVE_NO_LOGS" in capsys.readouterr().out
 
 
 def test_archive_idempotent_skip(tmp_path, monkeypatch, capsys):

@@ -160,3 +160,14 @@ def test_dry_run_never_calls_notify(tmp_path):
               "--dry-run", "--notify-script", str(stub))
     assert rc == 1
     assert not log.exists()
+
+def test_schedule_monitor_invokes_strict():
+    """G2 返修(2026-12-03): schedule_monitor 尾部调用必须带 --strict ——
+    非 strict 只报「每 stage 最近一个已到点交易日」, 监控自身停摆跨日后历史缺口会静默,
+    与任务书「缺任一 stage → 非零 + 告警」不一致。dedup 仍由 key/date 逐项 6h 控制。"""
+    src = (SCRIPTS / "schedule_monitor.sh").read_text(encoding="utf-8")
+    assert "check_sim_trade_days.py" in src
+    idx = src.index("check_sim_trade_days.py")
+    tail = src[idx: idx + 400]
+    assert "--strict" in tail, f"schedule_monitor 调用缺 --strict: {tail!r}"
+    assert "--notify" in tail

@@ -13,6 +13,8 @@
      R2 列举失败 = 无法判定(rc=2), **不当成功**。
   ② JSONL 月份连续性: `data/logs/sim_trade_*.jsonl` 的日期覆盖月份, 从最早到最新不得缺月
      (缺月 = 周期中间断档, 5 年留存出现黑洞)。一条日志都没有 = FAIL「无日志」。
+     且**最新日志月必须 >= 上一自然月**(2026-12-03 F4 补: 只查中间缺月会把「日志整体停写」
+     判绿; 停写同样让 5 年留存断档)。
   ③ 台账行数单调不减: 最新本地热备 `data/backups/sim_trade_*.db` vs 活库, 5 张表逐表
      `活库 >= 备份`; 备份库比活库多 = 本地丢数据/回滚过, FAIL。无任何本地热备 = FAIL「无备份」。
      语义边界: 只证明「自最近一次热备以来没有变少」, 不是跨全历史的单调证明(历史单调由
@@ -109,6 +111,18 @@ def missing_months(dates: list[str]) -> list[str]:
     return out
 
 
+def prev_month(today: str) -> str | None:
+    """today(YYYYMMDD) 的上一自然月(YYYYMM)。today 非法返回 None。"""
+    try:
+        y, m = int(today[:4]), int(today[4:6])
+    except (TypeError, ValueError, IndexError):
+        return None
+    if not 1 <= m <= 12:
+        return None
+    y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    return f"{y:04d}{m:02d}"
+
+
 def judge(ev: dict) -> tuple[int, list[str], list[str]]:
     """纯判定: 返回 (rc, pass_lines, fail_lines)。"""
     ok, fails = [], []
@@ -142,8 +156,18 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
         rc_log = 1
     else:
         gaps = missing_months(dates)
-        if gaps:
-            fails.append(f"JSONL 月份断档: 缺 {','.join(gaps)}(日志范围 {dates[0]}~{dates[-1]})")
+        # 2026-12-03 F4 返修: 月份连续只查「最早~最新」之间 ⇒ 日志整体停写(最新月很旧)仍绿。
+        # 现要求「最新日志月 >= 上一自然月」: 任一正常月都应产出日志, 更旧即留存断档。
+        stale = None
+        pm = prev_month(today) if today else None
+        if pm and dates[-1][:6] < pm:
+            stale = (dates[-1][:6], pm)
+        if gaps or stale:
+            if gaps:
+                fails.append(f"JSONL 月份断档: 缺 {','.join(gaps)}(日志范围 {dates[0]}~{dates[-1]})")
+            if stale:
+                fails.append(f"JSONL 最新日志月 {stale[0]} 落后于上一自然月 {stale[1]}"
+                             f"(日志停写? 最新一条 {dates[-1]})")
             rc_log = 1
         else:
             ok.append(f"JSONL 月份连续: {dates[0][:6]}~{dates[-1][:6]}({len(dates)} 天)")
