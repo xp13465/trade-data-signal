@@ -1,0 +1,111 @@
+{
+  "schema_version": "v1",
+  "note": "MockBroker 确定性撮合场景。行情单位为元,amount 单位为 ETF 份额。价格优先取 PRD §6.8 真实样例;low_open 用同一开盘价 1.1250、昨收调为 1.1260 以构造低开(PRD 09-07 真实昨收 1.1230 是「高开回落」场景,对照见 high_open_pullback)。",
+  "scenarios": {
+    "low_open": {
+      "date": "20260907",
+      "prev_close": 1.1260,
+      "open": 1.1250,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "note": "场景①:低开 O<=昨收 → 集合竞价按 O 成交。10000/1.1260 → 8800 份 @1.1250。"
+    },
+    "high_open_pullback": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.1250,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "note": "场景②:PRD §6.8 真实样例(昨收 1.1230 / O 1.1250 / L 1.1160)→ 高开回落按限价 1.1230 成交,8900 份。"
+    },
+    "high_open_no_pullback": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.1250,
+      "high": 1.1280,
+      "low": 1.1240,
+      "close": 1.1260,
+      "tail_price": 1.1260,
+      "note": "场景③:高开且不回落(L 1.1240 > 昨收 1.1230)→ 限价单挂到 14:55,market_buy 按尾盘价 1.1260 成交。"
+    },
+    "limit_up_reject": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.2353,
+      "high": 1.2353,
+      "low": 1.2353,
+      "close": 1.2353,
+      "tail_price": 1.2353,
+      "limit_up_price": 1.2353,
+      "buy_rejected": "limit_up",
+      "note": "场景④:涨停开盘无法买入 → BrokerError(limit_up_reject,retryable=False)。"
+    },
+    "partial_fill": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.1230,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "fill_cap_shares": 3000,
+      "note": "场景⑤:委托 8900 份仅成交 3000 份 → status=partial。"
+    },
+    "insufficient_funds": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.1230,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "note": "场景⑥:委托金额 > 可用资金 → BrokerError(insufficient_funds)。用例下 20 万份 x 1.123 > 10 万。"
+    },
+    "api_5xx_retry": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.1230,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "note": "场景⑦:HTTP 5xx 重试由 EasyTraderClient 本地 stub 覆盖(500,500,200 → 3 次尝试成功),MockBroker 本身不模拟传输层故障。"
+    },
+    "cancel_success_failure": {
+      "date": "20260907",
+      "prev_close": 1.1230,
+      "open": 1.1250,
+      "high": 1.1280,
+      "low": 1.1240,
+      "close": 1.1260,
+      "tail_price": 1.1260,
+      "note": "场景⑧:未成交委托可撤(成功);重复撤/未知委托号 → BrokerError(cancel_rejected/entrust_not_found)。"
+    },
+    "duplicate_reports": {
+      "date": "20260907",
+      "prev_close": 1.1260,
+      "open": 1.1250,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "duplicate_reports": true,
+      "note": "场景⑨:today_trades 把同一 fill 回报两次(同 fill_id),调用方按 dedupe_fills 收敛为 1 条。"
+    },
+    "out_of_order_reports": {
+      "date": "20260907",
+      "prev_close": 1.1260,
+      "open": 1.1250,
+      "high": 1.1280,
+      "low": 1.1160,
+      "close": 1.1270,
+      "tail_price": 1.1270,
+      "report_order": "fill_before_ack",
+      "note": "场景⑩:成交回报先到、委托回报仍显示 submitted;调用方按 entrust_no 关联成交与委托。"
+    }
+  }
+}

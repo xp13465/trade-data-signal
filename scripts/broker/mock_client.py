@@ -1,0 +1,730 @@
+# -*- coding: utf-8 -*-
+"""MockBroker:确定性撮合客户端(G6)。
+
+输入 = 当日行情(OHLC/14:55 尾盘价)+ 场景脚本(``scenarios.json``)。
+输出 = 与真实客户端同一套 dataclass 的委托/成交/持仓/资金。
+
+撮合规则(与 PRD §6.6 decision A/B/C 对齐,刻意简化):
+- 限价买 ``price``:O <= price → 按 O 成交(decision A);否则 L <= price → 按 price
+  成交(decision B);否则保持 submitted(等 14:55 market_buy 兜底,decision C)。
+- 市价买/卖:按场景 ``tail_price``(14:55 价)成交。
+- 涨停(``limit_up_price``)拒买;资金不足拒单;``fill_cap_shares`` 模拟部分成交。
+- 状态持久化到 ``data/mock_broker_state.json``(可用 ``--reset`` 回到初始 10 万)。
+
+确定性
+------
+- 委托号/成交号由 ``date + 自增序号`` 生成,同输入同输出;
+- 同一 ``client_order_id`` 幂等,重复下单不重复成交;
+- 状态文件原子写(tmp + os.replace),不产生半截 JSON。
+
+CLI::
+
+    python3 scripts/broker/mock_client.py --scenario low_open --date 20260907
+    python3 scripts/broker/mock_client.py --scenario low_open --reset
+    python3 scripts/broker/mock_client.py --action status
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+try:
+    from .base import (
+        STATUS_CANCELLED,
+        STATUS_FILLED,
+        STATUS_PARTIAL,
+        STATUS_REJECTED,
+        STATUS_SUBMITTED,
+        Balance,
+        BrokerClient,
+        BrokerError,
+        Entrust,
+        Fill,
+        OrderResult,
+        Position,
+    )
+except ImportError:  # pragma: no cover - 直接以脚本方式运行(python3 scripts/broker/mock_client.py)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from broker.base import (  # type: ignore[no-redef]
+        STATUS_CANCELLED,
+        STATUS_FILLED,
+        STATUS_PARTIAL,
+        STATUS_REJECTED,
+        STATUS_SUBMITTED,
+        Balance,
+        BrokerClient,
+        BrokerError,
+        Entrust,
+        Fill,
+        OrderResult,
+        Position,
+    )
+
+SCHEMA_VERSION = "v1"
+SCENARIOS_PATH = Path(__file__).with_name("scenarios.json")
+DEFAULT_INITIAL_CASH = 100_000.0
+DEFAULT_ACCOUNT_ID = "MOCK-001"
+
+
+def default_state_path() -> Path:
+    override = os.environ.get("MOCK_BROKER_STATE")
+    if override:
+        return Path(override).expanduser()
+    repo = Path(os.environ.get("REPO") or Path(__file__).resolve().parents[2])
+    return repo / "data" / "mock_broker_state.json"
+
+
+def load_scenarios(path: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    source = Path(path) if path else SCENARIOS_PATH
+    try:
+        payload = json.loads(source.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise BrokerError("scenario_file_missing", f"场景文件不存在: {source}") from exc
+    except ValueError as exc:
+        raise BrokerError("bad_scenario", f"场景文件不是合法 JSON: {source}: {exc}") from exc
+    scenarios = payload.get("scenarios", payload)
+    if not isinstance(scenarios, dict):
+        raise BrokerError("bad_scenario", f"场景文件结构错误: {source}")
+    return scenarios
+
+
+def load_scenario(name: str, path: str | Path | None = None) -> dict[str, Any]:
+    scenarios = load_scenarios(path)
+    if name not in scenarios:
+        raise BrokerError(
+            "unknown_scenario",
+            f"未知场景 {name!r}",
+            raw={"scenario": name, "available": sorted(scenarios)},
+        )
+    scenario = dict(scenarios[name])
+    scenario.setdefault("name", name)
+    for key in ("open", "high", "low", "close", "prev_close"):
+        if key not in scenario:
+            raise BrokerError("bad_scenario", f"场景 {name} 缺字段 {key}")
+    return scenario
+
+
+def _now() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _round_price(value: float) -> float:
+    return round(float(value), 4)
+
+
+class MockBroker(BrokerClient):
+    """确定性模拟券商。单个实例代表一个账户;状态文件可跨进程复用。"""
+
+    def __init__(
+        self,
+        scenario: str = "low_open",
+        date: str | None = None,
+        *,
+        state_path: str | Path | None = None,
+        scenario_path: str | Path | None = None,
+        initial_cash: float = DEFAULT_INITIAL_CASH,
+        reset: bool = False,
+    ) -> None:
+        self.scenario_name = scenario
+        self.scenario = load_scenario(scenario, scenario_path)
+        self.date = str(date or self.scenario.get("date") or "")
+        if not self.date:
+            raise BrokerError("invalid_request", "MockBroker 需要 date(YYYYMMDD)")
+        self.initial_cash = float(initial_cash)
+        self.state_path = Path(state_path) if state_path else default_state_path()
+        self.account_id = DEFAULT_ACCOUNT_ID
+
+        if reset or not self.state_path.exists():
+            self.state = self._fresh_state()
+            self._save()
+        else:
+            self.state = self._load_state()
+
+    # ------------------------------------------------------------ 状态
+    def _fresh_state(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "date": self.date,
+            "scenario": self.scenario_name,
+            "account_id": self.account_id,
+            "initial_cash": self.initial_cash,
+            "cash": self.initial_cash,
+            "positions": {},
+            "orders": [],
+            "fills": [],
+            "seq": 0,
+        }
+
+    def _load_state(self) -> dict[str, Any]:
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise BrokerError(
+                "bad_state",
+                f"mock 状态文件损坏: {self.state_path}: {exc}",
+                raw={"path": str(self.state_path)},
+            ) from exc
+        if state.get("scenario") not in (None, self.scenario_name):
+            raise BrokerError(
+                "scenario_mismatch",
+                f"状态文件场景={state.get('scenario')!r},本次={self.scenario_name!r};请加 --reset",
+                raw={"state_scenario": state.get("scenario"), "scenario": self.scenario_name},
+            )
+        state.setdefault("positions", {})
+        state.setdefault("orders", [])
+        state.setdefault("fills", [])
+        state.setdefault("seq", 0)
+        state.setdefault("cash", self.initial_cash)
+        state.setdefault("initial_cash", self.initial_cash)
+        state.setdefault("account_id", self.account_id)
+        return state
+
+    def _save(self) -> None:
+        _atomic_write_json(self.state_path, self.state)
+
+    def reset(self) -> Balance:
+        """回到初始资金(默认 10 万),清空持仓/委托/成交。"""
+        self.state = self._fresh_state()
+        self._save()
+        return self.balance()
+
+    def _next_id(self, prefix: str) -> str:
+        self.state["seq"] = int(self.state.get("seq", 0)) + 1
+        return f"{prefix}{self.date}{self.state['seq']:04d}"
+
+    def _today_orders(self) -> list[dict[str, Any]]:
+        return [order for order in self.state["orders"] if order.get("date") == self.date]
+
+    def _today_fills(self) -> list[dict[str, Any]]:
+        return [fill for fill in self.state["fills"] if fill.get("date") == self.date]
+
+    # ------------------------------------------------------------ 查询
+    def prepare(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "account_id": self.account_id,
+            "scenario": self.scenario_name,
+            "date": self.date,
+            "state_path": str(self.state_path),
+        }
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "executor": "mock",
+            "account_id": self.account_id,
+            "scenario": self.scenario_name,
+            "date": self.date,
+        }
+
+    def balance(self) -> Balance:
+        close = float(self.scenario["close"])
+        market_value = 0.0
+        for position in self.state["positions"].values():
+            market_value += int(position.get("amount", 0)) * close
+        cash = float(self.state.get("cash", 0.0))
+        return Balance(
+            account_id=self.account_id,
+            total_assets=round(cash + market_value, 4),
+            available_cash=round(cash, 4),
+            frozen_cash=0.0,
+            market_value=round(market_value, 4),
+        )
+
+    def positions(self) -> list[Position]:
+        close = float(self.scenario["close"])
+        out: list[Position] = []
+        for security in sorted(self.state["positions"]):
+            row = self.state["positions"][security]
+            amount = int(row.get("amount", 0))
+            out.append(
+                Position(
+                    security=security,
+                    name=row.get("name"),
+                    amount=amount,
+                    available_amount=int(row.get("available_amount", amount)),
+                    cost_price=row.get("cost_price"),
+                    current_price=close,
+                    market_value=round(amount * close, 4),
+                )
+            )
+        return out
+
+    def today_entrusts(self) -> list[Entrust]:
+        report_order = self.scenario.get("report_order")
+        out: list[Entrust] = []
+        for order in self._today_orders():
+            status = str(order.get("status", STATUS_SUBMITTED))
+            if report_order == "fill_before_ack" and status in (STATUS_FILLED, STATUS_PARTIAL):
+                status = STATUS_SUBMITTED
+            out.append(
+                Entrust(
+                    entrust_no=str(order["entrust_no"]),
+                    security=str(order["security"]),
+                    side=str(order["side"]),
+                    price=order.get("price"),
+                    amount=int(order.get("amount", 0)),
+                    filled_amount=int(order.get("filled_amount", 0)),
+                    status=status,
+                    order_time=order.get("created_at"),
+                    client_status=str(order.get("status", "")),
+                )
+            )
+        return out
+
+    def today_trades(self) -> list[Fill]:
+        out: list[Fill] = []
+        for fill in self._today_fills():
+            item = Fill(
+                fill_id=str(fill["fill_id"]),
+                entrust_no=str(fill.get("entrust_no") or ""),
+                security=str(fill["security"]),
+                side=str(fill["side"]),
+                price=float(fill["price"]),
+                amount=int(fill["amount"]),
+                filled_at=fill.get("filled_at"),
+                client_status=str(fill.get("status", STATUS_FILLED)),
+            )
+            out.append(item)
+            if self.scenario.get("duplicate_reports"):
+                out.append(item)  # 场景⑨:同一回报重复推送,调用方按 fill_id 去重
+        return out
+
+    # ------------------------------------------------------------ 撮合
+    def _validate_order(self, security: str, amount: int, price: float | None = None) -> None:
+        if not (security or "").strip():
+            raise BrokerError("invalid_request", "security 不能为空")
+        if int(amount) <= 0:
+            raise BrokerError("invalid_request", f"amount 必须为正份额,收到 {amount}")
+        if price is not None and float(price) <= 0:
+            raise BrokerError("invalid_request", f"price 必须为正数,收到 {price}")
+
+    def _reject_reason(self, side: str, price: float | None) -> None:
+        reason = self.scenario.get("buy_rejected") if side == "buy" else None
+        if reason == "limit_up":
+            raise BrokerError(
+                "limit_up_reject",
+                "涨停无法买入",
+                retryable=False,
+                raw={
+                    "limit_up_price": self.scenario.get("limit_up_price"),
+                    "price": price,
+                    "security": self.scenario_name,
+                },
+            )
+
+    def _cap_fill(self, amount: int) -> tuple[int, str]:
+        cap = self.scenario.get("fill_cap_shares")
+        if cap is not None and int(amount) > int(cap):
+            return int(cap), STATUS_PARTIAL
+        return int(amount), STATUS_FILLED
+
+    def _check_cash(self, required: float) -> None:
+        cash = float(self.state.get("cash", 0.0))
+        if required > cash + 1e-9:
+            raise BrokerError(
+                "insufficient_funds",
+                f"可用资金不足: 需要 {required:.2f}, 可用 {cash:.2f}",
+                retryable=False,
+                raw={"required": round(required, 4), "available": round(cash, 4)},
+            )
+
+    def _apply_buy_fill(self, security: str, fill_price: float, fill_amount: int) -> None:
+        cost = fill_price * fill_amount
+        self.state["cash"] = round(float(self.state["cash"]) - cost, 4)
+        position = self.state["positions"].get(security) or {
+            "security": security,
+            "name": None,
+            "amount": 0,
+            "available_amount": 0,
+            "cost_price": 0.0,
+        }
+        old_amount = int(position.get("amount", 0))
+        new_amount = old_amount + fill_amount
+        old_cost = float(position.get("cost_price") or 0.0) * old_amount
+        position["amount"] = new_amount
+        position["available_amount"] = int(position.get("available_amount", old_amount)) + fill_amount
+        position["cost_price"] = round((old_cost + cost) / new_amount, 4) if new_amount else 0.0
+        self.state["positions"][security] = position
+
+    def _apply_sell_fill(self, security: str, fill_price: float, fill_amount: int) -> None:
+        position = self.state["positions"].get(security)
+        if not position:
+            raise BrokerError(
+                "position_insufficient",
+                f"无 {security} 持仓",
+                retryable=False,
+                raw={"security": security},
+            )
+        available = int(position.get("available_amount", position.get("amount", 0)))
+        if fill_amount > available:
+            raise BrokerError(
+                "position_insufficient",
+                f"{security} 可用 {available} < 卖出 {fill_amount}",
+                retryable=False,
+                raw={"security": security, "available": available, "amount": fill_amount},
+            )
+        position["amount"] = int(position.get("amount", 0)) - fill_amount
+        position["available_amount"] = available - fill_amount
+        if position["amount"] <= 0:
+            self.state["positions"].pop(security, None)
+        self.state["cash"] = round(float(self.state["cash"]) + fill_price * fill_amount, 4)
+
+    def _record(
+        self,
+        *,
+        security: str,
+        side: str,
+        price: float | None,
+        amount: int,
+        status: str,
+        filled_amount: int,
+        filled_price: float | None,
+        client_order_id: str | None,
+        message: str = "",
+    ) -> OrderResult:
+        entrust_no = self._next_id("MB")
+        now = _now()
+        order = {
+            "date": self.date,
+            "entrust_no": entrust_no,
+            "broker_order_id": entrust_no,
+            "security": security,
+            "side": side,
+            "price": None if price is None else _round_price(price),
+            "amount": int(amount),
+            "filled_amount": int(filled_amount),
+            "filled_price": None if filled_price is None else _round_price(filled_price),
+            "status": status,
+            "client_order_id": client_order_id,
+            "message": message,
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.state["orders"].append(order)
+        if filled_amount > 0 and filled_price is not None:
+            fill_id = self._next_id("MF")
+            self.state["fills"].append(
+                {
+                    "date": self.date,
+                    "fill_id": fill_id,
+                    "entrust_no": entrust_no,
+                    "security": security,
+                    "side": side,
+                    "price": _round_price(filled_price),
+                    "amount": int(filled_amount),
+                    "filled_at": now,
+                    "status": STATUS_FILLED if status == STATUS_PARTIAL else status,
+                }
+            )
+        self._save()
+        return self._order_result(order)
+
+    def _order_result(self, order: dict[str, Any]) -> OrderResult:
+        return OrderResult(
+            security=str(order["security"]),
+            side=str(order["side"]),
+            status=str(order["status"]),
+            amount=int(order["amount"]),
+            price=order.get("price"),
+            filled_amount=int(order.get("filled_amount", 0)),
+            filled_price=order.get("filled_price"),
+            broker_account=self.account_id,
+            broker_order_id=str(order.get("broker_order_id") or order["entrust_no"]),
+            entrust_no=str(order["entrust_no"]),
+            client_status=str(order.get("status", "")),
+            client_order_id=order.get("client_order_id"),
+            message=str(order.get("message") or ""),
+        )
+
+    def _find_idempotent(self, client_order_id: str | None) -> dict[str, Any] | None:
+        if not client_order_id:
+            return None
+        for order in self._today_orders():
+            if order.get("client_order_id") == client_order_id:
+                return order
+        return None
+
+    def _limit_fill_price(self, side: str, price: float) -> tuple[float | None, str]:
+        open_price = float(self.scenario["open"])
+        low_price = float(self.scenario["low"])
+        high_price = float(self.scenario["high"])
+        if side == "buy":
+            if open_price <= price + 1e-9:
+                return open_price, STATUS_FILLED
+            if low_price <= price + 1e-9:
+                return price, STATUS_FILLED
+            return None, STATUS_SUBMITTED
+        if high_price >= price - 1e-9:
+            return price, STATUS_FILLED
+        return None, STATUS_SUBMITTED
+
+    def buy(
+        self,
+        security: str,
+        price: float,
+        amount: int,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderResult:
+        self._validate_order(security, amount, price)
+        existing = self._find_idempotent(client_order_id)
+        if existing:
+            return self._order_result(existing)
+        self._reject_reason("buy", float(price))
+        self._check_cash(float(price) * int(amount))
+        fill_price, status = self._limit_fill_price("buy", float(price))
+        filled_amount = 0
+        if fill_price is not None:
+            filled_amount, status = self._cap_fill(int(amount))
+            self._apply_buy_fill(security, fill_price, filled_amount)
+        return self._record(
+            security=security,
+            side="buy",
+            price=float(price),
+            amount=int(amount),
+            status=status,
+            filled_amount=filled_amount,
+            filled_price=fill_price,
+            client_order_id=client_order_id,
+        )
+
+    def sell(
+        self,
+        security: str,
+        price: float,
+        amount: int,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderResult:
+        self._validate_order(security, amount, price)
+        existing = self._find_idempotent(client_order_id)
+        if existing:
+            return self._order_result(existing)
+        position = self.state["positions"].get(security)
+        if not position or int(position.get("available_amount", 0)) < int(amount):
+            raise BrokerError(
+                "position_insufficient",
+                f"{security} 可用持仓不足",
+                retryable=False,
+                raw={"security": security, "amount": int(amount)},
+            )
+        fill_price, status = self._limit_fill_price("sell", float(price))
+        filled_amount = 0
+        if fill_price is not None:
+            filled_amount, status = self._cap_fill(int(amount))
+            self._apply_sell_fill(security, fill_price, filled_amount)
+        return self._record(
+            security=security,
+            side="sell",
+            price=float(price),
+            amount=int(amount),
+            status=status,
+            filled_amount=filled_amount,
+            filled_price=fill_price,
+            client_order_id=client_order_id,
+        )
+
+    def _market(
+        self,
+        side: str,
+        security: str,
+        amount: int,
+        client_order_id: str | None,
+    ) -> OrderResult:
+        self._validate_order(security, amount)
+        existing = self._find_idempotent(client_order_id)
+        if existing:
+            return self._order_result(existing)
+        tail_price = float(self.scenario.get("tail_price") or self.scenario["close"])
+        if side == "buy":
+            self._reject_reason("buy", None)
+            self._check_cash(tail_price * int(amount))
+            filled_amount, status = self._cap_fill(int(amount))
+            self._apply_buy_fill(security, tail_price, filled_amount)
+        else:
+            position = self.state["positions"].get(security)
+            if not position or int(position.get("available_amount", 0)) < int(amount):
+                raise BrokerError(
+                    "position_insufficient",
+                    f"{security} 可用持仓不足",
+                    retryable=False,
+                    raw={"security": security, "amount": int(amount)},
+                )
+            filled_amount, status = self._cap_fill(int(amount))
+            self._apply_sell_fill(security, tail_price, filled_amount)
+        return self._record(
+            security=security,
+            side=side,
+            price=tail_price,
+            amount=int(amount),
+            status=status,
+            filled_amount=filled_amount,
+            filled_price=tail_price,
+            client_order_id=client_order_id,
+            message="market order @tail_price",
+        )
+
+    def market_buy(
+        self,
+        security: str,
+        amount: int,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderResult:
+        return self._market("buy", security, amount, client_order_id)
+
+    def market_sell(
+        self,
+        security: str,
+        amount: int,
+        *,
+        client_order_id: str | None = None,
+    ) -> OrderResult:
+        return self._market("sell", security, amount, client_order_id)
+
+    def cancel_entrust(self, entrust_no: str) -> OrderResult:
+        if not (entrust_no or "").strip():
+            raise BrokerError("invalid_request", "cancel_entrust 需要 entrust_no")
+        for order in self._today_orders():
+            if order["entrust_no"] != entrust_no:
+                continue
+            status = str(order.get("status", ""))
+            if status in (STATUS_FILLED, STATUS_CANCELLED, STATUS_REJECTED):
+                raise BrokerError(
+                    "cancel_rejected",
+                    f"委托 {entrust_no} 状态 {status},不可撤",
+                    retryable=False,
+                    raw={"entrust_no": entrust_no, "status": status},
+                )
+            order["status"] = STATUS_CANCELLED
+            order["updated_at"] = _now()
+            self._save()
+            return self._order_result(order)
+        raise BrokerError(
+            "entrust_not_found",
+            f"未找到委托 {entrust_no}",
+            retryable=False,
+            raw={"entrust_no": entrust_no},
+        )
+
+    def cancel_all(self) -> int:
+        cancelled = 0
+        for order in self._today_orders():
+            if str(order.get("status")) in (STATUS_SUBMITTED, STATUS_PARTIAL):
+                order["status"] = STATUS_CANCELLED
+                order["updated_at"] = _now()
+                cancelled += 1
+        if cancelled:
+            self._save()
+        return cancelled
+
+
+# ---------------------------------------------------------------- CLI
+def _demo_amount(price: float, budget: float = 10_000.0) -> int:
+    return int(budget / float(price) / 100) * 100
+
+
+def _dump(payload: Any) -> None:
+    if hasattr(payload, "__dataclass_fields__"):
+        payload = asdict(payload)
+    print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="MockBroker 确定性撮合客户端")
+    parser.add_argument("--scenario", default="low_open", help="场景名(见 scenarios.json)")
+    parser.add_argument("--date", default=None, help="交易日 YYYYMMDD;缺省取场景内日期")
+    parser.add_argument("--state", default=None, help="状态文件路径;缺省 data/mock_broker_state.json")
+    parser.add_argument("--scenario-file", default=None, help="自定义场景 JSON")
+    parser.add_argument("--initial-cash", type=float, default=DEFAULT_INITIAL_CASH)
+    parser.add_argument("--reset", action="store_true", help="清空状态,资金回到初始值")
+    parser.add_argument(
+        "--action",
+        default="demo",
+        choices=("demo", "buy", "sell", "market_buy", "market_sell", "cancel", "cancel_all", "status"),
+    )
+    parser.add_argument("--security", default="159023")
+    parser.add_argument("--amount", type=int, default=None, help="份额;demo/buy 缺省按 1 万预算整手")
+    parser.add_argument("--price", type=float, default=None, help="限价;缺省用场景昨收")
+    parser.add_argument("--entrust-no", default=None)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        broker = MockBroker(
+            scenario=args.scenario,
+            date=args.date,
+            state_path=args.state,
+            scenario_path=args.scenario_file,
+            initial_cash=args.initial_cash,
+            reset=args.reset,
+        )
+        if args.reset and args.action == "status":
+            _dump(broker.balance())
+            return 0
+
+        price = args.price if args.price is not None else float(broker.scenario["prev_close"])
+        amount = args.amount if args.amount is not None else _demo_amount(price)
+
+        if args.action == "status":
+            _dump(
+                {
+                    "prepare": broker.prepare(),
+                    "health": broker.health(),
+                    "balance": asdict(broker.balance()),
+                    "positions": [asdict(item) for item in broker.positions()],
+                    "today_entrusts": [asdict(item) for item in broker.today_entrusts()],
+                    "today_trades": [asdict(item) for item in broker.today_trades()],
+                }
+            )
+        elif args.action in ("demo", "buy"):
+            _dump(broker.buy(args.security, price, amount))
+        elif args.action == "sell":
+            _dump(broker.sell(args.security, price, amount))
+        elif args.action == "market_buy":
+            _dump(broker.market_buy(args.security, amount))
+        elif args.action == "market_sell":
+            _dump(broker.market_sell(args.security, amount))
+        elif args.action == "cancel":
+            if not args.entrust_no:
+                raise BrokerError("invalid_request", "--action cancel 需要 --entrust-no")
+            _dump(broker.cancel_entrust(args.entrust_no))
+        elif args.action == "cancel_all":
+            print(json.dumps({"cancelled": broker.cancel_all()}, ensure_ascii=False))
+        return 0
+    except BrokerError as exc:
+        print(f"[mock-broker] {exc}", file=sys.stderr)
+        if exc.raw:
+            print(json.dumps(exc.raw, ensure_ascii=False, indent=2, default=str), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
