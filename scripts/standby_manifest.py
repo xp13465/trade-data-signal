@@ -41,7 +41,9 @@ TMP_PREFIX = "standby/manifest_tmp_"      # 临时对象前缀(发布成功后�
 SCHEMA_VERSION = 1
 CAPTURE_SCHEMA = "trade-state-capture-v1"
 # 恢复范围必需的小库(db_cutoff 也由这几个库推出, 见 backup_state_capture.db_cutoff)。
-REQUIRED_DBS = ("sentiment", "etf_national_team", "stock_daily")
+# 2026-12-03 F2 返修: 补 sim_trade —— 模拟交易账本已进 backup_db/upload-db(历史不可重算),
+# 备用机恢复清单若不列它, 灾备接管会静默缺整个账本(§22 同一事实多处登记点必须一致)。
+REQUIRED_DBS = ("sentiment", "etf_national_team", "stock_daily", "sim_trade")
 PUBLIC_FUND_EXCLUSION = {
     "name": "public_fund",
     "reason": ("大库(public_fund.db)归档走独立 upload-db 流式链, db_cutoff 口径不含它; "

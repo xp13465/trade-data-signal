@@ -648,6 +648,7 @@ def test_n1_db_cutoff_takes_min_of_db_max_dates():
             "sentiment": {"status": "ok", "max_date": "20261113"},
             "etf_national_team": {"status": "ok", "max_date": "2026-11-13"},
             "stock_daily": {"status": "ok", "max_date": "20261112"},
+            "sim_trade": {"status": "ok", "max_date": "20261113"},  # F2: DB_LEG_NAMES 含账本
             "public_fund": {"status": "reference_only"},
         }},
     }
@@ -656,7 +657,7 @@ def test_n1_db_cutoff_takes_min_of_db_max_dates():
     assert c["evidence"] == "db:stock_daily"
     assert c["all_databases_covered"] is True
     assert c["databases"] == {"sentiment": "2026-11-13", "etf_national_team": "2026-11-13",
-                              "stock_daily": "2026-11-12"}
+                              "stock_daily": "2026-11-12", "sim_trade": "2026-11-13"}
     assert "public_fund" not in c["databases"]  # 大库只引用, 不参与共同覆盖日
     assert bsc.common_cutoff(m)["date"] == "2026-11-14"  # 原义保留: 集合最新触点
 

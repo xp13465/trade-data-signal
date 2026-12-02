@@ -123,7 +123,7 @@ def _make_set(tmp_path: Path, db_cutoff: str = "2026-11-12",
 
 def _db_receipt(run_id: str = RUN_ID) -> dict:
     objs = {}
-    for name in ("sentiment", "etf_national_team", "stock_daily"):
+    for name in standby_manifest.REQUIRED_DBS:  # 跟随登记点(含 sim_trade), 防夹具与生产集合漂移
         raw = f"{name}-raw-bytes".encode()
         gz = b"GZ" + raw
         objs[name] = {
@@ -157,7 +157,7 @@ def test_manifest_business_date_must_be_db_cutoff_not_common(tmp_path):
     assert manifest["schema_version"] == 1 and manifest["complete"] is True
     assert manifest["source_run"] == RUN_ID
     roles = sorted(f["role"] for f in manifest["files"])
-    assert roles == ["db", "db", "db", "state"]
+    assert roles == ["db"] * len(standby_manifest.REQUIRED_DBS) + ["state"]
     by_key = {f["key"]: f for f in manifest["files"]}
     sent = by_key["backup/sentiment_20261115.db.gz"]
     assert sent["size"] == len(b"GZsentiment-raw-bytes")

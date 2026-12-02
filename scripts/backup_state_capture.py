@@ -223,7 +223,11 @@ DECLARED_EXCLUDES = [
 ]
 
 # DB 腿: 引用同轮 backup_db.sh 热备产物(不重复复制, 任务书「预算」条)。
-DB_LEG_NAMES = ("sentiment", "etf_national_team", "stock_daily")
+# 2026-12-03 F2 返修: 补 sim_trade —— 它已在 backup_db.sh 同轮热备、且进 upload-db 与
+# standby manifest(恢复范围必需), 必须一并进 db_leg/db_cutoff, 否则:
+#   ① 状态集 manifest 不证明账本的完整性/业务日期; ② db_cutoff「所有库共同覆盖日」不含账本,
+#      宣称可接管时会漏掉它。与 standby_manifest.REQUIRED_DBS 保持同一集合(§22)。
+DB_LEG_NAMES = ("sentiment", "etf_national_team", "stock_daily", "sim_trade")
 
 # ---- secret 拒绝面(文件名 deny-list + 内容嗅探; 任务书「绝不含」条) ----
 _FORBIDDEN_SUFFIXES = (".pem", ".key", ".p12", ".pid", ".sock", ".socket", ".lock")
@@ -700,8 +704,8 @@ def db_cutoff(manifest: dict) -> dict:
     """数据业务截止点 = DB 各库 MAX(date) 的**最小值**(「所有库共同覆盖到哪一天」)。
 
     N1(2026-11-15 审查三轮): common_business_cutoff 会被 sidecar 的 mtime 兜底(运行日)抬高,
-    不能回答「数据到哪天了」。本字段只取 DB 腿(sentiment/etf_national_team/stock_daily)
-    的归一化 MAX(date), 取最小; 任一库读不到 ⇒ all_databases_covered=false(不冒充全覆盖)。
+    不能回答「数据到哪天了」。本字段只取 DB 腿(sentiment/etf_national_team/stock_daily/sim_trade,
+    见 DB_LEG_NAMES)的归一化 MAX(date), 取最小; 任一库读不到 ⇒ all_databases_covered=false(不冒充全覆盖)。
     DB 腿缺失(调试 --no-db-leg)或全部无 date ⇒ date=None, 不得据此宣称可接管。
     """
     dbs = manifest.get("db_leg", {}).get("databases", {})
