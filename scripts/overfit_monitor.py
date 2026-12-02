@@ -2098,7 +2098,8 @@ def _read_overfit_public(url, expected_size, timeout=30):
             # 2026-12-02: overfit 主/ext 上 R2 后带 content-encoding:gzip(仅这两个 key);
             # urllib 不会自动解压, 必须解压回明文再做 len/sha256 公开比对。
             import gzip
-            encoding = (response.headers.get("Content-Encoding") or "").lower()
+            headers = getattr(response, "headers", None)
+            encoding = ((headers.get("Content-Encoding") if headers is not None else "") or "").lower()
             if "gzip" in [t.strip() for t in encoding.split(",")]:
                 return gzip.decompress(response.read())
             return response.read(expected_size + 1)
