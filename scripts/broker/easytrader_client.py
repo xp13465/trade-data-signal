@@ -428,6 +428,7 @@ class EasyTraderClient(BrokerClient):
         out: list[Entrust] = []
         for row in _rows(parsed, "entrusts"):
             raw_status = _first(row, "status", "委托状态", "entrust_status", default=None)
+            client_order_id = _first(row, "client_order_id", "client_order_no")
             out.append(
                 Entrust(
                     entrust_no=str(_first(row, "entrust_no", "委托编号", "合同编号", "order_id", default="")),
@@ -441,6 +442,7 @@ class EasyTraderClient(BrokerClient):
                     status=normalize_status(raw_status),
                     order_time=_first(row, "order_time", "委托时间", "entrust_time"),
                     client_status=None if raw_status is None else str(raw_status),
+                    client_order_id=None if client_order_id is None else str(client_order_id),
                     raw=row,
                 )
             )

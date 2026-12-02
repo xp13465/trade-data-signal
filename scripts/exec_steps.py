@@ -10,6 +10,7 @@
 
 状态机(PRD §6.3):
     pending / submitted / filled / partial_filled / cancelled / tailback / skipped / done / failed
+    cancel_failed(2026-12-03 复审 N2):风控拒单后撤原委托失败 → 待对账处理(3b 接住)
 """
 from __future__ import annotations
 
@@ -24,17 +25,18 @@ STATUS_TEXT: dict[str, str] = {
     "pending": "待执行", "submitted": "已挂单", "filled": "已成交",
     "partial_filled": "部分成交", "cancelled": "已撤销", "tailback": "已兜底",
     "skipped": "已跳过", "done": "已完成", "failed": "执行失败",
+    "cancel_failed": "撤单失败(待对账)",
 }
 
 # 允许流转白名单(§6.3 状态机); 空集 = 终态。
 TRANSITIONS: dict[str, set[str]] = {
     "pending": {"submitted", "skipped"},
-    "submitted": {"filled", "partial_filled", "cancelled", "skipped", "failed"},
-    "partial_filled": {"filled", "cancelled", "tailback", "skipped"},
+    "submitted": {"filled", "partial_filled", "cancelled", "skipped", "failed", "cancel_failed"},
+    "partial_filled": {"filled", "cancelled", "tailback", "skipped", "cancel_failed"},
     "cancelled": {"tailback", "skipped", "failed"},
     "tailback": {"done", "failed"},
     "filled": {"done"},
-    "skipped": set(), "failed": set(), "done": set(),
+    "skipped": set(), "failed": set(), "done": set(), "cancel_failed": set(),
 }
 
 

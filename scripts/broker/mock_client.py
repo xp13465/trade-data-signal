@@ -311,6 +311,7 @@ class MockBroker(BrokerClient):
                     status=status,
                     order_time=order.get("created_at"),
                     client_status=str(order.get("status", "")),
+                    client_order_id=order.get("client_order_id"),
                 )
             )
         return out

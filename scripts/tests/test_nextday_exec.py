@@ -606,3 +606,155 @@ def test_steps_write_failure_fails_loud(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(nex, "save_doc", _boom)
     assert env.run("place") == 1
     assert "落盘失败" in capsys.readouterr().err
+
+
+# ---------------- N1(复审):到期未成交次日继续卖 ----------------
+def test_sell_overdue_submitted_continues_next_day(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    assert env.run("place") == 0  # 建立 8900 份持仓
+    capsys.readouterr()
+    # 到期日卖出回报 submitted(未成交):状态 submitted,持仓不动
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SubmittedSellBroker())
+    assert env.run("sell", date=SELL_DATE) == 0
+    assert env.step(5)["status"] == "submitted"
+    capsys.readouterr()
+    monkeypatch.undo()
+    # 次日(sell_date 已过)必须继续卖,而不是被 sell_date != today 直接跳过
+    assert env.run("sell", date="20260921") == 0
+    out = capsys.readouterr().out
+    assert "到期(20260918)未完成" in out and "继续卖" in out
+    assert env.step(5)["status"] == "filled"
+
+
+def test_sell_overdue_pending_catches_up(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    assert env.run("place") == 0
+    capsys.readouterr()
+    # 到期日(0918)漏跑,0921 补执行:pending 且 sell_date<=today 应卖出
+    assert env.run("sell", date="20260921") == 0
+    out = capsys.readouterr().out
+    assert "未完成 status=pending" in out
+    assert env.step(5)["status"] == "filled"
+
+
+def test_sell_filled_not_sold_twice(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open")
+    env.run("place")
+    capsys.readouterr()
+    assert env.run("sell", date=SELL_DATE) == 0
+    assert env.step(5)["status"] == "filled"
+    orders_after_first = _order_count(env)
+    capsys.readouterr()
+    assert env.run("sell", date=SELL_DATE) == 0
+    assert "已终态(filled)" in capsys.readouterr().out
+    assert _order_count(env) == orders_after_first  # 不重复卖
+
+
+# ---------------- N2(复审):tail 风控拒单先撤原委托 ----------------
+class _CancelFailBroker:
+    """撤单通道异常的最小包装:验证拒单 + 撤单失败 → cancel_failed。"""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def cancel_entrust(self, entrust_no):
+        raise BrokerError("cancel_failed", "撤单通道异常(测试)")
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _limit_up_prices(tmp_path):
+    prices = tmp_path / "prices.json"
+    prices.write_text(json.dumps({"prices": {ETF: {"prev_close": 1.123, "open": 1.2353,
+                                                   "tail_price": 1.2353, "close": 1.2353}}}),
+                      encoding="utf-8")
+    return str(prices)
+
+
+def test_tail_risk_reject_cancels_original_entrust(tmp_path, capsys):
+    env = Env(tmp_path, scenario="high_open_no_pullback")
+    assert env.run("place") == 0  # 限价单挂出 submitted
+    capsys.readouterr()
+    assert env.run("tail", extra=["--prices-json", _limit_up_prices(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "先撤原委托" in out
+    st = env.step(1)
+    assert st["status"] == "failed"
+    assert "已撤原委托" in st["remark"]
+    state = json.loads(env.mock_state.read_text(encoding="utf-8"))
+    assert state["orders"][0]["status"] == "cancelled"  # 券商侧原挂单已撤,不留孤儿单
+    assert _order_count(env) == 1  # 没有市价兜底单
+
+
+def test_tail_risk_reject_cancel_failure_marks_cancel_failed(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="high_open_no_pullback")
+    original = nex.build_broker
+    monkeypatch.setattr(nex, "build_broker",
+                        lambda args, config: _CancelFailBroker(original(args, config)))
+    assert env.run("place") == 0
+    capsys.readouterr()
+    assert env.run("tail", extra=["--prices-json", _limit_up_prices(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "撤单失败" in out and "cancel_failed" in out
+    st = env.step(1)
+    assert st["status"] == "cancel_failed"
+    assert "撤单通道异常" in st["remark"]
+    assert env.step(3)["status"] == "skipped"  # 尾盘兜底跳过,待对账
+
+
+# ---------------- N3(复审):重试复用同一幂等键 + 已受理不重发 ----------------
+class _TimeoutAcceptedBroker:
+    """首次请求「券商已受理但客户端超时」:下单已落券商侧后才抛异常。"""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.buy_calls = 0
+
+    def buy(self, security, price, amount, *, client_order_id=None):
+        self.buy_calls += 1
+        self.inner.buy(security, price, amount, client_order_id=client_order_id)
+        raise BrokerError("timeout", "首次请求超时(已受理,测试)")
+
+    def __getattr__(self, name):
+        return getattr(self.inner, name)
+
+
+def _order_keys(env):
+    state = json.loads(env.mock_state.read_text(encoding="utf-8"))
+    return [o.get("client_order_id") for o in state["orders"]]
+
+
+def test_place_retry_reuses_same_client_order_id(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    _patch_broker(monkeypatch, limit_failures=2)
+    assert env.run("place") == 0
+    assert env.step(1)["status"] == "filled"
+    assert _order_keys(env) == [nex.idem_key(DATE, ETF, 1)]  # 不再出现 -r2/-r3 新键
+
+
+def test_place_retry_finds_accepted_entrust_and_does_not_resend(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="high_open_no_pullback")
+    original = nex.build_broker
+    holder = {}
+
+    def build(args, config):
+        holder["broker"] = _TimeoutAcceptedBroker(original(args, config))
+        return holder["broker"]
+
+    monkeypatch.setattr(nex, "build_broker", build)
+    assert env.run("place") == 0
+    out = capsys.readouterr().out
+    assert "已受理" in out and "不重发" in out
+    assert holder["broker"].buy_calls == 1  # 第一次超时后查到已受理,没有重发
+    assert env.step(1)["status"] == "submitted"
+    assert len(_order_keys(env)) == 1  # 券商侧只有一笔委托
+
+
+def test_place_market_fallback_uses_new_key(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open")
+    _patch_broker(monkeypatch, limit_failures=-1)  # 限价永远失败 → 市价兜底
+    assert env.run("place") == 0
+    limit_key = nex.idem_key(DATE, ETF, 1)
+    assert _order_keys(env) == [f"{limit_key}-mkt"]  # 兜底是新委托,用新键
+    assert _order_keys(env)[0] != limit_key

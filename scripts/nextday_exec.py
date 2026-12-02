@@ -5,9 +5,10 @@
 职责(PRD §6.6 判断条件链 A/B/C/C2/D 机械实现):
     --stage place    09:15  读 nextday_plan → 风控 → broker.buy(限价=昨收,整手) → submitted/filled
     --stage confirm  09:26  查 today_entrusts/today_trades → decision A/B → filled 或保持 submitted
-    --stage tail     14:55  decision C/C2:未成交→撤单→market_buy 兜底 → tailback/failed
+    --stage tail     14:55  decision C/C2:未成交→撤单→market_buy 兜底 → tailback/failed;
+                            风控拒单先撤原委托,撤单失败 → cancel_failed(待对账)
     --stage summary  15:05  汇总 done/failed + 熔断记账
-    --stage sell     D+10   到期市价卖出骨架(本批仅 mock)
+    --stage sell     D+10   到期市价卖出骨架(本批仅 mock);到期未成交次日继续卖
 
 安全开关(G9):
     data/auto_exec.json {enabled:false, executor:"sim", daily_amount_cap:10000,
@@ -29,10 +30,12 @@
     confirm/tail 汇总 today_trades 前一律调用 ``broker.base.dedupe_fills`` 按 fill_id 去重;
     缺 fill_id = 契约错误,响亮退出(exit 1),不静默重复计数。
 
-9:15 挂单失败重试(PRD §6.6 L350):
+9:15 挂单失败重试(PRD §6.6 L350;复审 N3):
     限价挂单失败(异常/拒单)最多 3 次尝试(间隔 --retry-interval-sec,默认 30s);
-    3 次仍失败 → 市价兜底;兜底也失败 → skipped + reason。骨架在 place 阶段内立即执行
-    (真实时间轴 9:30 由批 3b timer 控制)。
+    同一笔委托的重试复用同一个 client_order_id(不换键),每次重试前先查 today_entrusts,
+    同键委托已受理 → 视为 submitted 不重发(防「超时但已受理」重复下单);
+    3 次仍失败 → 9:30 市价兜底(新委托,用新键 -mkt);兜底也失败 → skipped + reason。
+    骨架在 place 阶段内立即执行(真实时间轴 9:30 由批 3b timer 控制)。
 
 红线(本批):
     - 默认 MockBroker;--executor real 一律 fail-closed(批 3a 不接真实客户端/不发外网)。
@@ -336,6 +339,42 @@ def _format_checks(checks: list[Any]) -> str:
     return "; ".join(f"{c.rule}={'PASS' if c.ok else 'FAIL(' + c.reason + ')'}" for c in checks)
 
 
+def _find_entrust_by_client_order_id(broker, client_order_id: str) -> Any | None:
+    """在当日委托里按 client_order_id 找同一笔委托(复审 N3:重试前查已受理,防重复下单)。
+
+    查询失败不静默:打日志后返回 None(重试仍复用同一幂等键,由券商幂等兜底)。
+    """
+    if broker is None:
+        return None
+    try:
+        ents = broker.today_entrusts()
+    except Exception as exc:
+        log(f"[decision] 查询当日委托失败(跳过已受理检查): {exc}")
+        return None
+    for ent in ents:
+        if str(getattr(ent, "client_order_id", None) or "") == str(client_order_id):
+            return ent
+    return None
+
+
+def _cancel_live_entrust(broker, entrust_no: Any) -> tuple[bool, str]:
+    """撤掉券商侧仍存活的委托(复审 N2:风控拒单前先撤,防本地标 failed 而挂单仍能成交)。
+
+    返回 (是否撤单成功, 失败原因)。无委托号 = 券商侧无挂单,视为无需撤单。
+    """
+    if not entrust_no:
+        return True, ""
+    try:
+        res = broker.cancel_entrust(str(entrust_no))
+    except Exception as exc:
+        return False, f"撤单异常: {exc}"
+    if str(getattr(res, "status", "") or "") == "rejected":
+        reason = (getattr(res, "reject_reason", None) or getattr(res, "message", None)
+                  or "券商拒绝撤单")
+        return False, f"撤单被拒: {reason}"
+    return True, ""
+
+
 # ---------------------------------------------------------------- stage: place
 def _validate_plan_buy_date(entries: list[Any], today: str) -> None:
     """计划条目 buy_date 必须等于本次执行日,否则 fail-closed(审查 F4)。"""
@@ -434,15 +473,29 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
         attempts = max(1, int(getattr(args, "order_retry_attempts", 3) or 3))
         interval = float(getattr(args, "retry_interval_sec", 30.0) or 0)
         order = None
+        existing_entrust = None
         last_error = ""
         fallback_used = False
         if write:
-            # PRD §6.6 L350:挂单失败重试 3 次(间隔 30s),用带后缀的幂等键防券商把拒单回报原样返回。
+            # PRD §6.6 L350:挂单失败重试 3 次(间隔 30s)。
+            # 复审 N3:同一笔委托的重试必须复用同一 client_order_id —— 换新键会在
+            # 「券商已受理但客户端超时/异常」时生成第二笔委托(重复下单)。
+            # 每次重试前先查 today_entrusts:同键委托已受理 → 视为 submitted,不再重发。
             for attempt in range(1, attempts + 1):
-                attempt_key = key if attempt == 1 else f"{key}-r{attempt}"
+                if attempt > 1:
+                    found = _find_entrust_by_client_order_id(broker, key)
+                    if found is not None:
+                        found_status = str(getattr(found, "status", "") or "")
+                        if found_status not in ("rejected", "cancelled"):
+                            existing_entrust = found
+                            log(f"[decision] order 重试前查得同幂等键委托已受理 "
+                                f"(entrust={getattr(found, 'entrust_no', None)}, "
+                                f"status={found_status}) → 视为 submitted,不重发")
+                            break
+                        log(f"[decision] order 重试前查得同键委托但状态={found_status} → 继续重试")
                 try:
                     candidate = broker.buy(etf, float(prev_close), int(shares),
-                                           client_order_id=attempt_key)
+                                           client_order_id=key)
                 except Exception as exc:  # BrokerError 等:重试,最终 fail-closed
                     candidate = None
                     last_error = f"下单异常: {exc}"
@@ -457,8 +510,18 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
                     break
                 if attempt < attempts and interval > 0:
                     time.sleep(interval)
+            if order is None and existing_entrust is not None:
+                log("[decision] result: submitted(重试前查得已受理,未重发)")
+                _mark_step(doc, step, "submitted",
+                           note="重试前查得同幂等键委托已受理,不重发",
+                           extra={"entrust_no": getattr(existing_entrust, "entrust_no", None),
+                                  "client_order_id": key, "executor": "sim"},
+                           stage="place")
+                inserted += 1
+                continue
             if order is None:
                 # 3 次仍失败 → 9:30 市价兜底(骨架在 place 内立即执行,真实时点由批 3b timer 控制)。
+                # 兜底是「新委托」,使用新幂等键(与限价重试同键区分)。
                 log(f"[decision] order 限价挂单 {attempts} 次均失败 → 转市价兜底")
                 market_key = f"{key}-mkt"
                 fallback_used = True
@@ -644,7 +707,7 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                     _mark_step(doc, active, "tailback", note="部分成交已了结", stage="tail")
                 updated += 1
                 continue
-            # F3:tail 市价兜底前过完整风控栈(在撤单之前判定,拒单时不误撤在途委托)。
+            # F3:tail 市价兜底前过完整风控栈;拒单时先撤原委托再标 failed(复审 N2,防孤儿委托)。
             # ①② 不适用:① 单日金额已在 place 计入同一笔计划,② 兜底分笔是同一笔委托的补单,
             # 重复计会突破 max_orders_per_day(语义待批 3b 拍板);④ 不适用:部分是同一标的续买。
             mkt = prices_for(prices, broker, etf)
@@ -670,10 +733,30 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             tail_failed = [c for c in tail_checks if not c.ok]
             if tail_failed:
                 first = tail_failed[0]
-                log(f"[decision C2] 风控拒单 rule={first.rule} reason={first.reason} → failed")
-                _mark_step(doc, active, "failed", note=first.reason, stage="tail")
+                # 复审 N2:风控拒单时原限价委托可能仍在券商侧存活。先尝试撤掉原委托,
+                # 再标 failed —— 否则本地已 failed 而挂单稍后成交,状态与真实持仓背离。
+                log(f"[decision C2] 风控拒单 rule={first.rule} reason={first.reason} → 先撤原委托再标 failed")
+                if not write:
+                    log("[decision C2] DRY_RUN 将撤原委托并标 failed(零写入)")
+                    continue
+                cancel_ok, cancel_detail = _cancel_live_entrust(broker, entrust_no)
+                if not cancel_ok:
+                    # 撤单失败:原委托可能仍存活,不能当 failed 收口;写 cancel_failed 待对账(3b)。
+                    log(f"[decision C2] **撤单失败** {cancel_detail} → cancel_failed(待 3b 对账)")
+                    _mark_step(doc, active, "cancel_failed",
+                               note=f"风控拒单({first.reason});撤单失败: {cancel_detail}(待对账)",
+                               stage="tail")
+                    if step3 is not None and step3 is not active and step3.get("status") == "pending":
+                        _mark_step(doc, step3, "skipped",
+                                   note=f"尾盘兜底撤单失败: {cancel_detail}(待对账)", stage="tail")
+                    updated += 1
+                    continue
+                _mark_step(doc, active, "cancelled", note="风控拒单,已撤原委托", stage="tail")
+                _mark_step(doc, active, "failed",
+                           note=f"风控拒单: {first.reason}(已撤原委托)", stage="tail")
                 if step3 is not None and step3 is not active and step3.get("status") == "pending":
-                    _mark_step(doc, step3, "skipped", note=f"尾盘兜底风控拒单: {first.reason}", stage="tail")
+                    _mark_step(doc, step3, "skipped",
+                               note=f"尾盘兜底风控拒单: {first.reason}(已撤原委托)", stage="tail")
                 updated += 1
                 continue
 
@@ -812,12 +895,17 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
         if str(st.get("action") or "") != "sell":
             continue
         sell_date = str(st.get("sell_date") or st.get("date") or "")
-        if sell_date != str(today):
-            continue
-        if st.get("status") != "pending":
-            log(f"[decision D] {st.get('etf_code')} 已终态({st.get('status')}) → 无事")
+        if not sell_date or sell_date > str(today):
+            continue  # 未到期(含未来日期)
+        status = str(st.get("status") or "")
+        # 复审 N1:到期日未成交(submitted/partial)不能永久卡单 —— 次日继续卖;
+        # 到期日之前漏跑的 pending 行也补执行。已成交/已失败/已跳过不重复卖。
+        if status not in ("pending", "submitted", "partial", "partial_filled"):
+            log(f"[decision D] {st.get('etf_code')} 已终态({status}) → 无事")
             continue
         etf = str(st.get("etf_code") or "")
+        if status != "pending" or sell_date < str(today):
+            log(f"[decision D] {etf} 卖出到期({sell_date})未完成 status={status} → 继续卖")
         log(f"[decision D] 到 A 模式到期日({today}) {etf} → 市价卖出")
         if broker is None:
             log("[decision D] DRY_RUN 将市价卖出(零写入)")

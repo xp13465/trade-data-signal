@@ -147,6 +147,8 @@ class Entrust:
     status: str = STATUS_UNKNOWN
     order_time: str | None = None
     client_status: str | None = None
+    # 客户端幂等键(券商回报里能回读时填):执行器重试前用它判断「已受理别重发」。
+    client_order_id: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
