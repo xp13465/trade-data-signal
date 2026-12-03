@@ -19,11 +19,11 @@ python3 scripts/check_exec_ready.py --mode real  # 真切前:7 项全核,缺项 
 | # | 项 | 怎么核 | 缺项后果 |
 |---|---|---|---|
 | 1 | 报备号/策略ID | `EXECUTOR_FILING_NO`、`EXECUTOR_STRATEGY_ID` 已填(非 TODO/待填) | real fail-closed 拒绝启动;不写 token 到任何文件 |
-| 2 | 账户 | `EXECUTOR_BROKER_ACCOUNT` 已填 + `data/auto_exec.json` 的 `daily_amount_cap`/`max_orders_per_day` 合法 | 拒绝启动 |
+| 2 | 账户 | `EXECUTOR_BROKER_ACCOUNT` 已填 + `data/auto_exec.json` 存在且 `daily_amount_cap > 0`、`max_orders_per_day >= 1`、`min_balance >= 0` 均合法 | 拒绝启动 |
 | 3 | 客户端配置 | `EXECUTOR_BROKER_URL` + `EXECUTOR_BROKER_TOKEN` 已配(仅配置层) | 拒绝启动 |
 | 4 | 限速 | `exec_compliance` 可加载;默认 1/秒,硬上限 15/秒(>=15 需 `--allow-hf`) | 拒绝启动 |
 | 5 | 日志留存 | 月度归档 + 留存巡检已纳入 `exec_audit_*.jsonl` | 合规缺口 |
-| 6 | 对账 | `nextday_reconcile.py` 在位 + 公开导出已过滤 `stage='reconcile'` | 对账差异可能外泄 |
+| 6 | 对账 | `nextday_reconcile.py` 在位 + 公开导出已过滤 `stage='reconcile'` + **真实调用一次 `--dry-run`(内存空账本烟测)blocking=0、零写入**。⚠️ 烟测不含真实账户数据,真切当天必须再用 live 账本跑一次 `--date <今天> --executor real --dry-run` 确认 blocking=0 | 对账差异可能外泄 / 真实数据未对账 |
 | 7 | 风控/熔断 | `exec_risk` 纯函数自测通过(金额 1 正 1 负,熔断默认关) | 无刹车 |
 
 ## 三、真切前的人工动作(不在本脚本自动做)

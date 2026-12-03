@@ -11,13 +11,16 @@
     不连接、不 prepare、不 health 探测;「客户端健康」只核配置项是否齐全(配置层)。
   · **零写入**:不写 DB / 不写审计 / 不写状态文件;只读文件与环境变量。
 
-7 项(real 模式全为必过;mock 模式下 1-3 记 N/A, 4-7 必过):
+7 项(real 模式 7 项全为必过;mock 模式下 1-3 记 info, 4-7 必过):
   1. filing          报备号 + 策略ID 已填(非占位);token 不在本脚本核验范围(不落文件)。
-  2. account         账户号 + 每日金额/委托上限配置合法。
+  2. account         账户号 + 每日金额/委托上限(min_balance/daily_amount_cap/
+                     max_orders_per_day)配置合法。
   3. client_health   券商 URL + Token 配置齐全(仅配置层,不连接)。
   4. rate_limit      合规模块可加载;限速参数在硬上限内(<=15/秒,>=15 需 allow_hf)。
   5. log_retention   月度归档 + 留存巡检已纳入 exec_audit_*.jsonl。
-  6. reconcile       对账脚本存在, 公开导出已过滤 stage='reconcile'。
+  6. reconcile       对账脚本存在, 公开导出已过滤 stage='reconcile';
+                     并真实调用一次 reconcile dry-run(内存空账本烟测)确认 blocking=0、零写入。
+                     真实账户数据的 blocking=0 必须在切换演练当日用 live 账本另跑(见 checklist)。
   7. breaker_self_test 风控纯函数库可加载并自测通过(注入 1 正 1 负, 不写任何状态)。
 
 用法:
@@ -56,11 +59,55 @@ def check_filing(env) -> tuple[bool, str]:
     return True, "报备号/策略ID 已填"
 
 
+def _auto_exec_config_path(env) -> Path:
+    """自动执行配置路径:环境可覆盖(测试注入),默认数据仓 data/auto_exec.json。"""
+    override = str(env.get("EXEC_AUTO_CONFIG") or "").strip()
+    if override:
+        return Path(override)
+    try:
+        from pick_repo import data_root  # noqa: PLC0415
+        return Path(data_root()) / "data" / "auto_exec.json"
+    except Exception:  # noqa: BLE001 - 数据仓解析失败时回落脚本同仓
+        return SCRIPT_DIR.parent / "data" / "auto_exec.json"
+
+
 def check_account(env) -> tuple[bool, str]:
+    """账户号 + 资金/委托上限配置(设计 G20 第 2 项:账户资金/caps 合法)。"""
     account = str(env.get("EXECUTOR_BROKER_ACCOUNT") or "").strip()
     if not account:
         return False, "缺 EXECUTOR_BROKER_ACCOUNT"
-    return True, f"账户 {account} 已配置"
+    path = _auto_exec_config_path(env)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return False, f"缺执行配置 {path}(real 前必须显式配置资金/委托上限)"
+    except ValueError as exc:
+        return False, f"执行配置不是合法 JSON: {path}: {exc}"
+    if not isinstance(config, dict):
+        return False, f"执行配置结构错误(应为对象): {path}"
+    bad = []
+    try:
+        cap = float(config.get("daily_amount_cap"))
+        if cap <= 0:
+            bad.append(f"daily_amount_cap={cap}(必须 > 0)")
+    except (TypeError, ValueError):
+        bad.append(f"daily_amount_cap={config.get('daily_amount_cap')!r}(缺失/非数字)")
+    try:
+        max_orders = int(config.get("max_orders_per_day"))
+        if max_orders < 1:
+            bad.append(f"max_orders_per_day={max_orders}(必须 >= 1)")
+    except (TypeError, ValueError):
+        bad.append(f"max_orders_per_day={config.get('max_orders_per_day')!r}(缺失/非整数)")
+    try:
+        min_balance = float(config.get("min_balance"))
+        if min_balance < 0:
+            bad.append(f"min_balance={min_balance}(必须 >= 0)")
+    except (TypeError, ValueError):
+        bad.append(f"min_balance={config.get('min_balance')!r}(缺失/非数字)")
+    if bad:
+        return False, f"账户 {account} 已配置, 但上限配置不合法: " + "; ".join(bad)
+    return True, (f"账户 {account} 已配置; 单笔上限 {cap:.0f} 元, 每日 {max_orders} 单,"
+                  f" 最低余额 {min_balance:.0f} 元")
 
 
 def check_client_health(env) -> tuple[bool, str]:
@@ -110,7 +157,36 @@ def check_reconcile(_env) -> tuple[bool, str]:
         bad.append("export_sim_trade.py 未过滤 stage='reconcile'")
     if bad:
         return False, "; ".join(bad)
-    return True, "对账脚本在位, 公开导出已过滤 reconcile 行"
+    # 真实调用一次 dry-run(内存空账本 + 空券商, 零写入): 确认对账代码路径可跑通且 blocking=0。
+    # ⚠️ 诚实边界: 这里只证明「代码路径 + blocking=0」, 不含真实账户数据;
+    #    真实账户的 blocking=0 必须在切换演练当日用 live 账本另跑(checklist 第 6 项)。
+    try:
+        from types import SimpleNamespace  # noqa: PLC0415
+        import nextday_reconcile as rec  # noqa: PLC0415
+
+        class _EmptyBroker:
+            def today_entrusts(self):
+                return []
+
+            def today_trades(self):
+                return []
+
+            def positions(self):
+                return []
+
+        args = SimpleNamespace(
+            date="19990101", db=":memory:", log_dir=None, executor="mock",
+            scenario="low_open", mock_state=None, dry_run=True, force=True,
+            notify_dry_run=True, price_tolerance=rec.WARN_PRICE_TOL,
+            include_legacy=False, steps_mode="off", steps_file=None)
+        stats = rec.reconcile(args, broker=_EmptyBroker())
+        blocking = int(stats.get("mismatch") or 0)
+        if blocking:
+            return False, f"对账 dry-run 烟测出现 {blocking} 条 mismatch(应为 0)"
+    except Exception as exc:  # noqa: BLE001 - 自检失败即未就绪, 原样报错不猜
+        return False, f"对账 dry-run 自检失败: {type(exc).__name__}: {exc}"
+    return True, ("对账脚本在位, 公开导出已过滤 reconcile 行; "
+                  "dry-run 真实调用 blocking=0(空账本烟测; live 账本须在切换演练当日另跑)")
 
 
 def check_breaker_self_test(_env) -> tuple[bool, str]:
@@ -126,34 +202,35 @@ def check_breaker_self_test(_env) -> tuple[bool, str]:
     return True, "风控纯函数自测通过(金额 1 正 1 负, 熔断默认关)"
 
 
+# (name, fn, required_in_mock): real 模式下全部 7 项必过;mock 模式只要求代码侧 4-7。
 CHECKS = (
-    ("filing", check_filing, True),
-    ("account", check_account, True),
-    ("client_health", check_client_health, True),
-    ("rate_limit", check_rate_limit, False),
-    ("log_retention", check_log_retention, False),
-    ("reconcile", check_reconcile, False),
-    ("breaker_self_test", check_breaker_self_test, False),
+    ("filing", check_filing, False),
+    ("account", check_account, False),
+    ("client_health", check_client_health, False),
+    ("rate_limit", check_rate_limit, True),
+    ("log_retention", check_log_retention, True),
+    ("reconcile", check_reconcile, True),
+    ("breaker_self_test", check_breaker_self_test, True),
 )
 
 
 def run(mode: str = "mock", env=None) -> dict:
-    """跑 7 项。返回 {mode, checks:[{name, ok, required, detail}], ready, missing}。"""
+    """跑 7 项。返回 {mode, checks:[{name, ok, required, info, detail}], ready, missing}。
+
+    必过口径:real = 7 项全必过;mock = 4-7 必过,1-3 只记 info(如实记录 ok, 不伪造成功)。
+    任一必过项失败 ⇒ ready=False + 进 missing(CLI exit 2)。
+    """
     source = os.environ if env is None else env
     checks = []
     missing = []
-    for name, fn, required_in_real in CHECKS:
-        required = required_in_real and mode == "real"
+    for name, fn, required_in_mock in CHECKS:
+        required = True if mode == "real" else required_in_mock
         try:
             ok, detail = fn(source)
         except Exception as exc:  # noqa: BLE001
             ok, detail = False, f"{type(exc).__name__}: {exc}"
-        if mode != "real" and required_in_real:
-            # mock 模式: 1-3 项不要求(记 N/A, 不影响 ready)
-            checks.append({"name": name, "ok": True, "required": False,
-                           "detail": f"N/A(mock 模式不要求): {detail}"})
-            continue
-        checks.append({"name": name, "ok": bool(ok), "required": required, "detail": detail})
+        checks.append({"name": name, "ok": bool(ok), "required": required,
+                       "info": not required, "detail": detail})
         if required and not ok:
             missing.append(f"{name}: {detail}")
     required_ok = all(c["ok"] for c in checks if c["required"])
@@ -174,7 +251,7 @@ def main(argv=None) -> int:
         print(f"exec_ready mode={out['mode']} ready={out['ready']}")
         for c in out["checks"]:
             mark = "OK  " if c["ok"] else "FAIL"
-            req = "必过" if c["required"] else "建议"
+            req = "必过" if c["required"] else "info"
             print(f"  [{mark}] {c['name']} ({req}): {c['detail']}")
         if out["missing"]:
             print("缺项:")
