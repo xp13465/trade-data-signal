@@ -93,7 +93,7 @@ def _fake_bits(monkeypatch, *, fail=(), on_each=None, backup_out=None):
     """
     sent = []
 
-    def _fake_backup(keys, _label):
+    def _fake_backup(keys, _label, equivalent_md5_map=None):
         if backup_out is not None:
             backup_out.extend(sorted(keys))
         return 0, 0, 0, []
@@ -413,9 +413,11 @@ def test_call_site_enabled_with_sane_n():
     assert n <= 5, f"checkpoint_every={n} 偏大: data-large 只有 ~24 个大文件, 断点粒度应在 5 以内"
     resume = keywords.get("resume_on_stale_marker")
     assert isinstance(resume, ast.Constant) and resume.value is True, "data-large 未开「有进度就续传」开关"
-    # 基线已含独立 turnover 通道；尾逗号或 **options 不应改变通道计数。
-    # 明确只许这两处启用，不能借兼容修复放行第三个通道。
+    # 基线已含独立 turnover 通道；#253 G16(2026-12-03)再按任务书给 trade-sim /
+    # trade-sim-json 开(marker 残留→全量 204.8MB 循环结构性消除)。除这 4 处外不许再放行,
+    # 新增通道须同步改本集合并在报告说明依据。
     enabled = {name for name, entries in calls.items() for kw in entries
                if isinstance(kw.get("resume_on_stale_marker"), ast.Constant)
                and kw["resume_on_stale_marker"].value is True}
-    assert enabled == {"cmd_upload_data_large", "cmd_upload_turnover"}
+    assert enabled == {"cmd_upload_data_large", "cmd_upload_turnover",
+                       "cmd_upload_trade_sim", "cmd_upload_trade_sim_json"}

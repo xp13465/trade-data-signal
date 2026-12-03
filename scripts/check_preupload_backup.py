@@ -17,8 +17,10 @@
     PhaseA 是否阻断上传不在本脚本修改。
   · 可靠当前轮次边界之前、同日志族的旧无日期纯成功另列审计；未知日期错误不随边界清除。
   · 其余无日期完成记录或日志读取失败 ⇒ UNKNOWN(exit 2)，不能报护栏正常。
-  · 无完成记录 ⇒ NO_RUN；当日 claimed(copied+skipped)>0 而 landed==0 ⇒ FAIL(护栏空转)。
-    候选数不参与空转判据：新 key 源侧 404 可合法无备份。
+  · 无完成记录 ⇒ NO_RUN；当日 copied>0 而 landed==0 ⇒ FAIL(护栏空转)。
+    候选数不参与空转判据：新 key 源侧 404 可合法无备份;
+    2026-12-03 G15 起「只换存储编码、内容与本地源一致」的整轮跳过(equivalent_md5)也不产生
+    备份对象, 故 skipped-only 日不判空转(只有真拷贝数>0 才要求备份桶有落地对象)。
   · 全量流式读取留存 *.log 及数字轮换(.log.1/.log.2.gz)，不裁尾丢弃旧错；
     已被外部日志保留策略永久删除的事件无法重建，本检查器不是永久事故账本。
 
@@ -400,8 +402,11 @@ def evaluate(landed: int, stat: dict, *, ack=(), ttl_days: int = DEFAULT_HISTORY
         return 0, "NO_RUN", (f"当日无备份完成记录(未跑/过渡期/在飞; landed={landed}), 不判定"
                              + ("; " + audit_brief if audit_brief else "")), [], audit_sections
     claimed = stat["copied"] + stat["skipped"]
-    if claimed > 0 and landed == 0:
-        return 1, "FAIL", (f"护栏空转: 日志自称已备份 {claimed} 个(copied={stat['copied']} "
+    # 空转判据只认「真拷贝数」: 2026-12-03 G15 起 trade-sim 通道有「只换存储编码、内容与
+    # 本地源一致 ⇒ 跳过备份」的合法路径(equivalent_md5), 这类 skipped 不产生备份对象,
+    # 整轮全是此类跳过时 landed=0 是正确状态。copied>0 而 landed=0 才是日志与 R2 实测矛盾。
+    if stat["copied"] > 0 and landed == 0:
+        return 1, "FAIL", (f"护栏空转: 日志自称已拷贝 {stat['copied']} 个(copied={stat['copied']} "
                            f"skipped={stat['skipped']})但备份桶 pre-upload 零对象 —— "
                            f"日志与 R2 实测矛盾(§5.2-7 不许只看日志自证)"
                            + ("; " + audit if audit else "")), [], audit_sections

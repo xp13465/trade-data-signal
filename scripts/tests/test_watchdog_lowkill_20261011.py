@@ -26,7 +26,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]              # scripts/tests -> scripts -> 仓库根
 LIB = ROOT / "scripts" / "lib" / "upload_watchdog.sh"
 R2SH = ROOT / "scripts" / "r2_upload_async.sh"
-MIN_ASSERTIONS = 45                                     # 断言下限(防收集/执行异常致假绿)
+MIN_ASSERTIONS = 47                                     # 断言下限(防收集/执行异常致假绿; G17 加固后 47)
 
 
 # ── 断言计数器(仿 test_223;仅本用例内部,无全局副作用)─────────────────────
@@ -93,6 +93,9 @@ def test_watchdog_lowkill_a1a2():
     ck(not kill(14, 900, 103, 50), "未达窗口(m=14<15)⇒ 不杀")
     ck(not kill(5, 900, 103, 50), "旧 300s 口径计数(5)对新 900s 窗口 ⇒ 不杀(证明窗口真变长)")
     ck(not kill(15, 900, 10, 10), "非批量通道(M=10 ≤ min_batch)⇒ 低速判据不适用, 不杀")
+    # G17(F3, 审查 M3 变异逃逸): N=0 不命中收尾豁免, 单独咬「M=10 不是批量」这条边界
+    # (原 M=10 断言 N=10 同时命中收尾豁免 = 双重为真, 把 `-gt` 改成 `-ge` 也照样绿)。
+    ck(not kill(15, 900, 10, 0), "非批量通道(M=10, N=0 无收尾豁免)⇒ 不杀(咬住 -gt/-ge 变异)")
     ck(not kill(15, 900, 5, 5), "单文件/小通道(M=5)⇒ 不杀")
 
     print("\n[F] 进度行解析(收尾豁免取 N 的来源)")
@@ -106,8 +109,13 @@ def test_watchdog_lowkill_a1a2():
     ck("lib/upload_watchdog.sh" in s, "已 source 判据纯函数库")
     ck('_low_win="$(r2_low_speed_window "$_http_to")"' in s, "窗口取自 r2_low_speed_window($_http_to)")
     ck('_low_need="$(r2_low_speed_need "$_low_win")"' in s, "need 取自 r2_low_speed_need")
-    ck('r2_low_speed_should_kill "$_low_bad" "$_low_win" "$_batch_total" "$_batch_done"' in s,
-       "kill 判定接线(r2_low_speed_should_kill)")
+    # G17(F3, 审查 M7/M9): 精确前缀断言代替子串「字符串在不在」——
+    # 前者要求 if 直接跟函数名(被 `false &&` 短路即红), 后者要求豁免 elif 前缀原样,
+    # 防「接线被注释/短路/改成永不豁免」仍被 `in s` 放行。
+    ck('if r2_low_speed_should_kill "$_low_bad"' in s,
+       "kill 判定接线精确前缀(if r2_low_speed_should_kill ...)")
+    ck('elif [ "$_low_bad" -ge "$_low_need" ]' in s,
+       "收尾豁免 elif 精确前缀(elif [ \"$_low_bad\" -ge \"$_low_need\" ])")
     ck('r2_tail_near_complete "$_batch_total" "$_batch_done"' in s, "收尾豁免接线(r2_tail_near_complete)")
     ck('r2_parse_progress "$_prog"' in s, "N/M 解析接线(r2_parse_progress)")
     ck("read -r _pn _pm <<<" in s, "解析结果经 read 取出 N/M")

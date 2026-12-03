@@ -44,7 +44,7 @@ def isolation(monkeypatch, tmp_path):
 @pytest.fixture
 def transport(monkeypatch):
     calls = {'sent': [], 'backup': [], 'purge': [], 'ledger': [], 'fail': set(), 'interrupt': False}
-    def backup(keys, label):
+    def backup(keys, label, **kwargs):
         calls['backup'].extend(keys)
         return 0, len(keys), 0, []
     def upload(local, patterns, prefix, *, only_files, on_success, verify_etag):

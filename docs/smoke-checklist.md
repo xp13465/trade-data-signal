@@ -522,7 +522,8 @@ fi
 ## Part 4: P1 重要功能冒烟测试清单
 
 ### P1-01 策略实验室备买 chip 三档
-- **curl**: `curl -s https://ssd.fx8.store/trade_sim_data/trade_sim_sh000001_stats.json | python3 -c "import sys,json;d=json.load(sys.stdin);print('keys:',list(d.keys())[:10])"`
+- **curl**: `curl -s --compressed https://ssd.fx8.store/trade_sim_data/trade_sim_sh000001_stats.json | python3 -c "import sys,json;d=json.load(sys.stdin);print('keys:',list(d.keys())[:10])"`
+  - `--compressed` 必须带(2026-12-03 批5): trade_sim 两通道 R2 对象已 gzip(Content-Encoding: gzip), 裸 curl 不解压会 JSON 解析失败误判
 - **验证**: 备买chip显示年化最高/最稳健/回撤最小三档
 - **关联**: `lab.js` / `trade_sim_data/trade_sim_{id}_stats.json`(R2)
 

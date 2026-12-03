@@ -94,6 +94,9 @@ case "$_LOCK_BEAT_MIRROR_SECS" in ''|*[!0-9]*) _LOCK_BEAT_MIRROR_SECS=300 ;; esa
 
 # 加载 .env(PURGE_SECRET 等 Worker 凭证)到环境, 确保手动跑时子进程(upload_r2.py)能读
 # PURGE_SECRET 调 /api/purge-cache 清 edge cache(与 deploy.sh 同款, 防手动触发丢凭证致 purge 失败)。
+# ⚠ R2_TRADESIM_GZIP(trade_sim 上行 gzip 回滚开关)也必须放这里/本链环境: 上传通道与
+#   verify-r2 是同一条链的两个子进程, 开关必须同时作用于两者; 只改一侧会让 verify 按另一种
+#   编码对账整池判不一致并补传回它认为的编码(= 迁移/回滚被悄悄撤销, 见 upload_r2.py 注释)。
 set -a
 [ -f "$GIT_REPO/.env" ] && . "$GIT_REPO/.env"
 [ -f "$REPO/.env" ] && . "$REPO/.env"
@@ -233,7 +236,8 @@ _run_r2_upload_impl() {
   #   a1 窗口 = max(900, HTTP超时+300)(lib/upload_watchdog.sh): 旧硬编码 300 < 内层 600 ⇒ 梯度倒置,
   #      内层「600s 超时→退避→重试」自愈链被外层先杀; 900s > 内层自愈周期(≈675s) ⇒ 内层活着就杀不掉。
   #   a2 收尾豁免: M>10 且已完成 N ≥ M-2(只剩最后 ≤2 个文件)时低速崩不杀——8 线程池收尾必然 5 分钟
-  #      零增量(其余线程早空闲无完成行), 杀它=下轮 marker→全量(200MB 级); 真死交停滞判据 900s/硬 7200s。
+  #      零增量(其余线程早空闲无完成行), 杀它=下轮 marker→全量(200MB 级); 尾段等待由内层超时重试链
+  #      ≤~3015s 收敛或告警, 真停滞仍由停滞判据 + 7200s 硬兜底守。
   local _low_win _low_need
   _low_win="$(r2_low_speed_window "$_http_to")"
   _low_need="$(r2_low_speed_need "$_low_win")"

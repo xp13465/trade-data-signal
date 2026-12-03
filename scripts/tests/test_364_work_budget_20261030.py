@@ -84,7 +84,7 @@ def _mk_tree(tmp_path, monkeypatch, *, n=3, marker=None, ckpt=None):
 
 def _fake_backup(monkeypatch):
     """备份段假实现(不发网络, 返回 0/0/0/[]), 让用例只关心工作预算。"""
-    def _fake(keys, _label, md5_map=None):
+    def _fake(keys, _label, md5_map=None, **kwargs):
         return 0, 0, 0, []
     monkeypatch.setattr(ur, "_backup_overwritten_keys", _fake)
 
@@ -238,7 +238,7 @@ def test_t2b_backup_phase_expiry_not_swallowed(tmp_path, monkeypatch, capsys):
     local, ps = _mk_tree(tmp_path, monkeypatch)
     state_before = ps["state"].read_bytes()
 
-    def _budgeted_backup(keys, _label, md5_map=None):
+    def _budgeted_backup(keys, _label, md5_map=None, **kwargs):
         ur._work_budget_check("backup-file")   # 与生产 `_backup_one` 同位置的门
         raise AssertionError("预算已耗尽, 不应继续做备份请求")
 

@@ -6,6 +6,7 @@
   python3 scripts/upload_r2.py upload <本地> <r2key>      # 上传单文件
   python3 scripts/upload_r2.py upload-lab                 # 上传 lab/*.json
   python3 scripts/upload_r2.py upload-trade-sim           # 上传 trade_sim_*.html -> trade_sim/
+                                                          # (默认 gzip 压缩上传; R2_TRADESIM_GZIP=0 回滚明文)
   python3 scripts/upload_r2.py upload-index               # 上传 data/index/*.json -> index/
   python3 scripts/upload_r2.py upload-industry            # 上传 data/industry-* -> industry/
   python3 scripts/upload_r2.py upload-public-fund         # 上传 data/public_fund* -> public_fund/
@@ -34,7 +35,7 @@ upload-intraday / upload-data-files / purge-low-freq 等不消费它的 R2 写�
 (2026-09-26 教训: --dry-run 被 __main__ 静默移除后这些命令仍真写生产桶)。这些私有桶/公共桶写命令的**唯一
 隔离手段 = R2_BACKUP_BUCKET=<不存在的桶名>**(实测 404 零污染), 别指望 --dry-run。
 """
-import os, sys, re, io, hashlib, hmac, http.client, datetime, ssl, json, time, threading, fcntl
+import os, sys, re, io, gzip, hashlib, hmac, http.client, datetime, ssl, json, time, threading, fcntl
 from pathlib import Path
 from urllib.parse import urlparse, quote, unquote
 
@@ -1204,6 +1205,33 @@ def _infer_content_type(key):
     return _CONTENT_TYPE_MAP.get(ext, "application/octet-stream")
 
 
+# ---- trade_sim 上行压缩(G15, 2026-12-03) ----------------------------------
+# 只给 trade-sim / trade-sim-json 两通道用: 本地 gzip 后以「Content-Encoding: gzip」
+# 上传, 上游字节降到 ~7-12%。浏览器/ fetch 透明解压, 前端零改动。
+# 选择依据(docs/ops 同批报告, 2026-12-03 隔离 key A/B 实测):
+#   · 23.9MB html: gzip 1.70MB(7.1%), 上传 0.69-0.83s vs 原样 2.6-15.4s;
+#     ssd.fx8.store 回读 br/gzip/identity 三形态解出的都是同一份明文(无双重编码)。
+#   · 20.2MB json: gzip 2.45MB(12.1%), 上传 0.63s vs 3.04s; 三形态回读逐字节 == 源文件。
+#   · .gz 独立对象(方案②)不带 CE 时浏览器直接打开是乱码, 需前端改造 ⇒ 不选;
+#     Worker 侧压缩(方案③)不覆盖 ssd.fx8.store 的 R2 自定义域直链 ⇒ 不选。
+# 回滚开关: R2_TRADESIM_GZIP=0(或 false/no/off) ⇒ 两通道回到原样明文上传。
+#   状态清单里 encoding 字段与目标编码不符时, 下次上传自动整轮迁移(明文↔gzip 各一次),
+#   不需要人工清状态文件。
+#   ⚠ 操作口径(2026-12-03 审查 REV-1 运营项): 该开关必须**同时**作用于 upload 与 verify-r2
+#   两个进程(同一条 deploy/r2_upload_async 链, 同一份 .env/环境变量)。verify-r2 的
+#   `_check` / `_light_check_single_file` 按运行时 `_tradesim_gzip_enabled()` 判定对账编码:
+#   只给 upload 开而 verify 没开(或反过来), verify 会把整池判为不一致 → 自动补传回它认为
+#   的编码 = 悄悄把迁移/回滚撤销, 并触发「R2 可能被异源覆盖」误报。
+def _tradesim_gzip_enabled():
+    v = (os.environ.get("R2_TRADESIM_GZIP", "1") or "").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+def _gzip_bytes(data):
+    """确定性 gzip(mtime=0): 同一输入恒得同一字节, ETag/备份减量判定才稳定。"""
+    return gzip.compress(data, compresslevel=6, mtime=0)
+
+
 def _header_lookup(hdrs, name):
     """大小写不敏感取响应 header(A3 返修, 2026-09-21 reviewer): dict(resp.getheaders()) 的 key
     保留 wire 原始大小写, 若 R2/网关回小写 etag 等, 直接 hdrs.get("ETag") 会 miss → multipart
@@ -1840,13 +1868,15 @@ def _put_bytes(key, payload, bucket=None, extra_headers=None, before_complete=No
                       keep_alive=True, progress_label=key)
 
 
-def _upload_multipart(key, payload, content_type, bucket=None):
+def _upload_multipart(key, payload, content_type, bucket=None, extra_headers=None):
     """大文件 multipart 上传(内存 payload 入口, 既有调用方行为不变)。
 
     bucket(2026-10-10 #237): 目标桶; None = 默认主桶 BUCKET(既有调用方行为不变)。
       备份段(pre-upload 中转)上传目标为 BACKUP_BUCKET, 必须显式传入, 否则会写到主桶。
+    extra_headers(2026-12-03 G15): 透传到 create-multipart(如 Content-Encoding: gzip)。
     """
-    return _multipart_upload(key, len(payload), lambda off, n: payload[off:off + n], content_type, bucket=bucket)
+    return _multipart_upload(key, len(payload), lambda off, n: payload[off:off + n], content_type,
+                             bucket=bucket, extra_headers=extra_headers)
 
 
 def _read_file_part(path, offset, size):
@@ -1901,7 +1931,7 @@ def _upload_file_to_key(key, path, content_type, bucket=None, extra_headers=None
 
 def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_fn=None,
                  only_files=None, on_success=None, verify_etag=False, payload_validator=None,
-                 on_payload_confirmed=None, verify_before_put=False):
+                 on_payload_confirmed=None, verify_before_put=False, gzip_compress=False):
     """通用 glob 上传：local_dir 下按 patterns 匹配文件，上传到 R2 r2_prefix/。
 
     R2 key = r2_prefix/{相对 local_dir 的路径}。返回 (ok, total, failed_rels, uploaded_keys)。
@@ -2010,6 +2040,15 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
                 _record_confirmed_publication(key, payload, confirmed=False)
             size = len(payload)
             md5_local = hashlib.md5(payload).hexdigest()
+            # G15(2026-12-03): trade-sim 两通道本地 gzip 后上传, 带 Content-Encoding: gzip。
+            # 受保护对象(PAIR/SafeWriter)不走压缩 —— 它们的 payload 校验/备份语义按明文定义。
+            sent_payload = payload
+            put_headers = None
+            if gzip_compress and not _protected_key(key):
+                sent_payload = _gzip_bytes(payload)
+                put_headers = {"content-encoding": "gzip"}
+            sent_size = len(sent_payload)
+            md5_sent = hashlib.md5(sent_payload).hexdigest() if gzip_compress else md5_local
             if _protected_key(key):
                 if key in _OVERFIT_PAIR and pair_error:
                     raise UnsafeWrite(pair_error)
@@ -2020,34 +2059,36 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
                 if on_payload_confirmed is not None:
                     on_payload_confirmed(f, str(rel), size, md5_local, hashlib.sha256(payload).hexdigest())
                 return (i, True, rel, size, None, key)
-            if verify_before_put and shared_key and size <= _MULTIPART_THRESHOLD:
+            if verify_before_put and shared_key and sent_size <= _MULTIPART_THRESHOLD:
                 hs, he = s3_head(key, keep_alive=True)
-                if hs == 200 and he is not None and he.strip('"') == md5_local:
+                if hs == 200 and he is not None and he.strip('"') == md5_sent:
                     if os.environ.get("R2_EXPORT_PROOF_PATH"):
                         _record_confirmed_publication(key, payload)
                     if on_payload_confirmed is not None:
                         on_payload_confirmed(f, str(rel), size, md5_local, hashlib.sha256(payload).hexdigest())
                     return (i, True, rel, size, None, None)  # verified same bytes; no PUT or purge
 
-            if size > _MULTIPART_THRESHOLD:
+            if sent_size > _MULTIPART_THRESHOLD:
                 # 大文件 multipart(2026-09-21 R2 根治): 单 PUT 卡 600s 超时重试 5 次放大器,
                 # 改 create/并行 part/complete, 单片 64MiB 单请求时长可控。multipart 对象
                 # ETag=分片组合(non-md5), complete 200 即内容就位, 不做 ETag=md5 对账。
-                status, data = _upload_multipart(key, payload, _infer_content_type(key))
+                status, data = _upload_multipart(key, sent_payload, _infer_content_type(key),
+                                                 extra_headers=put_headers)
                 if status == 200:
                     if shared_key:
                         hs, he, hl = s3_head(key, keep_alive=True, with_len=True)
-                        if hs != 200 or hl is None or int(hl) != size:
+                        if hs != 200 or hl is None or int(hl) != sent_size:
                             return (i, False, rel, size, "shared multipart HEAD length mismatch", None)
                     if os.environ.get("R2_EXPORT_PROOF_PATH"):
                         _record_confirmed_publication(key, payload)
                     if on_payload_confirmed is not None:
                         on_payload_confirmed(f, str(rel), size, md5_local, hashlib.sha256(payload).hexdigest())
-                    return (i, True, rel, size, None, key)
-                return (i, False, rel, size,
+                    return (i, True, rel, sent_size, None, key)
+                return (i, False, rel, sent_size,
                         f"multipart status={status} {data[:200] if isinstance(data, (bytes, bytearray)) else data}", None)
-            status, data = s3_request("PUT", key, payload, keep_alive=True,
-                                      progress_label=f"{r2_prefix}/{rel}")
+            status, data = s3_request("PUT", key, sent_payload, keep_alive=True,
+                                      progress_label=f"{r2_prefix}/{rel}",
+                                      extra_headers=put_headers)
             if status == 200:
                 # 层3 上传正确性对账(verify_etag=True 时): PUT 后 HEAD 取 ETag 与本地整文件
                 # md5 比对, 不一致记上传失败(传上去的内容不对)。HEAD 失败(etag=None, 网络抖动/
@@ -2060,15 +2101,15 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
                     _st, etag = s3_head(key, keep_alive=True)
                     if shared_key and (_st != 200 or etag is None):
                         return (i, False, rel, size, "shared HEAD unavailable", None)
-                    if etag is not None and etag.strip('"') != md5_local:
-                        return (i, False, rel, size,
-                                f"ETag对账不一致 etag={etag} local_md5={md5_local}", None)
+                    if etag is not None and etag.strip('"') != md5_sent:
+                        return (i, False, rel, sent_size,
+                                f"ETag对账不一致 etag={etag} 存储md5={md5_sent}", None)
                 if os.environ.get("R2_EXPORT_PROOF_PATH"):
                     _record_confirmed_publication(key, payload)
                 if on_payload_confirmed is not None:
                     on_payload_confirmed(f, str(rel), size, md5_local, hashlib.sha256(payload).hexdigest())
-                return (i, True, rel, size, None, key)
-            return (i, False, rel, size, f"status={status} {data[:200]}", None)
+                return (i, True, rel, sent_size, None, key)
+            return (i, False, rel, sent_size, f"status={status} {data[:200]}", None)
         except (OSError, FileNotFoundError) as e:
             # 文件读失败(broken symlink/权限/IO 错):size 未知填 0,跳过该文件继续整批
             return (i, False, rel, 0, f"读文件失败({type(e).__name__}: {e})", None)
@@ -2217,7 +2258,7 @@ def _prune_pre_upload(today_str, label=""):
     print(f"[{label}] ⚠ pre-upload prune: 删除 {len(stale)} 个过期备份 key(>{_PREUPLOAD_RETENTION_DAYS}天)", flush=True)
 
 
-def _backup_overwritten_keys(r2_keys, label, md5_map=None):
+def _backup_overwritten_keys(r2_keys, label, md5_map=None, equivalent_md5_map=None):
     """把将被 PUT 覆盖的既有 R2 key 先**客户端中转**备份到 BACKUP_BUCKET/pre-upload/<YYYYMMDD>/<key>。
 
     #237(2026-10-10)根因修复: 备份语义由「服务端 COPY(x-amz-copy-source)」改为
@@ -2242,6 +2283,10 @@ def _backup_overwritten_keys(r2_keys, label, md5_map=None):
     减量增加完整 MD5 ETag/长度均一致的当日备份复用。§25 语义(某 key PUT 之前其备份必须已完成)不变: 本函数**整体先于**
     _upload_glob 的 PUT 批量执行, 并行只发生在本函数内部, 备份与 PUT 之间仍是「整批备份完 → 整批 PUT」。
     r2_keys: {r2_key: local_md5} 或 list(r2_key)(list 不参与 #176 判据, 仍可复用同内容备份)。
+    equivalent_md5_map(2026-12-03 G15, 可选): {r2_key: 明文内容 md5}。用于「只换存储编码、
+    内容不变」的场景(明文 ↔ gzip 迁移): R2 旧对象 ETag == 明文 md5 表示内容与本地源完全相同,
+    只是编码不同 —— 覆盖后可从本地源无损再生, 备份不增加可恢复性, 跳过(P2 同款减量)。
+    真正的内容变更(源 md5 也变了)不会命中本判据, 照常备份(§25 不削弱)。
 
     返回 (copied, skipped, failed, samples):
       samples = 失败样本列表 [{key, stage, detail}](最多 50 条, 供调用点结构化日志/后续告警)。
@@ -2315,7 +2360,17 @@ def _backup_overwritten_keys(r2_keys, label, md5_map=None):
             skipped += 1
             return
         # ---- P2: 减量(#176): 备份桶已有今天备份 且 R2 内容 == 本地将传指纹 → 覆盖无损失, 跳过 ----
-        if bk_st == 200 and local_md5 is not None and etag_s is not None and etag_s.strip('"') == local_md5:
+        _equiv_md5 = (equivalent_md5_map or {}).get(key)
+        if bk_st == 200 and local_md5 is not None and etag_s is not None and (
+                etag_s.strip('"') == local_md5
+                or (_equiv_md5 is not None and etag_s.strip('"') == _equiv_md5)):
+            skipped += 1
+            return
+        # G15: 「只换存储编码、内容不变」——R2 旧对象 == 明文源 md5 ⇒ 内容可从本地源无损再生,
+        # 备份不增加可恢复性, 跳过。与上面不同, 不要求「今天已有备份」: 这正是编码迁移首轮
+        # 的场景(否则 196MB 明文会被整批下载+转存到备份桶, 白白吃掉迁移轮的窗口)。
+        # 真内容变更(源 md5 也变)不会命中 ⇒ 照常走 P3-P6 备份(§25 不削弱)。
+        if _equiv_md5 is not None and etag_s is not None and etag_s.strip('"') == _equiv_md5:
             skipped += 1
             return
         # ---- P3: GET 源体(老账号) ----
@@ -2476,7 +2531,7 @@ def _phase_timing(label, phase, started_at, extra=""):
 
 
 def _read_checkpoint(ckpt_path):
-    """读分片续传进度文件, 返回 (files_map, readable)。**不打印**(调用方按场景决定是否发声)。
+    """读分片续传进度文件, 返回 (files_map, readable, encoding)。**不打印**(调用方按场景发声)。
 
     readable 语义:
       - True  + 非空 dict ⇒ 有可用进度;
@@ -2485,17 +2540,22 @@ def _read_checkpoint(ckpt_path):
     调用方约定(#360): marker 残留时 readable=False **必须退全量**(fail-closed),
     不许把「读失败」当「空进度」静默续传 —— 空集与全量在本引擎等价安全, 但一旦将来
     有人在这里加「按空集跳过」的分支就会变成漏传, 所以损坏必须能被识别出来。
+
+    encoding(2026-12-03 G15 返修 REV-1b): 进度条目的「R2 实际存储编码」。无该字段(旧版进度)
+    ⇒ None, 由调用方按通道兼容: 明文通道视同 identity; gzip 通道或编码迁移轮无从判定,
+    一律忽略旧进度重传(宁重传, 不可把另一种编码的已传文件当本轮已传)。
     """
     try:
         with open(ckpt_path, "r", encoding="utf-8") as f:
             st = json.load(f)
         if not isinstance(st, dict) or not isinstance(st.get("files"), dict):
-            return {}, False
-        return st["files"], True
+            return {}, False, None
+        enc = st.get("encoding")
+        return st["files"], True, (enc if isinstance(enc, str) else None)
     except FileNotFoundError:
-        return {}, True
+        return {}, True, None
     except (OSError, ValueError):
-        return {}, False
+        return {}, False, None
 
 
 def _prioritize_changed(changed, local_dir, priority_rels):
@@ -2517,7 +2577,7 @@ def _incremental_upload(local_dir, glob_patterns, r2_prefix, state_name, *,
                         dry_run=None, label=None, on_fail=None, payload_validator=None,
 force_verify_fn=None, confirmed_out=None,
                         partial_state_advance=False,
-                        priority_rels=None, only_rels=None):
+                        priority_rels=None, only_rels=None, gzip_compress=False):
     """通用增量上传引擎(2026-09-15 R2 上传增量化, 12 通道复用; 参数化 etf-hist 先例全套机制)。
 
     一次实现, 12 通道共用; 机制逐条继承 cmd_upload_etf_hist(scripts/upload_r2.py 先例):
@@ -2530,7 +2590,11 @@ force_verify_fn=None, confirmed_out=None,
       - 首跑/状态缺失或损坏 -> 自动退化全量; 每周日强制全量一次(防 R2 侧对象丢失/状态漂移);
         **例外(#253-c1)**: trade-sim / trade-sim-json / index 三通道的周日 full 落在白天禁窗
         (8:00-23:00)时延后到夜间/次日凌晨轮(白天轮走平日增量; 00:00-07:59 与 ≥23:00 放行 full),
-        见本函数上方 _NIGHT_FULL_DEFER_CHANNELS 注释;
+        见本函数上方 _NIGHT_FULL_DEFER_CHANNELS 注释; **编码迁移轮不延后**(REV-1a, 见下);
+      - 存储编码(G15 2026-12-03): 状态清单与 checkpoint 都带 encoding 字段;
+        「切开关 / 迁移轮被 kill 后切开关」等编码不一致场景一律忽略旧进度整轮重传,
+        状态只在**目标编码整轮成功**后才改写 encoding(迁移轮亦不参与周日白天延后),
+        杜绝「state 已写新编码、R2 仍是旧编码」的谎报;
       - 增量 0 待传=正常完成(不报错, 防 deploy 把「今天没变化」当失败告警);
       - 状态只在全部上传成功后 tmp+os.replace 原子写; 部分失败保持旧状态下次重传面更大
         —— 失败方向宁多传不漏传;
@@ -2560,6 +2624,13 @@ force_verify_fn=None, confirmed_out=None,
         state 长期落后于 R2(243/256 md5 不一致)。安全边界: 只记录本轮校验通过的指纹;
         失败项本地指纹≠旧状态时从清单剔除(=下轮必重传), 本地指纹==旧状态时保留旧条目
         (=内容没变, R2 上是上一轮已确认的同一内容) —— 绝不把未确认内容记为已上传。
+      - gzip_compress(2026-12-03 G15, 默认 False = 其余通道逐字不变): 只给 trade-sim /
+        trade-sim-json 两通道开。开启后每个文件本地 gzip(确定性 mtime=0)后以
+        Content-Encoding: gzip 上传, 上游字节降到 ~7-12%; 状态指纹仍记**源文件** md5
+        (内容语义不变), 状态文件带 encoding=gzip。开/关切换时若状态 encoding 与目标不符
+        ⇒ 自动整轮迁移一次(明文↔gzip), 无需人工清状态。ETag 对账/备份减量按**压缩后**
+        字节 md5 计算; 备份段对「R2 旧对象 == 明文源 md5」(仅换编码、内容相同)按
+        equivalent_md5 跳过备份(可无损再生, 不增加恢复价值)。
       - priority_rels/only_rels(2026-11-30 批次2, 默认 None = 其余通道逐字不变):
         - priority_rels: 正常轮把这些 rel 排到待传清单最前(只影响启动顺序)。
         - only_rels: **定向重传**, 待传清单收窄为这些 rel(在 marker/周日/夜间延后等所有
@@ -2604,16 +2675,23 @@ force_verify_fn=None, confirmed_out=None,
     all_json = sorted(files)
 
     # 2. 读状态(兼容 etf-hist/fund-nav 旧单字段格式, 归一化到 (size, md5))
+    #    2026-12-03 G15: encoding 记录存储编码(缺省/旧状态 = identity 明文); 与本次目标编码
+    #    不符时自动整轮迁移(gzip_compress 两通道专用, 其余通道恒 identity ⇒ 永不触发)。
     old_files = {}
+    state_encoding = "identity"
     if state_path.exists():
         try:
             with open(state_path, "r", encoding="utf-8") as f:
                 st = json.load(f)
             if isinstance(st.get("files"), dict):
                 old_files = st["files"]
+            if isinstance(st, dict) and isinstance(st.get("encoding"), str):
+                state_encoding = st["encoding"]
         except (OSError, ValueError):
             print(f"[{label}] ⚠ 状态清单损坏/不可读({state_path}), 退化为全量")
             old_files = {}
+    want_encoding = "gzip" if gzip_compress else "identity"
+    encoding_mismatch = bool(old_files) and state_encoding != want_encoding
 
     # 3. 指纹扫描 + 增量判定
     t0 = time.time()
@@ -2653,14 +2731,43 @@ force_verify_fn=None, confirmed_out=None,
     ckpt_path = None
     ckpt_files = {}
     ckpt_readable = True
+    ckpt_encoding = None          # 进度条目对应的 R2 存储编码(None=旧版进度无字段)
+    ckpt_encoding_ignored = False  # 进度编码与本次目标不符 ⇒ 已丢弃(日志/告警用)
     if checkpoint_every > 0:
         ckpt_path = state_path.with_name(state_name.replace("_state.json", "_ckpt.json"))
-        ckpt_files, ckpt_readable = _read_checkpoint(ckpt_path)
+        ckpt_files, ckpt_readable, ckpt_encoding = _read_checkpoint(ckpt_path)
+        if ckpt_files:
+            # G15 返修 REV-1b: 进度只对「同一存储编码」有效。
+            # 旧版进度无 encoding 字段:
+            #   · 目标 gzip(gzip_compress=True) ⇒ 无从判定, 一律忽略重传;
+            #   · 目标 identity ⇒ 按 identity 兼容(明文轮遗留的正常形态)。回滚/迁移轮
+            #     (encoding_mismatch=True)由下方 `if encoding_mismatch: resumed_rels=set()`
+            #     守卫兜底 —— 两道防线各管一条兼容路径, 互为备份。
+            # 否则「gzip 迁移轮被 kill + 切回明文」时状态仍是 identity、目标也是 identity
+            # (want==state, 不触发 encoding_mismatch), 但进度里那些文件在 R2 上其实是
+            # gzip, 会被当成「已上传」提前收口(实传 0)。
+            if ckpt_encoding is None:
+                if gzip_compress:
+                    ckpt_encoding_ignored = True
+                    ckpt_files = {}
+                else:
+                    ckpt_encoding = "identity"
+            elif ckpt_encoding != want_encoding:
+                ckpt_encoding_ignored = True
+                ckpt_files = {}
     # 指纹与当前仍一致 ⇒ 该文件在中断那轮确实 PUT 成功且 ETag 对账过(_upload_glob 的
     # on_success 只在成功分支回调), 可以放心从待传清单剔除。
+    # (ckpt_files 已在上面按存储编码过滤: 编码不符的旧进度已丢弃。)
     resumed_rels = {rel for rel, md5 in ckpt_files.items()
                     if rel in sigs and md5 == sigs[rel]["md5"]
                     and not _protected_key(f"{r2_prefix}/{rel}")}
+    # 存储编码迁移(明文↔gzip)是**全部文件都要重传**的一轮: 进度里同指纹的条目来自
+    # 另一种编码的那一轮, 不能当「本轮已传」。否则切开关时若残留完整进度, 会走
+    # 「进度显示全部已上传完成」提前收口, 实际 R2 仍是旧编码对象而状态被改成新编码。
+    # 主要防线已是 checkpoint 的 encoding 字段过滤(上方); 这里保留一层, 兜「旧版进度
+    # 无 encoding 字段 + 明文通道」这种兼容路径(见上方 ckpt_encoding is None 分支)。
+    if encoding_mismatch:
+        resumed_rels = set()
     marker_stale = marker_path.exists()
     # #360(2026-10-30): resume_on_stale_marker=True 的通道, marker 残留时由「无条件罚全量」
     # 改为「有可用进度就按进度续传」—— 同一 channel 有多个调用方共享 marker 与 state 时
@@ -2681,6 +2788,11 @@ force_verify_fn=None, confirmed_out=None,
             print(f"[{label}] ⚠ 检测到上次上传未正常结束({marker_path.name}), "
                   f"有可用进度 {_ckpt_usable_n} 个, 但今天是周日 → 仍强制全量"
                   f"(周日每周一次的全量校验, 不给续传开口子)")
+        elif ckpt_encoding_ignored and resume_on_stale_marker:
+            print(f"[{label}] ⚠ 检测到上次上传未正常结束({marker_path.name}), "
+                  f"进度来自另一存储编码({ckpt_encoding or '未知(旧版进度)'} != 目标 "
+                  f"{want_encoding}) → 已忽略旧进度, 强制全量重传(防把另一种编码的已传"
+                  f"文件当本轮已传, fail-closed)")
         elif resume_on_stale_marker:
             print(f"[{label}] ⚠ 检测到上次上传未正常结束({marker_path.name}), 无可用进度"
                   f"({'进度文件损坏/不可读' if not ckpt_readable else '无进度文件'}), "
@@ -2692,26 +2804,39 @@ force_verify_fn=None, confirmed_out=None,
     if today_weekday == 6 and resume_on_stale_marker:
         resumed_rels = set()
     incr_changed = list(changed)                      # 指纹增量集(force_full 覆盖前留存, 延后分支用)
-    force_full = (not old_files) or today_weekday == 6 or (marker_stale and not marker_resume)
+    force_full = ((not old_files) or today_weekday == 6 or (marker_stale and not marker_resume)
+                  or encoding_mismatch)
     if marker_stale and not marker_resume:
         # 周日撞上残留 marker + 完整进度: full 的来源是「周日全量校验」而不是「上次中断」,
         # 点名避免日志误导(只影响开了 resume_on_stale_marker 的通道的周日分支)。
         mode = "周日强制全量(残留进度不续传)" if _sunday_no_resume else "上次上传中断强制全量"
     elif marker_resume:
         mode = "上次中断按进度续传"
+    elif encoding_mismatch:
+        mode = f"存储编码迁移全量({want_encoding})"
     elif today_weekday == 6 and old_files:
         mode = "周日强制全量"
     elif not old_files:
         mode = "首次/无状态全量"
     else:
         mode = "增量"
+    if encoding_mismatch:
+        print(f"[{label}] 状态存储编码 {state_encoding} != 目标 {want_encoding} "
+              f"(R2_TRADESIM_GZIP 切换) → 本轮整轮迁移(仅一次, 之后回到增量); "
+              f"迁移轮不参与周日白天 full 延后(码状态必须与 R2 一次对齐, 延后会留下"
+              f"「state 已改、R2 仍是旧编码」的谎报)")
     if force_full:
         changed = list(all_json)
 
     # #253-c1: 周日白天禁窗(8:00-23:00)这三通道的 full 延后到夜间/次日凌晨轮(常量注释见本函数上方)。
     # 覆盖「周日强制全量」与「上次上传中断强制全量(marker 残留)」两种 full 来源(任务书口径);
     # 首次/无状态全量(old_files 空)不延后 —— 它走 export-guard L3 拦截 + 告警原路, 保持原状。
-    if (force_full and old_files and today_weekday == 6
+    # G15 返修 REV-1a: **编码迁移轮(encoding_mismatch)也不延后** —— 延后分支
+    # 会走平日增量(只传内容变化文件), 但收尾 _save_state 仍会写目标编码 ⇒ state 谎报
+    # 「R2 已全部换成新编码」而实际只换了少数, 同链 verify-r2 会误判大量不一致并补传。
+    # 迁移体积可控(gzip 首轮 ~20/49MiB; 回滚到明文 ~205/378MB, 手工触发的低频事件),
+    # 一次跑完换账目一致, 优先于白天禁窗。
+    if (force_full and old_files and today_weekday == 6 and not encoding_mismatch
             and _NIGHT_FULL_DEFER_FROM_HOUR <= now.hour < _NIGHT_FULL_DEFER_HOUR
             and label in _NIGHT_FULL_DEFER_CHANNELS):
         print(f"[{label}] ⏸ 周日白天({_NIGHT_FULL_DEFER_FROM_HOUR}:00-{_NIGHT_FULL_DEFER_HOUR}:00)"
@@ -2772,6 +2897,10 @@ force_verify_fn=None, confirmed_out=None,
             "files": sig_map,
             "changed": changed_rels,
         }
+        # 2026-12-03 G15: 只有 gzip 通道写 encoding(gzip); 明文通道不写 ⇒ 其他通道状态文件
+        # 逐字不变, 且旧状态缺该字段 = 明文(向后兼容)。
+        if gzip_compress:
+            new_state["encoding"] = "gzip"
         state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = state_path.with_name(state_path.name + ".tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -2861,8 +2990,11 @@ force_verify_fn=None, confirmed_out=None,
             tmp = ckpt_path.with_name(ckpt_path.name + f".tmp.{os.getpid()}")
             try:
                 with open(tmp, "w", encoding="utf-8") as f:
+                    # encoding(2026-12-03 G15 返修 REV-1b): 记录本轮实际存储编码, 读回时
+                    # 与目标编码不符 ⇒ 旧进度整份忽略重传(见 _read_checkpoint 调用处)。
                     json.dump({"version": 1,
                                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                               "encoding": want_encoding,
                                "count": len(done_map),
                                "files": done_map}, f, ensure_ascii=False, sort_keys=True)
                     f.flush()
@@ -2911,10 +3043,24 @@ force_verify_fn=None, confirmed_out=None,
     # 2026-10-05 并行化+减量(#176): 传 {r2_key: 本地 md5} 让备份函数对「R2 已有且指纹未变」
     # 的 key 跳过(覆盖无损失), 只备份真正将被覆盖不同内容的 key。
     _backup_started_at = time.time()   # B-0(2026-10-23): 备份段耗时起点(纯日志)
+    # 2026-12-03 G15: gzip 通道的「将传指纹」= 压缩字节 md5(R2 对象 ETag 按它算);
+    # 同时给 equivalent_md5(明文源 md5), 让「仅换编码、内容不变」的旧对象跳过备份
+    # (内容可从本地源无损再生, 备份不增加恢复价值; 真内容变更照常备份)。
+    _bk_payload_md5 = {}
+    _bk_equiv_md5 = {}
+    for p in changed:
+        _bk_key = f"{r2_prefix}/{p.relative_to(local_dir)}"
+        if _protected_key(_bk_key):
+            continue
+        _rel = str(p.relative_to(local_dir))
+        if gzip_compress:
+            _bk_payload_md5[_bk_key] = hashlib.md5(_gzip_bytes(p.read_bytes())).hexdigest()
+            _bk_equiv_md5[_bk_key] = sigs[_rel]["md5"]
+        else:
+            _bk_payload_md5[_bk_key] = sigs[_rel]["md5"]
     try:
         _bc, _bs, _bf, _bsamples = _backup_overwritten_keys(
-            {f"{r2_prefix}/{str(p.relative_to(local_dir))}": sigs[str(p.relative_to(local_dir))]["md5"]
-             for p in changed if not _protected_key(f"{r2_prefix}/{p.relative_to(local_dir)}")}, label)
+            _bk_payload_md5, label, equivalent_md5_map=_bk_equiv_md5)
         print(f"[{label}] 备份完成 copied={_bc} skipped={_bs} failed={_bf}", flush=True)
         _phase_timing(label, "preupload_backup", _backup_started_at,
                       f"copied={_bc} skipped={_bs} failed={_bf}")
@@ -2946,6 +3092,8 @@ force_verify_fn=None, confirmed_out=None,
     upload_options = {"only_files": changed,
                       "on_success": _on_success if checkpoint_every > 0 else None,
                       "verify_etag": True}
+    if gzip_compress:
+        upload_options["gzip_compress"] = True
     if any(_protected_key(f"{r2_prefix}/{p.relative_to(local_dir)}") for p in changed):
         upload_options["on_payload_confirmed"] = _confirm_sent_payload
     if payload_validator is not None:
@@ -3095,7 +3243,9 @@ def cmd_upload_trade_sim():
     """上传 static-site/trade_sim_*.html 到 R2 trade_sim/ 前缀。
 
     R2 key = trade_sim/trade_sim_{id}.html（保留原文件名）。
-    前端改 href -> https://ssd.fx8.store/trade_sim/trade_sim_{id}.html。
+    前端 href 实际走 Worker /r2/ 代理: https://ss.fx8.store/r2/trade_sim/trade_sim_{id}.html
+    (app.js:9252/31611)。Worker 方案B 会先把预压缩 gzip 解开再回给浏览器(2026-12-02);
+    2026-12-03 G15 实测经该路径 br/gzip/identity 三形态取回均为同一份明文 HTML。
     #212(2026-10-07): 失败 loud 化(on_fail → _notify_channel_upload_fail, 见 _channel_on_fail);
     此前该通道失败只被 deploy 链「全池抽 20 文件」概率性兜底, 用户侧静默。
     """
@@ -3110,8 +3260,15 @@ def cmd_upload_trade_sim():
     if not any(f.exists() for f in ts_dir.glob("trade_sim_*.html")):
         sys.exit(f"无 trade_sim html: {ts_dir}/trade_sim_*.html")
     # 失败时引擎内部已 print FAILED_FILES + exit 1
+    # #180①/G16(2026-12-03): 103 个 html 共 ~196MB, 一轮被看门狗 kill 后 marker 残留会让
+    # 下一轮无条件全量 204.8MB(循环风险)。开 resume_on_stale_marker + 分片 checkpoint:
+    # 有可用进度(指纹仍一致)就按进度续传, 无进度/进度损坏才全量(fail-closed 不削弱);
+    # 周日仍强制全量(每周一次全量校验, 设计保留, 见引擎内 _sunday_no_resume)。
     _incremental_upload(
         ts_dir, ["trade_sim_*.html"], "trade_sim", ".r2_trade_sim_html_state.json", label="trade-sim",
+        checkpoint_every=5,
+        resume_on_stale_marker=True,
+        gzip_compress=_tradesim_gzip_enabled(),
         on_fail=_channel_on_fail(
             "trade-sim", "upload-trade-sim", "trade_sim",
             "(trade_sim/*.html 为首页模拟回测详情页)"))
@@ -3121,8 +3278,11 @@ def cmd_upload_trade_sim_json():
     """上传 static-site/data/trade_sim/*.json 到 R2 trade_sim_data/ 前缀。
 
     R2 key = trade_sim_data/trade_sim_{id}_stats.json + trade_sim_{id}_full.json。
-    前端改 fetchJSON -> https://ssd.fx8.store/trade_sim_data/trade_sim_{id}_stats.json。
+    前端 fetchJSON 实际走 Worker /r2/ 代理:
+    https://ss.fx8.store/r2/trade_sim_data/trade_sim_{id}_stats.json (app.js:31325/31331/32779)。
     用 trade_sim_data/ 前缀避开现有 trade_sim/ HTML 前缀冲突。
+    2026-12-03 G15 实测: 预压缩 gzip 对象经该路径 br/gzip/identity 三形态取回均逐字节 == 源 JSON
+    (Worker 方案B 解压后按客户端编码重新压缩, 无双重编码)。
     export.py 生成 100 品种 × (stats+full) × (.json) = 400 文件 ~275M。
     deploy.sh 调本命令同步 R2（2026-07-22 迁出 git，解决 s.sugas.site 300MB 超限 404）。
 
@@ -3138,8 +3298,14 @@ def cmd_upload_trade_sim_json():
     if not any(f.exists() for f in ts_dir.glob("*.json")):
         sys.exit(f"无 trade_sim json: {ts_dir}")
     # 失败时引擎内部已 print FAILED_FILES + exit 1
+    # #180①/G16(2026-12-03): 同 trade-sim html 通道, 507 个 json 共 ~378MB, marker 残留
+    # 会整轮全量。开 resume_on_stale_marker + checkpoint(每 5 个落一次进度, 被打断最多重传
+    # 4 个文件); 周日仍强制全量(每周一次全量校验, 设计保留)。
     _, _, _, uploaded_keys = _incremental_upload(
         ts_dir, ["*.json"], "trade_sim_data", ".r2_trade_sim_json_state.json", label="trade-sim-json",
+        checkpoint_every=5,
+        resume_on_stale_marker=True,
+        gzip_compress=_tradesim_gzip_enabled(),
         on_fail=_channel_on_fail(
             "trade-sim-json", "upload-trade-sim-json", "trade_sim_data",
             "(trade_sim/*.json 为首页模拟回测弹窗走势/统计卡数据源)"))
@@ -6275,10 +6441,14 @@ def _resolve_trade_sim_json_dir():
 _R2_CHANNELS = [
     {"label": "lab", "local_dir": _resolve_lab_dir, "patterns": ["*.json"], "r2_prefix": "lab",
      "state_name": ".r2_lab_state.json"},
+    # gzip=True(2026-12-03 G15): 两通道上传的是预压缩 gzip(CE:gzip), 对账口径必须按
+    # 「压缩后字节」算 ETag/长度(否则周日全量对账会把每个对象判不一致→反复补传)。
+    # 与 _tradesim_gzip_enabled() 开关联动: 关开关时上传明文, 但这里仍按 gzip 算会误报。
+    # 故对账时读同一开关: gzip 仅当开关开启(见 _check / _light_check_channel 内判定)。
     {"label": "trade-sim", "local_dir": _resolve_trade_sim_html_dir, "patterns": ["trade_sim_*.html"],
-     "r2_prefix": "trade_sim", "state_name": ".r2_trade_sim_html_state.json"},
+     "r2_prefix": "trade_sim", "state_name": ".r2_trade_sim_html_state.json", "gzip": True},
     {"label": "trade-sim-json", "local_dir": _resolve_trade_sim_json_dir, "patterns": ["*.json"],
-     "r2_prefix": "trade_sim_data", "state_name": ".r2_trade_sim_json_state.json"},
+     "r2_prefix": "trade_sim_data", "state_name": ".r2_trade_sim_json_state.json", "gzip": True},
     {"label": "index", "local_dir": lambda: STATIC_DIR / "data/index", "patterns": ["*.json"],
      "r2_prefix": "index", "state_name": ".r2_index_state.json"},
     {"label": "etf-hist", "local_dir": lambda: STATIC_DIR / "data/etf", "patterns": ["*.json"],
@@ -6513,12 +6683,19 @@ def cmd_verify_r2():
             print(f"[verify-r2] {label}: 无需对账 key, 跳过")
             continue
 
+        ch_gzip = bool(ch.get("gzip")) and _tradesim_gzip_enabled()
+
         def _check(f):
             rel = str(f.relative_to(local_dir))
             key = f"{r2_prefix}/{rel}"
             try:
-                local_md5 = _file_md5(f)
-                local_size = f.stat().st_size
+                if ch_gzip:
+                    stored = _gzip_bytes(f.read_bytes())
+                    local_md5 = hashlib.md5(stored).hexdigest()
+                    local_size = len(stored)
+                else:
+                    local_md5 = _file_md5(f)
+                    local_size = f.stat().st_size
             except OSError:
                 return f, True  # 本地读失败, 视为一致跳过(不判失败)
             # keep_alive 连接复用(2026-09-21 R2 根治): 全量对账 ~3万 HEAD 每线程复用一个连接,
@@ -6570,7 +6747,8 @@ def cmd_verify_r2():
                     except (OSError, KeyError):
                         pass
             ok, total, failed_rels, _ = _upload_glob(
-                local_dir, ch["patterns"], r2_prefix, only_files=mismatches, verify_etag=True)
+                local_dir, ch["patterns"], r2_prefix, only_files=mismatches, verify_etag=True,
+                gzip_compress=ch_gzip)
             repaired_total += ok
             if ok != total:
                 repair_failed.extend(f"{label}/{r}" for r in failed_rels)
@@ -6709,12 +6887,18 @@ def cmd_verify_r2():
 _LIGHT_CHECK_SAMPLE = 20  # 轻量对账每通道抽查文件数(decline 快速降噪, 不全量扫描)
 
 
-def _light_check_single_file(r2_key, local_path, tag):
+def _light_check_single_file(r2_key, local_path, tag, gzip_compress=False):
     """单个本地文件 ↔ R2 key 轻量比对。multipart 大文件按「存在+Content-Length==本地大小」,
-    否则按 ETag==本地 md5。返回 (ok, why)。"""
+    否则按 ETag==本地 md5。返回 (ok, why)。
+    gzip_compress=True(2026-12-03 G15) ⇒ 对照的是压缩后字节的 md5/长度(与上传侧一致)。"""
     try:
-        sz = local_path.stat().st_size
-        md5 = hashlib.md5(local_path.read_bytes()).hexdigest()
+        if gzip_compress:
+            stored = _gzip_bytes(local_path.read_bytes())
+            sz = len(stored)
+            md5 = hashlib.md5(stored).hexdigest()
+        else:
+            sz = local_path.stat().st_size
+            md5 = hashlib.md5(local_path.read_bytes()).hexdigest()
     except OSError as e:
         return False, f"{tag} 本地读失败({type(e).__name__}: {e})"
     if sz > _MULTIPART_THRESHOLD:
@@ -6744,11 +6928,12 @@ def _light_check_channel(ch, label):
     # 查不到「状态假成功」存量缺口(状态已记新指纹但 R2 旧/缺, 且该 key 不在 recent changed)。
     # 均匀抽全池样本让旧 key 也被覆盖。
     sample = _uniform_sample(files, _LIGHT_CHECK_SAMPLE)
+    ch_gzip = bool(ch.get("gzip")) and _tradesim_gzip_enabled()
     bad = []
     for f in sample:
         rel = str(f.relative_to(local_dir))
         key = f"{ch['r2_prefix']}/{rel}"
-        ok, why = _light_check_single_file(key, f, f"{label}/{rel}")
+        ok, why = _light_check_single_file(key, f, f"{label}/{rel}", gzip_compress=ch_gzip)
         if not ok:
             bad.append(why)
     if bad:
