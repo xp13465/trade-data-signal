@@ -16,7 +16,7 @@ if str(SCRIPTS) not in sys.path:
 
 import nextday_exec as nex  # noqa: E402
 import sim_file_lock  # noqa: E402
-from broker.base import Fill  # noqa: E402
+from broker.base import Fill, OrderResult  # noqa: E402
 
 DATE = "20260907"
 ETF = "159023"
@@ -26,7 +26,9 @@ PREV = "20260904"
 def _config(tmp_path, **overrides):
     path = tmp_path / "auto_exec.json"
     payload = {"enabled": True, "executor": "sim", "daily_amount_cap": 10000,
-               "max_orders_per_day": 1, "breaker_days": 3, "min_balance": 1000}
+               "max_orders_per_day": 1, "breaker_days": 3, "min_balance": 1000,
+               # R1:持久卖出划断日;需要测「缺失」时显式传 sell_cutoff=None。
+               "sell_cutoff": "20250101"}
     payload.update(overrides)
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
@@ -63,7 +65,8 @@ def test_backfill_prev_submitted_from_position():
                      _base_step(PREV, 5, action="sell", status="pending", sell_date=DATE)]}
     broker = _FakeBroker(positions=[SimpleNamespace(security=ETF, available_amount=8900,
                                                    amount=8900, cost_price=1.12)])
-    n = nex.backfill_prev_submitted(doc, DATE, broker, write=True)
+    n = nex.backfill_prev_submitted(doc, DATE, broker, write=True,
+                                    trading_days=[PREV, DATE])
     assert n == 2
     assert {s["status"] for s in doc["steps"] if s["action"] == "buy"} == {"filled"}
     assert doc["steps"][0]["actual_shares"] == 8900
@@ -75,7 +78,8 @@ def test_backfill_prev_submitted_insufficient_position_keeps_state():
     doc = {"steps": [_base_step(PREV, 1, status="submitted")]}
     broker = _FakeBroker(positions=[SimpleNamespace(security=ETF, available_amount=100,
                                                    amount=100, cost_price=1.12)])
-    assert nex.backfill_prev_submitted(doc, DATE, broker, write=True) == 0
+    assert nex.backfill_prev_submitted(doc, DATE, broker, write=True,
+                                       trading_days=[PREV, DATE]) == 0
     assert doc["steps"][0]["status"] == "submitted"
 
 
@@ -83,7 +87,8 @@ def test_backfill_prev_submitted_dry_run_no_write():
     doc = {"steps": [_base_step(PREV, 1, status="submitted")]}
     broker = _FakeBroker(positions=[SimpleNamespace(security=ETF, available_amount=8900,
                                                    amount=8900, cost_price=1.12)])
-    assert nex.backfill_prev_submitted(doc, DATE, broker, write=False) == 0
+    assert nex.backfill_prev_submitted(doc, DATE, broker, write=False,
+                                       trading_days=[PREV, DATE]) == 0
     assert doc["steps"][0]["status"] == "submitted"
 
 
@@ -119,6 +124,171 @@ def test_sell_cutoff_skips_history_rows(tmp_path):
     assert nex.main(env_args) == 0
     doc = json.loads(steps.read_text(encoding="utf-8"))
     assert doc["steps"][0]["status"] == "pending"  # 历史行不改状态
+
+
+def _sell_env(tmp_path, *, config_overrides=None, sell_date=DATE, status="pending"):
+    """sell 阶段测试环境:临时 steps/config/audit/breaker,全部不触真实数据。"""
+    steps = tmp_path / "steps.json"
+    steps.write_text(json.dumps({"steps": [
+        _base_step(DATE, 5, action="sell", status=status, sell_date=sell_date),
+    ]}), encoding="utf-8")
+    config = _config(tmp_path, **(config_overrides or {}))
+
+    def argv(extra=None):
+        base = ["--stage", "sell", "--date", DATE, "--scenario", "low_open",
+                "--config-path", str(config),
+                "--breaker-path", str(tmp_path / "b.json"),
+                "--audit-path", str(tmp_path / "a.jsonl"),
+                "--steps-path", str(steps),
+                "--plan-path", str(tmp_path / "none.json"),
+                "--mock-state-path", str(tmp_path / "mock.json"),
+                "--trade-dates-path", str(tmp_path / "none.txt"),
+                "--retry-interval-sec", "0"]
+        return base + list(extra or [])
+
+    return steps, config, argv
+
+
+def test_sell_cutoff_from_persistent_config_applies_without_cli(tmp_path):
+    """R1: cutoff 是持久配置,次日 sell 不带命令行参数也不改写历史行。"""
+    steps, _config_path, argv = _sell_env(tmp_path, config_overrides={"sell_cutoff": "20260901"},
+                                          sell_date="20260815")
+    before = steps.read_text(encoding="utf-8")
+    assert nex.main(argv()) == 0
+    assert steps.read_text(encoding="utf-8") == before  # 文件逐字节不变
+    doc = json.loads(steps.read_text(encoding="utf-8"))
+    assert doc["steps"][0]["status"] == "pending"
+
+
+def test_sell_write_mode_without_cutoff_fails_closed(tmp_path, capsys):
+    """R1: 写模式 sell 缺 cutoff → exit 2,绝不按老逻辑吞历史行。"""
+    _steps, _config_path, argv = _sell_env(tmp_path, config_overrides={"sell_cutoff": None},
+                                           sell_date="20260815")
+    assert nex.main(argv()) == 2
+    assert "sell_cutoff" in capsys.readouterr().err
+
+
+def test_sell_cutoff_invalid_cli_format_fails_closed(tmp_path, capsys):
+    """R1: 旧版传 2026-12-03 会 0 条 skip 静默失效;现严格校验 exit 2。"""
+    _steps, _config_path, argv = _sell_env(tmp_path, sell_date="20260815")
+    assert nex.main(argv(["--sell-cutoff", "2026-12-03"])) == 2
+    assert "YYYYMMDD" in capsys.readouterr().err
+
+
+def test_sell_cutoff_invalid_config_fails_closed(tmp_path, capsys):
+    """R1: 配置文件里的非法格式同样 fail-closed。"""
+    _steps, _config_path, argv = _sell_env(tmp_path, config_overrides={"sell_cutoff": "2026123"},
+                                           sell_date="20260815")
+    assert nex.main(argv()) == 2
+    assert "YYYYMMDD" in capsys.readouterr().err
+
+
+def test_backfill_prev_submitted_old_stuck_row_not_backfilled():
+    """R3: 唯一/最新卡单行本身很旧(20260801)→ 不补写、状态保留。"""
+    doc = {"steps": [_base_step("20260801", 1, status="submitted")]}
+    broker = _FakeBroker(positions=[SimpleNamespace(security=ETF, available_amount=8900,
+                                                   amount=8900, cost_price=1.12)])
+    n = nex.backfill_prev_submitted(doc, "20261203", broker, write=True,
+                                    trading_days=["20261130", "20261201", "20261202",
+                                                  "20261203"])
+    assert n == 0
+    assert doc["steps"][0]["status"] == "submitted"
+
+
+def test_backfill_prev_submitted_missing_calendar_no_guess():
+    """R3: 交易日历缺失 → 不补写(fail-safe,不拿自然日窗口猜)。"""
+    doc = {"steps": [_base_step(PREV, 1, status="submitted")]}
+    broker = _FakeBroker(positions=[SimpleNamespace(security=ETF, available_amount=8900,
+                                                   amount=8900, cost_price=1.12)])
+    assert nex.backfill_prev_submitted(doc, DATE, broker, write=True, trading_days=[]) == 0
+    assert doc["steps"][0]["status"] == "submitted"
+
+
+class _SellBroker:
+    """卖出阶段最小 stub:固定持仓 + 预设下单结果/异常(不联网)。"""
+
+    scenario = None
+    price_overrides = None
+
+    def __init__(self, result=None, *, raise_exc=None):
+        self._result = result
+        self._raise = raise_exc
+
+    def positions(self):
+        return [SimpleNamespace(security=ETF, available_amount=8900, amount=8900,
+                                cost_price=1.12)]
+
+    def market_sell(self, security, amount, *, client_order_id=None):
+        if self._raise:
+            raise self._raise
+        assert self._result is not None
+        return self._result
+
+
+def _sell_result(status, **kw):
+    return OrderResult(security=ETF, side="sell", status=status, amount=8900, **kw)
+
+
+def _sell_prices(tmp_path, payload):
+    p = tmp_path / "prices.json"
+    p.write_text(json.dumps({"prices": {ETF: payload}}), encoding="utf-8")
+    return str(p)
+
+
+def test_sell_stage_alerts_on_risk_rejection(tmp_path, monkeypatch, capsys):
+    """R5: 卖出被风控拒绝 → order_failed 告警。"""
+    _steps, _config_path, argv = _sell_env(tmp_path)
+    seen = []
+    monkeypatch.setattr(nex.exec_alerts, "send_event",
+                        lambda kind, **kw: seen.append((kind, kw)) or {"kind": kind})
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SellBroker(_sell_result("filled")))
+    prices = _sell_prices(tmp_path, {"prev_close": 1.123, "tail_price": 1.0, "close": 1.0})
+    assert nex.main(argv(["--prices-json", prices])) == 0
+    assert [k for k, _ in seen] == ["order_failed"]
+    assert seen[0][1]["etf"] == ETF and "风控" in seen[0][1]["detail"]
+    assert "风控拒单" in capsys.readouterr().out
+
+
+def test_sell_stage_alerts_on_rejected_order(tmp_path, monkeypatch):
+    """R5: 券商卖单拒单 → order_failed 告警。"""
+    _steps, _config_path, argv = _sell_env(tmp_path)
+    seen = []
+    monkeypatch.setattr(nex.exec_alerts, "send_event",
+                        lambda kind, **kw: seen.append((kind, kw)) or {"kind": kind})
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SellBroker(
+        _sell_result("rejected", reject_reason="跌停无法卖出")))
+    prices = _sell_prices(tmp_path, {"prev_close": 1.123, "close": 1.2})
+    assert nex.main(argv(["--prices-json", prices])) == 0
+    assert [k for k, _ in seen] == ["order_failed"]
+    assert "卖出拒单" in seen[0][1]["detail"]
+
+
+def test_sell_stage_alerts_on_unfilled_order(tmp_path, monkeypatch):
+    """R5: 市价卖出未成交(次日继续卖)→ order_failed 告警。"""
+    _steps, _config_path, argv = _sell_env(tmp_path)
+    seen = []
+    monkeypatch.setattr(nex.exec_alerts, "send_event",
+                        lambda kind, **kw: seen.append((kind, kw)) or {"kind": kind})
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SellBroker(
+        _sell_result("submitted", filled_amount=0)))
+    prices = _sell_prices(tmp_path, {"prev_close": 1.123, "close": 1.2})
+    assert nex.main(argv(["--prices-json", prices])) == 0
+    assert [k for k, _ in seen] == ["order_failed"]
+    assert "未成交" in seen[0][1]["detail"]
+
+
+def test_sell_stage_alerts_on_exception(tmp_path, monkeypatch):
+    """R5: 卖单客户端异常 → order_failed 告警(不静默)。"""
+    _steps, _config_path, argv = _sell_env(tmp_path)
+    seen = []
+    monkeypatch.setattr(nex.exec_alerts, "send_event",
+                        lambda kind, **kw: seen.append((kind, kw)) or {"kind": kind})
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SellBroker(
+        raise_exc=RuntimeError("boom")))
+    prices = _sell_prices(tmp_path, {"prev_close": 1.123, "close": 1.2})
+    assert nex.main(argv(["--prices-json", prices])) == 0
+    assert [k for k, _ in seen] == ["order_failed"]
+    assert "异常" in seen[0][1]["detail"]
 
 
 def test_executor_file_lock_blocks_second_writer(tmp_path):

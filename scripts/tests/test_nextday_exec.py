@@ -55,6 +55,8 @@ class Env:
         self.config.write_text(json.dumps({
             "enabled": enabled, "executor": "sim", "daily_amount_cap": 10000,
             "max_orders_per_day": 1, "breaker_days": 3, "min_balance": 1000,
+            # R1:sell 写模式要求持久划断日;本套件的历史卖出行均晚于该日。
+            "sell_cutoff": "20260101",
         }), encoding="utf-8")
         doc = {"schema_version": "v1", "steps": step_rows if step_rows is not None else _steps()}
         self.steps.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")

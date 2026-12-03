@@ -105,7 +105,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "fail_threshold": DEFAULT_FAIL_THRESHOLD,
     "limit_pct": 0.10,
     "min_balance": 1000,
+    # 卖出历史划断日(YYYYMMDD,持久配置):启用日写入后每次 sell 都生效。
+    # 早于该日的卖出行永远不执行/不改写(见 stage_sell);缺失时写模式 sell fail-closed。
+    "sell_cutoff": None,
 }
+
+# 昨日 submitted 补写窗口:只回写最近 N 个交易日的行为行(更旧卡单行不猜,见 backfill_prev_submitted)。
+BACKFILL_TRADING_DAY_WINDOW = 2
 
 DEFAULT_CONFIG_PATH = REPO / "data" / "auto_exec.json"
 DEFAULT_BREAKER_PATH = REPO / "data" / "exec_breaker.json"
@@ -162,6 +168,24 @@ _NUMERIC_CONFIG_KEYS = ("daily_amount_cap", "max_orders_per_day", "breaker_days"
                         "fail_threshold", "limit_pct", "min_balance")
 
 
+def _normalize_cutoff(value: Any, *, source: str) -> str | None:
+    """严格校验 YYYYMMDD(8 位数字 + 真实日期);非法 → ConfigError(exit 2)。
+
+    复现:旧版直接做字符串比较,传 ``2026-12-03`` 时 ``sell_date < cutoff`` 恒不成立
+    ⇒ 0 条 skip,历史卖出行静默进入执行(审查 R1)。
+    """
+    if value is None or value == "":
+        return None
+    text = str(value)
+    if len(text) != 8 or not text.isdigit():
+        raise ConfigError(f"{source} 必须是 YYYYMMDD(8 位数字),收到 {value!r}")
+    try:
+        datetime.datetime.strptime(text, "%Y%m%d")
+    except ValueError as exc:
+        raise ConfigError(f"{source} 不是合法日期: {value!r}") from exc
+    return text
+
+
 def load_config(path: Path) -> dict[str, Any]:
     """读总开关配置。fail-closed:
     - 文件损坏/不是 JSON 对象/数值字段类型非法 → ConfigError(exit 2);
@@ -192,6 +216,9 @@ def load_config(path: Path) -> dict[str, Any]:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ConfigError(f"auto_exec 配置 {key} 必须是数值,"
                               f"收到 {type(value).__name__}={value!r}")
+    # R1:卖出划断日是持久配置;非法格式 fail-closed(防字符串比较静默 fail-open)。
+    config["sell_cutoff"] = _normalize_cutoff(config.get("sell_cutoff"),
+                                              source="auto_exec 配置 sell_cutoff")
     return config
 
 
@@ -606,13 +633,18 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
 
 # ---------------------------------------------------------------- stage: confirm
 def backfill_prev_submitted(doc: dict[str, Any], today: str, broker: Any, *,
-                            write: bool) -> int:
+                            write: bool, trading_days: list[str] | None = None,
+                            window: int = BACKFILL_TRADING_DAY_WINDOW) -> int:
     """昨日 submitted/partial 已成交未回写 → 按次日券商持仓对账补写 filled(3a 前置)。
 
     ``today_entrusts/today_trades`` 只覆盖当日,查不到昨日回报;持仓是跨日可见的权威事实:
     上一交易日行为行仍停在 submitted/partial_filled,而券商持仓已达计划份额 ⇒ 视为已成交,
     按持仓成本价补写 filled(附 note 标明来源=持仓对账,价格不是回报原价)。
     持仓不足/无持仓 → 保持原状态不猜(交由人工或后续对账)。
+
+    R3 补写窗口:只处理「最近 N 个交易日(BACKFILL_TRADING_DAY_WINDOW=2)」内的卡单行。
+    唯一/最新卡单行本身很旧(如 20260801)→ 不补写、不改状态,只打日志标注。
+    交易日历缺失 → 不补写(fail-safe,不拿自然日窗口猜)。
     """
     if broker is None:
         return 0
@@ -630,6 +662,16 @@ def backfill_prev_submitted(doc: dict[str, Any], today: str, broker: Any, *,
     # 只看「最近一个仍卡住的买入日」:更早的历史 stuck 行不能用当前持仓来猜(持仓可能属于
     # 后来新的买入),避免把几个月前的 submitted 误补成 filled。
     latest = max(str(st.get("date")) for st in candidates)
+    past = [str(d) for d in (trading_days or []) if str(d) < str(today)]
+    allowed = set(past[-max(1, int(window)):])
+    if not allowed:
+        log(f"[decision] 昨日 submitted 对账: 交易日历缺失/无更早交易日"
+            f"(latest={latest}) → 不补写,保持原状态")
+        return 0
+    if latest not in allowed:
+        log(f"[decision] 昨日 submitted 对账: 最近卡单日 {latest} 早于补写窗口"
+            f" {sorted(allowed)}(最近 {window} 个交易日) → 不补写,保持原状态不猜")
+        return 0
     backfilled = 0
     for st in candidates:
         step_date = str(st.get("date") or "")
@@ -664,7 +706,10 @@ def stage_confirm(args, config, today, doc, plan, broker, prices, *, write: bool
     updated = 0
     # 批 3b 3a 前置: 先把昨日已成交但没回写的 submitted/partial 行补写掉,
     # 避免它们永久卡在 submitted(次日持仓是跨日唯一可核事实)。
-    updated += backfill_prev_submitted(doc, today, broker, write=write)
+    # R3: 只回写最近 N 个交易日内的卡单行(更旧行不猜)。
+    trading_days = load_trading_days(Path(getattr(args, "trade_dates_path", "")))
+    updated += backfill_prev_submitted(doc, today, broker, write=write,
+                                       trading_days=trading_days)
     for etf in _buy_etfs(doc, today):
         step2 = _seq_step(doc, today, etf, 2) or _seq_step(doc, today, etf, 1)
         if step2 is None:
@@ -1031,10 +1076,11 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
         if not sell_date or sell_date > str(today):
             continue  # 未到期(含未来日期)
         if cutoff and sell_date < cutoff:
-            # 批 3b 3a 前置: dry-run 期遗留的过期 pending 卖出行(无真实持仓)不参与真实执行,
-            # 由 --sell-cutoff 启用日划断;这些历史行保持原状,不写 skipped/failed(不改历史)。
+            # 批 3b 3a 前置: dry-run 期遗留的过期 pending 卖出行(无真实持仓)不参与真实执行。
+            # R1: cutoff 是持久配置(auto_exec.json sell_cutoff),每次 sell 都生效;
+            # 早于 cutoff 的卖出行**永不执行/不改写**(不写 skipped/failed,保持原状)。
             log(f"[decision D] skip 历史过期行 {st.get('etf_code')} sell_date={sell_date}"
-                f" < cutoff={cutoff}(--sell-cutoff, 不写状态)")
+                f" < cutoff={cutoff}(持久配置 sell_cutoff, 不写状态)")
             continue
         status = str(st.get("status") or "")
         # 复审 N1:到期日未成交(submitted/partial)不能永久卡单 —— 次日继续卖;
@@ -1087,6 +1133,10 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
             first = sell_failed[0]
             log(f"[decision D] 风控拒单 rule={first.rule} reason={first.reason} → skipped")
             _mark_step(doc, st, "skipped", note=f"卖出风控: {first.reason}", stage="sell")
+            # R5:卖出被风控拒绝必须告警(6 类中的 order_failed,24h dedup)。
+            _alert(args, "order_failed", etf=etf,
+                   detail=f"D+10 卖出被风控拒绝 rule={first.rule} reason={first.reason}"
+                          f"(sell_date={sell_date})")
             continue
 
         # 市价卖出可能部分成交/未成交:剩余份额补卖最多 3 次;未成交分支显式落状态,不静默当成交。
@@ -1140,6 +1190,10 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
             else:
                 _mark_step(doc, st, "submitted", note=f"{failed_reason},次日继续卖",
                            extra={"entrust_no": getattr(last_order, "entrust_no", None)}, stage="sell")
+            # R5:到期卖出未成交(可能跌停/流动性不足)→ 必须告警,不再只留页面/log。
+            _alert(args, "order_failed", etf=etf,
+                   detail=f"D+10 卖出未成交: {failed_reason}(已卖 {total_shares}/{qty} 份,"
+                          f"次日继续卖;sell_date={sell_date})")
         else:
             reason = failed_reason or f"市价卖出未完成: 剩余 {remaining} 份"
             if total_shares > 0:
@@ -1148,6 +1202,9 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
             _mark_step(doc, st, "failed", note=reason,
                        price=(round(total_value / total_shares, 4) if total_shares else None),
                        shares=total_shares or None, stage="sell")
+            # R5:卖出拒单/异常/最终失败 → 6 类中的 order_failed(24h 同键抑制)。
+            _alert(args, "order_failed", etf=etf,
+                   detail=f"D+10 卖出失败: {reason}(sell_date={sell_date})")
     log(f"[summary] stage=sell sold={sold}")
     return 0
 
@@ -1214,7 +1271,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retry-interval-sec", type=float, default=30.0,
                     help="9:15 挂单失败重试间隔秒(测试传 0 免等待)")
     ap.add_argument("--sell-cutoff", default=None, metavar="YYYYMMDD",
-                    help="卖出只处理 sell_date >= 该日的行为行(启用日划断历史过期行,默认不限)")
+                    help="卖出只处理 sell_date >= 该日的行为行;持久值在 auto_exec.json 的 "
+                         "sell_cutoff,本参数仅供一次性覆盖(非法格式 exit 2)")
     ap.add_argument("--baseline-report", action="store_true",
                     help="只读盘点: 打印卖出行到期分布(过期 pending 数等),零写入,供启用前基线确认")
     ap.add_argument("--notify-dry-run", action="store_true",
@@ -1224,7 +1282,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _baseline_report(steps_path: Path, today: str) -> int:
+def _baseline_report(steps_path: Path, today: str, cutoff: str | None = None) -> int:
     """只读盘点卖出行到期分布(启用前基线确认;零写入)。"""
     doc = load_doc(steps_path)
     sells = [st for st in doc.get("steps", [])
@@ -1241,16 +1299,24 @@ def _baseline_report(steps_path: Path, today: str) -> int:
                                  "etf_code": st.get("etf_code"), "status": status,
                                  "seq": st.get("seq")})
     etfs = sorted({str(x.get("etf_code")) for x in expired_open})
+    remaining = [x for x in expired_open
+                 if not cutoff or str(x.get("sell_date") or "") >= str(cutoff)]
     print(json.dumps({
         "steps_path": str(steps_path),
         "today": today,
+        "sell_cutoff": cutoff,
         "sell_rows": len(sells),
         "sell_status": by_status,
         "expired_open_rows": len(expired_open),
         "expired_open_etfs": len(etfs),
         "expired_open_detail": expired_open,
-        "recommend": ("启用日执行 sell 时传 --sell-cutoff <启用日> 划断这些历史行"
-                      if expired_open else "无历史过期行,可直接启用"),
+        "expired_open_after_cutoff": len(remaining),
+        "recommend": ("在 auto_exec.json 持久配置 \"sell_cutoff\": \"<启用日 YYYYMMDD>\""
+                      "(每次 sell 都生效,不是启用日一次性参数)"
+                      if expired_open and not cutoff else
+                      "无历史过期行,可直接启用" if not expired_open else
+                      f"sell_cutoff={cutoff} 已生效:仍有 {len(remaining)} 条过期行 ≥ cutoff,"
+                      f"请人工核对是否真实持仓"),
     }, ensure_ascii=False, indent=1))
     return 0
 
@@ -1268,6 +1334,11 @@ def run(args: argparse.Namespace) -> int:
         raise ConfigError(f"--date 非法(需 YYYYMMDD): {args.date!r}") from exc
 
     config = load_config(config_path)
+
+    # R1: 卖出划断日 = 持久配置 sell_cutoff;命令行参数只作一次性覆盖(同样严格校验)。
+    # 旧实现只在启用日命令行传 cutoff,次日漏传 → 历史卖出行被改写;现每次 sell 都生效。
+    cli_cutoff = _normalize_cutoff(args.sell_cutoff, source="--sell-cutoff")
+    args.sell_cutoff = cli_cutoff if cli_cutoff is not None else config.get("sell_cutoff")
 
     if args.toggle:
         return do_toggle(args, config, config_path, audit_path)
@@ -1293,10 +1364,18 @@ def run(args: argparse.Namespace) -> int:
     broker = None
 
     if getattr(args, "baseline_report", False):
-        return _baseline_report(Path(args.steps_path), args.date)
+        return _baseline_report(Path(args.steps_path), args.date, args.sell_cutoff)
 
     if not args.stage:
         raise ConfigError("需要 --stage 或 --cancel-all/--toggle/--reset-breaker")
+
+    # R1 启用阻塞:写模式 sell 必须有持久 cutoff,否则历史卖出行会被「到期前漏跑也补执行」
+    # 逻辑吞掉并改写(实测 34 行 → 25 failed/9 skipped)。缺配置一律 exit 2,不许静默放行。
+    if args.stage == "sell" and write and not args.sell_cutoff:
+        raise ConfigError(
+            "sell 写模式缺少持久卖出划断日: 请在 auto_exec.json 配置 "
+            '"sell_cutoff": "<启用日 YYYYMMDD>"(或一次性传 --sell-cutoff)。'
+            "早于该日的历史卖出行永不执行/不改写。")
 
     if not config.get("enabled"):
         log("[decision] AUTO_EXEC enabled=false → 只打印将执行动作(零写入/零 order)")
