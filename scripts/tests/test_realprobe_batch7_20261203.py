@@ -247,6 +247,34 @@ def test_config_rejects_inline_secret(tmp_path):
     assert "token_env" in exc_info.value.message
 
 
+@pytest.mark.parametrize("bad_key", ["my_token", "api_key", "apiKey", "pwd", "authorization"])
+def test_config_rejects_secret_like_key_aliases(tmp_path, bad_key):
+    """F4:拒绝键改子串口径(别名也不许把密钥写进文件);token_env 例外已在上面覆盖。"""
+    config_path = _write_config(tmp_path / "exec_real_config.json", **{bad_key: "raw-secret"})
+    with pytest.raises(BrokerError) as exc_info:
+        load_real_config({"EXEC_REAL_CONFIG": str(config_path)})
+    assert exc_info.value.code == "config_invalid"
+    assert bad_key in str(exc_info.value.raw["forbidden"])
+
+
+def test_resolve_rejects_incomplete_or_userinfo_base_url(tmp_path):
+    """F2:base_url 必须完整 http(s)(含主机),且不许内嵌用户名/密码。"""
+    config_path = tmp_path / "none.json"
+    for bad in ("127.0.0.1:1430", "http://", "http://user:pass@127.0.0.1:1430"):
+        env = {
+            "EXEC_REAL_CONFIG": str(config_path),
+            "EXECUTOR_BROKER_URL": bad,
+            "EXECUTOR_BROKER_TOKEN": "tok",
+            "EXECUTOR_BROKER_ACCOUNT": ACCOUNT,
+        }
+        with pytest.raises(BrokerError) as exc_info:
+            resolve_real_credentials(env)
+        assert exc_info.value.code == "config_invalid", bad
+        # 消息不回显具体值(尤其 userinfo 里的密码)。
+        assert "127.0.0.1:1430" not in exc_info.value.message
+        assert "user:pass" not in exc_info.value.message
+
+
 def test_config_invalid_json_is_loud(tmp_path):
     path = tmp_path / "exec_real_config.json"
     path.write_text("{not-json", encoding="utf-8")

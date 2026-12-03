@@ -75,6 +75,32 @@ def test_real_mode_full_env_ready(tmp_path):
     assert out["missing"] == []
 
 
+def test_client_health_rejects_inline_secret_config(tmp_path):
+    """F2:配置文件内联 token 时,即使环境变量齐全,readiness 也必须 FAIL(不得假通过)。"""
+    cfg = tmp_path / "exec_real_config.json"
+    cfg.write_text(json.dumps({"base_url": "http://127.0.0.1:1430",
+                               "token": "raw-secret"}), encoding="utf-8")
+    env = _real_env(tmp_path)
+    env["EXEC_REAL_CONFIG"] = str(cfg)
+    ok, detail = ready.check_client_health(env)
+    assert ok is False, detail
+    assert "config_invalid" in detail
+    out = ready.run("real", env=env)
+    client = next(c for c in out["checks"] if c["name"] == "client_health")
+    assert client["ok"] is False and out["ready"] is False
+
+
+def test_client_health_rejects_base_url_without_scheme(tmp_path):
+    """F2:base_url 缺 http(s) 或多段不完整,readiness 必须发现(与生产 fail-closed 一致)。"""
+    cfg = tmp_path / "exec_real_config.json"
+    cfg.write_text(json.dumps({"base_url": "127.0.0.1:1430",
+                               "token_env": "MY_EXEC_TOKEN"}), encoding="utf-8")
+    env = {"EXEC_REAL_CONFIG": str(cfg), "MY_EXEC_TOKEN": "tok-abc"}
+    ok, detail = ready.check_client_health(env)
+    assert ok is False, detail
+    assert "config_invalid" in detail or "完整的 http(s)" in detail
+
+
 def test_account_rejects_illegal_caps(tmp_path):
     env = _real_env(tmp_path, daily_amount_cap=0, max_orders_per_day=0)
     out = ready.run("real", env=env)

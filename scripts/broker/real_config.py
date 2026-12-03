@@ -33,10 +33,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import io_log
 from .base import BrokerError
 
 CONFIG_PATH_ENV = "EXEC_REAL_CONFIG"
@@ -46,10 +48,9 @@ DEFAULT_TIMEOUT_SEC = 10.0
 MIN_TIMEOUT_SEC = 1.0
 MAX_TIMEOUT_SEC = 120.0
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# 配置文件里出现这些键 = 把密钥写进文件,直接拒绝(不静默丢弃,防"以为存好了")。
-_FORBIDDEN_CONFIG_KEYS = (
-    "token", "access_token", "broker_token", "password", "passwd", "secret", "cookie",
-)
+# 配置文件里出现密钥类键(子串口径:my_token/api_key/apiKey/pwd/authorization 等)
+# = 把密钥写进文件,直接拒绝(不静默丢弃,防"以为存好了")。token_env 是变量名,放行。
+_ALLOWED_SECRET_LIKE_KEY = "token_env"
 
 
 @dataclass(frozen=True)
@@ -151,8 +152,12 @@ def load_real_config(source: Mapping[str, str] | None = None) -> RealExecConfig 
                 f"真实客户端配置应为 JSON 对象: {path}",
                 raw={"path": str(path)},
             )
-        lowered = {str(key).strip().lower() for key in payload}
-        forbidden = sorted(lowered & set(_FORBIDDEN_CONFIG_KEYS))
+        forbidden = sorted({
+            str(key).strip()
+            for key in payload
+            if str(key).strip().lower().replace("-", "_") != _ALLOWED_SECRET_LIKE_KEY
+            and io_log.is_sensitive_key(key)
+        })
         if forbidden:
             raise BrokerError(
                 "config_invalid",
@@ -203,12 +208,21 @@ def resolve_real_credentials(
     cfg = config if config is not None else load_real_config(env)
 
     base_url = str(env.get("EXECUTOR_BROKER_URL") or "").strip() or (cfg.base_url if cfg else "")
-    if base_url and not re.match(r"^https?://", base_url):
-        raise BrokerError(
-            "config_invalid",
-            f"base_url 必须以 http:// 或 https:// 开头,收到 {base_url!r}",
-            raw={"field": "base_url", "value": base_url},
-        )
+    if base_url:
+        parts = urllib.parse.urlsplit(base_url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise BrokerError(
+                "config_invalid",
+                "base_url 必须是完整的 http(s) 地址(含主机,如 http://host:1430);"
+                "为防泄漏具体值不回显",
+                raw={"field": "base_url"},
+            )
+        if parts.username or parts.password:
+            raise BrokerError(
+                "config_invalid",
+                "base_url 不应包含用户名/密码(userinfo);token 请放环境变量,不要拼进地址",
+                raw={"field": "base_url"},
+            )
     base_url = base_url.rstrip("/")
 
     token_env = str(env.get("EXECUTOR_BROKER_TOKEN_ENV") or "").strip() or (cfg.token_env if cfg else "")
