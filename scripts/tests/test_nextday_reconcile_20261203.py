@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """批 4a G13:模拟交易账本 ↔ 券商回报次日对账(nextday_reconcile)。
 
-覆盖(10 类):正常 matched / 部分成交 / 乱序聚合 / 缺回报 block / dry-run 零写 /
+覆盖(12 类):正常 matched / 部分成交 / 乱序聚合 / 缺回报 block / dry-run 零写 /
 导出过滤 / 触发器一致性闸门 / 幂等 / legacy+second_source+no_broker_call 跳过 /
-real 历史日期拒绝 / K>1 歧义 exit 2。
+real 历史日期拒绝 / supersede 链收敛(F4 异价重跑不误判) / 账本歧义判 mismatch /
+券商异常 exit 2 干净报文 / 持仓对账 / dry-run 强制告警打桩 / 新增 CLI 参数。
 
 红线:全部 tmp_path + MockBroker;不发外网、不下真实单、不发通知。
 """
@@ -43,6 +44,7 @@ def _env(tmp_path: Path) -> Namespace:
     }, ensure_ascii=False), encoding="utf-8")
     (data / "trade_dates.txt").write_text("\n".join(DATES) + "\n", encoding="utf-8")
     (data / "prices_buy.json").write_text(json.dumps({"510300": 4.02}), encoding="utf-8")
+    (data / "prices_buy2.json").write_text(json.dumps({"510300": 4.05}), encoding="utf-8")
     etf_db = tmp_path / "etf.db"
     con = sqlite3.connect(etf_db)
     con.execute("CREATE TABLE etf_daily (etf_code TEXT, etf_name TEXT, date TEXT, open REAL,"
@@ -327,14 +329,17 @@ def test_skipped_legacy_second_source_no_broker_call(tmp_path):
     # 空券商账户(新建 state 文件) ⇒ 无委托
     stats = rec.reconcile(_rec_args(a))
     assert stats["ledger_groups"] == 0
-    assert stats["mismatch"] == 0
-    assert stats["skipped"] == {"legacy": 1, "second_source": 1, "no_broker_call": 1}, stats
+    # 三类 skipped 行不会产生成交侧 mismatch;但种子成交在账本里是未平仓持仓,
+    # 空券商账户没有该持仓 ⇒ 持仓层如实报 position_mismatch(不是 skipped 行的锅)。
+    assert set(stats["mismatch_classes"]) == {"position_mismatch"}, stats
+    assert stats["skipped"] == {"legacy": 1, "second_source": 1,
+                                "no_broker_call": 1, "superseded": 0}, stats
 
 
 # ---------------------------------------------------------------------------
-# 11) K>1 歧义:同 (signal_id, side) 两条 realtime 成交 → exit 2
+# 11) 账本歧义:同 (signal_id, side) 两条有效 realtime 成交 → mismatch(不 exit 2)
 # ---------------------------------------------------------------------------
-def test_k_gt_1_ambiguity_exit_2(tmp_path):
+def test_duplicate_effective_fill_is_mismatch_not_exit(tmp_path):
     a = _prep(tmp_path)
     con = db.init_db(a.db)
     try:
@@ -345,13 +350,157 @@ def test_k_gt_1_ambiguity_exit_2(tmp_path):
     try:
         dup = dict(fill)
         dup["fill_id"] = db.stable_id("dupfill")
+        dup["supersedes_fill_id"] = None
         db.insert_or_ignore(con, "sim_trade_fill", dup)
         con.commit()
     finally:
         con.close()
-    with pytest.raises(SystemExit) as exc:
-        rec.reconcile(_rec_args(a))
-    assert exc.value.code == 2
+    stats = rec.reconcile(_rec_args(a))
+    assert stats["mismatch_classes"].get("ledger_duplicate_fill") == 1, stats
+    assert stats["effective_fills"] == 2, stats
+    row = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE stage='reconcile'"
+                   " AND reconcile_status='mismatch'")[0]
+    assert "有效" in row["error_detail"] and "realtime" in row["error_detail"]
+
+
+# ---------------------------------------------------------------------------
+# 11b) 生产同路径:F4 同日异价重跑(buy_fill 改价)后 supersede 链收敛,对账照常跑
+# ---------------------------------------------------------------------------
+def test_f4_price_rework_converges_and_reconciles(tmp_path):
+    a = _prep(tmp_path)
+    a.prices_json = str(Path(a.data_dir) / "prices_buy2.json")
+    second = trig.run_buy_fill(a)
+    assert second["superseded"] == 1, second
+
+    stats = rec.reconcile(_rec_args(a))
+    # 旧 provisional 只计 skipped.superseded,不当作第二条有效成交 ⇒ 不再 exit 2。
+    assert stats["skipped"].get("superseded") == 1, stats
+    assert stats["effective_fills"] == 1, stats
+    assert stats["matched"] == 1, stats
+    # 券商侧旧委托(第一次改价前的真实成交)在账本已无有效成交 → mismatch(不猜)。
+    assert stats["mismatch_classes"].get("broker_trade_ledger_missing") == 1, stats
+    row = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE stage='reconcile'"
+                   " AND reconcile_status='matched'")[0]
+    assert row["fill_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# 11c) 券商异常 → CLI exit 2 干净报文(不 traceback)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("corrupt", ["state_json", "missing_fill_id"])
+def test_broker_error_exit_2_clean_message(tmp_path, capsys, corrupt):
+    a = _prep(tmp_path)
+    if corrupt == "state_json":
+        _state_path(a).write_text("{broken json", encoding="utf-8")
+    else:
+        def _blank(st):
+            st["fills"][0]["fill_id"] = ""
+        _edit_state(a, _blank)
+    rc = rec.main(["--date", "20260106", "--db", a.db, "--log-dir", a.log_dir, "--force"])
+    err = capsys.readouterr().err
+    assert rc == 2, err
+    assert "FAIL" in err and "Traceback" not in err, err
+
+
+# ---------------------------------------------------------------------------
+# 11d) 持仓对账:券商持仓与账本不一致 → position_mismatch
+# ---------------------------------------------------------------------------
+def test_position_mismatch_blocks(tmp_path):
+    a = _prep(tmp_path)
+
+    def _bump(st):
+        st["positions"]["510300"]["amount"] += 100
+
+    _edit_state(a, _bump)
+    stats = rec.reconcile(_rec_args(a))
+    assert stats["positions_checked"] == 1, stats
+    assert stats["mismatch_classes"].get("position_mismatch") == 1, stats
+
+
+# ---------------------------------------------------------------------------
+# 11e) --dry-run 强制告警打桩:即使 EXEC_ALERTS_ENABLED=1 也不真发
+# ---------------------------------------------------------------------------
+def test_dry_run_forces_notify_dry_run(tmp_path, monkeypatch):
+    a = _prep(tmp_path)
+
+    def _shrink(st):
+        st["fills"][0]["amount"] = 1000
+
+    _edit_state(a, _shrink)
+    calls = []
+    monkeypatch.setattr(rec.exec_alerts, "send_event",
+                        lambda kind, **kw: calls.append((kind, kw)) or {"skipped": True})
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    stats = rec.reconcile(_rec_args(a, dry_run=True, notify_dry_run=False))
+    assert stats["mismatch"] >= 1
+    assert calls and all(kw["dry_run"] is True for _kind, kw in calls), calls
+    assert all(a_["skipped"] is True for a_ in stats["alerts"])
+
+
+# ---------------------------------------------------------------------------
+# 11f) 新增 CLI 参数:price-tolerance / include-legacy / steps-mode / report-json
+# ---------------------------------------------------------------------------
+def test_price_tolerance_cli_changes_block_threshold(tmp_path):
+    a = _prep(tmp_path)
+
+    def _px(st):
+        st["fills"][0]["price"] = 4.06  # 约 +1%
+
+    _edit_state(a, _px)
+    s_block = rec.reconcile(_rec_args(a, dry_run=True))
+    assert s_block["mismatch_classes"].get("price_mismatch") == 1, s_block
+    s_warn = rec.reconcile(_rec_args(a, dry_run=True, price_tolerance=0.02))
+    assert s_warn["warn"] == 1 and s_warn["mismatch"] == 0, s_warn
+
+
+def test_include_legacy_flag_pairs_legacy_rows(tmp_path):
+    a = _env(tmp_path)
+    db.init_db(a.db).close()
+    _seed_fill(a.db, tag="legacy", source="realtime", executor="sim",
+               broker_ref=None, with_trigger=False)
+    con = db.init_db(a.db)
+    try:
+        default = rec.collect_ledger(con, "20260106", "sim")
+        legacy = rec.collect_ledger(con, "20260106", "sim", include_legacy=True)
+    finally:
+        con.close()
+    assert default["skipped"]["legacy"] == 1 and not default["groups"]
+    assert legacy["skipped"]["legacy"] == 0 and len(legacy["groups"]) == 1
+
+
+def test_steps_mode_warn(tmp_path):
+    a = _prep(tmp_path)
+    steps = tmp_path / "steps.json"
+    steps.write_text(json.dumps({"steps": [
+        {"date": "20260106", "action": "buy", "etf_code": "510300", "status": "pending"},
+    ]}, ensure_ascii=False), encoding="utf-8")
+    stats = rec.reconcile(_rec_args(a, dry_run=True, steps_mode="warn",
+                                    steps_file=str(steps)))
+    assert stats["steps_warn"] == 1 and stats["mismatch"] == 0, stats
+    row = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE reason='reconcile_steps_warn'")
+    assert not row, "dry-run 不写库"
+
+
+def test_steps_mode_missing_file_is_info(tmp_path):
+    a = _prep(tmp_path)
+    stats = rec.reconcile(_rec_args(a, dry_run=True, steps_mode="warn",
+                                    steps_file=str(tmp_path / "nope.json")))
+    assert stats["skipped"].get("steps_missing") == 1, stats
+
+
+def test_report_json_written_privately_and_static_site_rejected(tmp_path):
+    a = _prep(tmp_path)
+    out = tmp_path / "private" / "reconcile.json"
+    rc = rec.main(["--date", "20260106", "--db", a.db, "--log-dir", a.log_dir,
+                   "--dry-run", "--report-json", str(out)])
+    assert rc == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["effective_fills"] == 1
+
+    rc2 = rec.main(["--date", "20260106", "--db", a.db, "--log-dir", a.log_dir,
+                    "--dry-run", "--report-json",
+                    str(tmp_path / "static-site" / "data" / "leak.json")])
+    assert rc2 == 2
 
 
 # ---------------------------------------------------------------------------
