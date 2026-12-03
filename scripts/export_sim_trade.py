@@ -200,8 +200,9 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
              + ",".join("?" * len(trigger_ids)) + ")")
         trig_status = {r[0]: r[1] for r in con.execute(q, trigger_ids).fetchall()}
     if has_trigger and order_ids:
+        # ① 每单触发计数:排除 stage=reconcile(G13 对账差异行不进公开面, 见 nextday_reconcile.py)。
         q = ("SELECT order_id, COUNT(*) FROM sim_trade_trigger WHERE order_id IN ("
-             + ",".join("?" * len(order_ids)) + ") GROUP BY order_id")
+             + ",".join("?" * len(order_ids)) + ") AND stage != 'reconcile' GROUP BY order_id")
         trig_counts = {r[0]: int(r[1]) for r in con.execute(q, order_ids).fetchall()}
     legacy_order_ids = sorted({r["order_id"] for r in rows
                                if not r["trigger_id"] and r["order_id"]})
@@ -252,8 +253,10 @@ def export_triggers(con, recent: int = 200) -> tuple[list[dict], dict, dict]:
     empty_meta = {"shown": 0, "total": 0, "limit": recent}
     if not _has_table(con, "sim_trade_trigger"):
         return [], empty_meta, {"by_status": {}, "by_executor": {}}
+    # ② 公开列表:排除 stage=reconcile(对账差异是私有面, 只留 DB/私有 JSONL)。
     rows = con.execute(
-        "SELECT * FROM sim_trade_trigger ORDER BY triggered_at DESC, trigger_id DESC LIMIT ?",
+        "SELECT * FROM sim_trade_trigger WHERE stage != 'reconcile'"
+        " ORDER BY triggered_at DESC, trigger_id DESC LIMIT ?",
         (recent,)).fetchall()
     # 公开白名单: 排除未来真实客户端原始报文
     skip = {"request_payload", "response_payload"}
@@ -268,11 +271,15 @@ def export_triggers(con, recent: int = 200) -> tuple[list[dict], dict, dict]:
         item["note"] = _scrub(item.get("note"))
         item["legacy"] = False
         out.append(item)
-    total = con.execute("SELECT COUNT(*) FROM sim_trade_trigger").fetchone()[0]
+    # ③ total / ④ stats 与列表同一口径, 都排除 stage=reconcile。
+    total = con.execute(
+        "SELECT COUNT(*) FROM sim_trade_trigger WHERE stage != 'reconcile'").fetchone()[0]
     by_status = {r[0]: int(r[1]) for r in con.execute(
-        "SELECT status, COUNT(*) FROM sim_trade_trigger GROUP BY status").fetchall()}
+        "SELECT status, COUNT(*) FROM sim_trade_trigger WHERE stage != 'reconcile'"
+        " GROUP BY status").fetchall()}
     by_executor = {r[0]: int(r[1]) for r in con.execute(
-        "SELECT executor, COUNT(*) FROM sim_trade_trigger GROUP BY executor").fetchall()}
+        "SELECT executor, COUNT(*) FROM sim_trade_trigger WHERE stage != 'reconcile'"
+        " GROUP BY executor").fetchall()}
     return out, {"shown": len(out), "total": total, "limit": recent}, {
         "by_status": by_status, "by_executor": by_executor}
 
