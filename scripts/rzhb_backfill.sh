@@ -131,11 +131,41 @@ fi
 echo "-> 重算情绪分 ..." | tee -a "$LOG"
 "$PY" -c "from app.compute import runner; runner.run()" 2>&1 | tee -a "$LOG"
 
+# 3) 兜底/重跑轮防重复部署判断（2026-12-03, docs/ops/lhb-rzhb-guard-20261203.md）
+# 与龙虎榜/期货同模式：再采到同一批数据却无条件重跑全量 export+deploy 会落进其他链的
+#   并发写窗口（且纯属冗余计算）。判据（两条同时成立才跳过；缺一即按原逻辑 deploy）:
+#   A 内容没变 = ①DB 现算 overview 载荷（剔除 collected_at/collect_health/signals_meta
+#                易变字段）与 static-site/data/overview.json 逐字段一致；
+#                ②DB 现算两融指标（func=stock_margin_sse/szse，即 a_fund_margin）日序列与
+#                static-site/data/a-stock-all.json 中同名 metrics[].data 逐位一致
+#                （前端「大盘→A股→资金面」分组图直接渲染该序列，overview 只带 KPI 当日值）;
+#   B 已上线   = deploy_fail_state.json 的 last_success_at 不早于 overview.json 与
+#                a-stock-all.json 的最大 mtime。
+# 逃生: RZHB_DEPLOY_GUARD_DISABLE=1 强制走原逻辑（手工补部署等场景）。
+RUN_DEPLOY=1
+if [ "${RZHB_DEPLOY_GUARD_DISABLE:-}" = "1" ]; then
+  echo "ℹ RZHB_DEPLOY_GUARD_DISABLE=1: 跳过防重复部署判断, 按原逻辑 deploy" | tee -a "$LOG"
+else
+  "$PY" "$REPO/scripts/check_lhb_rzhb_deploy_needed.py" --chain rzhb \
+    --data-dir "$REPO/static-site/data" \
+    --state-file "$REPO/data/deploy_fail_state.json" 2>&1 | tee -a "$LOG"
+  GUARD_RC=${PIPESTATUS[0]}
+  if [ "$GUARD_RC" -eq 0 ]; then
+    echo "→ 本轮无新增可发布两融数据（与已上线产物一致且已成功部署）, 跳过重复 deploy（避免并发写竞态）" | tee -a "$LOG"
+    RUN_DEPLOY=0
+  else
+    echo "→ 两融产物有变化/未确认已上线（判定退出码=${GUARD_RC}）, 按原规则推送 deploy ..." | tee -a "$LOG"
+  fi
+fi
+
 # #149 方案①(2026-10-02): 外层 deploy 锁去掉, deploy.sh 段1 锁外可并发, 段2 git 内部锁串行
-echo "-> 推送 deploy rzhb（export+R2 锁外并发, git 段内部锁串行）..." | tee -a "$LOG"
-bash "$REPO/scripts/deploy.sh" rzhb 2>&1 | tee -a "$LOG"
-DEPLOY_RC=${PIPESTATUS[0]}
-[ "$DEPLOY_RC" -ne 0 ] && echo "✗ deploy 失败 (rc=$DEPLOY_RC)" | tee -a "$LOG"
+DEPLOY_RC=0
+if [ "$RUN_DEPLOY" -eq 1 ]; then
+  echo "-> 推送 deploy rzhb（export+R2 锁外并发, git 段内部锁串行）..." | tee -a "$LOG"
+  bash "$REPO/scripts/deploy.sh" rzhb 2>&1 | tee -a "$LOG"
+  DEPLOY_RC=${PIPESTATUS[0]}
+  [ "$DEPLOY_RC" -ne 0 ] && echo "✗ deploy 失败 (rc=$DEPLOY_RC)" | tee -a "$LOG"
+fi
 
 echo "=== rzhb_backfill.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') deploy=$DEPLOY_RC ===" | tee -a "$LOG"
 exit "$DEPLOY_RC"

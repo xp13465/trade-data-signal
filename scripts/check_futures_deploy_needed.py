@@ -76,11 +76,15 @@ def compare_artifacts(payloads: dict, data_dir: Path) -> list[tuple[str, bool, s
     return results
 
 
-def deployed_after_write(state_file: Path, data_dir: Path) -> tuple[bool, str]:
+def deployed_after_write(state_file: Path, data_dir: Path,
+                         artifacts=ARTIFACTS) -> tuple[bool, str]:
     """B 判据：磁盘产物是否已随一次成功 deploy 上线。
 
     last_success_at（deploy 段2 成功收尾时写入）不早于三件产物最大 mtime
     ⇒ 这版文件已在上线范围内。状态缺失/损坏/时间格式不认识一律判 False（按需部署）。
+
+    `artifacts` 可传（2026-12-03 推广 lhb/rzhb 守卫时复用本函数，传自己的产物清单）；
+    默认值 = 期货三件，行为与引入参数前逐位一致。
     """
     state_path = Path(state_file)
     if not state_path.exists():
@@ -92,7 +96,7 @@ def deployed_after_write(state_file: Path, data_dir: Path) -> tuple[bool, str]:
     except Exception as exc:  # noqa: BLE001
         return False, f"部署状态不可用: {exc}"
     mtimes = []
-    for name in ARTIFACTS:
+    for name in artifacts:
         path = Path(data_dir) / name
         if not path.exists():
             return False, f"产物不存在，无法判断上线状态: {path}"
