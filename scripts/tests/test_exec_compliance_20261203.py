@@ -315,3 +315,71 @@ def test_cli_reset_stop(tmp_path):
     assert rc == 0
     p2 = _policy(tmp_path, clock=clock, rate_per_sec=1.0)
     assert p2.is_stopped() is False
+
+
+# ---------------------------------------------------------------------------
+# 10) 状态文件损坏 → fail-closed(绝不静默重置丢掉 stop / 计数)
+# ---------------------------------------------------------------------------
+def test_corrupt_state_fail_closed_no_silent_reset(tmp_path, capsys):
+    state = tmp_path / "state.json"
+    state.write_text("{not valid json", encoding="utf-8")
+    p = comp.CompliancePolicy(state_path=state, business_date="20261203", rate_per_sec=1.0)
+    with pytest.raises(comp.ComplianceError) as e:
+        p.status()
+    assert e.value.code == "state_corrupt"
+    # 原文件逐字节未动(没被“重置成空状态”覆盖)。
+    assert state.read_text(encoding="utf-8") == "{not valid json"
+
+    rc = comp.main(["--state", str(state), "--status"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "FAIL" in err and "Traceback" not in err, err
+    assert state.read_text(encoding="utf-8") == "{not valid json"
+
+
+# ---------------------------------------------------------------------------
+# 11) --status 默认今天(不再展示空的 business_date="")
+# ---------------------------------------------------------------------------
+def test_cli_status_defaults_to_today(tmp_path, capsys):
+    today = comp._today_str()
+    clock = FakeClock()
+    p = comp.CompliancePolicy(state_path=tmp_path / "state.json", business_date=today,
+                              rate_per_sec=1.0, clock=clock.now, sleep=clock.sleep)
+    p.acquire("buy")
+    rc = comp.main(["--state", str(tmp_path / "state.json"), "--status"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["business_date"] == today
+    assert out["counters"].get("orders") == 1, out
+
+
+# ---------------------------------------------------------------------------
+# 12) CLI --allow-hf:>=15/秒必须显式允许,否则干净报文 exit 2
+# ---------------------------------------------------------------------------
+def test_cli_allow_hf_gate(tmp_path, capsys):
+    assert comp.main(["--state", str(tmp_path / "s.json"), "--status",
+                      "--rate-per-sec", "15"]) == 2
+    err = capsys.readouterr().err
+    assert "allow_hf" in err and "Traceback" not in err, err
+    assert comp.main(["--state", str(tmp_path / "s.json"), "--status",
+                      "--rate-per-sec", "15", "--allow-hf"]) == 0
+
+
+# ---------------------------------------------------------------------------
+# 13) 审计 result 写失败不得掩盖已成功下单结果(记录并降级,不抛 traceback)
+# ---------------------------------------------------------------------------
+class _ResultWriteBoom(comp.AuditLog):
+    def result(self, action, **fields):
+        raise OSError("disk full (simulated)")
+
+
+def test_audit_result_write_failure_degrades_not_raises(tmp_path, capsys):
+    audit = _ResultWriteBoom(tmp_path / "logs" / "exec_audit_20261203.jsonl",
+                             business_date="20261203", executor="real")
+    fake = FakeBroker()
+    broker = comp.ComplianceBroker(fake, policy=None, audit=audit, enforce=False)
+    res = broker.buy("510300", 4.0, 100)  # 不得抛异常
+    assert res.status == "filled" and fake.calls == [("buy", "510300", 4.0, 100)]
+    err = capsys.readouterr().err
+    assert "审计 result 写入失败" in err and "Traceback" not in err, err
+    # intent 仍然写入(两阶段审计的前半段没被降级掉)
+    assert audit.lines()[0]["phase"] == "intent"

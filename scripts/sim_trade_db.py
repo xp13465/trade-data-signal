@@ -191,7 +191,7 @@ CREATE TABLE IF NOT EXISTS sim_trade_trigger (
   schema_version      INTEGER NOT NULL DEFAULT 1, -- 触发器表自身版本 TRIGGER_SCHEMA_VERSION
   strategy            TEXT NOT NULL DEFAULT 'A',
   business_date       TEXT NOT NULL,             -- 触发运行业务日 YYYYMMDD(按日筛选/对账)
-  stage               TEXT NOT NULL,             -- signal/buy_fill/sell_order/settle
+  stage               TEXT NOT NULL,             -- signal/buy_fill/sell_order/settle/reconcile
   action              TEXT NOT NULL,             -- freeze_signal/buy/buy_backfill/buy_confirm/sell/sell_settle
   executor            TEXT NOT NULL DEFAULT 'sim', -- sim/real/dryrun
   signal_id           TEXT,

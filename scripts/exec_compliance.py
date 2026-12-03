@@ -25,8 +25,13 @@
     broker.buy(...)  # 先过限速/stop 检查, 再调 client.buy, 前后各写一条审计
 
 CLI:
-    python3 scripts/exec_compliance.py --status
-    python3 scripts/exec_compliance.py --reset-stop
+    python3 scripts/exec_compliance.py --status            # 默认今天(Asia/Shanghai)
+    python3 scripts/exec_compliance.py --reset-stop        # 人工恢复买入
+    python3 scripts/exec_compliance.py --status --rate-per-sec 15 --allow-hf
+                                                           # 高频参数自检(>=15/秒必须显式 allow_hf)
+
+状态文件损坏时 **fail-closed**:拒绝运行并报 state_corrupt,绝不静默重置(否则会丢掉
+stop 标志/当日计数 = 悄悄关掉合规拦截)。
 """
 from __future__ import annotations
 
@@ -38,8 +43,10 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
+from zoneinfo import ZoneInfo
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -230,10 +237,21 @@ class CompliancePolicy:
             if self.state_path.exists():
                 try:
                     loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        state.update(loaded)
-                except (OSError, ValueError):
-                    state = _fresh_state()
+                except (OSError, ValueError) as exc:
+                    # fail-closed:状态文件损坏时**绝不静默重置**——重置会丢掉 stop 标志与
+                    # 当日撤单计数,等于把合规拦截悄悄关掉。必须人工核验/修复或移走文件。
+                    raise ComplianceError(
+                        "state_corrupt",
+                        f"合规状态文件损坏({self.state_path}): {exc};"
+                        "拒绝继续(fail-closed),请人工核验/修复或移走该文件后再重试",
+                        raw={"state_path": str(self.state_path)}) from exc
+                if not isinstance(loaded, dict):
+                    raise ComplianceError(
+                        "state_corrupt",
+                        f"合规状态文件结构错误(应为 JSON 对象): {self.state_path};"
+                        "拒绝继续(fail-closed)",
+                        raw={"state_path": str(self.state_path)})
+                state.update(loaded)
             yield state
             self.state_path.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True),
                                        encoding="utf-8")
@@ -392,17 +410,25 @@ class ComplianceBroker:
     def _after(self, action: str, result=None, error: Exception | None = None) -> None:
         if not self._audit:
             return
-        if error is not None:
-            self._audit.result(action, status="error", error=str(getattr(error, "code", "")),
-                               detail=_truncate(str(error)))
-            return
-        self._audit.result(
-            action, status=getattr(result, "status", None),
-            broker_order_id=getattr(result, "broker_order_id", None),
-            entrust_no=getattr(result, "entrust_no", None),
-            filled_amount=getattr(result, "filled_amount", None),
-            client_status=getattr(result, "client_status", None),
-            reject_reason=_truncate(getattr(result, "reject_reason", None)))
+        # result 审计写失败发生在「下单已成功/已明确失败」之后:写入失败不能把已经发生的
+        # 委托结果变成异常上抛(调用方可能据此重试 → 重复下单)。记录告警并降级,不静默。
+        try:
+            if error is not None:
+                self._audit.result(action, status="error",
+                                   error=str(getattr(error, "code", "")),
+                                   detail=_truncate(str(error)))
+                return
+            self._audit.result(
+                action, status=getattr(result, "status", None),
+                broker_order_id=getattr(result, "broker_order_id", None),
+                entrust_no=getattr(result, "entrust_no", None),
+                filled_amount=getattr(result, "filled_amount", None),
+                client_status=getattr(result, "client_status", None),
+                reject_reason=_truncate(getattr(result, "reject_reason", None)))
+        except OSError as exc:
+            import sys  # noqa: PLC0415
+            print(f"WARN: 审计 result 写入失败(委托结果已确定, 降级继续, 不重试): {exc}",
+                  file=sys.stderr, flush=True)
 
     def buy(self, security, price, amount, *, client_order_id=None):
         meta = {"security": security, "side": "buy", "price": price, "amount": amount,
@@ -471,7 +497,12 @@ class ComplianceBroker:
             self._after("cancel_all", error=exc)
             raise
         if self._audit:
-            self._audit.result("cancel_all", status="ok", canceled=int(n))
+            try:
+                self._audit.result("cancel_all", status="ok", canceled=int(n))
+            except OSError as exc:
+                import sys  # noqa: PLC0415
+                print(f"WARN: 审计 result 写入失败(撤单已执行, 降级继续): {exc}",
+                      file=sys.stderr, flush=True)
         return n
 
 
@@ -500,24 +531,39 @@ def build_policy(state_path: str | Path, business_date: str,
 # ---------------------------------------------------------------------------
 # CLI:状态查看 / 人工 reset
 # ---------------------------------------------------------------------------
+def _today_str() -> str:
+    return datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="执行合规:状态查看 / 人工 reset-stop")
     ap.add_argument("--state", default=DEFAULT_STATE_PATH, help="合规状态文件")
     ap.add_argument("--status", action="store_true", help="打印当前计数/stop 状态")
     ap.add_argument("--reset-stop", action="store_true", help="人工清除 stop 标志(恢复买入)")
-    ap.add_argument("--date", default="", help="业务日(默认取状态文件最近一日)")
+    ap.add_argument("--date", default=None, help="业务日(默认今天 Asia/Shanghai)")
+    ap.add_argument("--rate-per-sec", type=float, default=DEFAULT_RATE_PER_SEC,
+                    help=f"限速(默认 {DEFAULT_RATE_PER_SEC}/秒;>= {HARD_RATE_LIMIT} 需 --allow-hf)")
+    ap.add_argument("--allow-hf", action="store_true",
+                    help=f"显式允许高频线(rate >= {HARD_RATE_LIMIT}/秒)")
     args = ap.parse_args(argv)
     if not args.status and not args.reset_stop:
         ap.print_help()
         return 2
-    policy = CompliancePolicy(state_path=args.state, business_date=args.date,
-                              rate_per_sec=DEFAULT_RATE_PER_SEC)
-    if args.reset_stop:
-        prev = policy.reset_stop()
-        print(json.dumps({"reset": True, "prev": prev}, ensure_ascii=False))
+    business_date = args.date if args.date is not None else _today_str()
+    try:
+        policy = CompliancePolicy(state_path=args.state, business_date=business_date,
+                                  rate_per_sec=args.rate_per_sec,
+                                  allow_hf=bool(args.allow_hf))
+        if args.reset_stop:
+            prev = policy.reset_stop()
+            print(json.dumps({"reset": True, "prev": prev}, ensure_ascii=False))
+            return 0
+        print(json.dumps(policy.status(), ensure_ascii=False, indent=1))
         return 0
-    print(json.dumps(policy.status(), ensure_ascii=False, indent=1))
-    return 0
+    except ComplianceError as exc:
+        # 状态文件损坏 / 参数超上限等 → 干净报文 exit 2,不 traceback。
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

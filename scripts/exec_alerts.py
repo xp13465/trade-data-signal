@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """exec_alerts.py — 自动/模拟执行链路告警(批 3b G11)。
 
-统一走 ``scripts/notify.py --severe``,不在本模块自建发送通道。6 类事件:
+统一走 ``scripts/notify.py --severe``,不在本模块自建发送通道。7 类事件:
 ``order_failed``(挂单失败) / ``tail_failed``(尾盘兜底失败) / ``breaker``(熔断) /
 ``insufficient_funds``(资金不足) / ``reconcile_mismatch``(对账不一致) /
-``price_unavailable``(实时价失败)。
+``price_unavailable``(实时价失败) / ``compliance_stop``(合规撤单率超限停买)。
 
 四元组声明(#264 包3 件F强约束;登记见 docs/ops/alert-checker-registry-20261015.md):
 - **默认 tier**: critical(``--severe``,立即外发)。

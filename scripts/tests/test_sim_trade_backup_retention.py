@@ -79,6 +79,25 @@ def test_stale_check_silent_without_today():
     assert rc == 0 and not any("落后于上一自然月" in f for f in fails)
 
 
+def test_sim_log_stop_not_masked_by_fresh_audit_logs():
+    """模拟交易日志停写时,即使 exec_audit 还在写,也必须 FAIL(两族分开判)。"""
+    rc, ok, fails = ret.judge(_ev(log_dates=["20260101", "20260201"],
+                                  audit_dates=["20261201", "20261202"]))
+    assert rc == 1
+    assert any("模拟交易日志" in f and "落后于上一自然月" in f for f in fails), fails
+    assert any("exec_audit 日志 月份连续" in line for line in ok), ok
+
+
+def test_audit_gap_fails_separately():
+    rc, _ok, fails = ret.judge(_ev(audit_dates=["20261031", "20261201"]))
+    assert rc == 1 and any("exec_audit 日志 月份断档" in f and "202611" in f for f in fails)
+
+
+def test_no_audit_key_keeps_legacy_behavior():
+    rc, ok, fails = ret.judge(_ev())
+    assert rc == 0 and not fails and len(ok) == 3
+
+
 def test_prev_month_helper():
     assert ret.prev_month("20261203") == "202611"
     assert ret.prev_month("20260105") == "202512"

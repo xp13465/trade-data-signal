@@ -15,6 +15,8 @@
      (缺月 = 周期中间断档, 5 年留存出现黑洞)。一条日志都没有 = FAIL「无日志」。
      且**最新日志月必须 >= 上一自然月**(2026-12-03 F4 补: 只查中间缺月会把「日志整体停写」
      判绿; 停写同样让 5 年留存断档)。
+     **2026-12-03 返修:模拟交易日志与 `exec_audit_*.jsonl` 分开判**——两族日期并集会让
+     「模拟交易日志停写」被「审计日志还在写」掩盖;现在各自查缺月/停写,互不兜底。
   ③ 台账行数单调不减: 最新本地热备 `data/backups/sim_trade_*.db` vs 活库, 5 张表逐表
      `活库 >= 备份`; 备份库比活库多 = 本地丢数据/回滚过, FAIL。无任何本地热备 = FAIL「无备份」。
      语义边界: 只证明「自最近一次热备以来没有变少」, 不是跨全历史的单调证明(历史单调由
@@ -69,17 +71,38 @@ def _counts(db_path: Path) -> dict[str, int | None]:
         con.close()
 
 
-def _log_dates(log_dir: Path) -> list[str]:
-    """日志日期覆盖:模拟交易运行/触发器日志 + 执行合规审计(exec_audit_*, G14)。"""
+def _log_dates(log_dir: Path, patterns: tuple[str, ...] = ("sim_trade_*.jsonl",)) -> list[str]:
+    """按文件族收集日志日期(模拟交易日志与执行合规审计**分开判**,防互相掩盖断档)。"""
     dates = []
     if not log_dir.is_dir():
         return dates
-    paths = list(log_dir.glob("sim_trade_*.jsonl")) + list(log_dir.glob("exec_audit_*.jsonl"))
+    paths = [p for pat in patterns for p in log_dir.glob(pat)]
     for p in paths:
         m = DATE_RE.search(p.name)
         if m:
             dates.append(m.group(1))
     return sorted(set(dates))
+
+
+def _log_layer(dates: list[str], today: str | None, label: str) -> tuple[int, list[str], list[str]]:
+    """单一日志族的连续性判定:无日志/中间缺月/最新月落后 ⇒ FAIL(1),否则 PASS(0)。"""
+    if not dates:
+        return 1, [], [f"{label}: 无日志"]
+    gaps = missing_months(dates)
+    stale = None
+    pm = prev_month(today) if today else None
+    if pm and dates[-1][:6] < pm:
+        stale = (dates[-1][:6], pm)
+    if gaps or stale:
+        fails = []
+        if gaps:
+            fails.append(f"{label} 月份断档: 缺 {','.join(gaps)}"
+                         f"(日志范围 {dates[0]}~{dates[-1]})")
+        if stale:
+            fails.append(f"{label} 最新日志月 {stale[0]} 落后于上一自然月 {stale[1]}"
+                         f"(日志停写? 最新一条 {dates[-1]})")
+        return 1, [], fails
+    return 0, [f"{label} 月份连续: {dates[0][:6]}~{dates[-1][:6]}({len(dates)} 天)"], []
 
 
 def _newest_backup(backup_dir: Path) -> tuple[Path | None, str | None]:
@@ -151,29 +174,21 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
                 if lag > int(ev.get("max_age_days", DEFAULT_MAX_AGE_DAYS)):
                     fails.append(f"R2 最新备份 {dates[-1]} 落后 {lag} 天(阈值 {ev.get('max_age_days')})")
                     rc_r2 = 1
-    # ② JSONL 月份
-    dates = ev.get("log_dates") or []
-    if not dates:
-        fails.append("无日志: data/logs 下没有任何 sim_trade_*.jsonl / exec_audit_*.jsonl")
-        rc_log = 1
-    else:
-        gaps = missing_months(dates)
-        # 2026-12-03 F4 返修: 月份连续只查「最早~最新」之间 ⇒ 日志整体停写(最新月很旧)仍绿。
-        # 现要求「最新日志月 >= 上一自然月」: 任一正常月都应产出日志, 更旧即留存断档。
-        stale = None
-        pm = prev_month(today) if today else None
-        if pm and dates[-1][:6] < pm:
-            stale = (dates[-1][:6], pm)
-        if gaps or stale:
-            if gaps:
-                fails.append(f"JSONL 月份断档: 缺 {','.join(gaps)}(日志范围 {dates[0]}~{dates[-1]})")
-            if stale:
-                fails.append(f"JSONL 最新日志月 {stale[0]} 落后于上一自然月 {stale[1]}"
-                             f"(日志停写? 最新一条 {dates[-1]})")
-            rc_log = 1
+    # ② JSONL 月份(2026-12-03 返修:模拟交易日志与 exec_audit 分开判,防一方停写被
+    # 另一方的日期并集掩盖)。最新日志月必须 >= 上一自然月,更旧即留存断档。
+    sim_dates = ev.get("log_dates") or []
+    rc_log, sim_ok, sim_fails = _log_layer(sim_dates, today, "模拟交易日志")
+    ok.extend(sim_ok)
+    fails.extend(sim_fails)
+    audit_dates = ev.get("audit_dates")
+    rc_audit = 0
+    if audit_dates is not None:
+        if not audit_dates:
+            ok.append("exec_audit 日志: 无(合规链路尚未产生,不计为断档)")
         else:
-            ok.append(f"JSONL 月份连续: {dates[0][:6]}~{dates[-1][:6]}({len(dates)} 天)")
-            rc_log = 0
+            rc_audit, audit_ok, audit_fails = _log_layer(audit_dates, today, "exec_audit 日志")
+            ok.extend(audit_ok)
+            fails.extend(audit_fails)
     # ③ 行数单调
     live, backup = ev.get("live_counts"), ev.get("backup_counts")
     if not ev.get("db_present"):
@@ -199,7 +214,7 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
             rc_cnt = 0
     # 退出码优先级: 确定性失败(1) > 无法判定(2) > 通过(0)。
     # 一层 FAIL + 另一层未知时必须报 1(确有缺失), 不能让「未知」把已知失败盖掉。
-    layers = [rc_r2, rc_log, rc_cnt]
+    layers = [rc_r2, rc_log, rc_audit, rc_cnt]
     rc = 1 if 1 in layers else (2 if 2 in layers else 0)
     return rc, ok, fails
 
@@ -210,7 +225,9 @@ def collect_evidence(repo: Path, *, skip_r2: bool, max_age_days: int, today: str
     backup_dir = repo / "data" / "backups"
     ev = {"today": today, "max_age_days": max_age_days, "db_present": db_path.is_file(),
           "live_counts": {}, "backup_counts": {}, "backup_file": None,
-          "log_dates": _log_dates(log_dir), "r2_keys": None, "r2_error": None}
+          "log_dates": _log_dates(log_dir, ("sim_trade_*.jsonl",)),
+          "audit_dates": _log_dates(log_dir, ("exec_audit_*.jsonl",)),
+          "r2_keys": None, "r2_error": None}
     if ev["db_present"]:
         ev["live_counts"] = _counts(db_path)
     bak, bak_date = _newest_backup(backup_dir)
