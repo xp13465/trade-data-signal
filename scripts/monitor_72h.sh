@@ -421,10 +421,14 @@ if _is_today_trading:
 # ==================== 检查2：上传 R2 各前缀代表性文件 ====================
 
 def curl_json(url, timeout=20):
-    """curl 获取 JSON，返回 (data_dict, error_str)。"""
+    """curl 获取 JSON，返回 (data_dict, error_str)。
+
+    --compressed(2026-12-03 批5 U1): trade_sim 两通道上线 gzip 后, R2 对象带
+    Content-Encoding: gzip; 不带该选项的 curl 不解压 ⇒ json.loads 失败误报上传链路断。
+    """
     try:
         result = subprocess.run(
-            ["/usr/bin/curl", "-sS", "--max-time", str(timeout), url],
+            ["/usr/bin/curl", "-sS", "--compressed", "--max-time", str(timeout), url],
             capture_output=True, text=True, timeout=timeout + 4,
         )
     except subprocess.TimeoutExpired:

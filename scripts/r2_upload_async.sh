@@ -94,6 +94,9 @@ case "$_LOCK_BEAT_MIRROR_SECS" in ''|*[!0-9]*) _LOCK_BEAT_MIRROR_SECS=300 ;; esa
 
 # 加载 .env(PURGE_SECRET 等 Worker 凭证)到环境, 确保手动跑时子进程(upload_r2.py)能读
 # PURGE_SECRET 调 /api/purge-cache 清 edge cache(与 deploy.sh 同款, 防手动触发丢凭证致 purge 失败)。
+# ⚠ R2_TRADESIM_GZIP(trade_sim 上行 gzip 回滚开关)也必须放这里/本链环境: 上传通道与
+#   verify-r2 是同一条链的两个子进程, 开关必须同时作用于两者; 只改一侧会让 verify 按另一种
+#   编码对账整池判不一致并补传回它认为的编码(= 迁移/回滚被悄悄撤销, 见 upload_r2.py 注释)。
 set -a
 [ -f "$GIT_REPO/.env" ] && . "$GIT_REPO/.env"
 [ -f "$REPO/.env" ] && . "$REPO/.env"

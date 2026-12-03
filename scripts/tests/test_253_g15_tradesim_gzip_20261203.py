@@ -191,9 +191,9 @@ def _fake_engine_bits(monkeypatch):
     return sent
 
 
-def _run_engine(local, *, gzip_on):
+def _run_engine(local, *, gzip_on, checkpoint_every=0):
     return ur._incremental_upload(local, ["trade_sim_*.html"], "trade_sim", STATE_NAME,
-                                  label="trade-sim", checkpoint_every=0,
+                                  label="trade-sim", checkpoint_every=checkpoint_every,
                                   resume_on_stale_marker=True, gzip_compress=gzip_on)
 
 
@@ -229,7 +229,14 @@ def test_rollback_gzip_state_to_plaintext_full_once(tmp_path, monkeypatch, capsy
 
 def test_rollback_ignores_complete_checkpoint(tmp_path, monkeypatch, capsys):
     """回滚边界: 明文←gzip 且残留**完整进度**时, 不得走「进度显示全部已上传」提前收口
-    (进度条目来自 gzip 那轮), 必须真重传全部文件。"""
+    (进度条目来自 gzip 那轮), 必须真重传全部文件。
+
+    返修 REV-2(2026-12-03 审查): 原用例写死 checkpoint_every=0 ⇒ 引擎根本不读进度文件,
+    对 `encoding_mismatch ⇒ resumed_rels=set()` 这条守卫零判别力(删掉守卫测试照样绿)。
+    现改用生产口径 checkpoint_every=5, 且进度写成**旧版格式(无 encoding 字段)** —— 这是
+    仍需该守卫兜底的兼容路径(新版进度由 encoding 字段过滤先行拦截)。变异验证: 删除
+    `if encoding_mismatch: resumed_rels = set()` 后本用例必须红(实传 0 + 进度显示全部)。
+    """
     static, state = _mk_state_tree(tmp_path, monkeypatch, encoding="gzip")
     stem = STATE_NAME.replace("_state.json", "")
     data = tmp_path / "data"
@@ -237,16 +244,98 @@ def test_rollback_ignores_complete_checkpoint(tmp_path, monkeypatch, capsys):
     files = {p.name: _md5(p.read_bytes()) for p in static.glob("trade_sim_*.html")}
     (data / f"{stem}_ckpt.json").write_text(
         json.dumps({"version": 1, "updated_at": "x", "count": len(files),
-                    "files": files}),
+                    "files": files}),   # 无 encoding 字段 = 旧版进度
         encoding="utf-8")
     sent = _fake_engine_bits(monkeypatch)
-    ok, total, failed, _keys = _run_engine(static, gzip_on=False)
+    ok, total, failed, _keys = _run_engine(static, gzip_on=False, checkpoint_every=5)
     out = capsys.readouterr().out
     assert (ok, total, failed) == (3, 3, [])
     assert len(sent) == 3, "编码迁移不许被旧进度剔空"
     assert "进度显示全部" not in out
     st = json.loads(state.read_text(encoding="utf-8"))
     assert "encoding" not in st
+
+
+def test_rollback_ignores_checkpoint_from_other_encoding(tmp_path, monkeypatch, capsys):
+    """返修 REV-1b: 「gzip 迁移轮被 kill(状态仍是 identity)+ 切回明文」的**串行**场景。
+
+    此时 want==state(都 identity) ⇒ encoding_mismatch 不触发, 唯一防线 = checkpoint 里
+    记录的存储编码: 那份进度是 gzip 迁移轮留下的(文件在 R2 上是 gzip), 目标是明文 ⇒
+    必须整份忽略并全量重传, 不许「进度显示全部已上传」实传 0(否则 state 谎称 identity
+    而 R2 是 gzip)。变异验证: 删掉进度编码过滤后本用例变红。
+    """
+    static, state = _mk_state_tree(tmp_path, monkeypatch, encoding=None)   # 状态=identity
+    stem = STATE_NAME.replace("_state.json", "")
+    data = tmp_path / "data"
+    (data / f"{stem}_uploading.marker").write_text("x pid=1", encoding="utf-8")
+    files = {p.name: _md5(p.read_bytes()) for p in static.glob("trade_sim_*.html")}
+    (data / f"{stem}_ckpt.json").write_text(
+        json.dumps({"version": 1, "updated_at": "x", "encoding": "gzip",
+                    "count": len(files), "files": files}),
+        encoding="utf-8")
+    sent = _fake_engine_bits(monkeypatch)
+    ok, total, failed, _keys = _run_engine(static, gzip_on=False, checkpoint_every=5)
+    out = capsys.readouterr().out
+    assert (ok, total, failed) == (3, 3, [])
+    assert len(sent) == 3, "另一编码轮的进度不得当本轮已传"
+    assert "进度显示全部" not in out
+    assert "进度来自另一存储编码" in out
+    st = json.loads(state.read_text(encoding="utf-8"))
+    assert "encoding" not in st
+
+
+@pytest.mark.parametrize("from_encoding,gzip_on,expect_encoding", [
+    (None, True, "gzip"),      # 明文→gzip 首轮迁移
+    ("gzip", False, None),     # gzip→明文 回滚轮
+])
+def test_sunday_daytime_encoding_migration_not_deferred(
+        tmp_path, monkeypatch, capsys, from_encoding, gzip_on, expect_encoding):
+    """返修 REV-1a: 周日白天禁窗(8:00-23:00)遇编码迁移 ⇒ 不许走「full 延后」分支。
+
+    旧行为: 延后到平日增量(内容未变 ⇒ 实传 0), 但收尾 _save_state 仍写目标编码 ⇒
+    state 谎报「R2 已全部换成新编码」(同链 verify-r2 误判大量不一致 + 补传)。现口径:
+    迁移轮一次跑完, 账目与 R2 一致。变异验证: 去掉延后条件里的 `not encoding_mismatch`
+    后本用例变红(实传 0)。
+    """
+    monkeypatch.setenv("R2_NOW_OVERRIDE", "2026-11-01T12:00:00")   # 周日 12:00(禁窗内)
+    static, state = _mk_state_tree(tmp_path, monkeypatch, encoding=from_encoding)
+    sent = _fake_engine_bits(monkeypatch)
+    ok, total, failed, _keys = _run_engine(static, gzip_on=gzip_on)
+    out = capsys.readouterr().out
+    assert (ok, total, failed) == (3, 3, [])
+    assert len(sent) == 3, "编码迁移轮不得被周日白天延后成增量(实传 0 = state 谎报)"
+    assert "存储编码迁移全量" in out
+    # 不得出现延后分支的实际动作(⏸ 日志 / 「改按平日增量逻辑走」); 迁移说明文字里
+    # 「不参与周日白天 full 延后」是解释性表述, 不在此限。
+    assert "⏸" not in out and "改按平日增量逻辑走" not in out
+    st = json.loads(state.read_text(encoding="utf-8"))
+    assert st.get("encoding") == expect_encoding
+
+
+def test_checkpoint_records_encoding(tmp_path, monkeypatch):
+    """返修 REV-1b: 进度落盘必须带 encoding(读回才能识别「另一编码轮」的进度)。"""
+    static, _state = _mk_state_tree(tmp_path, monkeypatch, encoding=None, n=6)
+    stem = STATE_NAME.replace("_state.json", "")
+    ck = tmp_path / "data" / f"{stem}_ckpt.json"
+    seen = {}
+
+    def _fake_upload(local_dir, _patterns, prefix, only_files=None, on_success=None,
+                     verify_etag=False, gzip_compress=False):
+        files = sorted(Path(f) for f in (only_files or []))
+        for f in files:
+            rel = str(f.relative_to(local_dir))
+            if on_success is not None:
+                on_success(f, rel)
+            if ck.exists() and "encoding" not in seen:
+                seen["encoding"] = json.loads(ck.read_text(encoding="utf-8")).get("encoding")
+        return len(files), len(files), [], [f"{prefix}/x" for _ in files]
+
+    monkeypatch.setattr(ur, "_upload_glob", _fake_upload)
+    monkeypatch.setattr(ur, "_backup_overwritten_keys", lambda *a, **k: (0, 0, 0, []))
+    ur._incremental_upload(static, ["trade_sim_*.html"], "trade_sim", STATE_NAME,
+                           label="trade-sim", checkpoint_every=5,
+                           resume_on_stale_marker=True, gzip_compress=True)
+    assert seen.get("encoding") == "gzip", f"进度落盘缺 encoding 字段: {seen}"
 
 
 def test_sunday_full_with_gzip_state_still_full(tmp_path, monkeypatch, capsys):

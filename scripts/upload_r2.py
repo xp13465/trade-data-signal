@@ -1166,6 +1166,11 @@ def _infer_content_type(key):
 # 回滚开关: R2_TRADESIM_GZIP=0(或 false/no/off) ⇒ 两通道回到原样明文上传。
 #   状态清单里 encoding 字段与目标编码不符时, 下次上传自动整轮迁移(明文↔gzip 各一次),
 #   不需要人工清状态文件。
+#   ⚠ 操作口径(2026-12-03 审查 REV-1 运营项): 该开关必须**同时**作用于 upload 与 verify-r2
+#   两个进程(同一条 deploy/r2_upload_async 链, 同一份 .env/环境变量)。verify-r2 的
+#   `_check` / `_light_check_single_file` 按运行时 `_tradesim_gzip_enabled()` 判定对账编码:
+#   只给 upload 开而 verify 没开(或反过来), verify 会把整池判为不一致 → 自动补传回它认为
+#   的编码 = 悄悄把迁移/回滚撤销, 并触发「R2 可能被异源覆盖」误报。
 def _tradesim_gzip_enabled():
     v = (os.environ.get("R2_TRADESIM_GZIP", "1") or "").strip().lower()
     return v not in ("0", "false", "no", "off")
@@ -2414,7 +2419,7 @@ def _phase_timing(label, phase, started_at, extra=""):
 
 
 def _read_checkpoint(ckpt_path):
-    """读分片续传进度文件, 返回 (files_map, readable)。**不打印**(调用方按场景决定是否发声)。
+    """读分片续传进度文件, 返回 (files_map, readable, encoding)。**不打印**(调用方按场景发声)。
 
     readable 语义:
       - True  + 非空 dict ⇒ 有可用进度;
@@ -2423,17 +2428,22 @@ def _read_checkpoint(ckpt_path):
     调用方约定(#360): marker 残留时 readable=False **必须退全量**(fail-closed),
     不许把「读失败」当「空进度」静默续传 —— 空集与全量在本引擎等价安全, 但一旦将来
     有人在这里加「按空集跳过」的分支就会变成漏传, 所以损坏必须能被识别出来。
+
+    encoding(2026-12-03 G15 返修 REV-1b): 进度条目的「R2 实际存储编码」。无该字段(旧版进度)
+    ⇒ None, 由调用方按通道兼容: 明文通道视同 identity; gzip 通道或编码迁移轮无从判定,
+    一律忽略旧进度重传(宁重传, 不可把另一种编码的已传文件当本轮已传)。
     """
     try:
         with open(ckpt_path, "r", encoding="utf-8") as f:
             st = json.load(f)
         if not isinstance(st, dict) or not isinstance(st.get("files"), dict):
-            return {}, False
-        return st["files"], True
+            return {}, False, None
+        enc = st.get("encoding")
+        return st["files"], True, (enc if isinstance(enc, str) else None)
     except FileNotFoundError:
-        return {}, True
+        return {}, True, None
     except (OSError, ValueError):
-        return {}, False
+        return {}, False, None
 
 
 def _prioritize_changed(changed, local_dir, priority_rels):
@@ -2468,7 +2478,11 @@ force_verify_fn=None, confirmed_out=None,
       - 首跑/状态缺失或损坏 -> 自动退化全量; 每周日强制全量一次(防 R2 侧对象丢失/状态漂移);
         **例外(#253-c1)**: trade-sim / trade-sim-json / index 三通道的周日 full 落在白天禁窗
         (8:00-23:00)时延后到夜间/次日凌晨轮(白天轮走平日增量; 00:00-07:59 与 ≥23:00 放行 full),
-        见本函数上方 _NIGHT_FULL_DEFER_CHANNELS 注释;
+        见本函数上方 _NIGHT_FULL_DEFER_CHANNELS 注释; **编码迁移轮不延后**(REV-1a, 见下);
+      - 存储编码(G15 2026-12-03): 状态清单与 checkpoint 都带 encoding 字段;
+        「切开关 / 迁移轮被 kill 后切开关」等编码不一致场景一律忽略旧进度整轮重传,
+        状态只在**目标编码整轮成功**后才改写 encoding(迁移轮亦不参与周日白天延后),
+        杜绝「state 已写新编码、R2 仍是旧编码」的谎报;
       - 增量 0 待传=正常完成(不报错, 防 deploy 把「今天没变化」当失败告警);
       - 状态只在全部上传成功后 tmp+os.replace 原子写; 部分失败保持旧状态下次重传面更大
         —— 失败方向宁多传不漏传;
@@ -2605,17 +2619,38 @@ force_verify_fn=None, confirmed_out=None,
     ckpt_path = None
     ckpt_files = {}
     ckpt_readable = True
+    ckpt_encoding = None          # 进度条目对应的 R2 存储编码(None=旧版进度无字段)
+    ckpt_encoding_ignored = False  # 进度编码与本次目标不符 ⇒ 已丢弃(日志/告警用)
     if checkpoint_every > 0:
         ckpt_path = state_path.with_name(state_name.replace("_state.json", "_ckpt.json"))
-        ckpt_files, ckpt_readable = _read_checkpoint(ckpt_path)
+        ckpt_files, ckpt_readable, ckpt_encoding = _read_checkpoint(ckpt_path)
+        if ckpt_files:
+            # G15 返修 REV-1b(2026-12-03): 进度只对「同一存储编码」有效。
+            # 旧版进度无 encoding 字段: 明文通道按 identity 兼容(gzip_compress=False 且
+            # 无迁移 ⇒ 状态与进度都来自明文轮, 续传安全); gzip 通道/迁移轮无从判定,
+            # 忽略并重传 —— 否则「gzip 迁移轮被 kill + 切回明文」时状态仍是 identity、
+            # 目标也是 identity(want==state, 不触发 encoding_mismatch), 但进度里那些文件
+            # 在 R2 上其实是 gzip, 会被当成「已上传」提前收口(实传 0)。
+            if ckpt_encoding is None:
+                if gzip_compress or encoding_mismatch:
+                    ckpt_encoding_ignored = True
+                    ckpt_files = {}
+                else:
+                    ckpt_encoding = "identity"
+            elif ckpt_encoding != want_encoding:
+                ckpt_encoding_ignored = True
+                ckpt_files = {}
     # 指纹与当前仍一致 ⇒ 该文件在中断那轮确实 PUT 成功且 ETag 对账过(_upload_glob 的
     # on_success 只在成功分支回调), 可以放心从待传清单剔除。
+    # (ckpt_files 已在上面按存储编码过滤: 编码不符的旧进度已丢弃。)
     resumed_rels = {rel for rel, md5 in ckpt_files.items()
                     if rel in sigs and md5 == sigs[rel]["md5"]
                     and not _protected_key(f"{r2_prefix}/{rel}")}
     # 存储编码迁移(明文↔gzip)是**全部文件都要重传**的一轮: 进度里同指纹的条目来自
     # 另一种编码的那一轮, 不能当「本轮已传」。否则切开关时若残留完整进度, 会走
     # 「进度显示全部已上传完成」提前收口, 实际 R2 仍是旧编码对象而状态被改成新编码。
+    # 主要防线已是 checkpoint 的 encoding 字段过滤(上方); 这里保留一层, 兜「旧版进度
+    # 无 encoding 字段 + 明文通道」这种兼容路径(见上方 ckpt_encoding is None 分支)。
     if encoding_mismatch:
         resumed_rels = set()
     marker_stale = marker_path.exists()
@@ -2638,6 +2673,11 @@ force_verify_fn=None, confirmed_out=None,
             print(f"[{label}] ⚠ 检测到上次上传未正常结束({marker_path.name}), "
                   f"有可用进度 {_ckpt_usable_n} 个, 但今天是周日 → 仍强制全量"
                   f"(周日每周一次的全量校验, 不给续传开口子)")
+        elif ckpt_encoding_ignored and resume_on_stale_marker:
+            print(f"[{label}] ⚠ 检测到上次上传未正常结束({marker_path.name}), "
+                  f"进度来自另一存储编码({ckpt_encoding or '未知(旧版进度)'} != 目标 "
+                  f"{want_encoding}) → 已忽略旧进度, 强制全量重传(防把另一种编码的已传"
+                  f"文件当本轮已传, fail-closed)")
         elif resume_on_stale_marker:
             print(f"[{label}] ⚠ 检测到上次上传未正常结束({marker_path.name}), 无可用进度"
                   f"({'进度文件损坏/不可读' if not ckpt_readable else '无进度文件'}), "
@@ -2667,14 +2707,21 @@ force_verify_fn=None, confirmed_out=None,
         mode = "增量"
     if encoding_mismatch:
         print(f"[{label}] 状态存储编码 {state_encoding} != 目标 {want_encoding} "
-              f"(R2_TRADESIM_GZIP 切换) → 本轮整轮迁移(仅一次, 之后回到增量)")
+              f"(R2_TRADESIM_GZIP 切换) → 本轮整轮迁移(仅一次, 之后回到增量); "
+              f"迁移轮不参与周日白天 full 延后(码状态必须与 R2 一次对齐, 延后会留下"
+              f"「state 已改、R2 仍是旧编码」的谎报)")
     if force_full:
         changed = list(all_json)
 
     # #253-c1: 周日白天禁窗(8:00-23:00)这三通道的 full 延后到夜间/次日凌晨轮(常量注释见本函数上方)。
     # 覆盖「周日强制全量」与「上次上传中断强制全量(marker 残留)」两种 full 来源(任务书口径);
     # 首次/无状态全量(old_files 空)不延后 —— 它走 export-guard L3 拦截 + 告警原路, 保持原状。
-    if (force_full and old_files and today_weekday == 6
+    # G15 返修 REV-1a: **编码迁移轮(encoding_mismatch)也不延后** —— 延后分支
+    # 会走平日增量(只传内容变化文件), 但收尾 _save_state 仍会写目标编码 ⇒ state 谎报
+    # 「R2 已全部换成新编码」而实际只换了少数, 同链 verify-r2 会误判大量不一致并补传。
+    # 迁移体积可控(gzip 首轮 ~20/49MiB; 回滚到明文 ~205/378MB, 手工触发的低频事件),
+    # 一次跑完换账目一致, 优先于白天禁窗。
+    if (force_full and old_files and today_weekday == 6 and not encoding_mismatch
             and _NIGHT_FULL_DEFER_FROM_HOUR <= now.hour < _NIGHT_FULL_DEFER_HOUR
             and label in _NIGHT_FULL_DEFER_CHANNELS):
         print(f"[{label}] ⏸ 周日白天({_NIGHT_FULL_DEFER_FROM_HOUR}:00-{_NIGHT_FULL_DEFER_HOUR}:00)"
@@ -2828,8 +2875,11 @@ force_verify_fn=None, confirmed_out=None,
             tmp = ckpt_path.with_name(ckpt_path.name + f".tmp.{os.getpid()}")
             try:
                 with open(tmp, "w", encoding="utf-8") as f:
+                    # encoding(2026-12-03 G15 返修 REV-1b): 记录本轮实际存储编码, 读回时
+                    # 与目标编码不符 ⇒ 旧进度整份忽略重传(见 _read_checkpoint 调用处)。
                     json.dump({"version": 1,
                                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                               "encoding": want_encoding,
                                "count": len(done_map),
                                "files": done_map}, f, ensure_ascii=False, sort_keys=True)
                     f.flush()
