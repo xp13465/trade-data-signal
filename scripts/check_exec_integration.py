@@ -175,9 +175,17 @@ def resolve_args(args: argparse.Namespace, env: dict[str, str] | None = None) ->
     if not base_url:
         raise BrokerError("config_missing", "缺 --base-url / EXECUTOR_BROKER_URL / 配置文件 base_url",
                           raw={"missing": ["base_url"]})
-    if not base_url.startswith(("http://", "https://")):
-        raise BrokerError("config_invalid", f"--base-url 必须以 http:// 或 https:// 开头: {base_url!r}",
-                          raw={"base_url": base_url})
+    # 与 real_config.resolve_real_credentials 同口径:必须是完整 http(s) 地址;
+    # 错误消息**不回显具体值**(防 --base-url 里夹带 user:pass 之类泄漏到报告/日志)。
+    parts = urllib.parse.urlsplit(base_url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise BrokerError("config_invalid",
+                          "--base-url 必须是完整的 http(s) 地址(含主机,如 http://host:1430)",
+                          raw={"field": "base_url"})
+    if parts.username or parts.password:
+        raise BrokerError("config_invalid",
+                          "--base-url 不应包含用户名/密码(userinfo);token 请放环境变量",
+                          raw={"field": "base_url"})
 
     token_env = (args.token_env or source.get("EXECUTOR_BROKER_TOKEN_ENV") or "").strip() \
         or (config.token_env if config else "") or "EXECUTOR_BROKER_TOKEN"

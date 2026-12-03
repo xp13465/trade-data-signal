@@ -759,6 +759,33 @@ def test_cei_missing_token_exits_2(stub, tmp_path, monkeypatch, capsys):
     assert report["error_kind"] == "config_missing"
 
 
+def test_cei_cli_rejects_base_url_userinfo_without_echo(tmp_path, capsys):
+    """F1 残留:配置失败出口对 --base-url 里的 user:pass 不得原样回显(CLI 级)。
+
+    resolve_args 在触网前即以 config_invalid 拒绝 userinfo,JSON/文本都不含明文。
+    """
+    argv = _base_args("ftp://user:pass@127.0.0.1:1430", tmp_path / "logs")
+    rc = cei.main(argv)
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert rc == 2
+    assert report["ok"] is False
+    assert report["error_kind"] == "config_invalid"
+    assert "user:pass" not in out
+    assert "pass" not in report["error"]
+
+
+def test_cei_cli_rejects_base_url_without_scheme(tmp_path, capsys):
+    """缺 scheme 也在触网前拒绝,错误消息不回显原始值。"""
+    argv = _base_args("127.0.0.1:1430/user:pass", tmp_path / "logs")
+    rc = cei.main(argv)
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert rc == 2
+    assert report["error_kind"] == "config_invalid"
+    assert "127.0.0.1" not in out and "user:pass" not in out
+
+
 def test_cei_help_text_mentions_safety():
     text = cei.build_parser().format_help()
     assert "allow-order" in text
