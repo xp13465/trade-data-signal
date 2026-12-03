@@ -94,12 +94,40 @@ if [ "$COLLECT_RC" -ne 0 ]; then
   exit 0
 fi
 
-# 2) 有新数据 -> 推送（#149 方案① 2026-10-02: 外层 deploy 锁已去掉, deploy.sh 段1 锁外可并发,
+# 2) 兜底轮防重复部署判断（2026-12-03, docs/ops/futures-fallback-skip-deploy-20261203.md）
+# 病灶: 12-02 21:20 兜底轮在主跑 19:45 已成功部署后**再次**采到同一批数据并无条件重跑
+#   deploy（全量重算 index + 全站 export）,运行期与 turnover/fund_nav 自愈并发写同一批
+#   static-site/data 产物 ⇒ 复检 track_score_map_vs_index 报 1364 对不一致, deploy 中止。
+# 判据（两条同时成立才跳过；缺一即按原逻辑 deploy, fail-safe）:
+#   A 内容没变 = DB 现算的期货三件产物载荷与 $REPO/static-site/data 已生成产物逐字段一致;
+#   B 已上线   = deploy_fail_state.json 的 last_success_at 不早于三件产物 mtime
+#                （堵住「export 写完但 git push 失败」也满足 A 的洞）。
+# 逃生: FUTURES_DEPLOY_GUARD_DISABLE=1 强制走原逻辑（手工补部署等场景）。
+RUN_DEPLOY=1
+if [ "${FUTURES_DEPLOY_GUARD_DISABLE:-}" = "1" ]; then
+  echo "ℹ FUTURES_DEPLOY_GUARD_DISABLE=1: 跳过兜底防重复部署判断, 按原逻辑 deploy" | tee -a "$LOG"
+else
+  "$PY" "$REPO/scripts/check_futures_deploy_needed.py" \
+    --data-dir "$REPO/static-site/data" \
+    --state-file "$REPO/data/deploy_fail_state.json" 2>&1 | tee -a "$LOG"
+  GUARD_RC=${PIPESTATUS[0]}
+  if [ "$GUARD_RC" -eq 0 ]; then
+    echo "→ 兜底轮无新增可发布期货数据（与已上线产物一致且已成功部署）, 跳过重复 deploy（避免并发写竞态）" | tee -a "$LOG"
+    RUN_DEPLOY=0
+  else
+    echo "→ 期货产物有变化/未确认已上线（判定退出码=${GUARD_RC}）, 按原规则推送 deploy ..." | tee -a "$LOG"
+  fi
+fi
+
+# 有新数据时推送（#149 方案① 2026-10-02: 外层 deploy 锁已去掉, deploy.sh 段1 锁外可并发,
 # 段2 git 由 deploy.sh 内部自持 /tmp/trade_deploy.lock 串行化; 不再排队等锁超时跳过)
-echo "-> 推送 deploy futures（export+R2 锁外并发, git 段内部锁串行）..." | tee -a "$LOG"
-bash "$REPO/scripts/deploy.sh" futures 2>&1 | tee -a "$LOG"
-DEPLOY_RC=${PIPESTATUS[0]}
-[ "$DEPLOY_RC" -ne 0 ] && echo "✗ deploy 失败 (rc=$DEPLOY_RC)" | tee -a "$LOG"
+DEPLOY_RC=0
+if [ "$RUN_DEPLOY" -eq 1 ]; then
+  echo "-> 推送 deploy futures（export+R2 锁外并发, git 段内部锁串行）..." | tee -a "$LOG"
+  bash "$REPO/scripts/deploy.sh" futures 2>&1 | tee -a "$LOG"
+  DEPLOY_RC=${PIPESTATUS[0]}
+  [ "$DEPLOY_RC" -ne 0 ] && echo "✗ deploy 失败 (rc=$DEPLOY_RC)" | tee -a "$LOG"
+fi
 
 echo "=== futures_backfill.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') deploy=$DEPLOY_RC ===" | tee -a "$LOG"
 
