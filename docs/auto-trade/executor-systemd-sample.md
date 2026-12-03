@@ -1,4 +1,4 @@
-# 自动执行器 / 到期提醒 systemd 单元样本(批 3b,**不安装**)
+# 自动执行器 / 到期提醒 systemd 单元样本(批 3b 建立,批 6 补安装清单;**仍未安装**)
 
 > 用途:批 3b 只产出样本与安装步骤,供主控验收后单独走 ops 步骤安装。
 > **本批红线**:不装生产 timer、不接真实券商客户端、不发真实通知;`data/auto_exec.json`
@@ -39,6 +39,21 @@
 5. 通知默认关闭:需要真实告警时显式 `EXEC_ALERTS_ENABLED=1`(见 `scripts/exec_alerts.py`)。
 6. 装 timer 前核对与盘后任务时点不撞(§14:15:35/16:00/17:50/20:35/22:00 等),并跑
    `systemd-analyze verify` 逐单元校验。
+
+### 0.1 安装前检查清单(逐项打勾;本次**未安装**,仅清单)
+
+| # | 检查项 | 命令 / 证据 | 期望 | 本次状态 |
+|---|---|---|---|---|
+| 1 | 代码已合 main 且云上已同步 | `git log origin/main -1`;云上 `git rev-parse HEAD` | 含执行器/适配层/对账/合规代码 | 待主控 merge |
+| 2 | 计划/步骤数据就绪 | `ls -l static-site/data/nextday_plan.json auto_trade_steps.json`;22:30 生成成功 | 当日文件存在且日期正确 | 未安装,未核 |
+| 3 | readiness mock 全绿 | `python3 scripts/check_exec_ready.py --mode mock` | rc=0,ready=True | 已有单测;装载前复跑 |
+| 4 | readiness real 缺项 fail-closed | `python3 scripts/check_exec_ready.py --mode real` | rc=2 并列缺项(未接线前必须失败) | 预期 rc=2 |
+| 5 | mock 5 日全链演练 PASS | `exec_dryrun_report.md` §2 命令 | `all_ok=True` | 2026-12-03 PASS |
+| 6 | 总开关默认关 | `data/auto_exec.json` `enabled=false` | 干跑零 order/零写入 | 样本期保持 false |
+| 7 | 卖出划断日持久配置 | 基线报告建议值写入 `sell_cutoff` | 写模式 sell 不缺配置 | 装载前写入 |
+| 8 | 告警默认关闭 / 演练打桩 | `EXEC_ALERTS_ENABLED=0` 或 `--notify-dry-run` | 无真实通知 | 样本保持 0 |
+| 9 | 时点不撞 + 单元语法 | `systemd-analyze verify`;对照 §14 时点 | 无冲突、verify PASS | 未执行(不装) |
+| 10 | 回滚预案可执行 | 见 §5 | 关开关/停 timer/删单元三步可逆 | 见 §5 |
 
 ## 1. 执行器单元模板(`trade-nextday-exec@.service`,按 stage 实例)
 
@@ -221,8 +236,28 @@ sudo journalctl -u trade-nextday-exec@place.service -n 50 --no-pager
 | `sell_cutoff` | 持久配置(§0.2),不出现在 ExecStart,避免漏传 | PASS |
 | 安装 | 本批未写云上 `/etc/systemd/system`、未 daemon-reload、未 enable/start | 未执行(红线) |
 
-## 5. 回退
+## 5. 回退(安装后按此执行;本次未安装)
+
+```bash
+# 1) 先关总开关(最快止血,只干跑不下单)
+python3 scripts/nextday_exec.py --toggle off
+# 或直接编辑 data/auto_exec.json: "enabled": false
+
+# 2) 停并禁用执行器 timer(保留单元文件,便于回切)
+sudo systemctl disable --now \
+  trade-nextday-exec@place.timer trade-nextday-exec@confirm.timer \
+  trade-nextday-exec@tail.timer trade-nextday-exec@sell.timer \
+  trade-nextday-exec@summary.timer
+sudo systemctl disable --now trade-sell-due-reminder.timer
+
+# 3) 需要彻底移除时(可逆:样本在 git 里,重新 cp 即可)
+sudo rm /etc/systemd/system/trade-nextday-exec@.service \
+        /etc/systemd/system/trade-nextday-exec@*.timer \
+        /etc/systemd/system/trade-sell-due-reminder.service \
+        /etc/systemd/system/trade-sell-due-reminder.timer
+sudo systemctl daemon-reload
+```
 
 - 只关执行:把 `data/auto_exec.json` 的 `enabled` 改回 `false`(或 `--toggle off` 写审计)。
 - 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),告警退化为 `[alert][off]` 日志。
-- 停 timer:`systemctl disable --now <unit>.timer`(安装后由主控 ops 步骤执行,本批不涉及)。
+- 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。

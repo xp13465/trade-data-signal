@@ -747,7 +747,7 @@ trigger_id = sha1(
 | 历史伪造风险 | 4 笔历史成交标 legacy,不写触发器;只在详情展示真实 event,并明确标注「非触发器日志」。 |
 | 页面体积 | 200 条 trigger × ~1KB ≈ 200KB,`simtrade.json` 从 12KB 增到 ~200KB;R2/CF 可承受;如嫌大可把 `--trigger-recent` 降到 100。 |
 | 页面查询性能 | SQLite 5 个索引 + LIMIT 200;每条成交的 chain 用一次 `IN (...)` 批量查,避免 N+1;前端 200 行客户端筛选。 |
-| K>1 扩展 | signal 的 supersede 查询目前只按 `exec_date`、不含 `etf_code`(`sim_trade_trigger.py:275-278`,设计文档 `:208-209` 已知限制);触发器按 signal_id 记录本身不受影响,但 K>1 前需先修该缺口。 |
+| K>1 扩展 | **已收口(2026-12-03 批 6 G3)**:supersede 在 K>1 时按 `(etf_code OR k_rank)` 各档独立(设计文档 §9 已知限制 4 已更新);K=1 保持只按 `exec_date` 的旧行为;新增 `test_sim_trade_k_gt_1.py`。 |
 | 真实客户端对接 | `order_id` 生成不含 executor(`:416-417,530`);real 双跑必须用 `executor_order_id` 或改 order 业务键;`partial`/`rejected` 等状态本阶段不产生,只预留。 |
 | 时钟/时区 | 所有 timer 已设 `TZ=Asia/Shanghai`(`trade-sim-trade@.service:13`);时间字段统一 ISO +08:00。 |
 | 日志保留 | JSONL 按日文件,无自动清理;按现有 `data/logs` 生命周期处理(不在本设计内新增清理任务,避免误删审计)。 |

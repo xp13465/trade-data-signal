@@ -33,6 +33,11 @@
 **阶段二: 完全自动化(未来)** —— 将阶段一里「人工跟进的步骤」让程序自动化执行:
 - 同一份操作描述/行为描述 = 自动化执行的输入(§6.7)
 - 执行器按阶段一指南的「判断条件链」机械执行(如 §6.6 一页纸样例逐行的 decision)
+- **阶段二实现说明(2026-12-03 批 6)**:执行器骨架已落地 `scripts/nextday_exec.py`(place/confirm/tail/
+  summary/sell 五阶段,默认 MockBroker、`--dry-run` 零写入、总开关 `data/auto_exec.json` 默认 false);
+  券商适配层 `scripts/broker/`(接口契约 + EasyTrader 客户端 + MockBroker 场景矩阵)、对账
+  `scripts/nextday_reconcile.py`、合规护栏 `scripts/exec_compliance.py` 均已实现;**未接真实券商、
+  执行器 timer 未安装、AUTO_EXEC 未启用**。mock 5 日全链演练见 `exec-dryrun-report.md`。
 
 **与原有 Phase0/1/2 的关系**(不冲突, 两层正交):
 - **阶段 = 产品形态**: 阶段一「人看表跟单」→ 阶段二「程序代做」

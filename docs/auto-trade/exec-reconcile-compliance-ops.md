@@ -24,6 +24,8 @@ side_mismatch / security_mismatch / broker_rejected_ledger_filled /
 broker_unfilled_ledger_filled / ledger_fill_broker_missing / broker_trade_ledger_missing /
 ledger_duplicate_fill(同 signal+side 多条有效成交)/ broker_pair_ambiguous(回退配对多候选)/
 position_mismatch(策略持仓标的账本股数 vs 券商持仓不一致,范围=账本未平仓∪当日成交标的);
+  **已知误报面**:部分卖出当日,账本视图按「已 closed」处理剩余份额(如实留缺),当日对账会报
+  `position_mismatch`;属已知建模限制,人工按当日卖出成交核验后忽略,不作为阻断项。
 warn/info:matched、price_drift_warn(默认 0.1%~0.5%,可用 `--price-tolerance` 调 block 线)、
 steps_mismatch(`--steps-mode warn` 时 auto_trade_steps 与账本不一致)、broker_pending;
 skipped(不计 mismatch):second_source(etf_daily 等)、legacy(无 trigger 行)、
@@ -36,6 +38,8 @@ no_broker_call(无客户端单号)、superseded(F4 旧 provisional)、steps_miss
   用确定性 event_at + 纯数据 payload,重跑不重复。
 - 账本歧义(同 signal+side 多条有效 realtime 成交)与回退配对多候选 → **判 mismatch**
   (ledger_duplicate_fill / broker_pair_ambiguous),不猜也不 exit 2,对账照常跑完。
+  **已知噪音面**:回退配对歧义时该批候选不被消费,同一批还会额外报 `broker_trade_ledger_missing`
+  (如歧义 1 + missing 2)。方向正确(不静默),告警偏噪;人工按 `broker_pair_ambiguous` 原文核查即可。
 - 券商异常(BrokerError:状态文件损坏/scenario 不符/成交缺 fill_id)→ CLI 干净报文 exit 2,
   不打印 traceback。
 - 写模式抢不到 `<db>.lock` → exit 3;real 只允许对账当日 + `prepare()` 账户读回核验,否则 exit 2。

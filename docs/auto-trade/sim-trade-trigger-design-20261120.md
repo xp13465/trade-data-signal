@@ -156,10 +156,11 @@ $PY scripts/sim_trade_review.py --db /tmp/sim_page.db --caliber real --include-m
     与 PRD 2026-09-10 的 545 笔 / +158,397 / 158.40% 差 4 笔(产物 11-20 已重算,属历史数据漂移,不是脚本错)。
   - 锚点旧值 585 / 146.43% / 19.23% 是 11-20 07:09 的产物,当天 23:11 更新后页面本身已变成 586 / 144.73% / 20.93%。
 
-## 6. systemd 单元样本(只放文档,本阶段不安装)
+## 6. systemd 单元样本与现状(2026-12-03 批 6 收口)
 
-> 2026-11-21 更新:4 个账本 timer 已在云上安装(signal/buy_fill/sell_order/settle,见安装报告);
-> 展示层 export timer 见 §10,样本同目录。
+> **现状**:4 个账本 timer 已在云上安装(signal/buy_fill/sell_order/settle,2026-11-21,见安装报告);
+> 展示层 export timer 见 §10,样本同目录。**执行器/适配层/mock/对账/合规代码已实现**(见 §后续阶段与
+> `README.md` 实现状态表),但执行器 5 个 stage timer 仍**只有样本、未安装**(`executor-systemd-sample.md`)。
 
 放 `docs/ops/systemd/` 下的 5 个文件:`trade-sim-trade@.service` + 4 个 `.timer`。
 安装前必须先核当天定时任务清单(§14),并确认账本路径、`SIM_TRADE_ENABLED=1`、日志目录权限。
@@ -190,7 +191,9 @@ ABORT,行数不变)。任一不过 `pass=false` 非零退出。
 
 ## 8. 回滚
 
-本阶段没有安装任何定时任务、没有改生产数据、没有接通知,回滚 = 不合并分支即可。
+账本链路本身不改既有生产数据、不接通知;回滚 = 停 4 个账本 timer(`systemctl disable --now
+trade-sim-trade-{signal,buy-fill,sell-order,settle}.timer`)+ 不合并新代码。
+执行器 timer 尚未安装(只有样本),无需停。
 账本库是独立文件(`data/sim_trade.db`),删掉重建不影响任何既有数据(删除前按 §25 先备份)。
 
 ## 9. 已知限制(第一阶段,装 timer 前必读)
@@ -212,8 +215,9 @@ ABORT,行数不变)。任一不过 `pass=false` 非零退出。
      (无 akshare)改为 `trade-data-signal/.venv/bin/python`(akshare 1.18.64),`daemon-reload` 后
      `systemctl cat` 已确认,timer 时点未变;真实盘中取价仍需 09:50 实跑一次才有证据。
 3. **裸 `sqlite3.connect` 绕过 append-only**:见 §2 已知限制,所有读写必须走 `db.connect()` / `db.init_db()`。
-4. **K>1 扩展待办**:signal 的 supersede 目前只按 `exec_date` 查、不含 `etf_code`;K=1 阶段不触发,
-   但启用 K>1 前必须补 `etf_code` 条件 + 多标的测试。
+4. ~~**K>1 扩展待办**~~ **已收口(2026-12-03 批 6 G3)**:生成器增 `--k`(默认 1,K>1 计划输出多项并带
+   `k_cap/k_rank`);signal supersede 在 K>1 时按 `(etf_code OR k_rank)` 各档独立、两标的互不顶替,K=1 保持
+   原行为;新增 `scripts/tests/test_sim_trade_k_gt_1.py`(K=2 两 signal/两 fill/互不 supersede)。云上仍默认 K=1。
 
 ## 10. 展示层:admin 私有工作台「模拟交易」tab(2026-11-21)
 

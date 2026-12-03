@@ -32,7 +32,7 @@
 - **公开导出过滤**:``export_sim_trade.py`` 4 处(trigger_count / 列表 / total / stats)
   都加 ``stage != 'reconcile'``, 对账差异只留私有面。
 
-判定分类(9 类 block=mismatch + info/warn 不阻断)
+判定分类(12 类 block=mismatch + info/warn 不阻断)
 ------------------------------------------------
 block(mismatch, status=error):
   1. ledger_overfill          账本成交份额 > 券商回报份额(账本高估)
