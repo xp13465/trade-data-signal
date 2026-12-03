@@ -1319,7 +1319,9 @@ def run_settle(args) -> dict:
         #     追加 confirmed 并 supersede 它(过期未复核的也补)。用 v_sim_fill_effective 取,
         #     已被 supersede 的旧 provisional 不会重复复核(2026-11-21 F1/F7 联动)。
         rows = con.execute(
-            "SELECT s.*, o.order_id, f.fill_id AS prev_fill_id, f.executor AS prev_executor "
+            "SELECT s.*, o.order_id, f.fill_id AS prev_fill_id, f.executor AS prev_executor, "
+            "(SELECT e.executor FROM v_sim_signal_executor e WHERE e.signal_id=s.signal_id)"
+            " AS active_executor "
             "FROM v_sim_signal_effective s "
             # R4(dual-executor 收敛): 同 signal 有 mock+real 两条买单时,每条各复核一次会
             # 重复确认;只处理「当前 active executor」(v_sim_signal_executor: 有 real 成交即
@@ -1395,7 +1397,10 @@ def run_settle(args) -> dict:
                 "stamp_tax": (calc or {}).get("stamp_tax"), "net": (calc or {}).get("net"),
                 "fee_preset": CALC_FEE_PRESET,
                 "fee_config": fee_config_json(real, calc or {}, REAL_FEE_PRESET, CALC_FEE_PRESET),
-                "executor": s["prev_executor"] or ledger_executor(args),
+                # legacy provisional(executor=NULL)兜底同类面: 也必须落 active executor,
+                # 不能跟着 CLI 的 --executor 走(否则 real 口径下这次 confirmed 会被视图隐藏)。
+                "executor": (s["prev_executor"] or s["active_executor"]
+                             or ledger_executor(args)),
                 "source": "etf_daily", "source_ts": db.now_iso(), "quote_date": exec_date,
                 "status": "confirmed", "supersedes_fill_id": s["prev_fill_id"],
                 "correction_reason": "etf_daily 开盘价复核", "created_at": db.now_iso(),
@@ -1424,6 +1429,8 @@ def run_settle(args) -> dict:
         # 用 closed=0 会永久跳过结算(provisional 永远升不了 confirmed)。正确判据 = 尚无 confirmed 卖出。
         sells = con.execute(
             "SELECT p.*, o.order_id, "
+            "(SELECT e.executor FROM v_sim_signal_executor e WHERE e.signal_id=p.signal_id)"
+            " AS active_executor, "
             "(SELECT f.fill_id FROM v_sim_fill_effective f WHERE f.order_id=o.order_id AND f.side='sell' "
             " ORDER BY CASE f.status WHEN 'confirmed' THEN 0 ELSE 1 END, f.created_at DESC LIMIT 1) AS prev_fill_id, "
             "(SELECT f.executor FROM v_sim_fill_effective f WHERE f.order_id=o.order_id AND f.side='sell' "
@@ -1431,7 +1438,8 @@ def run_settle(args) -> dict:
             # R4(dual-executor 收敛): 同 signal 有 mock+real 两条卖单时,旧 JOIN 会为每条 order
             # 各确认一条卖出 fill(重复结算)。只取「属于当前 active executor」的卖单:
             # 有其它 executor 成交的卖单排除(与 v_sim_trade_position 同一口径);
-            # 完全无成交的卖单保留 —— settle 用收盘价兜底正是为它设计的。
+            # 完全无成交的卖单没有 executor 列, 用创建该单的 trigger.executor 判归属;
+            # legacy 无 trigger 行时回退 active executor。settle 用收盘价兜底正是为无成交单设计的。
             "FROM v_sim_trade_position p JOIN sim_trade_order o ON o.order_id = ("
             "  SELECT o2.order_id FROM sim_trade_order o2"
             "  WHERE o2.signal_id=p.signal_id AND o2.side='sell'"
@@ -1439,10 +1447,24 @@ def run_settle(args) -> dict:
             "                    WHERE f2.order_id=o2.order_id AND f2.side='sell'"
             "                      AND COALESCE(f2.executor,'sim') <> (SELECT e.executor"
             "                            FROM v_sim_signal_executor e WHERE e.signal_id=p.signal_id))"
+            "    AND COALESCE((SELECT t.executor FROM sim_trade_trigger t"
+            "                  WHERE t.order_id=o2.order_id AND t.action='sell'"
+            "                  ORDER BY t.finished_at DESC, t.trigger_id DESC LIMIT 1),"
+            "                 (SELECT e.executor FROM v_sim_signal_executor e"
+            "                  WHERE e.signal_id=p.signal_id))"
+            "        = (SELECT e.executor FROM v_sim_signal_executor e"
+            "           WHERE e.signal_id=p.signal_id)"
             "  ORDER BY o2.created_at DESC, o2.order_id DESC LIMIT 1) "
+            # R4 残留: 每个 signal 的持仓只应被 active executor 闭合一次。若同一 signal 另有一张
+            # 同 executor 的无成交卖单(改价/改量留下的旧单),第二次 settle 会再次兜底确认 ⇒ 这里
+            # 按「该 signal 已有 active executor 的 confirmed 卖出」直接收敛。
             "WHERE p.sell_due_date=? AND NOT EXISTS ("
             "  SELECT 1 FROM sim_trade_fill f WHERE f.order_id=o.order_id AND f.side='sell'"
-            "  AND f.status='confirmed')", (date,)).fetchall()
+            "  AND f.status='confirmed') AND NOT EXISTS ("
+            "  SELECT 1 FROM sim_trade_fill f3 JOIN sim_trade_order o3 ON o3.order_id=f3.order_id"
+            "  WHERE o3.signal_id=p.signal_id AND f3.side='sell' AND f3.status='confirmed'"
+            "    AND COALESCE(f3.executor,'sim') = (SELECT e.executor"
+            "          FROM v_sim_signal_executor e WHERE e.signal_id=p.signal_id))", (date,)).fetchall()
         for p in sells:
             t0 = db.now_iso()
             # 2026-11-21 F2: 无有效买入成交(或 0 份额)时拒绝结算卖出, 只记事件。
@@ -1517,7 +1539,10 @@ def run_settle(args) -> dict:
                 "stamp_tax": (calc or {}).get("stamp_tax"), "net": (calc or {}).get("net"),
                 "fee_preset": CALC_FEE_PRESET,
                 "fee_config": fee_config_json(real, calc or {}, REAL_FEE_PRESET, CALC_FEE_PRESET),
-                "executor": p["prev_executor"] or ledger_executor(args),
+                # R4 残留: 无成交卖单兜底确认必须落在「当前 active executor」上(生产 settle
+                # 默认不带 --executor, 原 ledger_executor(args)=sim 会让 real 持仓永远闭不上)。
+                "executor": (p["prev_executor"] or p["active_executor"]
+                             or ledger_executor(args)),
                 "source": "etf_daily", "source_ts": db.now_iso(), "quote_date": date,
                 "status": "confirmed", "supersedes_fill_id": p["prev_fill_id"],
                 "correction_reason": "D+10 收盘价结算", "created_at": db.now_iso(),

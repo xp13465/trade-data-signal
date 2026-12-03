@@ -174,6 +174,18 @@ class _RealStub:
         return []
 
 
+class _RealRejectSellStub(_RealStub):
+    """real 执行器买入固定成交、卖出固定拒单(不联网),用于「卖单无成交」兜底场景。"""
+
+    def market_sell(self, security, amount, *, client_order_id=None):
+        return OrderResult(security=security, side="sell", status="rejected",
+                           amount=int(amount), price=4.28, filled_amount=0,
+                           broker_account="REAL-ACC", broker_order_id="RO-REAL-S1",
+                           entrust_no="RE-S1", client_status="rejected",
+                           reject_reason="limit_down", message="跌停无法卖出",
+                           client_order_id=client_order_id)
+
+
 def test_mock_and_real_stub_do_not_overwrite(tmp_path, monkeypatch):
     a = _env(tmp_path)
     trig.run_signal(a)
@@ -256,6 +268,117 @@ def test_settle_twice_with_dual_executor_confirms_active_only(tmp_path, monkeypa
         assert meta["shown"] == meta["total"] == 1, meta
     finally:
         con.close()
+
+
+def test_settle_twice_dual_executor_no_fill_sells_closes_active_once(tmp_path, monkeypatch):
+    """R4 残留(卖出兜底): 双 executor + 双卖单均无成交 + 生产默认 settle 连跑两次。
+
+    生产 settle timer 不带 --executor(mock/sim)。旧代码兜底 fill 用
+    ``prev_executor or ledger_executor(args)`` ⇒ 兜底确认被打成 sim, 而 active executor=real
+    时 v_sim_trade_position 按 real 找不到它 ⇒ 持仓永不闭合, 且每次 settle 都再确认一条。
+    期望: 第 1 次 sell_settled=1(executor=real, active), 第 2 次 0; confirmed sell=1; 视图 closed=1。
+    """
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    assert trig.run_buy_fill(a)["fills"] == 1
+    with monkeypatch.context() as m:
+        m.setattr(trig, "build_executor_broker", lambda args: _RealRejectSellStub())
+        a.executor = "real"
+        assert trig.run_buy_fill(a)["fills"] == 1  # 双买 ⇒ active executor=real
+
+    # 两张卖单都拒单/未成交: mock 走 fill_disabled 场景, real 走拒单 stub。
+    sell_prices = Path(a.data_dir) / "prices_sell.json"
+    sell_prices.write_text(json.dumps({"510300": 4.28}), encoding="utf-8")
+    from broker.mock_client import MockBroker  # noqa: PLC0415
+    a.executor = "mock"
+    a.date, a.prices_json = "20260119", str(sell_prices)
+    with monkeypatch.context() as m:
+        m.setattr(trig, "build_executor_broker",
+                  lambda args: MockBroker(scenario="no_fill", date=args.date,
+                                          state_path=str(a.db) + ".mock_broker_sell.json"))
+        s_mock = trig.run_sell_order(a)
+    assert (s_mock["orders"], s_mock["fills"]) == (1, 0), s_mock
+    with monkeypatch.context() as m:
+        m.setattr(trig, "build_executor_broker", lambda args: _RealRejectSellStub())
+        a.executor = "real"
+        s_real = trig.run_sell_order(a)
+    assert (s_real["orders"], s_real["fills"]) == (1, 0), s_real
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_fill WHERE side='sell'")[0]["n"] == 0
+
+    # 生产默认 settle(不带 --executor ⇒ mock/sim)
+    a.executor = "mock"
+    a.prices_json = None
+    s1 = trig.run_settle(a)
+    assert s1["sell_settled"] == 1, s1
+    sells = _q(a.db, "SELECT executor, status FROM sim_trade_fill WHERE side='sell'")
+    assert [(r["executor"], r["status"]) for r in sells] == [("real", "confirmed")], sells
+
+    s2 = trig.run_settle(a)
+    assert s2["sell_settled"] == 0, s2
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_fill WHERE side='sell'")[0]["n"] == 1
+    # 再补一张更晚的 legacy 无成交卖单(无 trigger 行, 归属回退 active executor): 第三次 settle
+    # 的候选会选中它; 若不按「该 signal 已有 active executor confirmed 卖出」收敛, 就会再兜底确认。
+    sig = _q(a.db, "SELECT signal_id FROM v_sim_signal_effective")[0]["signal_id"]
+    con = sqlite3.connect(a.db)
+    con.execute(
+        "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, intended_at,"
+        " triggered_at, trigger_source, initial_status, created_at)"
+        " VALUES ('legacy_sell','" + sig + "','sell','close','510300','14:55',"
+        " '2099-01-01T00:00:00+08:00','legacy','submitted','2099-01-01T00:00:00+08:00')")
+    con.commit()
+    con.close()
+    s3 = trig.run_settle(a)
+    assert s3["sell_settled"] == 0, s3
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_fill WHERE side='sell'")[0]["n"] == 1
+    # 兜底确认必须落在 real 那张卖单上(按 trigger.executor 归属选单), 不能是 mock 单。
+    attrib = _q(a.db, "SELECT t.executor FROM sim_trade_fill f JOIN sim_trade_trigger t"
+                      " ON t.order_id=f.order_id AND t.action='sell'"
+                      " WHERE f.side='sell' AND f.status='confirmed'")[0]
+    assert attrib["executor"] == "real", dict(attrib)
+
+    pos = _q(a.db, "SELECT buy_executor, sell_executor, sell_fill_id, closed"
+                   " FROM v_sim_trade_position")
+    assert len(pos) == 1, [dict(r) for r in pos]
+    assert pos[0]["buy_executor"] == pos[0]["sell_executor"] == "real", dict(pos[0])
+    assert pos[0]["sell_fill_id"] and pos[0]["closed"] == 1, dict(pos[0])
+
+
+def test_buy_confirm_legacy_null_executor_lands_on_active(tmp_path):
+    """R4 同类面: legacy provisional(executor=NULL)复核兜底也取 active executor。
+
+    历史行 executor 为 NULL(legacy)。此时手工 settle 若误带 --executor real, 旧代码会把这次
+    confirmed 打成 real; 而 active executor=sim(无 real 成交) ⇒ 视图/导出找不到它, 买入永远
+    不闭合。兜底必须与 active 一致, 只有 active 也缺失时才退回 CLI 值。
+    """
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    sig = _q(a.db, "SELECT signal_id FROM v_sim_signal_effective")[0]["signal_id"]
+    now = db.now_iso()
+    con = sqlite3.connect(a.db)
+    con.execute(
+        "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, intended_at,"
+        " triggered_at, trigger_source, initial_status, created_at)"
+        " VALUES ('legacy_ord','"+sig+"','buy','open','510300','09:30',?, 'legacy','submitted',?)",
+        (now, now))
+    con.execute(
+        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, price_kind, price_raw,"
+        " shares_real, executor, source, status, created_at)"
+        " VALUES ('legacy_fill','legacy_ord','buy','20260106','open',4.02,2400.0,NULL,"
+        " 'realtime','provisional',?)", (now,))
+    con.commit()
+    con.close()
+
+    a.date = "20260106"
+    a.executor = "real"  # 误带 --executor; active executor 仍是 sim
+    s = trig.run_settle(a)
+    assert s["buy_confirmed"] == 1, s
+    fill = _q(a.db, "SELECT executor, status FROM sim_trade_fill"
+                    " WHERE side='buy' AND status='confirmed'")[0]
+    assert (fill["executor"], fill["status"]) == ("sim", "confirmed")
+    pos = _q(a.db, "SELECT buy_executor, buy_fill_id FROM v_sim_trade_position")
+    assert len(pos) == 1 and pos[0]["buy_executor"] == "sim" and pos[0]["buy_fill_id"], \
+        [dict(r) for r in pos]
 
 
 def test_executor_real_unconfigured_fail_closed(tmp_path, monkeypatch):
