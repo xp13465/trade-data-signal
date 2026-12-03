@@ -627,6 +627,8 @@ def build_executor_broker(args):
 
 def _apply_price_overrides(broker, prices: dict) -> None:
     """把触发器实抓到的当日价同步为 mock 撮合价(只影响 mock;real 客户端无此属性)。"""
+    if broker is None:
+        return
     overrides = getattr(broker, "price_overrides", None)
     if isinstance(overrides, dict):
         overrides.update({str(k): float(v) for k, v in prices.items() if v})
@@ -678,7 +680,8 @@ def run_buy_fill(args) -> dict:
     trigger_buffer: list = []
     emit = make_trigger_emitter(con, "buy_fill", date, trigger_buffer,
                                 executor=ledger_executor(args))
-    broker = build_executor_broker(args)
+    # --dry-run 零副作用:不构建客户端(构建 MockBroker 会落状态文件),只算不写。
+    broker = None if args.dry_run else build_executor_broker(args)
     signals = con.execute(
         "SELECT * FROM v_sim_signal_effective WHERE exec_date=? AND signal_date<?", (date, date)).fetchall()
     stats["signals"] = len(signals)
@@ -952,7 +955,7 @@ def run_sell_order(args) -> dict:
     trigger_buffer: list = []
     emit = make_trigger_emitter(con, "sell_order", date, trigger_buffer,
                                 executor=ledger_executor(args))
-    broker = build_executor_broker(args)
+    broker = None if args.dry_run else build_executor_broker(args)
     rows = con.execute(
         "SELECT * FROM v_sim_trade_position WHERE sell_due_date=? AND closed=0", (date,)).fetchall()
     stats["positions"] = len(rows)
