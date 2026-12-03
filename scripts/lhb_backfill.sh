@@ -108,9 +108,13 @@ echo "-> 重算情绪分 ..." | tee -a "$LOG"
 # 病灶同期货 12-02 21:34：兜底轮再采到同一批数据却无条件重跑全量 export+deploy，
 #   落进其他链（turnover 21:25 / fund_nav 自愈 21:27-21:32）的并发写窗口 ⇒ 校验竞态阻断。
 # 判据（两条同时成立才跳过；缺一即按原逻辑 deploy, fail-safe）:
-#   A 内容没变 = DB 现算 overview 载荷（剔除 collected_at/collect_health/signals_meta 易变字段）
-#               与 $REPO/static-site/data/overview.json 逐字段一致;
-#   B 已上线   = deploy_fail_state.json 的 last_success_at 不早于 overview.json mtime。
+#   A 内容没变 = ①DB 现算 overview 载荷（剔除 collected_at/collect_health/signals_meta
+#                易变字段）与 static-site/data/overview.json 逐字段一致；
+#                ②DB 现算 group=lhb 指标（lhb_count/lhb_inst_net）日序列与
+#                static-site/data/a-stock-all.json 中同名 metrics[].data 逐位一致
+#                （前端「大盘→A股→龙虎榜」分组图直接渲染该序列，overview 不承载它）;
+#   B 已上线   = deploy_fail_state.json 的 last_success_at 不早于 overview.json 与
+#                a-stock-all.json 的最大 mtime。
 # 逃生: LHB_DEPLOY_GUARD_DISABLE=1 强制走原逻辑（手工补部署等场景）。
 RUN_DEPLOY=1
 if [ "${LHB_DEPLOY_GUARD_DISABLE:-}" = "1" ]; then

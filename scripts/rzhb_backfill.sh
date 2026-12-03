@@ -134,9 +134,13 @@ echo "-> 重算情绪分 ..." | tee -a "$LOG"
 # 3) 兜底/重跑轮防重复部署判断（2026-12-03, docs/ops/lhb-rzhb-guard-20261203.md）
 # 与龙虎榜/期货同模式：再采到同一批数据却无条件重跑全量 export+deploy 会落进其他链的
 #   并发写窗口（且纯属冗余计算）。判据（两条同时成立才跳过；缺一即按原逻辑 deploy）:
-#   A 内容没变 = DB 现算 overview 载荷（剔除 collected_at/collect_health/signals_meta 易变字段）
-#               与 $REPO/static-site/data/overview.json 逐字段一致;
-#   B 已上线   = deploy_fail_state.json 的 last_success_at 不早于 overview.json mtime。
+#   A 内容没变 = ①DB 现算 overview 载荷（剔除 collected_at/collect_health/signals_meta
+#                易变字段）与 static-site/data/overview.json 逐字段一致；
+#                ②DB 现算两融指标（func=stock_margin_sse/szse，即 a_fund_margin）日序列与
+#                static-site/data/a-stock-all.json 中同名 metrics[].data 逐位一致
+#                （前端「大盘→A股→资金面」分组图直接渲染该序列，overview 只带 KPI 当日值）;
+#   B 已上线   = deploy_fail_state.json 的 last_success_at 不早于 overview.json 与
+#                a-stock-all.json 的最大 mtime。
 # 逃生: RZHB_DEPLOY_GUARD_DISABLE=1 强制走原逻辑（手工补部署等场景）。
 RUN_DEPLOY=1
 if [ "${RZHB_DEPLOY_GUARD_DISABLE:-}" = "1" ]; then

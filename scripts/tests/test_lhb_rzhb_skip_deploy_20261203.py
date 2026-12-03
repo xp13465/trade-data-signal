@@ -6,6 +6,8 @@
      状态缺失 / 产物晚于成功时间 → 需要 deploy。
   ② 易变字段剔除: 仅 collected_at / collect_health / signals_meta / _fx_activation
      不同（数据面一致）→ 仍跳过; 数据面（today.metrics 等）变化 → 需要 deploy。
+  ②' a-stock-all 受管指标序列（审查 F1 回归）: overview 完全不变、仅 lhb_inst_net 序列变化
+     → 仍必须 deploy; 磁盘缺该产物/缺该指标 → deploy; 磁盘带非受管指标不影响跳过。
   ③ 真实 DB → 载荷 的端到端: 临时沙箱建库 + 现算 overview 载荷写盘, 跑
      check_lhb_rzhb_deploy_needed.py 子进程, 断言「无变化 → exit 0」「改一行 → exit 1」
      「产物晚于 last_success_at（模拟 export 写完但 push 失败）→ exit 1」。
@@ -73,16 +75,33 @@ def _overview(sentinel: float = 55.0, *, collected_at: str = "2026-12-03 18:50:0
     }
 
 
-def _payload(ov: dict) -> dict:
-    return {"overview.json": ov}
+def _series(*, lhb_count=69.0, lhb_inst_net=-8.9146, margin=18888.0) -> dict:
+    """受管指标的 a-stock-all 序列载荷（与 export_a_stock 同源形态：metrics[id].data）。"""
+    return {"metrics": {
+        "lhb_count": {"data": [{"date": "20261201", "value": lhb_count}]},
+        "lhb_inst_net": {"data": [{"date": "20261201", "value": lhb_inst_net}]},
+        "a_fund_margin": {"data": [{"date": "20261201", "value": margin}]},
+    }}
 
 
-def _setup(tmp_path: Path, ov: dict) -> tuple[Path, Path]:
+def _disk_a_stock(series: dict) -> dict:
+    """模拟真实 a-stock-all.json：每个指标带 name/unit（生产产物比载荷多这些元数据）。"""
+    return {"metrics": {mid: {"name": mid, "unit": "x", "data": e["data"]}
+                        for mid, e in series["metrics"].items()}}
+
+
+def _payload(ov: dict, series: dict | None = None) -> dict:
+    return {"overview.json": ov, "a-stock-all.json": series if series is not None else _series()}
+
+
+def _setup(tmp_path: Path, ov: dict, series: dict | None = None) -> tuple[Path, Path]:
     data_dir = tmp_path / "static-site" / "data"
-    # 模拟生产磁盘产物（export.write_json 会给受管 JSON 注入 _fx_activation）
+    # 模拟生产磁盘产物（export.write_json 会给受管 JSON 注入 _fx_activation；a-stock 不在受管名单）
     disk = dict(ov)
     disk["_fx_activation"] = "inactive"
     _write_json(data_dir / "overview.json", disk)
+    _write_json(data_dir / "a-stock-all.json",
+                _disk_a_stock(series if series is not None else _series()))
     state = tmp_path / "data" / "deploy_fail_state.json"
     _touch_state(state, _now_str())
     return data_dir, state
@@ -124,6 +143,54 @@ def test_decide_deploy_when_artifact_missing(tmp_path):
     need, lines = guard.decide(_payload(ov), data_dir, state)
     assert need is True
     assert any("产物不存在" in x for x in lines)
+
+
+def test_decide_deploy_when_only_a_stock_series_changed(tmp_path):
+    """审查 F1 回归: overview 完全不变, 仅 a-stock-all 的 lhb_inst_net 序列变化 → 必须 deploy。
+
+    lhb_inst_net 不在 overview 里（无 KPI 卡/无 sparkline），其日序列只随 a-stock-*.json
+    发布（前端「龙虎榜·机构」曲线）；修复前这类变化会被守卫漏判跳过。
+    """
+    data_dir, state = _setup(tmp_path, _overview())  # overview 与磁盘一致
+    changed = _series(lhb_inst_net=9.5)              # 只有该指标序列变
+    need, lines = guard.decide(_payload(_overview(), changed), data_dir, state)
+    assert need is True, lines
+    assert any("overview.json" in x and "✓" in x for x in lines), lines  # overview 未变
+    assert any("a-stock-all.json" in x and "✗" in x for x in lines), lines
+    assert any("lhb_inst_net" in x for x in lines), lines
+
+
+def test_decide_skip_when_disk_has_extra_unrelated_metrics(tmp_path):
+    """真实 a-stock-all.json 带全部指标；只比对受管指标，其它指标存在不影响跳过。"""
+    data_dir, state = _setup(tmp_path, _overview())
+    disk_path = data_dir / "a-stock-all.json"
+    disk = json.loads(disk_path.read_text(encoding="utf-8"))
+    disk["metrics"]["a_amount"] = {"name": "成交额", "unit": "亿元",
+                                   "data": [{"date": "20261201", "value": 12345.0}]}
+    disk["indices"] = {"sh": {"name": "上证指数", "data": []}}
+    _write_json(disk_path, disk)
+    need, lines = guard.decide(_payload(_overview(), _series()), data_dir, state)
+    assert need is False, lines
+
+
+def test_decide_deploy_when_a_stock_artifact_missing(tmp_path):
+    data_dir, state = _setup(tmp_path, _overview())
+    (data_dir / "a-stock-all.json").unlink()
+    need, lines = guard.decide(_payload(_overview(), _series()), data_dir, state)
+    assert need is True, lines
+    assert any("a-stock-all.json" in x and "产物不存在" in x for x in lines), lines
+
+
+def test_decide_deploy_when_guarded_metric_missing_on_disk(tmp_path):
+    """磁盘 a-stock-all 缺某个受管指标（旧产物/结构变化）→ 无法确认已上线 → deploy。"""
+    data_dir, state = _setup(tmp_path, _overview())
+    disk_path = data_dir / "a-stock-all.json"
+    disk = json.loads(disk_path.read_text(encoding="utf-8"))
+    disk["metrics"].pop("lhb_inst_net")
+    _write_json(disk_path, disk)
+    need, lines = guard.decide(_payload(_overview(), _series()), data_dir, state)
+    assert need is True, lines
+    assert any("a-stock-all.json" in x and "lhb_inst_net" in x for x in lines), lines
 
 
 def test_decide_deploy_when_state_missing(tmp_path):
@@ -188,8 +255,9 @@ from check_lhb_rzhb_deploy_needed import payloads_from_db
 payloads = payloads_from_db()
 out = sys.argv[1]
 for name, obj in payloads.items():
-    # 模拟 export.write_json：受管 JSON 注入 FX 激活标记后落盘
-    if isinstance(obj, dict):
+    # 模拟 export.write_json：受管 JSON(仅 overview 在名单内)注入 FX 激活标记后落盘；
+    # a-stock-*.json 不在受管名单, 保持原样
+    if name == "overview.json" and isinstance(obj, dict):
         obj["_fx_activation"] = "inactive"
     with open(os.path.join(out, name), "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False)
@@ -265,6 +333,31 @@ def test_end_to_end_db_changed_needs_deploy(tmp_path):
     assert "需要 deploy" in r.stdout
 
 
+def test_end_to_end_series_only_change_needs_deploy(tmp_path):
+    """端到端 F1 回归: 只新增 lhb_inst_net 日值（overview 完全不变）→ 仍必须 deploy。
+
+    lhb_inst_net 只随 a-stock-*.json 发布（前端龙虎榜「机构」曲线），不在 overview 里；
+    修复前守卫只看 overview 会误跳过, 致 a-stock 各区间产物滞后。
+    """
+    _build_sandbox_db(tmp_path)
+    _write_payloads_from_db(tmp_path)
+    _touch_state(tmp_path / "data" / "deploy_fail_state.json", _now_str())
+
+    conn = sqlite3.connect(tmp_path / "data" / "sentiment.db")
+    try:  # 只动龙虎榜机构净买入序列（不在 KPI_METRIC_IDS ⇒ overview 不变）
+        conn.execute("INSERT INTO daily_metric (date, metric_id, value, source) "
+                     "VALUES ('20261202', 'lhb_inst_net', 9.5, 'test')")
+        conn.commit()
+    finally:
+        conn.close()
+
+    r = _run_helper(tmp_path)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "a-stock-all.json" in r.stdout and "lhb_inst_net" in r.stdout, r.stdout
+    assert "[overview.json] ✓" in r.stdout, r.stdout   # overview 确实没变
+    assert "需要 deploy" in r.stdout
+
+
 def test_end_to_end_export_not_pushed_needs_deploy(tmp_path):
     """产物与 DB 一致, 但最近成功部署早于产物写入（push 失败场景）→ 仍要 deploy。"""
     _build_sandbox_db(tmp_path)
@@ -296,6 +389,7 @@ sys.path.insert(0, {scripts!r})
 from check_lhb_rzhb_deploy_needed import payloads_from_db
 p = payloads_from_db()
 assert "overview.json" in p and "today" in p["overview.json"]
+assert "lhb_inst_net" in p["a-stock-all.json"]["metrics"]   # 受管序列也须能在 CI 缺库下算出
 print("CI_SIM_OK")
 """
 
