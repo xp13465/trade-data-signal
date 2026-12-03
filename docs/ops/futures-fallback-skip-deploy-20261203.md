@@ -34,7 +34,7 @@
 
 ## 4. 证据用例（已跑）
 
-`scripts/tests/test_futures_fallback_skip_deploy_20261203.py`（12 passed）：
+`scripts/tests/test_futures_fallback_skip_deploy_20261203.py`（13 passed，2026-12-03 复跑实测）：
 
 | 用例 | 断言 |
 |---|---|

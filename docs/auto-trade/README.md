@@ -2,7 +2,7 @@
 
 本目录承载「自动化交易」方向的调研报告/PRD/脚本。
 
-## 实现状态(2026-12-03,批 6 收口)
+## 实现状态(2026-12-03,批 7b 收口)
 
 | 组件 | 状态 | 入口 / 证据 |
 |---|---|---|
@@ -14,6 +14,9 @@
 | 执行合规(compliance) | 已实现(代码侧护栏),**未接真实券商** | `scripts/exec_compliance.py`;`exec-reconcile-compliance-ops.md` |
 | 执行器 timer | **仅样本,未安装** | `executor-systemd-sample.md` |
 | mock 5 日全链演练 | 已完成(真实历史日回放) | `exec-dryrun-report.md`;`docs/auto-trade/scripts/exec_dryrun_5d.py` |
+| trace_id 全链贯穿 | 已合 main | `cb34d4c44`(决策→触发→券商 IO→委托→成交→对账) |
+| 批 7b 遗留收口 | 已完成 | `780c0729b`(配置 0600/filing 接启动校验/timeout 三处/本地校验 IO 行)+ `6fae7c10b`(F1 测试隔离) |
+| overfit MA3 过滤 | **待合并**(分支未合 main) | 分支 `feat/overfit-ma3-filter-20261203` @ `35a1a3fea` |
 
 ## 文档
 
