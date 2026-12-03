@@ -312,6 +312,37 @@ def test_sunday_daytime_encoding_migration_not_deferred(
     assert st.get("encoding") == expect_encoding
 
 
+def test_sunday_daytime_ignored_other_encoding_ckpt_not_deferred(tmp_path, monkeypatch, capsys):
+    """返修 REV-3(批5复审残留窄边界): 周日白天 +「gzip 迁移轮被 kill + 切回明文」+ 内容未变。
+
+    此时 state 与目标都是 identity(want==state ⇒ encoding_mismatch 不触发), 但进度来自
+    gzip 那轮(encoding="gzip")、已被整份丢弃, resumed_rels 空 ⇒ force_full 由「周日 +
+    marker 残留」给出。旧行为: 延后分支把 full 取消成平日增量, 内容未变 ⇒ 实传 0, 收尾
+    _save_state 仍写 identity ⇒ state 谎称「R2 已是明文」而 R2 仍是 gzip。现口径: 进度
+    被忽略的轮不延后, 当轮整轮重传。变异验证: 去掉延后条件里的 `not ckpt_encoding_ignored`
+    后本用例变红(实传 0 + 出现延后日志)。
+    """
+    monkeypatch.setenv("R2_NOW_OVERRIDE", "2026-11-01T12:00:00")   # 周日 12:00(禁窗内)
+    static, state = _mk_state_tree(tmp_path, monkeypatch, encoding=None)   # 状态=identity
+    stem = STATE_NAME.replace("_state.json", "")
+    data = tmp_path / "data"
+    (data / f"{stem}_uploading.marker").write_text("x pid=1", encoding="utf-8")
+    files = {p.name: _md5(p.read_bytes()) for p in static.glob("trade_sim_*.html")}
+    (data / f"{stem}_ckpt.json").write_text(
+        json.dumps({"version": 1, "updated_at": "x", "encoding": "gzip",
+                    "count": len(files), "files": files}),
+        encoding="utf-8")
+    sent = _fake_engine_bits(monkeypatch)
+    ok, total, failed, _keys = _run_engine(static, gzip_on=False, checkpoint_every=5)
+    out = capsys.readouterr().out
+    assert (ok, total, failed) == (3, 3, [])
+    assert len(sent) == 3, "进度被忽略的轮不得被周日白天延后成「增量 实传 0」"
+    assert "进度来自另一存储编码" in out, "应走「忽略旧进度、强制全量重传」分支"
+    assert "⏸" not in out and "改按平日增量逻辑走" not in out
+    st = json.loads(state.read_text(encoding="utf-8"))
+    assert "encoding" not in st, "明文通道状态不写 encoding, 且本轮必须真把 R2 换回明文"
+
+
 def test_checkpoint_records_encoding(tmp_path, monkeypatch):
     """返修 REV-1b: 进度落盘必须带 encoding(读回才能识别「另一编码轮」的进度)。"""
     static, _state = _mk_state_tree(tmp_path, monkeypatch, encoding=None, n=6)
