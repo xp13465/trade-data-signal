@@ -1284,6 +1284,24 @@ def _classify_transfer_error(exc=None, status=None, detail=""):
     return "unknown"
 
 
+def _multipart_failure_status(kind):
+    """multipart 失败 → 返回给调用方的状态码(把 data/network 类型透传出去)。
+
+    2026-12-03 P2-1 修复: 分片级 data 失败(如 part 403)曾一律折叠成 500, 而外层
+    (`_backup_public_fund_db` 轮次循环、`cmd_upload_db` 的 receipt.degraded)只按 HTTP
+    status 分类 ⇒ 500 先被 `_classify_transfer_error` 判 network, 无意义地跑满 3 轮且
+    日志/告警分类误标 network。data 类改用 4xx 透传, 外层直接得 data 并立即停。
+
+    只用于 create / upload-part 阶段(这两阶段失败=对象未落地, 硬失败正确);
+    **complete 阶段异常不得用它**(见 complete 异常分支注释: 回包丢失时对象可能已提交)。
+    """
+    if kind == "data":
+        return 400
+    if kind == "network":
+        return 503
+    return 500
+
+
 def _multipart_resume_state_path():
     """断点续传台账路径(REPO/data, 与 .r2_db_backup_state.json 同域; 单测用 REPO 注入隔离)。"""
     return Path(os.environ.get("REPO", str(ROOT))) / "data" / ".r2_multipart_resume.json"
@@ -1485,7 +1503,7 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                                   bucket=bucket, **({"extra_headers": extra_headers} if extra_headers else {}))
         except Exception as exc:  # noqa: BLE001
             kind = _classify_transfer_error(exc=exc)
-            return 503 if kind == "network" else 500, f"multipart {kind} create failed: {exc}".encode(
+            return _multipart_failure_status(kind), f"multipart {kind} create failed: {exc}".encode(
                 "utf-8", errors="replace")
         if st != 200:
             kind = _classify_transfer_error(status=st, detail=str(data[:200]))
@@ -1554,7 +1572,7 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                   file=sys.stderr)
             if failure:
                 _, err, kind = failure
-                return (503 if kind == "network" else 500), \
+                return _multipart_failure_status(kind), \
                     f"multipart {kind} failure: {err} (已保留 {len(uploaded)}/{len(starts)} 片, 下轮续传)".encode(
                         "utf-8", errors="replace")
             return 500, "multipart 缺分片, 进度已保留, 下轮续传".encode("utf-8", errors="replace")
@@ -1565,7 +1583,7 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
             pass
         if failure:
             _, err, kind = failure
-            return (503 if kind == "network" else 500), f"multipart {kind} failure: {err}".encode(
+            return _multipart_failure_status(kind), f"multipart {kind} failure: {err}".encode(
                 "utf-8", errors="replace")
         return 500, "multipart 缺分片, abort".encode("utf-8", errors="replace")
 
@@ -1588,6 +1606,11 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                 "upload_id": upload_id, "total": total, "identity": resume_identity,
                 "parts": dict(uploaded), "created_at": time.time()})
         kind = _classify_transfer_error(exc=exc)
+        # complete 异常**不用** _multipart_failure_status 的 4xx 映射: 这类异常(如回包丢失)
+        # 对象可能已提交, 必须保持 5xx/503 让上层按「未确认」处理 —— r2_safe_write 正是靠
+        # 「5xx/0=传输层未确认 → 按 write_id+sha 反查确认」还原「已提交但回包丢失」;
+        # 4xx(尤其 400)在 r2_safe_write.py 被当成「条件写被拒=永久失败」, 映射过去会
+        # 造成「已提交却报失败」。(2026-12-03 P2-1 实施时用真实套件抓到的边界)
         return 503 if kind == "network" else 500, \
             f"multipart {kind} complete failed: {exc} (分片已保留, 下轮续传)".encode(
                 "utf-8", errors="replace")

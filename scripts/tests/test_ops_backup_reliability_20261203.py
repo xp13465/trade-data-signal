@@ -53,6 +53,24 @@ class FlakyPartServer(FakeMultipartServer):
         return super().__call__(method, key, payload=payload, query=query, **kw)
 
 
+class Part403Server(FakeMultipartServer):
+    """某分片恒回 403(签名/权限=data 类), 用于验证分片级 data 失败只跑 1 轮。"""
+
+    def __init__(self, fail_part):
+        super().__init__()
+        self.fail_part = fail_part
+        self.part_attempts = []
+
+    def __call__(self, method, key, payload=b"", query="", **kw):
+        if method == "PUT" and "partNumber=" in query:
+            pn = int(query.split("partNumber=")[1].split("&")[0])
+            self.part_attempts.append(pn)
+            if pn == self.fail_part:
+                # upload-part 走 with_headers=True, 替身必须回 3 元组(否则被当成 unknown)
+                return 403, b"<Error><Code>AccessDenied</Code></Error>", {}
+        return super().__call__(method, key, payload=payload, query=query, **kw)
+
+
 def _env(tmp_path, monkeypatch, server):
     monkeypatch.setenv("REPO", str(tmp_path))
     monkeypatch.setenv("R2_DB_BACKUP_REQUIRE_PUBLIC_FUND", "1")
@@ -128,6 +146,33 @@ def test_p0a_data_error_stops_retry_immediately(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "分类=data" in out and "不再重试" in out, out
     assert sum(1 for m, q in calls if q == "uploads=") == 1, calls
+
+
+def test_p0a_part_level_data_error_stops_retry_immediately(tmp_path, monkeypatch, capsys):
+    """分片级 data 失败(part 2 恒 403)也是 data ⇒ 只跑 1 轮、分类=data、台账保留。
+
+    2026-12-03 审查 P2-1 回归: 曾把分片级 data 失败折叠成 500 ⇒ 外层判 network 跑满 3 轮
+    且日志分类误标。修后 400 透传, 外层立即停。
+    """
+    data = _db(tmp_path)
+    server = Part403Server(fail_part=2)
+    _env(tmp_path, monkeypatch, server)
+    r = {"run_id": "run-part403", "objects": {}, "degraded": []}
+
+    assert ur._backup_public_fund_db(data, tmp_path, "20261203", receipt=r) is False
+    out = capsys.readouterr().out
+
+    assert "第 1/3 轮上传失败" in out, out
+    assert "第 2/3 轮" not in out, out                     # 不再空耗第二轮
+    assert "分类=data" in out and "不再重试" in out, out
+    assert "multipart data failure" in out, out
+    assert server.part_attempts.count(2) == 1, server.part_attempts   # part2 只被尝试 1 次
+    # 台账保留(已传分片 + upload_id), 下轮/下晚仍可续传
+    entry = _ledger(tmp_path)[CHAIN_KEY]
+    assert entry.get("upload_id")
+    assert len(entry.get("parts") or {}) >= 2, entry
+    # 降级明细分类也必须是 data(不再误标 network)
+    assert len(r["degraded"]) == 1 and r["degraded"][0]["kind"] == "data", r
 
 
 # ═══════════════ P0-B 分片专用超时 ═══════════════
