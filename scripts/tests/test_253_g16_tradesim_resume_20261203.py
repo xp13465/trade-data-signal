@@ -85,7 +85,7 @@ def _fake_bits(monkeypatch):
     sent = []
     sent_bytes = [0]
 
-    def _fake_backup(_keys, _label):
+    def _fake_backup(_keys, _label, **kwargs):
         return 0, 0, 0, []
 
     def _fake_upload(local_dir, _patterns, prefix, only_files=None, on_success=None,

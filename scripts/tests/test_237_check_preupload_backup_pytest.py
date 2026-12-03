@@ -87,6 +87,15 @@ def test_judge_skip_all_is_ok():
     assert (rc, verdict) == (0, "OK")
 
 
+def test_judge_equivalent_encoding_skip_all_is_ok():
+    """G15(2026-12-03): 仅换存储编码(明文↔gzip, 内容与本地源一致)整轮跳过备份 ⇒
+    copied=0 skipped=103 landed=0 是正确状态, 不许判「护栏空转」。"""
+    stat = cpb.parse_log_lines(["[trade-sim] 备份 103/103 已备份 0 跳过 103",
+                                "[trade-sim] 备份完成 copied=0 skipped=103 failed=0"])
+    rc, verdict, _ = cpb.judge(0, stat)
+    assert (rc, verdict) == (0, "OK")
+
+
 def test_judge_normal_ok():
     stat = cpb.parse_log_lines(["[a] 备份 64/256 已备份 60 跳过 4",
                                 "[a] 备份完成 copied=60 skipped=4 failed=0"])

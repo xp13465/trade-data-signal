@@ -65,7 +65,7 @@ def test_incremental_upload_emits_four_phases(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(ur, "STATIC_DIR", static)
     monkeypatch.setattr(ur, "_now", lambda: datetime(2026, 10, 22, 22, 30, 0))  # 周四, 冻结运行日
     monkeypatch.setattr(ur, "_backup_overwritten_keys",
-                        lambda r2_keys, label, md5_map=None: (1, 0, 0, []))
+                        lambda r2_keys, label, md5_map=None, **k: (1, 0, 0, []))
     monkeypatch.setattr(ur, "_upload_glob",
                         lambda *a, **k: (1, 1, [], ["data/a-stock-all.json"]))
 
