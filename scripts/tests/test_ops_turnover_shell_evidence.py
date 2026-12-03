@@ -22,7 +22,7 @@ def test_actual_shell_to_proof_reader(tmp_path, mode):
     repo=tmp_path/'runtime';scripts=repo/'scripts';scripts.mkdir(parents=True)
     (scripts/'lib').mkdir(); (repo/'data').mkdir(); (repo/'static-site/data').mkdir(parents=True)
     # #384 批4: r2_export_proof.py 现依赖同目录 pick_repo.py, 替身 layout 必须同带。
-    for name in ('turnover_backfill.sh','ops_business_evidence.py','delivery_evidence.py','r2_export_proof.py','ops_monitor.py','lib/repo_paths.sh','pick_repo.py'):
+    for name in ('turnover_backfill.sh','ops_business_evidence.py','delivery_evidence.py','r2_export_proof.py','ops_monitor.py','fx_contract_assert.py','lib/repo_paths.sh','pick_repo.py'):
         shutil.copyfile(ROOT/'scripts'/name,scripts/name)
     # Assert outgoing commands are fixtures before executing any business shell.
     (scripts/'pipeline.sh').write_text('#!/bin/sh\n# OFFLINE_STUB\nexit 0\n')

@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 
@@ -232,13 +233,21 @@ esac''',
     assert ('scripts/notify.py' in trace) == bool(expected)
 
 
-@pytest.mark.parametrize('bad_split', [False, True])
-def test_actual_embedded_export_and_one_hop_validation(tmp_path, bad_split):
+@pytest.mark.parametrize('bad_split,fx,fx_st,must_fail', [
+    (False, None, None, False),          # 旧产物: 三件套都没有 _fx_activation ⇒ 兼容放行
+    (True, None, None, True),            # 三键内容漂移 ⇒ 必须拒绝
+    (False, 'active', None, False),      # 新产物: 三件套 marker 同为 active ⇒ 放行
+    (False, 'active', 'inactive', True), # marker 两侧不一致 ⇒ 必须拒绝
+])
+def test_actual_embedded_export_and_one_hop_validation(tmp_path, bad_split, fx, fx_st, must_fail):
     """真实 heredoc + 假 exporter/DB；不导入实际采集器，不读主库。"""
     tmp_path = tmp_path / "export-run"
     tmp_path.mkdir()
     shell = (ROOT / 'scripts/turnover_backfill.sh').read_text()
     code = shell.split("<<'PYEOF' >> \"$LOG\" 2>&1\n", 1)[1].split('\nPYEOF', 1)[0]
+    (tmp_path / 'scripts').mkdir()
+    # heredoc 会 sys.path.insert(REPO/scripts) 后 import 真实比较器(不放宽口径)。
+    shutil.copy(ROOT / 'scripts/fx_contract_assert.py', tmp_path / 'scripts/fx_contract_assert.py')
     (tmp_path / 'static-site').mkdir(exist_ok=True)
     (tmp_path / 'app/collector').mkdir(parents=True)
     (tmp_path / 'app/__init__.py').write_text('')
@@ -251,6 +260,12 @@ DATA_DIR = Path(os.environ['REPO']) / 'static-site/data'
 EXPORT_RANGES = ('3m','6m','1y','3y','5y','all')
 def write_json(p, obj):
  p.parent.mkdir(exist_ok=True, parents=True)
+ obj = dict(obj)
+ mark = os.environ.get('FX_MARK') or ''
+ if mark and p.name in ('overview.json','boot.json','signals_today.json'):
+  if p.name == 'signals_today.json' and os.environ.get('FX_ST_MARK'):
+   mark = os.environ['FX_ST_MARK']
+  obj['_fx_activation'] = mark
  p.write_text(json.dumps(obj))
 def export_overview(conn, cfg):
  return {'date':'20261106','signals_today':[], 'signals_meta':{}, 'today':{'turnover':6}}
@@ -265,11 +280,15 @@ def export_boot():
 ''')
     r = subprocess.run(['python3', '-c', 'import socket\nsocket.socket.connect=lambda *a,**k: (_ for _ in ()).throw(AssertionError("network forbidden"))\n' + code],
                        env={**os.environ, 'REPO': str(tmp_path), 'BAD_SPLIT': str(int(bad_split)),
+                            'FX_MARK': fx or '', 'FX_ST_MARK': fx_st or '',
                             'PYTHONPATH': str(tmp_path)}, cwd=tmp_path,
                        capture_output=True, text=True, timeout=10)
-    assert (r.returncode != 0) == bad_split, r.stderr
+    assert (r.returncode != 0) == must_fail, r.stderr
     assert {p.name for p in (tmp_path / 'static-site/data').iterdir()} == SMALL | LARGE
-    if bad_split:
+    if fx:
+        st = json.loads((tmp_path / 'static-site/data/signals_today.json').read_text())
+        assert st['_fx_activation'] == (fx_st or fx)  # marker 必须保留, 不被断言删掉
+    if must_fail:
         assert '首屏依赖重导不一致' in r.stderr
 
 
