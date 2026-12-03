@@ -249,6 +249,20 @@ def test_rollback_ignores_complete_checkpoint(tmp_path, monkeypatch, capsys):
     assert "encoding" not in st
 
 
+def test_sunday_full_with_gzip_state_still_full(tmp_path, monkeypatch, capsys):
+    """周日 23:30(禁窗外) + gzip 状态 + 内容全匹配 ⇒ 仍强制全量(每周校验保留), 编码不变。"""
+    monkeypatch.setenv("R2_NOW_OVERRIDE", "2026-11-01T23:30:00")   # 周日, 表外禁窗
+    static, state = _mk_state_tree(tmp_path, monkeypatch, encoding="gzip")
+    sent = _fake_engine_bits(monkeypatch)
+    ok, total, failed, _keys = _run_engine(static, gzip_on=True)
+    out = capsys.readouterr().out
+    assert (ok, total, failed) == (3, 3, [])
+    assert len(sent) == 3
+    assert "模式=周日强制全量" in out
+    st = json.loads(state.read_text(encoding="utf-8"))
+    assert st.get("encoding") == "gzip"
+
+
 def test_non_gzip_channel_state_unchanged(tmp_path, monkeypatch):
     """非 gzip 通道(状态无 encoding)开 gzip_compress=False ⇒ 零重传、状态仍无 encoding。"""
     static, state = _mk_state_tree(tmp_path, monkeypatch, encoding=None)
