@@ -419,6 +419,9 @@ def load_trades():
                     "market_state": tr[IDX["market_state"]],
                     "rating": tr[IDX["rating"]],
                     "track_score": tr[IDX["track_score"]],  # 2026-08-15 AI宏过滤需用
+                    # 2026-12-03 监控卡「MA3连3日」开关: 成交冻结 MA3 打标(第 28 列,
+                    # 单一事实源 app/ma3.py, 与首页/lab post 口径逐字一致: 只剔 hit, miss/na 保留)
+                    "ma3": tr[IDX["ma3"]],
                     "quad": qname,
                 })
     return by_date, data.get("generated_at", "")
@@ -836,6 +839,54 @@ def filter_actual_by_date(by_date, ctx, grade_map):
             iid = s.get("index_id")
             rating = grade_map.get((iid, sig), grade_map.get((iid, "buy_special" if sig == "buy_special_filtered" else sig), ""))
             if ctx.is_filtered(str(d), sig, iid, rating):
+                continue
+            kept.append(s)
+        if kept:
+            out[d] = kept
+    return out
+
+
+# ── MA3连3日过滤层(监控卡开关联动, 2026-12-03) ─────────────────────────────
+# 「MA3连3日」开关开启时, 统计人口剔除命中 MA3 连3日下跌的样本(与首页 tds_home_ma3 /
+# 凯利 lab post 口径逐字一致: 只剔 ma3=="hit", miss/na/空 一律保留; post 口径=先选样再剔除、不补位)。
+# 回测侧取成交冻结的 ma3 列(TRADE_FIELDS 第 28 列, 单一事实源 app/ma3.py, 前端不重算 §5.4⑦);
+# 实盘侧(overfit load_signal_daily 只有 DB 信号, 无历史冻结 ETF)按同一笔「信号日+标的+信号类型」
+# 回测成交的 ma3 状态打标 —— 与回测同源同一只成交 ETF; 找不到对应成交 = 不可判, 保留(na 同义)。
+def filter_trades_by_ma3(trades_by_date, mode_filt=None):
+    """剔除 ma3=="hit" 的回测成交(保留 miss/na/空)。返回新的 trades_by_date(未改原 dict)。"""
+    out = {}
+    for d, lst in trades_by_date.items():
+        kept = []
+        for t in lst:
+            if mode_filt is not None and t["mode"] not in mode_filt:
+                continue
+            if str(t.get("ma3") or "").strip().lower() == "hit":
+                continue
+            kept.append(t)
+        if kept:
+            out[d] = kept
+    return out
+
+
+def build_ma3_status_index(trades_by_date):
+    """(signal_date, index_id, signal) -> ma3 状态。ma3 是基笔级常量(10 模式共享),
+    取首个即可; 供实盘信号按同一笔成交的冻结 MA3 状态过滤。"""
+    idx = {}
+    for d, lst in trades_by_date.items():
+        for t in lst:
+            key = (str(d), t.get("index_id"), t.get("signal"))
+            idx.setdefault(key, t.get("ma3"))
+    return idx
+
+
+def filter_actual_by_ma3(by_date, ma3_index):
+    """实盘信号按回测成交冻结 MA3 状态剔除 hit(找不到对应成交=不可判=保留, 与 na 同义)。"""
+    out = {}
+    for d, lst in by_date.items():
+        kept = []
+        for s in lst:
+            m = ma3_index.get((str(d), s.get("index_id"), s.get("signal")))
+            if str(m or "").strip().lower() == "hit":
                 continue
             kept.append(s)
         if kept:
@@ -1921,6 +1972,15 @@ def build_output(rebuild=False, dry_run=False):
     bank_filt = _compute_bank(by_date_filt, close_map, trades_by_date_filt, grade_map, latest_signal,
                               ts_map=ctx.ts_map)
 
+    # MA3连3日 bank(2026-12-03 监控卡开关): 与 filtered 同构, 独立一份; 只剔成交 ma3=="hit"
+    # (miss/na 保留, 与首页/lab post 口径逐字一致)。落 ext 文件(懒加载)而非主文件:
+    # 实测该 bank 与 filtered 同构 ~2.4MB, 放主文件会让默认首屏载荷 +40%; ext 只在 K/MA3 交互时拉取。
+    trades_by_date_ma3 = filter_trades_by_ma3(trades_by_date_raw, mode_filt=AFG_MODES)
+    ma3_status_index = build_ma3_status_index(trades_by_date_raw)
+    by_date_ma3 = filter_actual_by_ma3(by_date_raw, ma3_status_index) if conn_ok else {}
+    bank_ma3 = _compute_bank(by_date_ma3, close_map, trades_by_date_ma3, grade_map, latest_signal,
+                             ts_map=ctx.ts_map)
+
     # K 档(2026-08-16): K 档 × 降亏开关两开关独立(用户拍板修正) —— 前端:
     #   降亏开 + K 档 = filtered_by_k[k](降亏过滤人口 top-K); 降亏关 + K 档 = by_k[k](全信号人口 top-K)。
     #   by_k 与 filtered_by_k 各有 K=1..4 一套, 共 8 套; K 独立可用不依赖降亏开关(与首页/Lab 语义对齐 §23.6)。
@@ -1974,6 +2034,16 @@ def build_output(rebuild=False, dry_run=False):
                 "desc": "K档 × 降亏开关两开关独立(2026-08-16): by_k=全信号人口top-K, filtered_by_k=降亏过滤人口top-K(降亏开用)。排序口径=track_score DESC→评级→信号类型, 与首页AI建议top-K同源(§23.6)。K独立可用不依赖降亏开关。",
                 "k_allowed": [1, 2, 3, 4],
             },
+            "ma3_filter": {
+                "desc": "MA3连3日降亏过滤(2026-12-03, 默认关): 只剔除成交 MA3 状态=hit 的样本(miss/na/空保留), "
+                        "与首页 tds_home_ma3/凯利 lab post 口径逐字一致(post=先选样再剔除、不补位)。"
+                        "回测侧取 signal_kelly_trades.json 第 28 列 ma3(单一事实源 app/ma3.py, 前端不重算); "
+                        "实盘侧按同(信号日+标的+信号类型)回测成交的冻结 ma3 打标, 无对应成交=不可判保留。"
+                        "开关关闭时读原有 bank, 数字逐位不变。数据落 overfit_monitor_ext.json 的 ma3 键(懒加载)。",
+                "rule": "hit 剔除 / miss·na·空 保留",
+                "source": "signal_kelly_trades.json.ma3 (TRADE_FIELDS[27])",
+                "bank_location": "overfit_monitor_ext.json#ma3",
+            },
             "recent": {
                 "desc": "T3-2(2026-08-23) 近N日逐信号明细(每键命中标注+回测A/F/G胜负+实盘胜负), 供监控卡7模式下拉前端组集。键命中=v1.1.2四档口径(与首页/凯利同源); 老filtered bank仍为MA60口径(历史遗留待用户拍板)。信号级子集: price_bin/ETF相关性组件不可判降级跳过。",
                 "days": RECENT_DAYS,
@@ -1995,11 +2065,13 @@ def build_output(rebuild=False, dry_run=False):
     ext_out = {
         "generated_at": out["generated_at"],
         "version": out["version"],
-        "desc": "K档扩展bank(by_k=全信号人口top-K / filtered_by_k=降亏过滤人口top-K), 与主文件 "
-                "overfit_monitor.json 同一次打点产出(generated_at 对齐); 仅前端 K档×{p8对照/组集失败/降亏关} "
-                "组合按需拉取。拆分前数值逐位一致校验: scripts/check_overfit_split_parity.py",
+        "desc": "扩展bank: K档(by_k=全信号人口top-K / filtered_by_k=降亏过滤人口top-K) + "
+                "MA3连3日过滤bank(ma3, 2026-12-03), 与主文件 overfit_monitor.json 同一次打点产出"
+                "(generated_at 对齐); 仅前端 K档×{p8对照/组集失败/降亏关} 或开启「MA3连3日」开关时按需拉取。"
+                "拆分前数值逐位一致校验: scripts/check_overfit_split_parity.py",
         "by_k": by_k,
         "filtered_by_k": filtered_by_k,
+        "ma3": bank_ma3,
     }
 
     # T3-2(2026-08-23) recent 明细块: 近 RECENT_DAYS 日逐信号打点(每键命中+回测/实盘胜负),

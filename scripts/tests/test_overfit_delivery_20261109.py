@@ -330,7 +330,9 @@ def test_actual_build_output_twice_with_same_environment_has_distinct_pair_token
     for name in ('load_signal_daily','load_index_close','load_market_map','load_signal_grade_map',
                  'load_board_etf_track_score','build_market_state_hs300','load_board_etf_track_tier',
                  'filter_actual_by_date','filter_trades_by_date','build_topk_kept_map','filter_by_date_by_kept',
-                 'filter_trades_by_kept','load_prev_state'):
+                 'filter_trades_by_kept','load_prev_state',
+                 # 2026-12-03 MA3 bank 新依赖(本用例只验发布身份 token 两次不同, 计算输入全stub)
+                 'filter_trades_by_ma3','build_ma3_status_index','filter_actual_by_ma3'):
         ns[name]=lambda *a,**k: {}
     # Execute both entire production build bodies and the real atomic file writer;
     # only computation inputs and side-effect boundaries are replaced.
