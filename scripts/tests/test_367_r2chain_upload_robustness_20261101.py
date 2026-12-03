@@ -25,6 +25,12 @@ import upload_r2 as ur  # noqa: E402
 _N = [0]
 
 
+def _fake_gz(gz):
+    """替身快照: 生产里 gz 文件由 _sqlite_snapshot_to_gz 写出, 这里补 50 字节供 sha256 身份计算。"""
+    Path(gz).write_bytes(b"x" * 50)
+    return 50
+
+
 def _chk(cond, msg=""):
     _N[0] += 1
     assert cond, msg
@@ -124,7 +130,8 @@ def test_312_head_missing_no_skip(monkeypatch, tmp_path):
     # 源文件 stat 与台账一致(size=100, mtime_ns=999) → 旧逻辑会跳过; 新逻辑 head 404 → 不跳过
     # _backup_public_fund_db 后续会走快照+gz, 我们只断「没在跳过分支 return True」
     # 通过 mock _sqlite_snapshot_to_gz + _upload_file_to_key 避免真实压缩/上传
-    monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz", lambda src, gz: 50, raising=False)
+    monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz",
+                        lambda src, gz: _fake_gz(gz), raising=False)
     # 2026-11-29: public_fund 上传改走稳定 staging key, 调用多带 resume_identity/resume_chain
     monkeypatch.setattr(ur, "_upload_file_to_key",
                         lambda key, gz, ct, bucket=None, **kw: (200, b""), raising=False)
@@ -155,7 +162,8 @@ def test_312_head_size_mismatch_no_skip(monkeypatch, tmp_path):
     monkeypatch.setattr(ur, "s3_head", fake_head)
     monkeypatch.setattr(ur, "BACKUP_BUCKET", "bk", raising=False)
     monkeypatch.setattr(ur, "_load_db_backup_state", lambda repo: __import__("json").loads(state_file.read_text()), raising=False)
-    monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz", lambda src, gz: 50, raising=False)
+    monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz",
+                        lambda src, gz: _fake_gz(gz), raising=False)
     # 2026-11-29: public_fund 上传改走稳定 staging key, 调用多带 resume_identity/resume_chain
     monkeypatch.setattr(ur, "_upload_file_to_key",
                         lambda key, gz, ct, bucket=None, **kw: (200, b""), raising=False)
@@ -191,7 +199,8 @@ def test_312_head_match_skips(monkeypatch, tmp_path):
     monkeypatch.setattr(ur, "BACKUP_BUCKET", "bk", raising=False)
     monkeypatch.setattr(ur, "_load_db_backup_state", lambda repo: __import__("json").loads(state_file.read_text()), raising=False)
     monkeypatch.setattr(ur, "_upload_file_to_key", fake_upload, raising=False)
-    monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz", lambda src, gz: 50, raising=False)
+    monkeypatch.setattr(ur, "_sqlite_snapshot_to_gz",
+                        lambda src, gz: _fake_gz(gz), raising=False)
     monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(ur, "_maybe_upload_monthly_file", lambda *a, **k: None, raising=False)
     monkeypatch.setattr(ur, "_save_db_backup_state", lambda repo, st: None, raising=False)

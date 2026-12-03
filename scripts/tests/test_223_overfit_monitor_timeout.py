@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""#223④ overfit_monitor 内层 R2 上传超时抬升(180→900)+ 运行时梯度守卫 —— static-only 断言。
+"""#223④ overfit_monitor 内层 R2 上传超时抬升(180→900→1500)+ 运行时梯度守卫 —— static-only 断言。
 
 背景: #223 扫出「超时梯度倒置」同类面。④ = overfit_monitor.py 对 upload_r2.py 的 subprocess
 超时(旧 `120 + skip_retry` = 180)偏紧; 当时该链外层 systemd TimeoutStartSec=0(无界, 2026-10-06
-云上实测), 内层预算即唯一墙钟, 故抬到 900 + 加「防倒置」运行时守卫(对齐 #217② 先例)。
+云上实测), 内层预算即唯一墙钟, 故抬到 900(2026-12-03 进一步抬到 1500) + 加「防倒置」运行时守卫(对齐 #217② 先例)。
 ⚠ 2026-10-31 起云上外层已改为 1920s(旧 360s 与内层 960s 倒置, 台账 L55 / #364 同类全仓审计);
 本测试只断言「任意外层值下守卫都不制造/不保留倒置」, 不写死生产外层的具体数值。
 
@@ -12,17 +12,17 @@
 /Telegram/飞书), import 即可能触发。也**零真实外发**(不 import notify, 不碰 data/alerts)。
 
 断言两条主线:
-  ①「真改了」: 常量 900 落地 + 调用点改走守卫 + 旧 `120 + _r2_skip_retry` 已清除;
+  ①「真改了」: 常量 1500 落地 + 调用点改走守卫 + 旧 `120 + _r2_skip_retry` 已清除;
   ②「守卫真修了而非注释级」: 喂**倒置输入**(外层 systemd < 本层 / 内层 HTTP > 本层)⇒ 守卫
      真的纠正了返回值(且打 warn), 不是只写在注释里。
 
 ⚠ **环境无关**(2026-10-07 CI 红修复, §23.2): 本文件**不得**断言「本机有无 systemctl / 有无 systemd」
-这类开发机假设 —— 旧版写死「本机 mac 无 systemctl ⇒ 探测=无界 ⇒ 900」, 在 CI Ubuntu
+这类开发机假设 —— 旧版写死「本机 mac 无 systemctl ⇒ 探测=无界 ⇒ 当时 900」, 在 CI Ubuntu
 (GitHub Actions runner **有 systemd**、但无 `trade-overfit-monitor.service`)上, `systemctl show`
 会给不存在的 unit 回填编译默认 `TimeoutStartUSec='1min 30s'`(=90s, exit 0; systemd/systemd#40046)
 ⇒ 守卫塌到 `max(90-300,1)=1`s ⇒ 断言红(mac 绿/CI 红, 自合 main `2e1a564d5` 起 CI 连红 2 轮)。
 现改为: (a)「默认探测」只断言**契约不变量**(随环境自适应); (b) 用**注入替身 subprocess** 走真实
-探测代码路径, 显式覆盖 not-found / 未 daemon-reload / systemd 未就绪 ⇐ 都必须**退化为无界 900**。
+探测代码路径, 显式覆盖 not-found / 未 daemon-reload / systemd 未就绪 ⇐ 都必须**退化为无界 1500**。
 """
 import ast
 import contextlib
@@ -117,7 +117,7 @@ def test_223_overfit_monitor_timeout():
     guard = _load_guard()
 
     # ── ① 「真改了」: 常量 + 调用点(源码文本断言, 防只改注释)
-    _ck(guard["_R2_UPLOAD_TIMEOUT"] == 900, "常量 _R2_UPLOAD_TIMEOUT 应为 900")
+    _ck(guard["_R2_UPLOAD_TIMEOUT"] == 1500, "常量 _R2_UPLOAD_TIMEOUT 应为 1500(12-02 预算撞线抬升)")
     _ck(guard["_R2_UPLOAD_TIMEOUT_MARGIN"] == 300, "余量常量应为 300")
     _ck("_r2_timeout = _r2_upload_timeout() + _r2_skip_retry" in src,
         "调用点应改走守卫 _r2_upload_timeout()")
@@ -126,47 +126,55 @@ def test_223_overfit_monitor_timeout():
 
     # ── ② 守卫: 外层无界(0)⇒ 放行, 不硬比较(显式传参, 与环境无关)
     rc0, out0 = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=0)
-    _ck(rc0 == 900, f"外层 0(无界) 应放行 900, 实得 {rc0}")
+    _ck(rc0 == 1500, f"外层 0(无界) 应放行 1500, 实得 {rc0}")
     _ck(out0.strip() == "", "外层无界时不应误报 warn")
 
     # ── ②g 「默认探测」**契约不变量**(环境无关; 旧断言写死「本机无 systemctl」⇒ CI 红, 2026-10-07 修)
     #      无论本机有没有 systemctl(CI Ubuntu 有 / mac 无), 结果都必须仍落在守卫契约内:
-    #      探测无界 ⇒ 恰好 900 静默; 探测到有界 X ⇒ 0 < rc < X(绝不越墙, 也绝不退化成 0/负)。
+    #      探测无界 ⇒ 恰好 1500 静默; 探测到有界 X ⇒ 0 < rc < X(绝不越墙, 也绝不退化成 0/负)。
     rc_none, out_none = _run_guard(guard["_r2_upload_timeout"])
     probed = _run_guard(guard["_systemd_outer_wall_secs"])[0]
     if probed == 0:
-        _ck(rc_none == 900, f"探测无界 ⇒ 应放行 900, 实得 {rc_none}(探测值 {probed})")
+        _ck(rc_none == 1500, f"探测无界 ⇒ 应放行 1500, 实得 {rc_none}(探测值 {probed})")
         _ck(out_none.strip() == "", "探测无界时不应误报 warn")
     else:
         _ck(0 < rc_none < probed,
             f"探测有界 {probed} ⇒ 结果须 0 < {rc_none} < {probed}(不越墙, 且非退化 0)")
 
-    # ── ②a 倒置输入(外层): systemd 600 < 本层 900 ⇒ 守卫收回(优雅先跑)
+    # ── ②a 倒置输入(外层): systemd 600 < 本层 1500 ⇒ 守卫收回(优雅先跑)
     rc_outer, out_outer = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=600)
     _ck(rc_outer == 300, f"外层 600 倒置 ⇒ 应收回到 300(600-300), 实得 {rc_outer}")
     _ck(rc_outer < 600, "收回应严格小于外层墙(梯度恢复)")
     _ck("⚠" in out_outer and "自动收到" in out_outer, "外层倒置应打 warn")
 
-    # ── ②b 倒置输入(内层 HTTP): 内层 1200 > 本层 900 ⇒ 守卫抬升(本层活过子进程自身超时)
-    os.environ["R2_UPLOAD_HTTP_TIMEOUT"] = "1200"
+    # ── ②b 倒置输入(内层 HTTP): 内层 1800 > 本层 1500 ⇒ 守卫抬升(本层活过子进程自身超时)
+    os.environ["R2_UPLOAD_HTTP_TIMEOUT"] = "1800"
     try:
         rc_http, out_http = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=0)
     finally:
         os.environ.pop("R2_UPLOAD_HTTP_TIMEOUT", None)
-    _ck(rc_http == 1500, f"内层 HTTP 1200 ⇒ 应抬到 1500(1200+300), 实得 {rc_http}")
-    _ck(rc_http > 1200, "抬升应严格大于内层 HTTP 超时")
+    _ck(rc_http == 2100, f"内层 HTTP 1800 ⇒ 应抬到 2100(1800+300), 实得 {rc_http}")
+    _ck(rc_http > 1800, "抬升应严格大于内层 HTTP 超时")
     _ck("⚠" in out_http and "自动抬到" in out_http, "内层倒置应打 warn")
+    # 合规边界: 内层 1200 仍 < 本层 1500 ⇒ 不抬升、不误报
+    os.environ["R2_UPLOAD_HTTP_TIMEOUT"] = "1200"
+    try:
+        rc_1200, out_1200 = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=0)
+    finally:
+        os.environ.pop("R2_UPLOAD_HTTP_TIMEOUT", None)
+    _ck(rc_1200 == 1500 and out_1200.strip() == "",
+        f"内层 HTTP 1200 < 本层 1500 ⇒ 应 1500 静默, 实得 {rc_1200}/{out_1200!r}")
 
-    # ── ②c 合规输入: 云上口径(内层 600, 外层 0)⇒ 900 静默不动
+    # ── ②c 合规输入: 云上口径(内层 600, 外层 0)⇒ 1500 静默不动
     os.environ["R2_UPLOAD_HTTP_TIMEOUT"] = "600"
     try:
         rc_ok, out_ok = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=0)
     finally:
         os.environ.pop("R2_UPLOAD_HTTP_TIMEOUT", None)
-    _ck(rc_ok == 900, f"云上口径(600, 外层无界) 应 900 不动, 实得 {rc_ok}")
+    _ck(rc_ok == 1500, f"云上口径(600, 外层无界) 应 1500 不动, 实得 {rc_ok}")
     _ck(out_ok.strip() == "", "合规输入不应打 warn")
 
-    # ── ②d 不变量: 外层取值域内, 结果要么放行 900 要么严格 < 外层(永不制造新倒置)
+    # ── ②d 不变量: 外层取值域内, 结果要么放行 1500 要么严格 < 外层(永不制造新倒置)
     for outer in (0, 60, 300, 600, 900, 1200):
         r, _ = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=outer)
         _ck(outer == 0 or r < outer, f"outer={outer} ⇒ 结果 {r} 必须 < 外层(不制造倒置)")
@@ -187,7 +195,7 @@ def test_223_overfit_monitor_timeout():
         r, _ = _run_guard(guard["_r2_upload_timeout"], outer_wall_secs=0)
     finally:
         os.environ.pop("R2_UPLOAD_HTTP_TIMEOUT", None)
-    _ck(r == 900, f"http 非数字 ⇒ 回退 30 ⇒ 900, 实得 {r}")
+    _ck(r == 1500, f"http 非数字 ⇒ 回退 30 ⇒ 1500, 实得 {r}")
 
     # ── ②h **探测不可信 ⇒ 必须退化为无界**(2026-10-07 CI 红修复的回归断言 · 环境无关)
     #      注入替身 subprocess 回放真实 `systemctl show` 输出形态, 走的是 overfit_monitor.py 里
@@ -198,7 +206,7 @@ def test_223_overfit_monitor_timeout():
     #          解析而非按位置(下方 order 双向断言即守此点;§18 L49:取真实样本, 禁构造"看起来合理"的样本)。
     #      (b) unit 不存在的形态(CI 红根因): 上游 systemd/systemd#40046 —— `systemctl show` 对不存在的
     #          unit **不报错**, 而是回填编译默认 `TimeoutStartUSec=1min 30s`(=90s, **exit 0**)。这类"假墙"
-    #          若被采信, 守卫会把 900 静默塌成 `max(90-300,1)=1`s。
+    #          若被采信, 守卫会把 1500 静默塌成 `max(90-300,1)=1`s。
     for label, raw, rc_stub in (
             ("unit 不存在(CI Ubuntu 形态)", "TimeoutStartUSec=1min 30s\nLoadState=not-found\n", 0),
             ("未 daemon-reload(只有默认值, 无 LoadState)", "TimeoutStartUSec=1min 30s\n", 0),
@@ -210,11 +218,11 @@ def test_223_overfit_monitor_timeout():
     ):
         outer_v, (rc_v, _o) = _probe_with(raw, rc_stub)
         _ck(outer_v == 0, f"[{label}] 探测不可信 ⇒ 外层应 0(无界), 实得 {outer_v}")
-        _ck(rc_v == 900, f"[{label}] 探测不可信 ⇒ 本层应放行 900(绝不塌到 1s), 实得 {rc_v}")
-    # 反向 1: unit 真 loaded 且真无界(**云上实测逐字样本**)⇒ 900 静默
+        _ck(rc_v == 1500, f"[{label}] 探测不可信 ⇒ 本层应放行 1500(绝不塌到 1s), 实得 {rc_v}")
+    # 反向 1: unit 真 loaded 且真无界(**云上实测逐字样本**)⇒ 1500 静默
     outer_c, (rc_c, out_c) = _probe_with("TimeoutStartUSec=infinity\nLoadState=loaded\n")
-    _ck(outer_c == 0 and rc_c == 900 and out_c.strip() == "",
-        f"云上实测形态(loaded+infinity) ⇒ 0/900 静默, 实得 {outer_c}/{rc_c}")
+    _ck(outer_c == 0 and rc_c == 1500 and out_c.strip() == "",
+        f"云上实测形态(loaded+infinity) ⇒ 0/1500 静默, 实得 {outer_c}/{rc_c}")
     # 反向 2: unit 真 loaded 且有界 ⇒ 仍按梯度收回(修复没把"有界真墙"一并放行)
     outer_b, (rc_b, out_b) = _probe_with("TimeoutStartUSec=10min\nLoadState=loaded\n")
     _ck(outer_b == 600 and rc_b == 300 and "⚠" in out_b,
@@ -232,12 +240,12 @@ def test_223_overfit_monitor_timeout():
         _ck(p(raw) == want, f"_parse_systemd_span_secs({raw!r}) 应 {want}, 实得 {p(raw)}")
 
     # ── ④ 守卫非注释级/非写死: 同一输入(外层 600)下, 行为随常量值改变
-    #    (900 ⇒ 倒置收回 300; 120 ⇒ 合规不动)⇒ 证明判定真依赖运行值, 不是注释/写死分支
+    #    (1500 ⇒ 倒置收回 300; 120 ⇒ 合规不动)⇒ 证明判定真依赖运行值, 不是注释/写死分支
     ns2 = _load_guard()
     ns2["_R2_UPLOAD_TIMEOUT"] = 120          # 模拟旧值(合规: 120 < 600, 非倒置)
     r120, _ = _run_guard(ns2["_r2_upload_timeout"], outer_wall_secs=600)
     _ck(r120 == 120, f"旧值 120 + 外层 600(合规) 应不动 120, 实得 {r120}")
-    _ck(r120 != rc_outer, "同一外层输入下 900/120 结果不同 ⇒ 判定随运行值改变")
+    _ck(r120 != rc_outer, "同一外层输入下 1500/120 结果不同 ⇒ 判定随运行值改变")
 
     # ── ⑤ 零真实外发证据(§18 L48 · 非空断言): 守卫唯一外呼 = 只读 systemctl show,
     #    绝无 notify/HTTP/邮件链路。用「记录型 stub subprocess」证明「唯一外呼=只读探测」。
@@ -255,7 +263,7 @@ def test_223_overfit_monitor_timeout():
 
     ns3 = _load_guard(subprocess_mod=_StubProc)
     r_stub, _ = _run_guard(ns3["_r2_upload_timeout"])   # 默认 ⇒ 走真实探测路径(空输出=探测不可信)
-    _ck(r_stub == 900, f"stub 探测(无输出=探测不可信) 应 900, 实得 {r_stub}")
+    _ck(r_stub == 1500, f"stub 探测(无输出=探测不可信) 应 1500, 实得 {r_stub}")
     _ck(calls == [["systemctl", "show", "trade-overfit-monitor.service",
                    "-p", "LoadState", "-p", "TimeoutStartUSec"]],
         f"守卫唯一外呼应为只读 systemctl show(须带 LoadState 防假墙), 实得 {calls}")

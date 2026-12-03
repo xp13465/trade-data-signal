@@ -364,6 +364,7 @@ def test_public_fund_cross_night_resume_new_tmpdir_and_rotating_key(tmp_path, mo
     data.mkdir()
     db = _make_random_db(data / "public_fund.db", rows=120)
     monkeypatch.setenv("REPO", str(repo))
+    monkeypatch.setenv("R2_PFDB_UPLOAD_RETRY_BACKOFF", "0")   # P0-A: 单测不空等轮间退避
     monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4096)
     monkeypatch.setattr(ur, "_MULTIPART_THRESHOLD", 1)      # 小 gz 也强制走 multipart
     monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None)
@@ -428,6 +429,8 @@ def _receipt(run_id):
 def _pfdb_env(tmp_path, monkeypatch, server):
     monkeypatch.setenv("REPO", str(tmp_path))
     monkeypatch.setenv("R2_DB_BACKUP_REQUIRE_PUBLIC_FUND", "1")
+    # P0-A(2026-12-03): 进程内多轮重试已内建; 单测把轮间退避压到 0, 只验行为不空等。
+    monkeypatch.setenv("R2_PFDB_UPLOAD_RETRY_BACKOFF", "0")
     monkeypatch.setattr(ur, "_MULTIPART_PART_SIZE", 4096)
     monkeypatch.setattr(ur, "_MULTIPART_THRESHOLD", 1)
     monkeypatch.setattr(ur, "_maybe_upload_weekly_file", lambda *a, **k: None)

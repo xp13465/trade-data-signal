@@ -281,3 +281,15 @@ ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 \
   见 10.3-1);③生产当前**未踩中**该潜伏路径(`LoadState=loaded` + `infinity` 已实测), 风险定性为"**潜伏型**"
   (触发条件:unit 改名 / 未 daemon-reload / systemd 未就绪);④本改动 `overfit_monitor.py` 是**生产定时链**
   (`trade-overfit-monitor`, 每天 21:40 一次)所用代码,merge 后**下一轮 21:40 日志应无 warn**=生产实证闭环。
+## 11. 后续变更(2026-12-03 P1):`_R2_UPLOAD_TIMEOUT` 900 → 1500
+
+> 本节为后续事实追加,不改写上文 2026-10-06 的历史结论。
+
+- **触发**:12-02 21:40 实测受保护版本备份 676.8s + 主发布 88s,主发布途中撞「工作预算 779s 到期」
+  (`R2_UPLOAD_INCOMPLETE`,rc=1)。gzip 改造只压缩主/ext 发布(23.7MB→2.1MB),**受保护版本备份仍走明文
+  23.7MB**,预算余量只剩 ~50–180s,链路再抖一次就再撞线。
+- **改动**:`scripts/overfit_monitor.py:1772 _R2_UPLOAD_TIMEOUT = 1500`(原 900)。工作预算从 ~780s 提到 ~1380s。
+- **梯度核对**:L1 = 1500 + `R2_UPLOAD_SKIP_RETRY_SECS`(60) = 1560s;L2 外层 systemd `TimeoutStartUSec=1920s`
+  ⇒ 1560 < 1920 − 300(余量)= 1620,**梯度成立**;`_r2_upload_timeout()` 运行时守卫仍会在探测到更小外层墙时自动收回。
+- **测试同步**:`scripts/tests/test_223_overfit_monitor_timeout.py` 断言/注释同步为 1500;倒置抬升用例改用内层
+  HTTP 1800 → 2100(判别力不降),并保留「内层 1200 < 1500 ⇒ 不抬升」的合规边界。

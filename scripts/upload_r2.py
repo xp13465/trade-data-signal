@@ -418,12 +418,20 @@ def _remaining_work():
     return _WORK_DEADLINE - time.monotonic()
 
 
-def _effective_request_timeout():
-    """单请求有效超时不超过剩余预算(不足1秒也保留小数); 未启用 ⇒ 配置值(逐字不变)。"""
+def _effective_request_timeout(request_timeout=None):
+    """单请求有效超时: min(配置值, 剩余工作预算, request_timeout)。
+
+    - 未启用预算且未给 request_timeout ⇒ 配置值(逐字不变);
+    - request_timeout(2026-12-03 P0-B): 调用方专用上限(如 multipart 分片 120s), 只会更短不会更长。
+    """
     rem = _remaining_work()
     if rem is None:
-        return R2_UPLOAD_HTTP_TIMEOUT
-    return max(0.001, min(R2_UPLOAD_HTTP_TIMEOUT, max(1, int(rem)), rem))
+        eff = R2_UPLOAD_HTTP_TIMEOUT
+    else:
+        eff = max(0.001, min(R2_UPLOAD_HTTP_TIMEOUT, max(1, int(rem)), rem))
+    if request_timeout is not None:
+        eff = min(eff, max(0.001, float(request_timeout)))
+    return eff
 
 
 def _work_budget_check(where=""):
@@ -518,44 +526,55 @@ _CTX = _make_tls_context(_resolve_ca_bundle())
 _KA_TLS = threading.local()
 
 
-def _get_keepalive_conn(host):
+def _get_keepalive_conn(host, request_timeout=None):
+    """取线程本地 keep-alive 连接。
+
+    P0-B(2026-12-03): 按 (host, request_timeout) 分桶 —— multipart 分片的 120s 短超时连接
+    绝不混用到大单文件 PUT(600s)的请求上; request_timeout=None 时桶键仍是纯 host(旧行为逐字不变)。
+    """
     conns = getattr(_KA_TLS, "conns", None)
     if conns is None:
         conns = {}
         _KA_TLS.conns = conns
-    conn = conns.get(host)
+    key = host if request_timeout is None else f"{host}|{request_timeout}"
+    conn = conns.get(key)
     if conn is None:
-        conn = http.client.HTTPSConnection(host, timeout=_effective_request_timeout(), context=_CTX)
-        conns[host] = conn
+        conn = http.client.HTTPSConnection(
+            host, timeout=_effective_request_timeout(request_timeout), context=_CTX)
+        conns[key] = conn
     return conn
 
 
-def _set_conn_timeout(conn):
-    """复用连接时把 socket 超时刷成「当前有效超时」(#364 拦截点 a)。
+def _set_conn_timeout(conn, request_timeout=None):
+    """复用连接时把 socket 超时刷成「当前有效超时」(#364 拦截点 a + 2026-12-03 P0-B)。
 
-    未启用工作预算 ⇒ 直接返回(不碰任何既有连接, 行为逐字不变); 启用 ⇒ socket 超时 =
-    min(配置, 剩余预算), 让「只剩 40s 时还在等 600s 停滞」被打断, 不再吃掉整个外层墙。
+    未启用工作预算且无 request_timeout ⇒ 直接返回(不碰任何既有连接, 行为逐字不变);
+    否则 socket 超时 = min(配置, 剩余预算, request_timeout): 预算让「只剩 40s 时还在等 600s
+    停滞」被打断; request_timeout 让 multipart 分片卡死按 120s(而不是 600s)判定。
     """
-    if _WORK_DEADLINE is None:
+    if _WORK_DEADLINE is None and request_timeout is None:
         return
     sock = getattr(conn, "sock", None)
     if sock is not None:
         try:
-            sock.settimeout(_effective_request_timeout())
+            sock.settimeout(_effective_request_timeout(request_timeout))
         except OSError:
             pass
 
 
 def _drop_keepalive_conn(host):
+    """丢弃该 host 的全部 keep-alive 连接(含按 request_timeout 分桶的分片专用连接)。"""
     conns = getattr(_KA_TLS, "conns", None)
     if conns is None:
         return
-    conn = conns.pop(host, None)
-    if conn is not None:
-        try:
-            conn.close()
-        except Exception:
-            pass
+    keys = [k for k in list(conns) if k == host or str(k).startswith(f"{host}|")]
+    for key in keys:
+        conn = conns.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ---- multipart 大文件上传 (2026-09-21 R2 上传失败根治: >阈值单文件走 create-multipart-upload →
@@ -567,6 +586,30 @@ _MULTIPART_THRESHOLD = 100 * 1024 * 1024      # 100MB
 _MULTIPART_PART_SIZE = 64 * 1024 * 1024       # 64MiB/片
 _MULTIPART_MAX_PARTS = 10000                   # R2 官方上限
 _MULTIPART_WORKERS = 4                         # 分片并发(连接数适度, 与既有 8 线程区分防止叠加过多连接)
+
+# multipart 分片专用 socket 超时(秒, 2026-12-03 P0-B):
+# 病灶: 云上 R2_UPLOAD_HTTP_TIMEOUT=600 对「大单文件单 PUT」是必要的(74MB 慢链要几分钟),
+#   但同一值套到 64MiB 分片上 ⇒ 单分片卡死要 600s × 5 次重试 ≈ 50 分钟(12-02 part 1 实证),
+#   一个坏分片就吃光整晚备份窗口。socket timeout 是「单次 send/recv 无进展」超时, 不是总时长,
+#   正常有进度的慢传不受影响 ⇒ 分片用 120s 足够判定真卡死, 又给慢链路留足余量。
+# 可配置: R2_UPLOAD_PART_TIMEOUT 秒; 未设 ⇒ 120; 0/负数 ⇒ 关闭分片专用超时(沿用全局)。
+# 永远不超过全局 R2_UPLOAD_HTTP_TIMEOUT(本机默认 30 ⇒ 取 30, 行为不放大)。
+_MULTIPART_PART_TIMEOUT_DEFAULT = 120
+
+
+def _multipart_part_timeout():
+    """multipart 分片单请求超时(秒); None = 沿用全局 R2_UPLOAD_HTTP_TIMEOUT。"""
+    raw = (os.environ.get("R2_UPLOAD_PART_TIMEOUT") or "").strip()
+    if not raw:
+        val = _MULTIPART_PART_TIMEOUT_DEFAULT
+    else:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = _MULTIPART_PART_TIMEOUT_DEFAULT
+    if val <= 0:
+        return None
+    return min(val, R2_UPLOAD_HTTP_TIMEOUT)
 
 
 def _multipart_part_sizes(total):
@@ -702,8 +745,10 @@ class _ProgressBody:
     SigV4 会失配), 故本类 read() 的调用节奏 == 字节真实交给 socket 的节奏。
     """
 
-    def __init__(self, data, label, step=_PROGRESS_PUT_STEP, max_interval=_PROGRESS_PUT_MAX_INTERVAL, conn=None):
+    def __init__(self, data, label, step=_PROGRESS_PUT_STEP, max_interval=_PROGRESS_PUT_MAX_INTERVAL, conn=None,
+                 request_timeout=None):
         self._conn = conn
+        self._request_timeout = request_timeout   # 分片专用超时(P0-B), 每块刷新连接超时时保持它
         self._buf = io.BytesIO(data)
         self._label = label
         self._total = len(data)
@@ -716,7 +761,7 @@ class _ProgressBody:
     def read(self, n=-1):
         _work_budget_check("upload-chunk")
         if self._conn is not None:
-            _set_conn_timeout(self._conn)
+            _set_conn_timeout(self._conn, self._request_timeout)
         chunk = self._buf.read(n)
         if chunk:
             self._sent += len(chunk)
@@ -805,6 +850,10 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
     if content_type is None:
         ext = os.path.splitext(key)[1].lower()
         content_type = _CONTENT_TYPE_MAP.get(ext, "application/octet-stream")
+    # P0-B(2026-12-03): 仅 multipart 分片(upload-part 的 query 必含 partNumber)用分片专用短超时;
+    # 大单文件 PUT 保持全局 R2_UPLOAD_HTTP_TIMEOUT(云上 600s)。按 query 判定 = 调用点无需新增参数,
+    # 既有测试/替身签名零改动。
+    request_timeout = _multipart_part_timeout() if "partNumber=" in (query or "") else None
     bkt = bucket or BUCKET
     host, ak, sk = _route_bucket(bkt)   # #178: 按目标桶选端点/凭据(备份桶→独立新账号)
     # 条件提交只发一次；连接断开/5xx 交 write-id 确认层处理，不能隐藏重试结果。
@@ -869,18 +918,20 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
             )
 
             if keep_alive:
-                conn = _get_keepalive_conn(host)
-                _set_conn_timeout(conn)
+                conn = _get_keepalive_conn(host, request_timeout=request_timeout)
+                _set_conn_timeout(conn, request_timeout)
             else:
-                conn = http.client.HTTPSConnection(host, timeout=_effective_request_timeout(), context=_CTX)
+                conn = http.client.HTTPSConnection(
+                    host, timeout=_effective_request_timeout(request_timeout), context=_CTX)
             uri = path + ("?" + canonical_query if canonical_query else "")
             if _use_progress:
-                body = _ProgressBody(payload, progress_label or key, conn=conn)   # 每次重试重建(exhausted 不可复用)
+                body = _ProgressBody(payload, progress_label or key, conn=conn,
+                                     request_timeout=request_timeout)   # 每次重试重建(exhausted 不可复用)
             else:
                 body = payload if method in ("PUT", "POST") else None
             conn.request(method, uri, body=body, headers=headers)
             _work_budget_check("response-headers")
-            _set_conn_timeout(conn)
+            _set_conn_timeout(conn, request_timeout)
             resp = conn.getresponse()
             # #364 S3: GET 侧对称补进度(备份中转是老账号源 → 新账号备份桶的整包下载, 此前
             # `resp.read()` 一次读完, 85MB 在 51KB/s 下静默 ~28 分钟)。仅 GET + 有 label 时走
@@ -1185,9 +1236,11 @@ def _parse_upload_id(resp_body):
 # 修法: ①成功分片台账落盘(幂等) ②重跑先 ListParts 对账, 已传分片直接复用 ③只重传缺片
 # ④失败分类(网络/数据/未知)写进错误正文, 供告警区分 ⑤分片级重试仍是 s3_request 既有
 # 5 次(1/2/4/8s 退避), 不叠加外层重试(防 retry storm, memory batch-upload-arch-industry-refs)。
-# 预算(最坏路径): 单分片 5 次 × R2_UPLOAD_HTTP_TIMEOUT(默认30s) + 退避15s ≈ 165s;
-# 790MB gz 约 12 片 / 4 并发 ≈ 3 轮 × 165s ≈ 495s, 远小于外层 TimeoutStartSec=12600 与
-# 锁等待 9000, 内外层梯度成立(L55)。跨晚续传让「单晚失败」不再清零进度。
+# ⑥2026-12-03 P0-A 例外: 只有 public_fund 大库在**同一进程内**最多 3 轮(有界、data 类不重试、
+#   轮间退避 45s), 且每轮复用同一 gz/台账只补缺片 —— 不是全链 retry storm。
+# 预算(最坏路径, 2026-12-03 P0-B 后): 单分片 5 次 × 分片超时 min(120, 全局) + 退避15s ≈ 615s
+# (云上全局 600 ⇒ 分片 120; 旧值 5×600+15 ≈ 3015s ≈ 50 分钟, 12-02 part 1 卡死实证);
+# 790MB gz 约 12 片 / 4 并发, 正常慢传不触发停滞判定。跨晚续传让「单晚失败」不再清零进度。
 _MULTIPART_RESUME_MAX_AGE_DAYS = 7
 _MULTIPART_RESUME_LOCK = threading.Lock()
 _NETWORK_ERROR_MARKERS = (
@@ -1229,6 +1282,24 @@ def _classify_transfer_error(exc=None, status=None, detail=""):
     if any(m in low for m in _NETWORK_ERROR_MARKERS):
         return "network"
     return "unknown"
+
+
+def _multipart_failure_status(kind):
+    """multipart 失败 → 返回给调用方的状态码(把 data/network 类型透传出去)。
+
+    2026-12-03 P2-1 修复: 分片级 data 失败(如 part 403)曾一律折叠成 500, 而外层
+    (`_backup_public_fund_db` 轮次循环、`cmd_upload_db` 的 receipt.degraded)只按 HTTP
+    status 分类 ⇒ 500 先被 `_classify_transfer_error` 判 network, 无意义地跑满 3 轮且
+    日志/告警分类误标 network。data 类改用 4xx 透传, 外层直接得 data 并立即停。
+
+    只用于 create / upload-part 阶段(这两阶段失败=对象未落地, 硬失败正确);
+    **complete 阶段异常不得用它**(见 complete 异常分支注释: 回包丢失时对象可能已提交)。
+    """
+    if kind == "data":
+        return 400
+    if kind == "network":
+        return 503
+    return 500
 
 
 def _multipart_resume_state_path():
@@ -1277,6 +1348,31 @@ def _resume_entry_fresh(entry):
     except (TypeError, ValueError):
         return False
     return (time.time() - created) <= _MULTIPART_RESUME_MAX_AGE_DAYS * 86400
+
+
+def _resume_identity_match(entry_identity, current_identity):
+    """续传身份比对(2026-12-03 P0-C): 新口径 = gz sha256 内容身份, 兼容旧 size+mtime_ns 台账。
+
+    - 完全相同 ⇒ 命中(自动身份 path/size/mtime_ns 与同内容新条目都走这条);
+    - 新口径: chain + sha256 相同 ⇒ 命中(源库被重写、但确定性 gzip 后 gz 逐字节相同 ⇒
+      旧夜已传分片可直接复用, 这正是 public_fund 每晚被 FOF 写 mtime 时仍能续传的正确判据);
+    - 旧台账(无 sha256, 带 size/mtime_ns): 只有本夜源库 size+mtime_ns 与旧条目录入时逐位相同
+      (⇒ 确定性 gzip 下本夜 gz 必与旧夜逐字节相同)才允许续传; 命中后调用方把台账升级为新口径。
+    """
+    if not isinstance(entry_identity, dict) or not isinstance(current_identity, dict):
+        return entry_identity == current_identity
+    if entry_identity == current_identity:
+        return True
+    cur_sha = current_identity.get("sha256")
+    if cur_sha and entry_identity.get("sha256") == cur_sha \
+            and entry_identity.get("chain") == current_identity.get("chain"):
+        return True
+    if not entry_identity.get("sha256") and entry_identity.get("size") is not None \
+            and entry_identity.get("mtime_ns") is not None \
+            and entry_identity.get("size") == current_identity.get("source_size") \
+            and entry_identity.get("mtime_ns") == current_identity.get("source_mtime_ns"):
+        return True
+    return False
 
 
 def _list_multipart_parts(key, upload_id, bucket):
@@ -1334,6 +1430,8 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
     「创建时的 key」上(换 key 后 ListParts 必 404), 所以按日轮换的 key 必须走「稳定 staging
     key 上传 + 完成时服务端复制到当天目标 key」(见 _backup_public_fund_db); 身份也必须是
     稳定逻辑标识(源库 size/mtime_ns 或内容指纹), **不能取每晚新建的临时 gz 路径**。
+    P0-C(2026-12-03): 内容指纹(gz sha256)优先; 旧 size+mtime_ns 台账经 _resume_identity_match
+    兼容, 命中后升级为新口径。
     """
     sizes = _multipart_part_sizes(total)
     from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1353,13 +1451,22 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
 
     if resume_identity is not None:
         entry = _load_multipart_resume_state().get(resume_key)
-        if entry and entry.get("total") == total and entry.get("identity") == resume_identity \
+        if entry and entry.get("total") == total \
+                and _resume_identity_match(entry.get("identity"), resume_identity) \
                 and _resume_entry_fresh(entry):
             existing, kind, detail = _list_multipart_parts(key, entry.get("upload_id", ""), bucket)
             if existing is not None:
                 upload_id = entry.get("upload_id")
                 uploaded = {pn: etag for pn, etag in existing.items() if pn in starts and etag}
                 print(f"  ↻ multipart 续传 {key}: 服务端已有 {len(uploaded)}/{len(starts)} 片, 只补缺片")
+                if entry.get("identity") != resume_identity:
+                    # P0-C: 旧口径(size+mtime)命中后立即升级台账为新内容口径 —— 即使本轮再断,
+                    # 下次也按 gz sha256 命中, 不再因源库每晚被写而作废。
+                    _remember_multipart_progress(resume_key, {
+                        "upload_id": upload_id, "total": total, "identity": resume_identity,
+                        "parts": dict(uploaded), "created_at": entry.get("created_at", time.time()),
+                    })
+                    print("  ↻ multipart 续传台账身份已升级为内容口径(gz sha256)")
             elif kind == "network":
                 # MUST-1(2026-11-29): ListParts 是**瞬时网络失败**(SSL/EOF/超时/5xx/408/429)时,
                 # 不能当「上传不存在」去 DELETE —— 那恰好会在网络抖动时销毁已传分片, 与续传初衷
@@ -1396,7 +1503,7 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                                   bucket=bucket, **({"extra_headers": extra_headers} if extra_headers else {}))
         except Exception as exc:  # noqa: BLE001
             kind = _classify_transfer_error(exc=exc)
-            return 503 if kind == "network" else 500, f"multipart {kind} create failed: {exc}".encode(
+            return _multipart_failure_status(kind), f"multipart {kind} create failed: {exc}".encode(
                 "utf-8", errors="replace")
         if st != 200:
             kind = _classify_transfer_error(status=st, detail=str(data[:200]))
@@ -1465,7 +1572,7 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                   file=sys.stderr)
             if failure:
                 _, err, kind = failure
-                return (503 if kind == "network" else 500), \
+                return _multipart_failure_status(kind), \
                     f"multipart {kind} failure: {err} (已保留 {len(uploaded)}/{len(starts)} 片, 下轮续传)".encode(
                         "utf-8", errors="replace")
             return 500, "multipart 缺分片, 进度已保留, 下轮续传".encode("utf-8", errors="replace")
@@ -1476,7 +1583,7 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
             pass
         if failure:
             _, err, kind = failure
-            return (503 if kind == "network" else 500), f"multipart {kind} failure: {err}".encode(
+            return _multipart_failure_status(kind), f"multipart {kind} failure: {err}".encode(
                 "utf-8", errors="replace")
         return 500, "multipart 缺分片, abort".encode("utf-8", errors="replace")
 
@@ -1499,6 +1606,11 @@ def _multipart_upload(key, total, read_part, content_type, bucket=None, extra_he
                 "upload_id": upload_id, "total": total, "identity": resume_identity,
                 "parts": dict(uploaded), "created_at": time.time()})
         kind = _classify_transfer_error(exc=exc)
+        # complete 异常**不用** _multipart_failure_status 的 4xx 映射: 这类异常(如回包丢失)
+        # 对象可能已提交, 必须保持 5xx/503 让上层按「未确认」处理 —— r2_safe_write 正是靠
+        # 「5xx/0=传输层未确认 → 按 write_id+sha 反查确认」还原「已提交但回包丢失」;
+        # 4xx(尤其 400)在 r2_safe_write.py 被当成「条件写被拒=永久失败」, 映射过去会
+        # 造成「已提交却报失败」。(2026-12-03 P2-1 实施时用真实套件抓到的边界)
         return 503 if kind == "network" else 500, \
             f"multipart {kind} complete failed: {exc} (分片已保留, 下轮续传)".encode(
                 "utf-8", errors="replace")
@@ -4942,6 +5054,42 @@ def _copy_staging_to_day_key(key, source):
     return ok, err
 
 
+def _pfdb_upload_rounds():
+    """public_fund 大库上传的进程内轮数(2026-12-03 P0-A, 默认 3, 上限 5)。
+
+    病灶: 12-02 上传 60 分钟只到 12/14 片就返回 503, 距 systemd 3.5h 墙还剩 1h 却不做第二轮。
+    每轮复用同一份 gz 与同一份 .r2_multipart_resume.json 台账, 第二轮只补缺片。
+    """
+    raw = (os.environ.get("R2_PFDB_UPLOAD_ROUNDS") or "").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 3
+    return max(1, min(n, 5))
+
+
+def _pfdb_retry_backoff():
+    """轮间退避秒数(默认 45, 0..300 可配, 测试/紧急时设 0)。"""
+    raw = (os.environ.get("R2_PFDB_UPLOAD_RETRY_BACKOFF") or "").strip()
+    try:
+        v = float(raw)
+    except ValueError:
+        v = 45.0
+    return max(0.0, min(v, 300.0))
+
+
+def _pfdb_progress_summary(resume_chain, gz_size):
+    """日志用: 当前台账已保留分片数/总分片数(读不到台账时如实写「无台账进度」)。"""
+    entry = _load_multipart_resume_state().get(f"{BACKUP_BUCKET}/{resume_chain}")
+    if not entry:
+        return "无台账进度"
+    try:
+        total_parts = len(_multipart_part_sizes(gz_size))
+    except ValueError:
+        total_parts = "?"
+    return f"台账已保留 {len(entry.get('parts') or {})}/{total_parts} 片"
+
+
 def _backup_public_fund_db(dbdir, repo, today, receipt=None):
     """public_fund.db -> R2: 未变更跳过 -> 快照+gzip -> 分片上传 -> 周/月副本。
 
@@ -4951,8 +5099,15 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
     就照常传, 覆盖当日 key 拿最新内容。
 
     断点续传(2026-11-29 返修 BLOCK-1): 分片上传落在稳定 staging key `backup_db/public_fund.db.gz`,
-    身份 = 源库 size+mtime_ns; 完成后服务端复制到当日 `backup/public_fund_<today>.db.gz`。
-    这样「日 key 轮换」不再打断续传; 源库真变了(身份变)才作废旧 upload_id 重开。
+    完成后服务端复制到当日 `backup/public_fund_<today>.db.gz`。这样「日 key 轮换」不再打断续传。
+
+    身份口径(2026-12-03 P0-C): 改用 **gz sha256 内容身份**(确定性 gzip ⇒ 内容不变即逐字节相同),
+    不再用源库 size+mtime_ns —— public_fund.db 每晚 21:10/21:22 被 FOF 净值采集写入, mtime 必变,
+    旧身份导致跨晚续传从未命中。旧台账(size+mtime)仍兼容: 能逐位匹配则续传并升级为新口径。
+
+    进程内重试(2026-12-03 P0-A): 上传失败按 R2_PFDB_UPLOAD_ROUNDS(默认 3)轮重试, 每轮复用
+    同一 gz 与同一台账(只补缺片), 轮间 R2_PFDB_UPLOAD_RETRY_BACKOFF(默认 45s)退避;
+    data 类失败(签名/权限/长度)不重试, 工作预算不足也不再开新轮。
     """
     import shutil, tempfile
     src = dbdir / "public_fund.db"
@@ -5017,15 +5172,48 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
         #      复制失败回退直传本地 gz(备份不丢)。
         # 注意: staging 对象跨晚复用同一 key 覆盖写; 它只占一份 790MB 且不在任何清理前缀下
         # (backup_db/ 不参与 _prune_r2_backup 的分层清理)。
-        # 续传命中的正确性依赖两条(2026-11-29 B2 返修): ①gzip 确定性(MTIME=0) ⇒ 源库未变则
-        # 本夜 gz 与旧夜已传分片逐字节一致, 拼装对象 sha == 本夜 source["gzip"] 指纹;
-        # ②日 key 复制 REPLACE 本夜元数据 + 复制后 HEAD 复核 ⇒ 来源证明 metadata 自洽。
-        identity = {"chain": "public_fund", "size": st_before.st_size,
-                    "mtime_ns": st_before.st_mtime_ns}
-        status, data = _upload_file_to_key(
-            _PFDB_STAGING_KEY, gz, "application/gzip", bucket=BACKUP_BUCKET,
-            resume_identity=identity, resume_chain=_PFDB_STAGING_KEY,
-            **({"extra_headers": metadata(source)} if source is not None else {}))
+        # 续传命中的正确性依赖两条(2026-11-29 B2 返修): ①gzip 确定性(MTIME=0) ⇒ 同一源库内容
+        # 必得逐字节相同的 gz; ②日 key 复制 REPLACE 本夜元数据 + 复制后 HEAD 复核 ⇒ 来源证明自洽。
+        # P0-C(2026-12-03): 身份改用 gz sha256(内容口径); source_size/mtime_ns 只为兼容旧台账。
+        gz_fp = (source or {}).get("gzip") or {}
+        if not gz_fp.get("sha256"):
+            from backup_source_proof import fingerprint
+            gz_fp = fingerprint(gz)
+        identity = {"chain": "public_fund", "sha256": gz_fp["sha256"],
+                    "source_size": st_before.st_size,
+                    "source_mtime_ns": st_before.st_mtime_ns}
+        # P0-A(2026-12-03): 进程内多轮重试 —— 每轮复用同一 gz + 同一台账, 只补缺片。
+        rounds = _pfdb_upload_rounds()
+        backoff = _pfdb_retry_backoff()
+        status, data = 500, b""
+        for round_no in range(1, rounds + 1):
+            round_started = time.monotonic()
+            status, data = _upload_file_to_key(
+                _PFDB_STAGING_KEY, gz, "application/gzip", bucket=BACKUP_BUCKET,
+                resume_identity=identity, resume_chain=_PFDB_STAGING_KEY,
+                **({"extra_headers": metadata(source)} if source is not None else {}))
+            if status == 200:
+                if round_no > 1:
+                    print(f"  ✓ public_fund.db 第 {round_no}/{rounds} 轮上传完成"
+                          f"(本轮 {time.monotonic() - round_started:.0f}s)")
+                break
+            detail = data.decode("utf-8", errors="replace")[:300]
+            kind = _classify_transfer_error(status=status, detail=detail)
+            print(f"✗ public_fund.db 第 {round_no}/{rounds} 轮上传失败 status={status}"
+                  f"(分类={kind}, 本轮 {time.monotonic() - round_started:.0f}s) {detail}; "
+                  f"{_pfdb_progress_summary(_PFDB_STAGING_KEY, gz_size)}")
+            if round_no >= rounds:
+                break
+            if kind == "data":
+                print("  分类=data(签名/权限/长度类), 重试无意义, 不再重试", flush=True)
+                break
+            rem = _remaining_work()
+            if rem is not None and rem <= backoff + 60:
+                print(f"  ⚠ 剩余工作预算 {rem:.0f}s 不足以再跑一轮"
+                      f"(退避 {backoff:.0f}s + 最少 60s), 停止重试", flush=True)
+                break
+            print(f"  ↻ {backoff:.0f}s 后重试同一 gz/同一台账(第 {round_no + 1}/{rounds} 轮)", flush=True)
+            _work_sleep(backoff)
         if status == 200:
             # 同桶服务端复制 staging -> 当日日备份 key(B2 返修: REPLACE 本夜元数据 + HEAD 复核;
             # 续传命中时 staging 元数据停在旧夜, 不 REPLACE 来源证明必 mismatch)。

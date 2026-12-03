@@ -541,8 +541,8 @@ def test_source_shape_three_interception_points_present():
         ('_work_budget_check("s3_head-backoff")', "缺 HEAD 的退避前门"),
         ('_work_budget_check("upload-file")', "缺拦截点 c(主上传文件间)"),
         ('_work_budget_check("backup-file")', "缺拦截点 c(备份文件间)"),
-        ("timeout=_effective_request_timeout()", "缺拦截点 a(新连接超时未夹剩余)"),
-        ("_set_conn_timeout(conn)", "缺拦截点 a(复用连接超时未刷)"),
+        ("timeout=_effective_request_timeout(request_timeout)", "缺拦截点 a(新连接超时未夹剩余)"),
+        ("_set_conn_timeout(conn, request_timeout)", "缺拦截点 a(复用连接超时未刷)"),
         ("class WorkBudgetExceeded(SystemExit)", "到期必须抛 SystemExit(不许被 except Exception 吞)"),
     ]:
         assert needle in src, why
