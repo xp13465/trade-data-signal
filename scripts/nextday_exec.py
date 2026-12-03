@@ -363,6 +363,9 @@ def build_broker(args: argparse.Namespace, config: Mapping[str, Any]) -> Any:
     from broker.mock_client import MockBroker
 
     kwargs: dict[str, Any] = {"scenario": args.scenario, "date": args.date}
+    # 演练/测试专用:自定义场景文件(行情按真实历史日回放);生产不传。
+    if getattr(args, "scenario_file", None):
+        kwargs["scenario_path"] = args.scenario_file
     if args.mock_state_path:
         kwargs["state_path"] = args.mock_state_path
     return ComplianceBroker(MockBroker(**kwargs), enforce=False)
@@ -471,6 +474,52 @@ def _validate_plan_buy_date(entries: list[Any], today: str) -> None:
                               f"(etf={entry.get('etf_code')!r},fail-closed 拒绝执行)")
 
 
+def validate_k_execution_caps(entries: list[Any], config: Mapping[str, Any]) -> None:
+    """K>1 计划与执行器风控上限一致性校验(批 6 审查 F2, fail-closed)。
+
+    K>1 聚合口径(文档见 docs/auto-trade/README.md「K>1 与执行器风控」):
+      ① 每档 = 一笔独立委托, 单笔金额按档位 amount 校验 `daily_amount_cap`;
+      ② 每日委托数上限 `max_orders_per_day` 必须 ≥ K, 否则第 K+1 档起必被规则 ②拒绝;
+      ③ 日报总金额 = Σ plan 各档 amount(K × 单档), 不自动均分。
+    配置不满足时直接 fail-closed(exit 2), 不允许「只成交前几档」把计划/账本搞成静默不一致。
+    K=1 计划(含旧计划无 k 字段)完全不受影响(直接返回)。
+    """
+    k_caps: list[int] = []
+    amounts: list[float] = []
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        try:
+            k_caps.append(int(entry.get("k_cap") or 1))
+        except (TypeError, ValueError):
+            k_caps.append(1)
+        try:
+            amounts.append(float(entry.get("amount") or 0))
+        except (TypeError, ValueError):
+            amounts.append(0.0)
+    max_k = max(k_caps) if k_caps else 1
+    if max_k <= 1:
+        return
+    cap = float(config.get("daily_amount_cap") or 0)
+    max_orders = int(config.get("max_orders_per_day") or 0)
+    max_amount = max(amounts) if amounts else 0.0
+    problems: list[str] = []
+    if max_orders < max_k:
+        problems.append(f"max_orders_per_day={max_orders} < K={max_k}"
+                        f"(第 {max_orders + 1} 档起会被当日委托数上限拒绝)")
+    if max_amount > 0 and cap + 1e-9 < max_amount:
+        problems.append(f"daily_amount_cap={cap:g} < 单档金额={max_amount:g}")
+    if problems:
+        raise ConfigError(
+            "K>1 计划与执行器风控配置不匹配(fail-closed, 防只成交前几档造成计划/账本静默不一致): "
+            + "; ".join(problems)
+            + f"。K>1 聚合口径: 每档一笔独立委托, 每日委托数上限须 ≥ K={max_k}, "
+              f"单笔金额上限按单档金额校验, 日总金额=Σ各档 amount。"
+              f"请调 auto_exec.json(max_orders_per_day>={max_k}, daily_amount_cap>={max_amount:g})"
+              f"或改用 K=1 计划。"
+        )
+
+
 def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) -> int:
     entries: list[Any] = []
     if plan is not None:
@@ -483,6 +532,7 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
             log("[decision] plan: 计划条目为空 → 今日无操作")
             return 0
         _validate_plan_buy_date(plan_entries, today)
+        validate_k_execution_caps(plan_entries, config)
         entries = list(plan_entries)
     else:
         # 只有计划文件缺失才允许回退行为行(计划文件存在但损坏已在 load_plan fail-closed)。
@@ -1290,6 +1340,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prices-json", default=None, help="测试用行情 JSON(open/low/close/prev_close)")
     ap.add_argument("--executor", default=None, choices=("sim", "real"), help="执行器(sim 默认;real 本批 fail-closed)")
     ap.add_argument("--scenario", default="low_open", help="MockBroker 场景名")
+    ap.add_argument("--scenario-file", default=None,
+                    help="演练/测试用自定义场景 JSON(按真实历史日行情回放;生产不传)")
     ap.add_argument("--cancel-all", action="store_true", help="撤销当日全部委托")
     ap.add_argument("--toggle", choices=("on", "off"), help="切换 AUTO_EXEC 总开关")
     ap.add_argument("--reset-breaker", action="store_true", help="人工解除熔断")

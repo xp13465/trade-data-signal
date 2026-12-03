@@ -24,7 +24,7 @@
     - 降亏过滤 = 首页同款(queries._ai_macro_hit_filters, ctx 与 overview 完全同构) ∩ S06
       基座成员集(s06.filters_for_date(T) True 键; 快照缺行 fail-open 放行)。a9 基座补
       bullAuxBackupStop 前端分支(buy_aux/buy_backup × hs300 四档=牛市·主升)。
-    - K=1 保留 = kelly 排序准则(track_score DESC → rating high>mid>low → signal
+    - K=1 默认保留 = kelly 排序准则(track_score DESC → rating high>mid>low → signal
       buy_backup>buy>buy_aux>buy_special → buy_date ASC), 与首页 AI建议 top1 一致。
     - buy_date = T 的下一个交易日(权威交易日历 data/trade_dates.txt, §11.4 长假处理)
     - prev_close = 该 etf T 日收盘(etf_daily, 即挂单价上限; 与首页 etf_close 同源同口径)
@@ -49,7 +49,9 @@
     - static-site/data/nextday_plan.json(用户页面可见, 同内容)
     - static-site/data/auto_trade_steps.json({schema_version:"v1", steps:[...]}, 幂等: 同 date 已存在且 etf_code 一致则跳过, 漂移则删旧行重写)
 关键参数(常量, 与 kelly_posrating/前端逐位对齐, 改参数必须同步 §22):
-    - K=1, BUY_AMOUNT=10000, PSEUDO_GAP=signal_kelly_backtest.PSEUDO_GAP_EXCLUDE(伪跳空剔除阈值同源)
+    - K=1(默认;`--k N` 实验档,K>1 时计划输出 N 项并带 k_cap/k_rank,云上仍默认 K=1;
+      K>1 按 etf_code 去重, 同标的多信号只保留排序最优一档, 空位由后续不同标的递补),
+      BUY_AMOUNT=10000(每档 1 万,与 K 档回测口径一致), PSEUDO_GAP=signal_kelly_backtest.PSEUDO_GAP_EXCLUDE(伪跳空剔除阈值同源)
 复现命令:
     REPO=/Users/linhuichen/code/trade-data GIT_REPO=/Users/linhuichen/code/trade python3 scripts/nextday_plan_generator.py --date 20260910 --dry-run
     # --dry-run 只计算打印不落盘不发通知(自测); 无 --date 取今天; 无 --dry-run 会落盘两树+R2+通知
@@ -729,7 +731,7 @@ def _kelly_sort_key(cand: dict):
 
 
 def _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s06, prefix="", snapshot=None,
-                        diag=None):
+                        diag=None, k=None):
     """给定信号日 T 构建当日买入计划(首页 AI建议同一条链; 任意 T 通用, 回填段逐日重演即复用本函数)。
 
     与主链当日计划同一代码路径(信号候选 → 买信号/宇宙/降亏过滤 → K=1 保留 → prev_close 双校验),
@@ -742,6 +744,7 @@ def _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s
     区分「当日无买入信号 / 有信号但全部未入样 / 无下一交易日」三种空因(用户拍板 2026-09-24)。
     """
     _logp = (lambda m: log(f"{prefix} {m}")) if prefix else log
+    _k = K if k is None else int(k)
     sigs = _signal_candidates(conn, cfg, T, freeze, sig_stats)
     _logp(f"T={T} signal_daily 信号(排除 s.*)={len(sigs)}")
     if diag is not None:
@@ -827,13 +830,31 @@ def _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s
             } for c in kept_signals if not c.get("_bt_late")]
             _logp(f"📌 快照固化 {T}: {len(_snap_days[T])} 条排序结果(剔除晚到 "
                   f"{sum(1 for c in kept_signals if c.get('_bt_late'))} 条)")
-    kept_signals = kept_signals[:K]
+    if _k > 1:
+        # F1(批 6 审查 2026-12-03): K>1 同 ETF 去重。真实冻结表存在「同一 ETF 被多个
+        # index|signal 同时选中」的日期(161/4384 日, 例 20261028 512480 被 thsc_301085 与
+        # thsc_308700 同时选中)。若不去重, 计划里同一 etf_code 出现两档, trigger 的 K>1
+        # supersede(etf_code=? OR k_rank=?)会让后一档顶掉前一档 → 计划 2 档 / 账本 1 条静默不一致。
+        # 规则: 已按 _kelly_sort_key 排序, 每个 etf_code 只保留首现档(排序最优), 被去掉的位次
+        # 由后续不同标的候选递补, 再截 top-K。
+        _deduped, _dup_dropped, _seen_codes = [], [], set()
+        for _c in kept_signals:
+            _code = str(_c.get("etf_code") or "")
+            if _code and _code in _seen_codes:
+                _dup_dropped.append(f"{_c['index_id']}|{_c['signal']}|{_code}")
+                continue
+            _seen_codes.add(_code)
+            _deduped.append(_c)
+        if _dup_dropped:
+            _logp(f"K>1 同 ETF 去重: 丢弃后位档 {_dup_dropped}(同标的只保留排序最优一档, 空位由后续候选递补)")
+        kept_signals = _deduped
+    kept_signals = kept_signals[:_k]
     _kept_desc = [f"{c['index_id']}|{c['signal']}|{c['etf_code']} ts={c['track_score']}" for c in kept_signals]
-    _logp(f"K={K} 保留信号={_kept_desc}")
+    _logp(f"K={_k} 保留信号={_kept_desc}")
 
     # ---- prev_close + 双校验(原逻辑保留) ----
     plan = []
-    for t in kept_signals:
+    for _rank, t in enumerate(kept_signals, start=1):
         etf_code = t["etf_code"]
         etf_name = t["etf_name"]
         track_score = t["track_score"]
@@ -859,7 +880,7 @@ def _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s
         else:
             # T+1 开盘价未入库(当日计划, 次日未开盘) → 跳过, 留 9:26 nextday_gap_check 二次剔除
             _logp(f"  ~ {etf_code} {etf_name} 次日开盘价未入库(nxt_open={nxt_open}), 留 9:26 gap-check 兜底")
-        plan.append({
+        entry = {
             "etf_code": etf_code,
             "etf_name": etf_name,
             "prev_close": round(prev_close, 4),
@@ -868,7 +889,12 @@ def _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s
             "track_score": track_score,
             "signal_date": T,
             "buy_date": buy_date,
-        })
+        }
+        # K>1 才写 k_cap/k_rank:K=1 计划输出逐字保持不变(默认行为冻结)。
+        if _k > 1:
+            entry["k_cap"] = _k
+            entry["k_rank"] = _rank
+        plan.append(entry)
     return plan
 
 
@@ -932,7 +958,7 @@ def _repair_backfill_window(trade_dates, T, steps_doc):
 
 
 def _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s06,
-                                steps_doc, now, repair_backfill=False, snapshot=None):
+                                steps_doc, now, repair_backfill=False, snapshot=None, k=None):
     """历史持仓回填段(#106): 最近 BACKFILL_WINDOW_DAYS 交易日窗口内补未到期卖出行。
 
     对窗口内每个历史信号日 T'(< T 且落在窗口), 用 _build_plan_for_day 重演当日计划,
@@ -954,7 +980,7 @@ def _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_
     changed = False
     for Tb in window:
         plan_b = _build_plan_for_day(conn, cfg, db_path, trade_dates, Tb, freeze, sig_stats, s06,
-                                     prefix=f"[回填{Tb}]", snapshot=snapshot)
+                                     prefix=f"[回填{Tb}]", snapshot=snapshot, k=k)
         if not plan_b:
             continue
         bd = str(plan_b[0]["buy_date"] or "")
@@ -1308,7 +1334,20 @@ def main():
     ap.add_argument("--repair-backfill", action="store_true",
                     help="一次性修复模式: 豁免 _idempotency_check ⑤ gate, 允许 replace 已过执行日的漂移 "
                          "backfilled 历史行(commit 2f9502a92 改信号日冻结分前写错的行; 日常勿用)")
+    ap.add_argument("--k", type=int, default=K,
+                    help=f"每日保留标的数(默认 {K};K>1 为实验档,计划输出多项并带 k_cap/k_rank,"
+                         "云上默认仍 K=1)")
+    ap.add_argument("--allow-experimental", action="store_true",
+                    help="确认运行 K>1 实验档: 非 --dry-run 的 K>1 会真实落盘两树/R2/通知,"
+                         "必须显式加此开关(防误发布)")
     args = ap.parse_args()
+    if args.k < 1:
+        ap.error(f"--k 必须是 >=1 的整数,收到 {args.k}")
+    if args.k > 1 and not args.dry_run and not args.allow_experimental:
+        # 批 6 审查低分项(实验闸): K>1 非 dry-run 会走正常发布路径(data/两树 static-site/
+        # R2/通知), 云上账本 timer 会消费; 防误发布必须显式 --allow-experimental。
+        ap.error("--k>1 为实验档: 非 --dry-run 会真实落盘两树 static-site、上传 R2 并发送通知,"
+                 " 需显式加 --allow-experimental 确认后再跑")
 
     T = args.date or _today()
     capture_identity(session_date=T)
@@ -1398,14 +1437,14 @@ def main():
             continue
         # 无权威记录 → 复用 _build_plan_for_day 重演近似(与主链同一条链)
         _build_plan_for_day(conn, cfg, db_path, trade_dates, _Tb, freeze, sig_stats, s06,
-                            prefix=f"[快照{_Tb}]", snapshot=snapshot)
+                            prefix=f"[快照{_Tb}]", snapshot=snapshot, k=args.k)
         _replay_used += 1
     log(f"信号快照固化完成: {len(snapshot.get('days', {}))} 日(窗口最近 {SNAPSHOT_DAYS} 交易日; "
         f"权威日志 {_auth_used} 日 / 重演近似 {_replay_used} 日 / 已固化跳过 {len(_win) - _auth_used - _replay_used} 日)")
 
     _diag = {}
     plan = _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s06,
-                               snapshot=snapshot, diag=_diag)
+                               snapshot=snapshot, diag=_diag, k=args.k)
 
     # ---- 数据就绪 gate(§23.15 不上残缺版): 计划内每只 ETF 的 etf_daily 最新日必须 == T。
     #      #38 根治: 原 gate 用全局 max date(任一 ETF 到 T 就放行), 计划内停在旧日的 ETF(如 159880
@@ -1504,7 +1543,7 @@ def main():
     if not args.no_backfill:
         if _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s06,
                                        steps_doc, now, repair_backfill=args.repair_backfill,
-                                       snapshot=snapshot):
+                                       snapshot=snapshot, k=args.k):
             steps_changed = True
 
     conn.close()  # 回填段为 conn 最后使用点, 后续落盘/R2/notify 均不依赖 SQLite 连接

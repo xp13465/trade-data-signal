@@ -2,6 +2,19 @@
 
 本目录承载「自动化交易」方向的调研报告/PRD/脚本。
 
+## 实现状态(2026-12-03,批 6 收口)
+
+| 组件 | 状态 | 入口 / 证据 |
+|---|---|---|
+| 次日计划生成器 | 已实现(生产 22:30 timer) | `scripts/nextday_plan_generator.py`;`--k` 默认 1(K>1 实验档) |
+| 自动执行器(place/confirm/tail/summary/sell) | 已实现,**timer 未安装** | `scripts/nextday_exec.py`;单元样本 `executor-systemd-sample.md` |
+| 券商适配层 | 已实现契约 + 真实客户端代码,**未接真实券商** | `scripts/broker/base.py` / `easytrader_client.py`;`broker-adapter-contract.md` |
+| Mock 券商 | 已实现(确定性场景矩阵) | `scripts/broker/mock_client.py`;`scripts/broker/scenarios.json` |
+| 对账(reconcile) | 已实现,**未接真实券商/timer** | `scripts/nextday_reconcile.py`;`exec-reconcile-compliance-ops.md` |
+| 执行合规(compliance) | 已实现(代码侧护栏),**未接真实券商** | `scripts/exec_compliance.py`;`exec-reconcile-compliance-ops.md` |
+| 执行器 timer | **仅样本,未安装** | `executor-systemd-sample.md` |
+| mock 5 日全链演练 | 已完成(真实历史日回放) | `exec-dryrun-report.md`;`docs/auto-trade/scripts/exec_dryrun_5d.py` |
+
 ## 文档
 
 | 文件 | 内容 | 状态 |
@@ -13,8 +26,9 @@
 | sim-trade-trigger-log-design-20261130.md | **触发器日志设计与实施**: 新增 `sim_trade_trigger`(5 表/10 触发器)+ `sim_trade_fill.trigger_id` 迁移(历史 NULL=legacy 不伪造)+ 四阶段 22 个状态写入点 + DB 权威/按日 JSONL 镜像 + `simtrade.json` triggers/双向关联 + admin 成交↔触发器详情 + 未来真实客户端字段占位 + 一致性闸门挂 22:55 发布脚本 | 2026-11-30 已实施(见同文件末「实施状态」) |
 | broker-adapter-contract.md | **券商适配层契约(批 2 G5-G7)**: 统一 `BrokerClient` 接口(下单/撤单/查询/持仓/资金)、错误码与 `retryable` 语义、幂等键 `client_order_id`、`EXECUTOR=sim\|real\|dryrun` 开关(real 缺配置 fail-closed)、MockBroker 10 场景矩阵 | 2026-12-03 已实施(mock 干跑);批 3b 起模拟账本 buy_fill/sell_order 也走同一适配层(见下) |
 | executor-systemd-sample.md | **执行器 / 到期提醒 systemd 单元样本(批 3b,不安装)**: 按云上真实路径(`/home/ubuntu/code/trade-data` + `trade-data-signal`)、`%i` 模板映射、5 个 stage timer(place/confirm/tail/sell/summary)+ 到期提醒;tail 14:55 / sell 14:56 避让同一 steps 写锁;`sell_cutoff` 为持久配置 | 2026-12-03 样本(未装 timer) |
-| exec-reconcile-compliance-ops.md | **次日对账 + 执行合规:设计/运维/回退(批 4 G13/G14)**: `nextday_reconcile.py` 账本↔券商回报配对(9 类 block + warn/info,公开面过滤 reconcile 行);`exec_compliance.py` 限速/撤单率防自锁/两阶段审计/报备占位;接线 `ComplianceBroker`、real prepare+报备核验;归档留存纳入 `exec_audit_*.jsonl` | 2026-12-03 已实施(未接真券商/未装 timer) |
+| exec-reconcile-compliance-ops.md | **次日对账 + 执行合规:设计/运维/回退(批 4 G13/G14)**: `nextday_reconcile.py` 账本↔券商回报配对(12 类 block + warn/info,公开面过滤 reconcile 行);`exec_compliance.py` 限速/撤单率防自锁/两阶段审计/报备占位;接线 `ComplianceBroker`、real prepare+报备核验;归档留存纳入 `exec_audit_*.jsonl` | 2026-12-03 已实施(未接真券商/未装 timer) |
 | real-switch-checklist.md | **接真实券商上线 checklist(G20)**: `check_exec_ready.py` 7 项自检(默认 mock 只读、绝不构造真实客户端、零写入)、真切人工动作、回退(总开关 off > 一键全撤 > 合规 reset) | 2026-12-03 建立 |
+| exec-dryrun-report.md | **mock 5 日全链演练报告(G19)**: 5 个真实历史日(涨停/高开回落/高开不回落/低开/部分成交)逐日 place→confirm→tail→sell→summary;成交价与 etf_daily 复核、步骤一致性、summary 对账;零生产写入 | 2026-12-03 已完成(5/5 PASS) |
 
 ## 计划生成器(scripts/ 根, 生产链路)
 
@@ -26,6 +40,18 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 详见方案A设计 `nextday-plan-signal-daily-design-20260910.md`, 旧 v0 实施报告
 `nextday-plan-backend-implement-20260910.md` 仅留档历史。
 
+### K>1 与执行器风控(实验档,云上默认 K=1)
+
+- 生成器 `--k N`(N>1)每档独立 1 万元,计划条目带 `k_cap/k_rank`;同一 ETF 被多个信号
+  选中时按 `etf_code` 去重(只留排序最优一档,空位由后续不同标的递补)。
+- 执行器聚合口径:**每档 = 一笔独立委托**。`daily_amount_cap` 按**单档金额**校验;
+  `max_orders_per_day` 必须 ≥ K,否则第 K+1 档起必被风控规则②拒绝 → 只成交前几档,
+  计划/账本静默不一致。
+- `stage_place` 启动时校验 K>1 计划与配置一致,不匹配直接 fail-closed(exit 2),
+  提示按 `max_orders_per_day>=K` / `daily_amount_cap>=单档金额` 调整,或改回 K=1 计划。
+- K>1 非 `--dry-run` 运行生成器需显式加 `--allow-experimental`(会真实落盘两树
+  static-site、上传 R2 并发送通知,防误发布)。
+
 ## 脚本(scripts/)
 
 | 脚本 | 用途 | 复现 |
@@ -34,11 +60,12 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 | nextday_buy_full_loop_backtest.py | 完整环路对比(S0-baseline / 挂昨收 / 折扣 skip / 折扣 tail, 接入 A 模式卖出价) | `python3 docs/auto-trade/scripts/nextday_buy_full_loop_backtest.py` |
 | nextday_buy_stability.py | 按年/分半稳定性 + 用户假设验证 | `python3 docs/auto-trade/scripts/nextday_buy_stability.py` |
 | nextday_exec_manual.py | 实操步骤表格手动状态更新(阶段一跟单工具: --list / --status 状态机白名单校验;状态机单源=`scripts/exec_steps.py`) | `python3 docs/auto-trade/scripts/nextday_exec_manual.py --status <date> <seq> <new_status>` |
+| exec_dryrun_5d.py | **mock 5 日全链演练(G19)**: 回放 5 个真实历史日 etf_daily 行情,逐日五阶段;产物全落临时目录,零生产写入 | `REPO=<data_root> python3 docs/auto-trade/scripts/exec_dryrun_5d.py --workdir /tmp/sim-dryrun-5d` |
 | `scripts/nextday_exec.py` | **自动执行器骨架(批 3a G8/G9 + 批 3b 前置/告警)**: place/confirm/tail/summary/sell 五阶段按 PRD §6.6 decision A/B/C/C2/D 机械执行; 默认 MockBroker,`--dry-run` 零写入,`data/auto_exec.json` 总开关默认关,`--cancel-all`/`--toggle`/`--reset-breaker`;批 3b 增文件锁、6 类执行告警(**卖出拒单/异常/未成交/风控拒单也接 order_failed**)、`--baseline-report`;卖出历史划断为**持久配置 `sell_cutoff`**(每次 sell 生效,写模式缺失 exit 2;`--sell-cutoff` 仅一次性覆盖)、confirm 阶段昨日 submitted 按持仓对账补写(限最近 2 个交易日) | `python3 scripts/nextday_exec.py --stage place --date 20260907 --mock --dry-run`;`python3 scripts/nextday_exec.py --baseline-report --date 20261203` |
 | `scripts/exec_risk.py` | **风控/熔断纯函数库(批 3a G10)**: 单笔上限/当日委托数/可用资金/重复建仓/涨跌停/涨跌停开盘不可成交/连续失败熔断/最低资金 8 条; 熔断状态 `data/exec_breaker.json` | `pytest -q scripts/tests/test_exec_risk.py` |
 | `scripts/exec_steps.py` | 行为状态机单源(PRD §6.3 白名单 + `_history` + 原子写),自动执行器与手动工具共用 | `pytest -q scripts/tests/test_nextday_exec.py` |
 | `scripts/exec_alerts.py` | **执行链路告警(批 3b G11 + 批 4b 增合规停买)**: 7 类事件(挂单失败/兜底失败/熔断/资金不足/对账不一致/实时价失败/**合规撤单率超限停买**)走 `notify.py --severe`,dedup 24h;默认不真发(`EXEC_ALERTS_ENABLED=1` 才发,测试 `--notify-dry-run`) | `pytest -q scripts/tests/test_exec_alerts_20261203.py` |
-| `scripts/nextday_reconcile.py` | **次日对账(批 4a G13)**: 账本 realtime 成交 ↔ 券商回报,按 `(signal_id,side)`/`entrust_no` 配对;9 类 block + warn/info;reconcile 触发器行 `fill_id=NULL`;日报幂等;K>1 歧义 exit 2;real 仅当日+prepare 核验;差异只入 DB/私有 JSONL,公开导出已过滤 | `pytest -q scripts/tests/test_nextday_reconcile_20261203.py` |
+| `scripts/nextday_reconcile.py` | **次日对账(批 4a G13)**: 账本 realtime 成交 ↔ 券商回报,按 `(signal_id,side)`/`entrust_no` 配对;12 类 block + warn/info;reconcile 触发器行 `fill_id=NULL`;日报幂等;账本歧义(`ledger_duplicate_fill`)/回退配对多候选(`broker_pair_ambiguous`)判 mismatch 并正常退出(不 exit 2);real 仅当日+prepare 核验;差异只入 DB/私有 JSONL,公开导出已过滤 | `pytest -q scripts/tests/test_nextday_reconcile_20261203.py` |
 | `scripts/exec_compliance.py` | **执行合规护栏(批 4b G14)**: 令牌桶 1/秒(硬上限 15,>=15 需 allow-hf)+ 1s 窗口跨进程共享 + 下单间隔 50ms/撤单驻留 50µs + 撤单率 ≤15%(最小分母 10 防自锁,stop 只拦买)+ 两阶段审计 0600 + 报备占位;`ComplianceBroker` 包在券商客户端外 | `pytest -q scripts/tests/test_exec_compliance_20261203.py`;`python3 scripts/exec_compliance.py --status` |
 | `scripts/check_exec_ready.py` | **接真客户端 readiness(G20)**: 7 项(报备/账户/客户端配置/限速/日志留存/对账/熔断)只读自检;默认 mock,real 缺项 exit 2;绝不构造真实客户端、零写入 | `pytest -q scripts/tests/test_check_exec_ready_20261203.py`;`python3 scripts/check_exec_ready.py --mode real` |
 | `scripts/check_sell_due_reminder.py` | **D+10 到期卖出提醒(批 3b G11b)**: 每日 14:50 扫账本 `sell_due_date==today` 未平仓 + 步骤表到期未落定卖出;每个到期 ETF 一条提醒(dedup `sell_due_{date}_{etf}` 24h);默认打桩不真发 | `python3 scripts/check_sell_due_reminder.py --date 20261207 --notify-dry-run` |
@@ -49,7 +76,7 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 
 - nextday_buy_exec.json / nextday_buy_full_loop.json(回测结果快照, 同目录 scripts/ 下)
 - nextday_steps_example.json(实操步骤表格 1:1 示例: 2026-09-04 真实信号→2026-09-07 执行日, 159023 养殖ETF万家, 昨收 1.123 挂单, 含判断条件链)
-- **nextday_plan.json**(生产, 生成器产出, 本地 data/ + static-site/data/ + R2: 当日计划 {date, plan:[{etf_code,etf_name,prev_close,amount,signal,track_score,signal_date,buy_date}]} / 空计划 {date,empty})
+- **nextday_plan.json**(生产, 生成器产出, 本地 data/ + static-site/data/ + R2: 当日计划 {date, plan:[{etf_code,etf_name,prev_close,amount,signal,track_score,signal_date,buy_date}]} / 空计划 {date,empty};K>1 实验档额外带 `k_cap/k_rank`,K=1 输出不含这两个字段、逐字不变)
 - **auto_trade_steps.json**(生产, 生成器产出, static-site/data/ + R2: 行为级状态机追加存档 {schema_version:"v1", steps:[...]}, seq1=9:15 挂单行为 pending, 幂等: 同执行日已存在则跳过)
 
 核心结论速查: 次日买入执行 = 集合竞价挂「昨收价」限价单(85.3% 成交, 其中 60% 低开按更低开盘价成交); 挂昨收+尾盘兜底全史 +156,260 元(2026-09-10 口径修正, 真·放弃 +135,969 / 开盘直买 +158,397); 尾盘市价兜底为最优补充; 用户假设「-0.5% 85%成交」实测 60.2%, 已按数据修正。
