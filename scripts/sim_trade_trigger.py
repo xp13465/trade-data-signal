@@ -19,6 +19,8 @@
   ④ append-only: 只 INSERT OR IGNORE; 复核/纠错 = 追加新行 + supersedes_*。
   ⑤ 防前视: signal 只用 T 日收盘及之前数据; exec_date > signal_date; sell_due_date 为
      signal_date 后第 10 个交易日; fill_date <= signal_date 的成交一律不允许(测试机检)。
+  ⑥ K 档:计划条目可带 k_cap/k_rank(生成器 --k,默认 1);K>1 时同日多标的按 k_rank 各成
+     supersede 链,互不顶替;K=1 保持旧行为(同 exec_date 计划换标顶掉旧行)。
 
 实时开盘价复用 `scripts/signal_kelly_backtest.py:1234-1337` `_fetch_intraday_open_prices`
 (懒 import, expect_date fail-closed; 取不到当日价写 fill_failed 事件, 绝不写假价)。
@@ -437,10 +439,20 @@ def run_signal(args) -> dict:
                                      item.get("signal"), item.get("track_score"),
                                      item.get("prev_close"), item.get("amount"))
             signal_id = db.stable_id("A", sig_date, exec_date, code, plan_hash)
-            # 计划变更: 同一 exec_date 已存在不同 signal 行 → 新行 supersedes 最新旧行(不 UPDATE)
-            prev = con.execute(
-                "SELECT signal_id FROM v_sim_signal_effective WHERE exec_date=? AND signal_id<>? "
-                "ORDER BY created_at DESC LIMIT 1", (exec_date, signal_id)).fetchone()
+            k_cap = int(item.get("k_cap") or 1)
+            k_rank = int(item.get("k_rank") or 1)
+            # 计划变更: 同一 exec_date 已存在不同 signal 行 → 新行 supersedes 最新旧行(不 UPDATE)。
+            # K=1 保持旧行为(只按 exec_date,计划换标也要顶掉旧行);
+            # K>1 时每一档(k_rank)独立成链,且同 etf_code 视为同一标的的更新 —— 两标的互不 supersede。
+            if k_cap <= 1:
+                prev = con.execute(
+                    "SELECT signal_id FROM v_sim_signal_effective WHERE exec_date=? AND signal_id<>? "
+                    "ORDER BY created_at DESC LIMIT 1", (exec_date, signal_id)).fetchone()
+            else:
+                prev = con.execute(
+                    "SELECT signal_id FROM v_sim_signal_effective WHERE exec_date=? AND signal_id<>? "
+                    "AND (etf_code=? OR k_rank=?) ORDER BY created_at DESC LIMIT 1",
+                    (exec_date, signal_id, code, k_rank)).fetchone()
             supersedes = prev[0] if prev else None
             row = {
                 "signal_id": signal_id, "schema_version": db.SCHEMA_VERSION, "strategy": "A",
@@ -455,7 +467,7 @@ def run_signal(args) -> dict:
                 "s06_state_generated_at": mode_info["generated_at"],
                 "s06_state_sha256": s06_sha,
                 "fade_mode": "s06", "fade_keyset_hash": fade_hash,
-                "universe_pass": 1, "fade_pass": 1, "k_cap": 1, "k_rank": 1,
+                "universe_pass": 1, "fade_pass": 1, "k_cap": k_cap, "k_rank": k_rank,
                 "amount": float(item.get("amount") or 10000),
                 "plan_prev_close": item.get("prev_close"),
                 "signal_accum_nav": (bar or {}).get("accum_nav"),
@@ -484,9 +496,10 @@ def run_signal(args) -> dict:
             prev_trigger = previous_trigger_id(con, signal_id=supersedes) if supersedes else None
             decision = {
                 "mode": mode_info["mode"], "decision_date": mode_info["decision_date"],
-                "k_cap": 1, "k_rank": 1, "universe_pass": 1, "fade_pass": 1,
+                "k_cap": k_cap, "k_rank": k_rank, "universe_pass": 1, "fade_pass": 1,
                 "plan_hash": plan_hash, "fade_keyset_hash": fade_hash,
-                "plan_prev_close": item.get("prev_close"), "rule": "A/K1/top1",
+                "plan_prev_close": item.get("prev_close"),
+                "rule": f"A/K{k_cap}/top{k_rank}",
             }
             _, trig_inserted = emit(
                 t0, action="freeze_signal",

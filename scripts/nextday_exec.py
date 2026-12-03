@@ -363,6 +363,9 @@ def build_broker(args: argparse.Namespace, config: Mapping[str, Any]) -> Any:
     from broker.mock_client import MockBroker
 
     kwargs: dict[str, Any] = {"scenario": args.scenario, "date": args.date}
+    # 演练/测试专用:自定义场景文件(行情按真实历史日回放);生产不传。
+    if getattr(args, "scenario_file", None):
+        kwargs["scenario_path"] = args.scenario_file
     if args.mock_state_path:
         kwargs["state_path"] = args.mock_state_path
     return ComplianceBroker(MockBroker(**kwargs), enforce=False)
@@ -1290,6 +1293,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prices-json", default=None, help="测试用行情 JSON(open/low/close/prev_close)")
     ap.add_argument("--executor", default=None, choices=("sim", "real"), help="执行器(sim 默认;real 本批 fail-closed)")
     ap.add_argument("--scenario", default="low_open", help="MockBroker 场景名")
+    ap.add_argument("--scenario-file", default=None,
+                    help="演练/测试用自定义场景 JSON(按真实历史日行情回放;生产不传)")
     ap.add_argument("--cancel-all", action="store_true", help="撤销当日全部委托")
     ap.add_argument("--toggle", choices=("on", "off"), help="切换 AUTO_EXEC 总开关")
     ap.add_argument("--reset-breaker", action="store_true", help="人工解除熔断")
