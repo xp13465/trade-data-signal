@@ -29,6 +29,7 @@
 | exec-reconcile-compliance-ops.md | **次日对账 + 执行合规:设计/运维/回退(批 4 G13/G14)**: `nextday_reconcile.py` 账本↔券商回报配对(12 类 block + warn/info,公开面过滤 reconcile 行);`exec_compliance.py` 限速/撤单率防自锁/两阶段审计/报备占位;接线 `ComplianceBroker`、real prepare+报备核验;归档留存纳入 `exec_audit_*.jsonl` | 2026-12-03 已实施(未接真券商/未装 timer) |
 | real-switch-checklist.md | **接真实券商上线 checklist(G20)**: `check_exec_ready.py` 7 项自检(默认 mock 只读、绝不构造真实客户端、零写入)、真切人工动作、回退(总开关 off > 一键全撤 > 合规 reset) | 2026-12-03 建立 |
 | exec-dryrun-report.md | **mock 5 日全链演练报告(G19)**: 5 个真实历史日(涨停/高开回落/高开不回落/低开/部分成交)逐日 place→confirm→tail→sell→summary;成交价与 etf_daily 复核、步骤一致性、summary 对账;零生产写入 | 2026-12-03 已完成(5/5 PASS) |
+| real-client-connect-test.md | **接入当天操作手册(批 7)**: 只填 `base_url` + `token` 环境变量,`check_exec_integration.py` 一条命令只读自测(`--allow-order` 才下 100 股保护价限价单并撤单);IO 日志 `exec_broker_io_YYYYMM.jsonl` 脱敏/trace 串联;失败处置与回滚;能覆盖/不能覆盖边界 | 2026-12-03 建立(未真实外网,本地桩验证) |
 
 ## 计划生成器(scripts/ 根, 生产链路)
 
@@ -68,6 +69,9 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 | `scripts/nextday_reconcile.py` | **次日对账(批 4a G13)**: 账本 realtime 成交 ↔ 券商回报,按 `(signal_id,side)`/`entrust_no` 配对;12 类 block + warn/info;reconcile 触发器行 `fill_id=NULL`;日报幂等;账本歧义(`ledger_duplicate_fill`)/回退配对多候选(`broker_pair_ambiguous`)判 mismatch 并正常退出(不 exit 2);real 仅当日+prepare 核验;差异只入 DB/私有 JSONL,公开导出已过滤 | `pytest -q scripts/tests/test_nextday_reconcile_20261203.py` |
 | `scripts/exec_compliance.py` | **执行合规护栏(批 4b G14)**: 令牌桶 1/秒(硬上限 15,>=15 需 allow-hf)+ 1s 窗口跨进程共享 + 下单间隔 50ms/撤单驻留 50µs + 撤单率 ≤15%(最小分母 10 防自锁,stop 只拦买)+ 两阶段审计 0600 + 报备占位;`ComplianceBroker` 包在券商客户端外 | `pytest -q scripts/tests/test_exec_compliance_20261203.py`;`python3 scripts/exec_compliance.py --status` |
 | `scripts/check_exec_ready.py` | **接真客户端 readiness(G20)**: 7 项(报备/账户/客户端配置/限速/日志留存/对账/熔断)只读自检;默认 mock,real 缺项 exit 2;绝不构造真实客户端、零写入 | `pytest -q scripts/tests/test_check_exec_ready_20261203.py`;`python3 scripts/check_exec_ready.py --mode real` |
+| `scripts/check_exec_integration.py` | **对接自测(批 7)**: 只给 base_url + token 环境变量即可跑;默认只读 7 步,`--allow-order` 才下 100 股保护价限价单并撤单(幂等键/单发/绝不市价);逐项 PASS/FAIL + 脱敏摘要,失败 exit 2 | `pytest -q scripts/tests/test_realprobe_batch7_20261203.py`;`python3 scripts/check_exec_integration.py --base-url http://127.0.0.1:1430 --token-env EXEC_BROKER_TOKEN` |
+| `scripts/broker/io_log.py` | **broker IO 结构化日志(批 7)**: `data/logs/exec_broker_io_YYYYMM.jsonl`(0600/append-only),13 个契约方法全覆盖(mock 同字段),token/密码脱敏、账号掩码、trace/单号串联 | `pytest -q scripts/tests/test_realprobe_batch7_20261203.py` |
+| `scripts/broker/real_config.py` | **真实客户端配置(批 7)**: `data/exec_real_config.json` 只存 base_url + token 环境变量名;内联 token 直接拒绝;缺项 fail-closed | `pytest -q scripts/tests/test_realprobe_batch7_20261203.py` |
 | `scripts/check_sell_due_reminder.py` | **D+10 到期卖出提醒(批 3b G11b)**: 每日 14:50 扫账本 `sell_due_date==today` 未平仓 + 步骤表到期未落定卖出;每个到期 ETF 一条提醒(dedup `sell_due_{date}_{etf}` 24h);默认打桩不真发 | `python3 scripts/check_sell_due_reminder.py --date 20261207 --notify-dry-run` |
 | `scripts/sim_file_lock.py` | **账本/执行器单写者文件锁(批 3b ⑤)**: `<对象>.lock` 非阻塞 flock;抢不到锁 → 账本 exit 3,不交错写 | `pytest -q scripts/tests/test_sim_trade_executor_20261203.py` |
 | `scripts/broker/mock_client.py` | **确定性模拟券商**: 场景矩阵(低开成交/高开未成交/拒单/部分成交/资金不足/撤单失败/重复回报/乱序回报…);批 3b 增 `price_overrides`(账本实抓价锚定)与 `seed_position`(settle 第二来源持仓补位) | `pytest -q scripts/tests/test_broker_contract.py` |

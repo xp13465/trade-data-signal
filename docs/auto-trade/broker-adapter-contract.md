@@ -19,6 +19,9 @@
 | `scripts/broker/mock_client.py` | `MockBroker` 确定性撮合 + 状态持久化/reset + CLI |
 | `scripts/broker/scenarios.json` | 10 个场景的行情/行为脚本 |
 | `scripts/broker/__main__.py` | `EXECUTOR` 自检(`--check-executor`,零网络) |
+| `scripts/broker/real_config.py`(批 7) | 真实客户端配置:`base_url` + `token_env`(只存变量名),缺项 fail-closed |
+| `scripts/broker/io_log.py`(批 7) | 结构化 broker IO 日志(脱敏/0600/append-only/trace 上下文 + mock 装饰器) |
+| `scripts/check_exec_integration.py`(批 7) | 一条命令自测:默认只读;`--allow-order` 才下 100 股保护价限价单并撤单 |
 
 ## 2. 接口契约
 
@@ -86,6 +89,7 @@ cancel_rejected / entrust_not_found / broker_rejected`(券商原始错误码若�
 | `missing_fill_id` | 成交回报缺 `fill_id`,无法稳定去重(不拿列表下标兜底) | 否 |
 | `invalid_executor` | `EXECUTOR` 非法值 | 否 |
 | `config_missing` | `EXECUTOR=real` 缺必填项 / 切账户缺账号 | 否 |
+| `config_invalid`(批 7) | 配置文件非法:JSON 坏、字段类型错、把 token/密码直接写进文件(键名子串含 token/password/pwd/secret/authorization/api_key 等,`token_env` 例外)、base_url 非完整 http(s) 地址(缺主机/内嵌用户名密码)、timeout 越界 | 否 |
 | `prepare_failed` | `/prepare` 报告未就绪 | 否 |
 | `account_unverified` | 目标账户未核验(含切账户响应缺 `active_account`) | 否 |
 | `account_mismatch` | 切账户读回账户与目标不一致 | 否 |
@@ -237,6 +241,7 @@ EXECUTOR=real   python3 -m scripts.broker --check-executor   # 缺配置 exit 2,
 python3 -m py_compile scripts/broker/*.py
 python3 -c "from scripts.broker.base import BrokerClient"
 python3 -m pytest -q scripts/tests/test_broker_contract.py
+python3 -m pytest -q scripts/tests/test_realprobe_batch7_20261203.py   # 批 7:配置/IO 日志/自测脚本
 ```
 
 测试约束:
@@ -267,3 +272,31 @@ python3 -m pytest -q scripts/tests/test_broker_contract.py
   2026-12-03 返修时按主仓子模块的服务端源码(`easytrader_server_auth.py:2848/2554`)与
   `easytrader_api_doc.md`(§4.5 `/switch`、§4.8.2 `/cancel_all_entrusts`)核对方法与路径。
 - 差距调研:`/tmp/research-simtrade-gap-20261203.md` §3 B 组 G5/G6/G7。
+
+## 11. 批 7 增量:只填地址就能自测 + 每次调用留痕
+
+> 2026-12-03(批 7)。本批**不接真实券商、不发真实请求**,全部用本地桩验证;产出的是
+> 「用户给地址 + token 环境变量,一条命令跑完整自测」的通道。
+
+- **配置**(`scripts/broker/real_config.py`):`data/exec_real_config.json`(私密,gitignore)
+  只存 `base_url` / `token_env`(环境变量名)/ `account_id` / `filing_no` / `strategy_id` /
+  `timeout_sec`;token 只从 `token_env` 指定的环境变量读,文件里出现 token 类字段
+  (**键名子串**含 token/password/passwd/pwd/secret/authorization/api_key,如 `my_token`/`apiKey`;
+  `token_env` 是变量名例外放行)直接 `config_invalid`。`base_url` 必须完整 `http(s)://主机[:端口]`,
+  且不许内嵌用户名/密码。环境变量(旧方式)仍然优先且完整可用;缺项 `EXECUTOR=real` fail-closed。
+- **IO 日志**(`scripts/broker/io_log.py`):`data/logs/exec_broker_io_YYYYMM.jsonl`,
+  0600、append-only、每次调用一行;字段 `ts/trace_id/correlation_id/action/request/response/
+  latency_ms/result/error_kind`;覆盖全部 13 个契约方法(mock 路径同字段,便于演练);
+  请求/响应统一脱敏(token 类 → `***REDACTED***`,资金账号只留后 4 位)并截断。
+  `trace_id` 由 `broker_trace()` 上下文建立(或客户端自动生成一次),`correlation_id` =
+  `client_order_id` / `entrust_no`,与账本、对账按同一键对齐。
+- **自测**(`scripts/check_exec_integration.py`):默认只读 7 步(`health → prepare → account
+  → balance → positions → today_entrusts → today_trades`),逐项 PASS/FAIL + 耗时 + 脱敏摘要;
+  `--allow-order` 才追加「保护价限价买 100 股 → 查委托 → 撤单 → 查撤单」,幂等键透传、
+  单发不重试、绝不市价/绝不卖;`--allow-order` 强制必须知道资金账号(不知道账户不下单)。
+  失败列出已产生/已撤销委托并 exit 2。
+- **操作手册**:`docs/auto-trade/real-client-connect-test.md`(步骤、失败处置、回滚、能覆盖/不能覆盖)。
+- **测试**:`scripts/tests/test_realprobe_batch7_20261203.py`(本地 127.0.0.1 桩,零外网)。
+- **诚实边界**:真实响应字段/撮合/拒单语义仍需接入当天回放;配置里的
+  `filing_no`/`strategy_id` 只读取校验,报备校验仍以环境变量为准;`nextday_exec` 目前直接构造
+  客户端(超时默认 10 秒),`timeout_sec` 只对自测脚本与 `build_broker` 生效。

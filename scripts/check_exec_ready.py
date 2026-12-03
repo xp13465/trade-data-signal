@@ -17,7 +17,8 @@
                      max_orders_per_day)配置合法。
   3. client_health   券商 URL + Token 配置齐全(仅配置层,不连接)。
   4. rate_limit      合规模块可加载;限速参数在硬上限内(<=15/秒,>=15 需 allow_hf)。
-  5. log_retention   月度归档 + 留存巡检已纳入 exec_audit_*.jsonl。
+  5. log_retention   月度归档 + 留存巡检已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl,
+                     并实测月度券商 IO 文件名(YYYYMM)能被收集解析(防空转覆盖)。
   6. reconcile       对账脚本存在, 公开导出已过滤 stage='reconcile';
                      并真实调用一次 reconcile dry-run(内存空账本烟测)确认 blocking=0、零写入。
                      真实账户数据的 blocking=0 必须在切换演练当日用 live 账本另跑(见 checklist)。
@@ -71,11 +72,31 @@ def _auto_exec_config_path(env) -> Path:
         return SCRIPT_DIR.parent / "data" / "auto_exec.json"
 
 
+def _real_config(env):
+    """读 data/exec_real_config.json,返回 ``(配置 or None, 错误文本 or None)``。
+
+    只读配置,不构造客户端、不触网;文件缺失返回 ``(None, None)``。
+    **F2:不再吞 config_invalid**——配置文件内联密钥/坏 JSON 必须在 readiness 就 FAIL,
+    否则会出现「readiness 绿、切 real 当天 load_executor_settings 失败」。
+    """
+    try:
+        from broker.base import BrokerError  # noqa: PLC0415
+        from broker.real_config import load_real_config  # noqa: PLC0415
+
+        return load_real_config(env), None
+    except BrokerError as exc:  # 配置非法:交给对应检查项如实报 FAIL
+        return None, f"{exc.code}: {exc.message}"
+
+
 def check_account(env) -> tuple[bool, str]:
     """账户号 + 资金/委托上限配置(设计 G20 第 2 项:账户资金/caps 合法)。"""
-    account = str(env.get("EXECUTOR_BROKER_ACCOUNT") or "").strip()
+    real_cfg, cfg_error = _real_config(env)
+    if cfg_error:
+        return False, f"真实客户端配置文件非法: {cfg_error}"
+    account = str(env.get("EXECUTOR_BROKER_ACCOUNT") or "").strip() \
+        or (real_cfg.account_id if real_cfg else "")
     if not account:
-        return False, "缺 EXECUTOR_BROKER_ACCOUNT"
+        return False, "缺 EXECUTOR_BROKER_ACCOUNT(或配置文件 account_id)"
     path = _auto_exec_config_path(env)
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
@@ -112,11 +133,28 @@ def check_account(env) -> tuple[bool, str]:
 
 def check_client_health(env) -> tuple[bool, str]:
     # 只核配置齐全, 不连接、不构造客户端(红线)。
-    missing = [k for k in ("EXECUTOR_BROKER_URL", "EXECUTOR_BROKER_TOKEN")
-               if not str(env.get(k) or "").strip()]
-    if missing:
-        return False, "缺客户端配置: " + ", ".join(missing)
-    return True, "客户端 URL/Token 配置齐全(仅配置层,未连接)"
+    # 批 7:支持 data/exec_real_config.json(base_url + token_env 变量名);token 只核
+    # 「该环境变量有值」,不打印值。
+    # F2:判定必须与生产 fail-closed 同源——复用 resolve_real_credentials,
+    # 配置非法(内联密钥/坏 JSON/坏 base_url)在这里就 FAIL,不出现“readiness 假通过”。
+    real_cfg, cfg_error = _real_config(env)
+    if cfg_error:
+        return False, f"真实客户端配置文件非法: {cfg_error}"
+    from broker.base import BrokerError  # noqa: PLC0415
+    from broker.real_config import resolve_real_credentials  # noqa: PLC0415
+
+    try:
+        resolve_real_credentials(env, config=real_cfg)
+    except BrokerError as exc:
+        if exc.code == "config_missing":
+            missing = [m for m in (exc.raw or {}).get("missing", [])
+                       if str(m) != "EXECUTOR_BROKER_ACCOUNT"]
+            if not missing:  # 只缺账户:归 account 项判,不在 client_health 重复报
+                return True, "客户端 URL/Token 配置齐全(仅配置层,未连接;账户由 account 项判定)"
+            return False, "缺客户端配置: " + ", ".join(str(m) for m in missing)
+        return False, f"客户端配置非法({exc.code}): {exc.message}"
+    source = "配置文件 + " if real_cfg is not None else ""
+    return True, f"客户端 URL/Token 配置齐全({source}仅配置层,未连接)"
 
 
 def check_rate_limit(_env) -> tuple[bool, str]:
@@ -144,9 +182,32 @@ def check_log_retention(_env) -> tuple[bool, str]:
         bad.append("archive_sim_trade_logs.py 未纳入 exec_audit_*.jsonl")
     if "exec_audit_*.jsonl" not in retention:
         bad.append("check_sim_trade_retention.py 未纳入 exec_audit_*.jsonl")
+    # 批 7:券商 IO 日志同样属 5 年留存私密面(月度归档 + 留存连续性)。
+    if "exec_broker_io_*.jsonl" not in archive:
+        bad.append("archive_sim_trade_logs.py 未纳入 exec_broker_io_*.jsonl")
+    if "exec_broker_io_*.jsonl" not in retention:
+        bad.append("check_sim_trade_retention.py 未纳入 exec_broker_io_*.jsonl")
+    # 批 7 返修:光看源码里出现 glob 字符串会「假覆盖」——实测走一遍真实月度文件名
+    # (exec_broker_io_YYYYMM.jsonl)的收集路径,确认 collect_evidence 真能解析出月份,
+    # 否则覆盖恒空(用 DATE_RE 8 位解析不到 6 位月份)。临时目录一次性,不碰 DB/审计/状态。
+    import tempfile
+
+    import check_sim_trade_retention as _ret
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "data" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "exec_broker_io_202611.jsonl").write_text("", encoding="utf-8")
+            (logs / "exec_broker_io_202612.jsonl").write_text("", encoding="utf-8")
+            ev = _ret.collect_evidence(Path(td), skip_r2=True, max_age_days=2, today="20261203")
+        if ev.get("broker_dates") != ["202611", "202612"]:
+            bad.append(f"retention 无法解析月度券商 IO 文件名 exec_broker_io_YYYYMM.jsonl"
+                       f"(实测 broker_dates={ev.get('broker_dates')!r})")
+    except Exception as exc:  # noqa: BLE001 - 解析自检本身失败 = 覆盖不可信
+        bad.append(f"retention 月度日志收集自检异常: {type(exc).__name__}: {exc}")
     if bad:
         return False, "; ".join(bad)
-    return True, "归档/留存已纳入 exec_audit_*.jsonl"
+    return True, "归档/留存已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl(月度实测解析 PASS)"
 
 
 def check_reconcile(_env) -> tuple[bool, str]:

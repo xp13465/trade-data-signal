@@ -804,9 +804,14 @@ def test_executor_invalid_value():
     assert exc_info.value.code == "invalid_executor"
 
 
+# 批 7 A:配置解析会读 data/exec_real_config.json(本机可能存在,gitignored)。
+# 这些用例显式钉死一个不存在的路径,保证「只看环境变量」的确定性。
+_NO_CONFIG = {"EXEC_REAL_CONFIG": "/nonexistent/exec_real_config.json"}
+
+
 def test_executor_real_missing_config_lists_all():
     with pytest.raises(BrokerError) as exc_info:
-        load_executor_settings({"EXECUTOR": "real"})
+        load_executor_settings({"EXECUTOR": "real", **_NO_CONFIG})
     assert exc_info.value.code == "config_missing"
     assert exc_info.value.raw["missing"] == list(REAL_REQUIRED_ENV)
 
@@ -817,6 +822,7 @@ def test_executor_real_with_config():
         "EXECUTOR_BROKER_URL": "http://127.0.0.1:1430",
         "EXECUTOR_BROKER_TOKEN": "token",
         "EXECUTOR_BROKER_ACCOUNT": "acct-1",
+        **_NO_CONFIG,
     }
     settings = load_executor_settings(env)
     assert settings.executor == "real"
@@ -897,7 +903,7 @@ def test_corrupt_state_file_is_loud(tmp_path):
 def test_executor_value_case_and_space_tolerated():
     assert resolve_executor({"EXECUTOR": " SIM "}) == "sim"
     with pytest.raises(BrokerError) as exc_info:
-        load_executor_settings({"EXECUTOR": "real", "EXECUTOR_BROKER_URL": "http://x"})
+        load_executor_settings({"EXECUTOR": "real", "EXECUTOR_BROKER_URL": "http://x", **_NO_CONFIG})
     assert exc_info.value.code == "config_missing"
     assert exc_info.value.raw["missing"] == ["EXECUTOR_BROKER_TOKEN", "EXECUTOR_BROKER_ACCOUNT"]
 
@@ -905,6 +911,7 @@ def test_executor_value_case_and_space_tolerated():
 def test_executor_cli_real_fail_closed_and_sim_ok():
     env = {key: value for key, value in os.environ.items() if key not in REAL_REQUIRED_ENV}
     env["EXECUTOR"] = "real"
+    env.update(_NO_CONFIG)
     failed = subprocess.run(
         [sys.executable, "-m", "scripts.broker", "--check-executor"],
         cwd=str(ROOT),

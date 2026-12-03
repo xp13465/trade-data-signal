@@ -45,6 +45,7 @@ from .base import (
     Position,
     normalize_status,
 )
+from . import io_log
 
 # 端点表:方法名 → (HTTP 方法, 路径, 是否需要 Token)
 ENDPOINTS: dict[str, tuple[str, str, bool]] = {
@@ -66,6 +67,9 @@ ENDPOINTS: dict[str, tuple[str, str, bool]] = {
 
 # 只有带幂等键时才允许重试的 POST 写端点(其余 POST 一律单发,防重复下单)。
 RETRY_WITH_IDEMPOTENCY_KEY = frozenset({"buy", "sell", "market_buy", "market_sell"})
+
+# IO 日志里统一用 BrokerClient 方法名(端点 key "switch" → 契约方法名 switch_account)。
+LOG_ACTION_ALIAS = {"switch": "switch_account"}
 
 
 def _first(payload: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -140,6 +144,8 @@ class EasyTraderClient(BrokerClient):
         retry_statuses: tuple[int, ...] = (429, 500, 502, 503, 504),
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        io_logger: io_log.BrokerIOLogger | None = None,
+        trace_id: str | None = None,
     ) -> None:
         if not (base_url or "").strip():
             raise BrokerError(
@@ -166,6 +172,25 @@ class EasyTraderClient(BrokerClient):
         self._last_request_at: float | None = None
         self._account_verified = False
         self.call_count = 0  # 测试观测用:真实 HTTP 尝试次数
+        self.io_logger = io_logger
+        self.trace_id = trace_id
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None, **kwargs: Any) -> "EasyTraderClient":
+        """从配置文件 + 环境变量构造(只填 base_url 与 token 环境变量名即可)。
+
+        缺项抛 ``BrokerError(config_missing)``;token 只存在内存,不写日志/文件。
+        """
+        from .real_config import resolve_real_credentials  # noqa: PLC0415
+
+        credentials = resolve_real_credentials(env)
+        kwargs.setdefault("timeout", credentials.timeout_sec)
+        return cls(
+            base_url=credentials.base_url,
+            token=credentials.token,
+            account_id=credentials.account_id,
+            **kwargs,
+        )
 
     # ------------------------------------------------------------ HTTP 基础
     def _throttle(self) -> None:
@@ -257,6 +282,7 @@ class EasyTraderClient(BrokerClient):
             http_method, path, auth = ENDPOINTS[name]
         except KeyError as exc:  # pragma: no cover - 编程错误
             raise BrokerError("invalid_request", f"未知端点 {name}") from exc
+        endpoint_path = path
         if query:
             path = f"{path}?{urllib.parse.urlencode(query)}"
         # 幂等键统一归一:空串/纯空白视同「没带键」,header 与重试判定共用同一个 key,
@@ -268,16 +294,51 @@ class EasyTraderClient(BrokerClient):
         # 其余 POST 单发(超时/5xx 交给执行器决策,不在适配层盲重试)。
         retry_allowed = http_method == "GET" or (bool(key) and name in RETRY_WITH_IDEMPOTENCY_KEY)
 
+        log_action = LOG_ACTION_ALIAS.get(name, name)
+        correlation = key or str((payload or {}).get("entrust_no") or "").strip() or None
         last_error: BrokerError | None = None
         for attempt in range(1, self.max_attempts + 1):
             self._throttle()
+            started = time.monotonic()
+            request_summary = {
+                "method": http_method,
+                "endpoint": endpoint_path,
+                "payload": payload,
+                "query": query,
+                "client_order_id": key or None,
+                "attempt": attempt,
+            }
             try:
-                return self._http_once(http_method, path, payload, auth, extra_headers)
+                parsed = self._http_once(http_method, path, payload, auth, extra_headers)
             except BrokerError as exc:
+                io_log.emit(
+                    self,
+                    action=log_action,
+                    request=request_summary,
+                    response=exc.raw or None,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    result="error",
+                    error_kind=exc.code,
+                    error=exc.message,
+                    correlation_id=correlation,
+                    secrets=(self.token,),
+                )
                 last_error = exc
                 if not exc.retryable or not retry_allowed or attempt >= self.max_attempts:
                     raise
                 self._sleep(self.backoff * (2 ** (attempt - 1)))
+            else:
+                io_log.emit(
+                    self,
+                    action=log_action,
+                    request=request_summary,
+                    response=parsed,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    result="ok",
+                    correlation_id=correlation,
+                    secrets=(self.token,),
+                )
+                return parsed
         assert last_error is not None
         raise last_error
 

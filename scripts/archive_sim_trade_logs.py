@@ -57,10 +57,11 @@ def prev_month(now: datetime) -> str:
 
 
 def collect_month_files(log_dir: Path, month: str) -> list[Path]:
-    """收集该月日志:模拟交易运行/触发器日志 + 执行合规审计(exec_audit_*, G14)。
+    """收集该月日志:模拟交易运行/触发器日志 + 执行合规审计(exec_audit_*, G14)
+    + 券商 IO 日志(exec_broker_io_YYYYMM, 批 7)。
 
-    合规审计(R4 私密面)同样受 NOTES §48 AO 5 年留存约束, 与 sim_trade_*.jsonl 一起打包归档;
-    只归档不删本地(§25)。
+    合规审计与券商 IO 日志(R4 私密面)同样受 NOTES §48 AO 5 年留存约束,
+    与 sim_trade_*.jsonl 一起打包归档;只归档不删本地(§25)。
     """
     out = []
     if not log_dir.is_dir():
@@ -69,6 +70,10 @@ def collect_month_files(log_dir: Path, month: str) -> list[Path]:
     for p in paths:
         parts = p.stem.rsplit("_", 1)
         if len(parts) == 2 and len(parts[1]) == 8 and parts[1].isdigit() and parts[1][:6] == month:
+            out.append(p)
+    # 券商 IO 日志按月滚动(stem 后缀 = YYYYMM),与按日日志的匹配规则不同。
+    for p in sorted(log_dir.glob("exec_broker_io_*.jsonl")):
+        if p.stem.rsplit("_", 1)[-1] == month:
             out.append(p)
     return out
 

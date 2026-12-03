@@ -22,6 +22,8 @@ data/mootdx_daily.db-shm
 # 本地状态/日志/进度
 data/logs
 data/logs.old*/
+# 真实客户端配置(批 7):只存 base_url + token 环境变量名,含账号,私密不推
+data/exec_real_config.json
 # DB 归档打包产物(开源 Release 上传源,本地保留不进 git)
 data/release/
 data/alerts/
