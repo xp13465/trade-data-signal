@@ -245,9 +245,13 @@ if [ "$RC_PIPE" -eq 0 ]; then
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 
 ROOT = Path(os.environ["REPO"])
+# 首屏三件套契约比较(含 `_fx_activation` 兼容, 2026-12-03): 与 fapi/业务证据共用一份口径。
+sys.path.insert(0, str(ROOT / "scripts"))
+from fx_contract_assert import first_screen_contract  # noqa: E402
 spec = importlib.util.spec_from_file_location("export", ROOT / "static-site" / "export.py")
 export_mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(export_mod)
@@ -272,13 +276,10 @@ export_mod.export_boot()
 ov = json.loads((DATA_DIR / "overview.json").read_text())
 boot = json.loads((DATA_DIR / "boot.json").read_text())
 st = json.loads((DATA_DIR / "signals_today.json").read_text())
-expected = dict(ov)
-expected.pop("signals_today", None)
-if (boot.get("overview") != expected or st != {
-    "date": ov.get("date"), "signals_today": ov.get("signals_today"),
-    "signals_meta": ov.get("signals_meta"),
-}):
-    raise RuntimeError("turnover 首屏依赖重导不一致，拒绝交付")
+# 三键相等 + `_fx_activation` 两侧一致(仅一侧有=旧产物过渡期兼容); 不删 marker, FX 开关依赖它。
+contract_ok, contract_why = first_screen_contract(ov, boot.get("overview"), st)
+if not contract_ok:
+    raise RuntimeError(f"turnover 首屏依赖重导不一致，拒绝交付: {contract_why}")
 # Reuse the existing export proof; no claim of remote delivery from local bytes.
 try:
     from scripts.delivery_evidence import evidence_enabled

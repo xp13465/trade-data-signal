@@ -52,6 +52,7 @@ except Exception:  # noqa: BLE001
         return ""
 
 from pick_repo import data_root  # noqa: E402  (#384 批4: 数据根唯一权威入口)
+from fx_contract_assert import first_screen_contract  # noqa: E402  (首屏契约含 _fx_activation 兼容)
 
 REPO = Path(os.environ.get("REPO") or data_root())  # 数据根(#384 批4): 禁止写死机器路径
 PY = REPO / ".venv" / "bin" / "python"
@@ -89,13 +90,11 @@ def _export_products(conn, cfg) -> bool:
             overview = json.loads((exp.DATA_DIR / "overview.json").read_text())
             boot = json.loads((exp.DATA_DIR / "boot.json").read_text())
             signals = json.loads((exp.DATA_DIR / "signals_today.json").read_text())
-            expected = dict(overview)
-            expected.pop("signals_today", None)
-            if boot.get("overview") != expected or signals != {
-                "date": overview.get("date"), "signals_today": overview.get("signals_today"),
-                "signals_meta": overview.get("signals_meta"),
-            }:
-                raise ValueError("overview/boot/signals_today 合同不一致")
+            # 三键相等 + `_fx_activation` 两侧一致(仅一侧有=旧产物过渡期兼容); 不删 marker。
+            contract_ok, contract_why = first_screen_contract(
+                overview, boot.get("overview"), signals)
+            if not contract_ok:
+                raise ValueError(f"overview/boot/signals_today 合同不一致: {contract_why}")
             print("  ✓ boot.json + signals_today.json 首屏合同一致", flush=True)
         except Exception as e:  # noqa: BLE001
             print(f"  ✗ 首屏派生刷新/合同校验失败: {e}", flush=True)

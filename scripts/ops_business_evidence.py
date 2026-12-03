@@ -23,10 +23,12 @@ try:
     from .delivery_evidence import (emit_receipt, read_receipt, receipt_root, _private_dir,
                                    _metadata_failure, evidence_enabled, identity_for_bytes,
                                    identity_for_loaded, loaded_code_identity, _validate, _canonical)
+    from .fx_contract_assert import first_screen_contract
 except ImportError:
     from delivery_evidence import (emit_receipt, read_receipt, receipt_root, _private_dir,
                                    _metadata_failure, evidence_enabled, identity_for_bytes,
                                    identity_for_loaded, loaded_code_identity, _validate, _canonical)
+    from fx_contract_assert import first_screen_contract
 
 RULE = 'ops-business-v1'
 INDEX_LOCK_TIMEOUT_SECONDS = 0.25
@@ -348,9 +350,10 @@ def turnover_result(root, run_id, started_at, rc):
             return good and all(len(found := [r for r in items if r.get(key) == mid and r.get('date') == day]) == 1
                                 and found[0].get('value') == values[mid] for mid in METRICS)
         valid = same_rows(ov['today']['metrics'], 'id')
-        expected_boot = dict(ov); expected_boot.pop('signals_today', None)
-        valid = valid and decoded['boot.json']['overview'] == expected_boot
-        valid = valid and decoded['signals_today.json'] == {k:ov.get(k) for k in ('date','signals_today','signals_meta')}
+        # 三键相等 + `_fx_activation` 两侧一致(仅一侧有=旧产物过渡期兼容); 不删 marker。
+        contract_ok, _contract_why = first_screen_contract(
+            ov, decoded['boot.json']['overview'], decoded['signals_today.json'])
+        valid = valid and contract_ok
         for name in TURNOVER[3:]:
             metrics = decoded[name]['metrics']
             valid = valid and all(len(found := [r for r in metrics[mid]['data'] if r.get('date') == day]) == 1
