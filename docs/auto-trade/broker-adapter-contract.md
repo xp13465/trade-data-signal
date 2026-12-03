@@ -89,7 +89,7 @@ cancel_rejected / entrust_not_found / broker_rejected`(券商原始错误码若�
 | `missing_fill_id` | 成交回报缺 `fill_id`,无法稳定去重(不拿列表下标兜底) | 否 |
 | `invalid_executor` | `EXECUTOR` 非法值 | 否 |
 | `config_missing` | `EXECUTOR=real` 缺必填项 / 切账户缺账号 | 否 |
-| `config_invalid`(批 7) | 配置文件非法:JSON 坏、字段类型错、把 token/密码直接写进文件、base_url 无 http(s)://、timeout 越界 | 否 |
+| `config_invalid`(批 7) | 配置文件非法:JSON 坏、字段类型错、把 token/密码直接写进文件(键名子串含 token/password/pwd/secret/authorization/api_key 等,`token_env` 例外)、base_url 非完整 http(s) 地址(缺主机/内嵌用户名密码)、timeout 越界 | 否 |
 | `prepare_failed` | `/prepare` 报告未就绪 | 否 |
 | `account_unverified` | 目标账户未核验(含切账户响应缺 `active_account`) | 否 |
 | `account_mismatch` | 切账户读回账户与目标不一致 | 否 |
@@ -280,8 +280,10 @@ python3 -m pytest -q scripts/tests/test_realprobe_batch7_20261203.py   # 批 7:�
 
 - **配置**(`scripts/broker/real_config.py`):`data/exec_real_config.json`(私密,gitignore)
   只存 `base_url` / `token_env`(环境变量名)/ `account_id` / `filing_no` / `strategy_id` /
-  `timeout_sec`;token 只从 `token_env` 指定的环境变量读,文件里出现 token 类字段直接
-  `config_invalid`。环境变量(旧方式)仍然优先且完整可用;缺项 `EXECUTOR=real` fail-closed。
+  `timeout_sec`;token 只从 `token_env` 指定的环境变量读,文件里出现 token 类字段
+  (**键名子串**含 token/password/passwd/pwd/secret/authorization/api_key,如 `my_token`/`apiKey`;
+  `token_env` 是变量名例外放行)直接 `config_invalid`。`base_url` 必须完整 `http(s)://主机[:端口]`,
+  且不许内嵌用户名/密码。环境变量(旧方式)仍然优先且完整可用;缺项 `EXECUTOR=real` fail-closed。
 - **IO 日志**(`scripts/broker/io_log.py`):`data/logs/exec_broker_io_YYYYMM.jsonl`,
   0600、append-only、每次调用一行;字段 `ts/trace_id/correlation_id/action/request/response/
   latency_ms/result/error_kind`;覆盖全部 13 个契约方法(mock 路径同字段,便于演练);

@@ -54,7 +54,8 @@ python3 scripts/check_exec_integration.py \
 
 规则(代码强校验,`scripts/broker/real_config.py`):
 
-- **只允许存 `token_env`(变量名)**,文件里出现 `token` / `password` / `secret` 等键直接
+- **只允许存 `token_env`(变量名)**,文件里出现**键名含** `token` / `password` / `passwd` /
+  `pwd` / `secret` / `authorization` / `api_key`(含 `my_token`、`apiKey` 等别名)的字段直接
   `config_invalid` 拒绝(不静默忽略);
 - 环境变量优先于文件;`EXEC_REAL_CONFIG` 可指定文件路径;
 - 配置项缺任一项时 `EXECUTOR=real` 直接 fail-closed(exit 2),不会「半配置上路」。
@@ -85,6 +86,8 @@ python3 scripts/check_exec_integration.py \
 
 - **只买、只限价**:调用 `POST /buy`;保护价 = 现价 ×(1 - 6%)(可用 `--protection-pct` 调,
   但必须落在 1%~20%),也可以用 `--price` 显式给,**必须低于现价**,否则拒绝下单;
+  **若标的没有持仓、读不到现价**,`--price` 必须再加 `--confirm-unpriced-price`
+  声明已人工核对低于市价,否则拒绝下单(不再默默放行);
 - **数量 100 股**(整百,可 `--qty` 改但不超过 1000);
 - **必须知道账户**:`--allow-order` 要求 `--account`(或 `EXECUTOR_BROKER_ACCOUNT` /
   配置 `account_id`),不知道落在哪个账户就不下单(多账户写错账户 = 事故);只读模式可不给账户;
@@ -120,14 +123,19 @@ buy / sell / market_buy / market_sell / cancel_entrust / cancel_all`)。
 | 环节 | 用什么对齐 |
 |---|---|
 | 自测脚本整轮 | 报告里的 `trace_id`(日志同值) |
-| 执行器下单 → 券商回报 | `correlation_id` = `client_order_id`(账本 `sim_trade_order.client_order_id` 同值) |
+| 执行器下单 → 券商回报 | `correlation_id` = `client_order_id`(账本 `sim_trade_order` 无独立列,值在 `request_payload` JSON 里同值) |
 | 撤单/对账 | `correlation_id` = `entrust_no`(对账 `nextday_reconcile` 用的也是它) |
 | 成交流水 | 日志 `response` 里的 `entrust_no` / 成交回报 `fill_id` |
 
 留存:月度文件随 `scripts/archive_sim_trade_logs.py` 一起打包到私有 R2(5 年留存),
-不会成为「只在本地」的盲区。脱敏:token/password/secret/cookie/authorization 等键一律 `***REDACTED***`;
-即使服务端把 token 原样回显在自由文本里,写盘前也会按字面量替换掉;资金账号只留后 4 位;
-长响应截断(单串 1000 字符、列表 20 条)。**token 在任何日志/报告里都不会出现**(有测试断言)。
+月份连续性由 `check_sim_trade_retention.py` 覆盖(缺月/停写即 FAIL),不会成为「只在本地」的盲区。
+脱敏:token/password/secret/cookie/authorization 等键一律 `***REDACTED***`;即使服务端把 token
+原样回显在自由文本里,**日志写盘前与报告输出前**都会按字面量替换掉;资金账号只留后 4 位;
+长响应截断(单串 1000 字符、列表 20 条)。**测试断言:日志与报告(含服务端业务拒单消息)均无 token 明文**。
+
+**trace_id 当前覆盖范围(诚实边界)**:本轮 `trace_id` 只贯穿「自测脚本整轮 → broker IO 日志」;
+执行器 decision → 账本 fill → 对账 的 `trace_id` 字段贯穿留待批 6 合并后补。**日常排障用单号对齐
+已经通**:`client_order_id`(账本 `request_payload` / 委托)与 `entrust_no`(委托 / 撤单 / 对账)。
 
 查看最近一次:
 
@@ -164,7 +172,7 @@ grep '"trace_id": "tr-..."' data/logs/exec_broker_io_$(date +%Y%m).jsonl
 - 资金/持仓/当日委托/当日成交四个读接口的字段兼容层(`_first/_rows` 中英文别名);
 - 限价买单受理、委托查询、撤单、撤单查询的端到端路径;
 - 幂等键透传、单发不重试、绝不市价(测试断言没有任何 `/market_*` 请求);
-- 全量 IO 日志、脱敏、trace/单号串联、exit code。
+- 全量 IO 日志、脱敏、自测脚本内 trace 串联 + 跨执行器按单号(`client_order_id`/`entrust_no`)串联、exit code。
 
 **不能覆盖(仍需人工/后续批次)**
 
