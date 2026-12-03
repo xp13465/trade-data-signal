@@ -279,6 +279,18 @@ def test_resolve_rejects_incomplete_or_userinfo_base_url(tmp_path):
         assert "user:pass" not in exc_info.value.message
 
 
+def test_config_timeout_out_of_bounds(tmp_path):
+    """F8:timeout 越界必须拒绝,边界值(1/120)允许——补上此前「声称测但无用例」的缺口。"""
+    for value in (0.5, 121):
+        cfg = _write_config(tmp_path / f"bad-{value}.json", timeout_sec=value)
+        with pytest.raises(BrokerError) as exc_info:
+            load_real_config({"EXEC_REAL_CONFIG": str(cfg)})
+        assert exc_info.value.code == "config_invalid"
+    for value in (1.0, 120.0):
+        cfg = _write_config(tmp_path / f"ok-{value}.json", timeout_sec=value)
+        assert load_real_config({"EXEC_REAL_CONFIG": str(cfg)}).timeout_sec == value
+
+
 def test_config_invalid_json_is_loud(tmp_path):
     path = tmp_path / "exec_real_config.json"
     path.write_text("{not-json", encoding="utf-8")
@@ -676,6 +688,22 @@ def test_cei_allow_order_terminal_key_refuses(stub, tmp_path, monkeypatch, capsy
     precheck = next(step for step in report["steps"] if step["name"] == "idempotency_precheck")
     assert precheck["ok"] is False
     assert not state.buy_calls()
+
+
+def test_cei_rejects_out_of_range_timeout_and_protection_pct(stub, tmp_path, monkeypatch):
+    """F8:--timeout / --protection-pct 越界在触网前就拒绝(exit 2,零请求)。"""
+    url, state = stub
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    argv_timeout = _base_args(url, tmp_path / "logs")
+    argv_timeout[argv_timeout.index("--timeout") + 1] = "121"
+    assert cei.main(argv_timeout) == 2
+    assert not state.calls
+    for pct in ("0.005", "0.25"):
+        argv = _base_args(url, tmp_path / "logs") + [
+            "--allow-order", "--symbol", SYMBOL, "--protection-pct", pct,
+        ]
+        assert cei.main(argv) == 2
+    assert not state.calls
 
 
 def test_cei_allow_order_requires_symbol_and_100_lot(stub, tmp_path, monkeypatch):
