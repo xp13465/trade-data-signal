@@ -41,6 +41,8 @@ TRIGGER_REASONS = frozenset({
     "signal_frozen",
     # filled
     "buy_fill_ok", "buy_backfilled", "buy_confirmed", "sell_intraday_ok", "sell_settled_close",
+    # partial(客户端部分成交;批 3b G8b)
+    "broker_partial",
     # rejected
     "plan_item_invalid", "broker_rejected", "risk_blocked", "limit_up_unbuyable",
     "limit_down_unsellable", "insufficient_funds",
@@ -49,7 +51,7 @@ TRIGGER_REASONS = frozenset({
     "truncated", "dry_run",
     # error
     "fetch_error", "no_price", "no_etf_daily_open", "no_etf_daily_close", "no_1455_price",
-    "price_unavailable", "db_error",
+    "price_unavailable", "db_error", "broker_unfilled", "broker_error",
 })
 
 TABLE_DDL = [
@@ -152,6 +154,7 @@ CREATE TABLE IF NOT EXISTS sim_trade_fill (
   net                REAL,
   fee_preset         TEXT,                      -- etf_main/backtest
   fee_config         TEXT,                      -- 完整费率 JSON
+  executor           TEXT,                      -- sim/real(客户端来源;历史行 NULL=legacy)
   source             TEXT NOT NULL,             -- realtime/etf_daily/backfill
   source_ts          TEXT,
   quote_date         TEXT,                      -- expect_date 校验
@@ -376,11 +379,24 @@ def _migrate_fill_trigger_id(cur: sqlite3.Cursor) -> None:
             raise
 
 
+def _migrate_fill_executor(cur: sqlite3.Cursor) -> None:
+    """存量库一次性加 sim_trade_fill.executor(批 3b G8b;历史行 NULL=legacy 不伪造)。"""
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(sim_trade_fill)").fetchall()}
+    if "executor" in cols:
+        return
+    try:
+        cur.execute("ALTER TABLE sim_trade_fill ADD COLUMN executor TEXT")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
+
 def ensure_schema(con: sqlite3.Connection) -> None:
     cur = con.cursor()
     for sql in TABLE_DDL:
         cur.execute(sql)
     _migrate_fill_trigger_id(cur)
+    _migrate_fill_executor(cur)
     for sql in TRIGGER_DDL:
         cur.execute(sql)
     for sql in drop_views_ddl():

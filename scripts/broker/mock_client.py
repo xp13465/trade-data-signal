@@ -36,7 +36,7 @@ import tempfile
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 try:
     from .base import (
@@ -154,9 +154,13 @@ class MockBroker(BrokerClient):
         scenario_path: str | Path | None = None,
         initial_cash: float = DEFAULT_INITIAL_CASH,
         reset: bool = False,
+        price_overrides: Mapping[str, float] | None = None,
     ) -> None:
         self.scenario_name = scenario
         self.scenario = load_scenario(scenario, scenario_path)
+        # 账本接入(批 3b G8b):触发器已抓到当日真实价时,用价格覆盖把确定性撮合锚在
+        # 「同一价格」上,使 mock 回报与 09:50/14:55 实抓价一致(不改变撮合规则本身)。
+        self.price_overrides = {str(k): float(v) for k, v in (price_overrides or {}).items()}
         self.date = str(date or self.scenario.get("date") or "")
         if not self.date:
             raise BrokerError("invalid_request", "MockBroker 需要 date(YYYYMMDD)")
@@ -217,6 +221,32 @@ class MockBroker(BrokerClient):
         self.state = self._fresh_state()
         self._save()
         return self.balance()
+
+    def seed_position(self, security: str, amount: int, cost_price: float | None = None) -> None:
+        """把账本已有持仓同步进 mock 账户(对账补位,不重复扣现金)。
+
+        场景:09:50 走客户端失败、22:50 settle 用 etf_daily 第二来源补写了买入 → mock
+        账户里没有这笔持仓;D+10 卖出前按账本持仓量补位,避免「账本有持仓、模拟账户没有」
+        导致全部卖出被判 position_insufficient。只在持仓不足时补到目标量,已足够则不动。
+        """
+        target = int(amount)
+        if target <= 0:
+            return
+        obj = self.state["positions"].get(security) or {
+            "security": security, "name": None, "amount": 0, "available_amount": 0,
+            "cost_price": 0.0,
+        }
+        held = int(obj.get("amount", 0))
+        if held >= target:
+            return
+        delta = target - held
+        old_cost = float(obj.get("cost_price") or 0.0) * held
+        new_cost = old_cost + float(cost_price or 0.0) * delta
+        obj["amount"] = target
+        obj["available_amount"] = int(obj.get("available_amount", held)) + delta
+        obj["cost_price"] = round(new_cost / target, 4) if target else 0.0
+        self.state["positions"][security] = obj
+        self._save()
 
     def _next_id(self, prefix: str) -> str:
         self.state["seq"] = int(self.state.get("seq", 0)) + 1
@@ -512,6 +542,8 @@ class MockBroker(BrokerClient):
         return None
 
     def _limit_fill_price(self, side: str, price: float) -> tuple[float | None, str]:
+        if self.scenario.get("fill_disabled"):
+            return None, STATUS_SUBMITTED
         open_price = float(self.scenario["open"])
         low_price = float(self.scenario["low"])
         high_price = float(self.scenario["high"])
@@ -627,7 +659,17 @@ class MockBroker(BrokerClient):
         existing = self._find_idempotent(client_order_id)
         if existing:
             return self._order_result(existing)
-        tail_price = float(self.scenario.get("tail_price") or self.scenario["close"])
+        if self.scenario.get("fill_disabled"):
+            # 场景「挂单未成交」: 委托受理但当日无成交(高开未回落/流动性不足语义)。
+            price_ref = self.price_overrides.get(str(security)) \
+                or float(self.scenario.get("tail_price") or self.scenario["close"])
+            return self._record(
+                security=security, side=side, price=price_ref, amount=int(amount),
+                status=STATUS_SUBMITTED, filled_amount=0, filled_price=None,
+                client_order_id=client_order_id, message="market order 未成交(fill_disabled)",
+            )
+        tail_price = float(self.price_overrides.get(str(security))
+                          or self.scenario.get("tail_price") or self.scenario["close"])
         if side == "buy":
             reject_code = self._buy_reject_reason("buy")
             if reject_code:

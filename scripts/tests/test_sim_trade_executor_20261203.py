@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""批 3b G8b:模拟账本接 BrokerClient(mock 场景矩阵 / real stub 隔离 / fail-closed / 文件锁)。
+
+红线:全部 tmp_path + MockBroker/本地 stub;不发外网、不下真实单、不发通知。
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import sim_trade_db as db  # noqa: E402
+import sim_trade_trigger as trig  # noqa: E402
+import sim_file_lock  # noqa: E402
+from broker.base import OrderResult  # noqa: E402
+
+DATES = ["20260105", "20260106", "20260107", "20260108", "20260109",
+         "20260112", "20260113", "20260114", "20260115", "20260116",
+         "20260119", "20260120", "20260121", "20260122", "20260123"]
+
+
+def _env(tmp_path: Path, *, scenario: str = "low_open", executor: str = "mock") -> Namespace:
+    data = tmp_path / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "nextday_plan.json").write_text(json.dumps({
+        "date": "20260105",
+        "plan": [{"etf_code": "510300", "etf_name": "沪深300ETF", "prev_close": 4.00,
+                  "amount": 10000, "signal": "buy", "track_score": 90.0,
+                  "signal_date": "20260105", "buy_date": "20260106", "rating": "high"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    (data / "trade_dates.txt").write_text("\n".join(DATES) + "\n", encoding="utf-8")
+    (data / "prices_buy.json").write_text(json.dumps({"510300": 4.02}), encoding="utf-8")
+    etf_db = tmp_path / "etf.db"
+    con = sqlite3.connect(etf_db)
+    con.execute("CREATE TABLE etf_daily (etf_code TEXT, etf_name TEXT, date TEXT, open REAL,"
+                " close REAL, accum_nav REAL, PRIMARY KEY(etf_code, date))")
+    con.executemany("INSERT INTO etf_daily VALUES (?,?,?,?,?,?)", [
+        ("510300", "沪深300ETF", "20260105", 3.98, 4.00, 4.00),
+        ("510300", "沪深300ETF", "20260106", 4.02, 4.05, 4.05),
+        ("510300", "沪深300ETF", "20260119", 4.28, 4.30, 4.30),
+    ])
+    con.commit()
+    con.close()
+    return Namespace(
+        date="20260105", db=str(tmp_path / "sim.db"), data_dir=str(data),
+        plan_json=str(data / "nextday_plan.json"),
+        s06_json=str(data / "kelly_mode_s06_state.json"),
+        etf_db=str(etf_db), trade_dates=str(data / "trade_dates.txt"),
+        log_dir=str(tmp_path / "logs"), prices_json=None, truncate_to=None,
+        dry_run=False, force=True, stage="signal", executor=executor, scenario=scenario,
+        mock_state=None, notify_dry_run=False,
+    )
+
+
+def _q(db_path, sql, params=()):
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    try:
+        return con.execute(sql, params).fetchall()
+    finally:
+        con.close()
+
+
+def test_mock_low_open_fill_has_broker_order_id_and_executor(tmp_path):
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    stats = trig.run_buy_fill(a)
+    assert stats["fills"] == 1, stats
+
+    order = _q(a.db, "SELECT * FROM sim_trade_order WHERE side='buy'")[0]
+    assert order["broker_order_id"] and order["broker_order_id"].startswith("MB")
+    assert json.loads(order["response_payload"])["status"] == "filled"
+    fill = _q(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'")[0]
+    assert fill["executor"] == "sim"
+    assert fill["shares_real"] == 2400.0
+    assert fill["price_raw"] == pytest.approx(4.02)
+    trigger = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE action='buy'")[0]
+    assert trigger["executor"] == "sim" and trigger["status"] == "filled"
+    assert trigger["executor_order_id"] == order["broker_order_id"]
+
+
+def test_mock_no_fill_records_unfilled_and_settle_second_source(tmp_path):
+    a = _env(tmp_path, scenario="no_fill")
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    stats = trig.run_buy_fill(a)
+    assert stats["fill_failed"] == 1, stats
+    assert stats["alerts"] and stats["alerts"][0]["kind"] == "order_failed"
+    trigger = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE action='buy'")[0]
+    assert (trigger["status"], trigger["reason"]) == ("error", "broker_unfilled")
+    order = _q(a.db, "SELECT * FROM sim_trade_order WHERE side='buy'")[0]
+    assert order["broker_order_id"] and order["initial_status"] == "submitted"
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_fill")[0]["n"] == 0
+
+    # settle 保留 etf_daily 第二来源:未成交单仍能补写成 confirmed 买入。
+    a.prices_json = None
+    s = trig.run_settle(a)
+    assert s["buy_backfilled"] == 1, s
+    fill = _q(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'")[0]
+    assert (fill["status"], fill["source"]) == ("confirmed", "etf_daily")
+
+
+def test_mock_rejected_records_reject_reason(tmp_path):
+    a = _env(tmp_path, scenario="limit_up_reject")
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    stats = trig.run_buy_fill(a)
+    assert stats["fill_failed"] == 1, stats
+    trigger = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE action='buy'")[0]
+    assert (trigger["status"], trigger["reason"]) == ("rejected", "broker_rejected")
+    assert "limit_up" in (trigger["error_detail"] or "")
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_fill")[0]["n"] == 0
+
+
+def test_mock_partial_fill_confirmed_and_not_inflated_by_settle(tmp_path):
+    a = _env(tmp_path, scenario="partial_fill")
+    # 场景默认 fill_cap_shares=3000 > 委托 2400 ⇒ 整单成交;测试内缩小上限造部分成交。
+    (SCRIPTS / "broker" / "scenarios.json")  # 保持只读引用,不改仓库文件
+    import broker.mock_client as mc
+    orig = mc.load_scenario
+
+    def _patched(name, path=None):
+        scen = orig(name, path)
+        if name == "partial_fill":
+            scen = dict(scen)
+            scen["fill_cap_shares"] = 1000
+        return scen
+
+    mc.load_scenario = _patched
+    try:
+        trig.run_signal(a)
+        a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+        stats = trig.run_buy_fill(a)
+    finally:
+        mc.load_scenario = orig
+    assert stats["fills"] == 1, stats
+    fill = _q(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'")[0]
+    assert fill["status"] == "confirmed" and fill["shares_real"] == 1000.0
+    trigger = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE action='buy'")[0]
+    assert (trigger["status"], trigger["reason"]) == ("partial", "broker_partial")
+
+    a.prices_json = None
+    s = trig.run_settle(a)
+    assert (s["buy_confirmed"], s["buy_backfilled"]) == (0, 0), s
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_fill WHERE side='buy'")[0]["n"] == 1
+
+
+class _RealStub:
+    """real 执行器的本地 stub(不联网): 固定成交 2400@4.02。"""
+
+    price_overrides = None
+
+    def market_buy(self, security, amount, *, client_order_id=None):
+        return OrderResult(security=security, side="buy", status="filled", amount=int(amount),
+                           price=4.02, filled_amount=int(amount), filled_price=4.02,
+                           broker_account="REAL-ACC", broker_order_id="RO-REAL-1",
+                           entrust_no="RE-1", client_status="filled",
+                           client_order_id=client_order_id)
+
+    def positions(self):
+        return []
+
+    def today_entrusts(self):
+        return []
+
+
+def test_mock_and_real_stub_do_not_overwrite(tmp_path, monkeypatch):
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    assert trig.run_buy_fill(a)["fills"] == 1
+
+    monkeypatch.setattr(trig, "build_executor_broker", lambda args: _RealStub())
+    a.executor = "real"
+    stats = trig.run_buy_fill(a)
+    assert stats["fills"] == 1, stats
+
+    orders = _q(a.db, "SELECT * FROM sim_trade_order WHERE side='buy' ORDER BY created_at")
+    assert len(orders) == 2
+    assert orders[0]["order_id"] != orders[1]["order_id"]
+    assert all(o["broker_order_id"] for o in orders)
+    fills = _q(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy' ORDER BY created_at")
+    assert sorted(f["executor"] for f in fills) == ["real", "sim"]
+    assert sorted({t["executor"] for t in
+                   _q(a.db, "SELECT * FROM sim_trade_trigger WHERE action='buy'")}) == ["real", "sim"]
+
+
+def test_executor_real_unconfigured_fail_closed(tmp_path, monkeypatch):
+    for key in ("EXECUTOR_BROKER_URL", "EXECUTOR_BROKER_TOKEN", "EXECUTOR_BROKER_ACCOUNT"):
+        monkeypatch.delenv(key, raising=False)
+    a = _env(tmp_path, executor="real")
+    trig.run_signal(a)
+    a.date = "20260106"
+    with pytest.raises(SystemExit) as exc:
+        trig.run_buy_fill(a)
+    assert exc.value.code == 2
+
+
+def test_ledger_file_lock_blocks_second_writer(tmp_path):
+    a = _env(tmp_path)
+    ok, handle = sim_file_lock.try_acquire(a.db)
+    assert ok
+    try:
+        rc = trig.main(["--stage", "signal", "--date", "20260105", "--db", a.db,
+                        "--data-dir", a.data_dir, "--plan-json", a.plan_json,
+                        "--s06-json", a.s06_json, "--trade-dates", a.trade_dates,
+                        "--log-dir", a.log_dir, "--force"])
+    finally:
+        sim_file_lock.release(handle)
+    assert rc == 3
+
+
+def test_price_unavailable_triggers_alert_and_keeps_order(tmp_path):
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date = "20260106"
+    (Path(a.data_dir) / "prices_none.json").write_text(json.dumps({"999999": 1.0}),
+                                                       encoding="utf-8")
+    a.prices_json = str(Path(a.data_dir) / "prices_none.json")
+    stats = trig.run_buy_fill(a)
+    assert stats["fill_failed"] == 1
+    assert stats["alerts"] and stats["alerts"][0]["kind"] == "price_unavailable"
+    assert stats["alerts"][0]["dedup_key"] == "exec_price_unavailable_20260106_510300"
+    assert _q(a.db, "SELECT COUNT(*) AS n FROM sim_trade_order WHERE side='buy'")[0]["n"] == 1
