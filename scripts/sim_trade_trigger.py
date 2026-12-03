@@ -341,9 +341,13 @@ def flush_trigger_jsonl(log_dir: str | Path, business_date: str, rows: list) -> 
 
 def previous_trigger_id(con: sqlite3.Connection, *, order_id=None, signal_id=None,
                         action=None) -> str | None:
-    """同 order(+可选 action)最近一条触发器的 trigger_id(追加式状态机 supersedes 链)。"""
+    """同 order(+可选 action)最近一条(状态机)触发器的 trigger_id(supersedes 链)。
+
+    批 4b:排除 ``stage='reconcile'`` 的对账旁路行——对账是「事后核对」不是状态机推进,
+    不能让 supersedes 链指到对账行(否则 settle 复核等会误把对账行当上一状态)。
+    """
     if order_id:
-        sql = ("SELECT trigger_id FROM sim_trade_trigger WHERE order_id=?"
+        sql = ("SELECT trigger_id FROM sim_trade_trigger WHERE order_id=? AND stage != 'reconcile'"
                + (" AND action=?" if action else "")
                + " ORDER BY created_at DESC, trigger_id DESC LIMIT 1")
         params = (order_id, action) if action else (order_id,)

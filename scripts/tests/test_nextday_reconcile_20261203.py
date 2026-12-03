@@ -376,6 +376,21 @@ def test_real_unconfigured_fail_closed_today(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 # 13) 写模式抢不到锁 → exit 3
 # ---------------------------------------------------------------------------
+def test_reconcile_not_in_supersedes_chain(tmp_path):
+    """对账行是旁路日志:previous_trigger_id 不能被 reconcile 行污染(supersedes 链只走状态机)。"""
+    a = _prep(tmp_path)
+    rec.reconcile(_rec_args(a))
+    order_id = _q(a.db, "SELECT order_id FROM sim_trade_order WHERE side='buy'")[0]["order_id"]
+    con = db.connect(a.db)
+    try:
+        prev = trig.previous_trigger_id(con, order_id=order_id)
+        rec_ids = {r[0] for r in con.execute(
+            "SELECT trigger_id FROM sim_trade_trigger WHERE stage='reconcile'").fetchall()}
+    finally:
+        con.close()
+    assert prev and prev not in rec_ids, (prev, rec_ids)
+
+
 def test_write_lock_conflict_exit_3(tmp_path):
     import sim_file_lock
     a = _prep(tmp_path)
