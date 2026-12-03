@@ -151,7 +151,8 @@ def test_publication_contract_matches_run_hash_and_confirmation(tmp_path, monkey
     assert d.record_publication(**args, confirmed=True)['status']=='disabled'
 
 
-def test_turnover_real_rows_and_existing_export_proof(tmp_path, monkeypatch):
+def _turnover_fixture(tmp_path, monkeypatch, overview_marker=None, signals_marker=None):
+    """构造 turnover 三件套 + 7 个产物的导出字节证明; marker 参数模拟 FX 激活标记。"""
     e = importlib.import_module('ops_business_evidence')
     d = importlib.import_module('delivery_evidence')
     from r2_export_proof import write_run_proof, output_record
@@ -164,8 +165,13 @@ def test_turnover_real_rows_and_existing_export_proof(tmp_path, monkeypatch):
     started=e.stamp(e.now()-timedelta(minutes=1))
     proof=tmp_path/'proof.json'; monkeypatch.setenv('OPS_TURNOVER_PROOF',str(proof))
     ov={'date':day,'today':{'metrics':[{'id':m,'date':day,'value':1.25} for m in e.METRICS]},'signals_today':[],'signals_meta':{}}
+    if overview_marker is not None:
+        ov['_fx_activation'] = overview_marker
     boot=dict(ov);boot.pop('signals_today')
-    bodies={'overview.json':ov,'boot.json':{'overview':boot},'signals_today.json':{k:ov[k] for k in ('date','signals_today','signals_meta')}}
+    signals={k:ov[k] for k in ('date','signals_today','signals_meta')}
+    if signals_marker is not None:
+        signals['_fx_activation'] = signals_marker
+    bodies={'overview.json':ov,'boot.json':{'overview':boot},'signals_today.json':signals}
     bodies.update({name:{'metrics':{m:{'data':[{'date':day,'value':1.25}]} for m in e.METRICS}} for name in e.TURNOVER[3:]})
     outputs={}
     for name,body in bodies.items():
@@ -173,15 +179,39 @@ def test_turnover_real_rows_and_existing_export_proof(tmp_path, monkeypatch):
     write_run_proof(proof,'turn-1',output.parent,outputs)
     for name, identity in outputs.items():
         d.record_publication(data_root=tmp_path,run_id='turn-1',object_name=name,confirmed=True,**identity)
+    return e, started
+
+
+def test_turnover_real_rows_and_existing_export_proof(tmp_path, monkeypatch):
+    # 真实 2026-12-03 形态: write_json 给三件套都加 _fx_activation="active"(相同 ⇒ 契约通过)。
+    e, started = _turnover_fixture(tmp_path, monkeypatch, 'active', 'active')
     result=e.turnover_result(tmp_path,'turn-1',started,0)
     assert result['status']=='written'
     receipt=e.bounded_json(e.receipt_root(tmp_path)/'index/turnover.json')
     assert receipt['counts']=={'expected':14,'validated':14}
     assert len(receipt['consumer_witness']['confirmed'])==9
     # Missing actual table cannot be hidden by existing successful export proof.
+    import sqlite3
     con=sqlite3.connect(tmp_path/'data/sentiment.db');con.execute('DROP TABLE daily_metric');con.close()
     e.turnover_result(tmp_path,'turn-1',started,0)
     assert e.bounded_json(e.receipt_root(tmp_path)/'index/turnover.json')['stage_status']=='unknown'
+
+
+def test_turnover_fx_activation_marker_mismatch_not_validated(tmp_path, monkeypatch):
+    """FX 标记两侧不一致(active vs inactive) ⇒ 首屏契约失败, 不能算全量验证。"""
+    e, started = _turnover_fixture(tmp_path, monkeypatch, 'active', 'inactive')
+    result=e.turnover_result(tmp_path,'turn-1',started,0)
+    assert result['status']=='written'
+    receipt=e.bounded_json(e.receipt_root(tmp_path)/'index/turnover.json')
+    assert receipt['counts']=={'expected':14,'validated':5}
+
+
+def test_turnover_fx_activation_one_sided_marker_compatible(tmp_path, monkeypatch):
+    """旧产物过渡期: 只有 overview 带 marker、signals 是旧文件 ⇒ 兼容放行。"""
+    e, started = _turnover_fixture(tmp_path, monkeypatch, 'active', None)
+    e.turnover_result(tmp_path,'turn-1',started,0)
+    receipt=e.bounded_json(e.receipt_root(tmp_path)/'index/turnover.json')
+    assert receipt['counts']=={'expected':14,'validated':14}
 
 
 @pytest.mark.parametrize('token,valid', [('Z',True),('0'+'_.:-ab'*21,True),('A'*128,True),

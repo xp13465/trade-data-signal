@@ -163,7 +163,7 @@ def test_real_upload_restore_and_live_minus_116(case):
 def test_real_restore_emits_source_bound_ops_indices(case, monkeypatch):
     repo, _ = case
     # #384 批4: 这些证据脚本依赖同目录 pick_repo.py, 替身 layout 必须同带。
-    for file in ('ops_business_evidence.py','delivery_evidence.py','ops_monitor.py','pick_repo.py'):
+    for file in ('ops_business_evidence.py','delivery_evidence.py','ops_monitor.py','pick_repo.py','fx_contract_assert.py'):
         shutil.copyfile(ROOT/'scripts'/file,repo/'scripts'/file)
     monkeypatch.setenv('OPS_DELIVERY_EVIDENCE_ENABLED','1')
     monkeypatch.setenv('INVOCATION_ID','a'*32)

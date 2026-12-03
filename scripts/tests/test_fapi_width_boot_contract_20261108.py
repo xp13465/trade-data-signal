@@ -13,6 +13,8 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+import fx_contract_assert
+
 ROOT = Path(__file__).absolute().parents[2]
 RANGES = ('3m', '6m', '1y', '3y', '5y', 'all')
 FILES = ['overview.json', 'boot.json', 'signals_today.json'] + [
@@ -46,6 +48,9 @@ class BootContractTest(unittest.TestCase):
         self.ranges = []
         self.boot_calls = 0
         self.fault = None
+        # FX 激活标记: 模拟真实 export.write_json 自 2026-11-30 起给受管 JSON 加 `_fx_activation`。
+        self.fx = ''
+        self.fx_signals = ''
         self.conn, self.cfg = object(), object()
         # Stale files already on disk must not pass as this round's outputs.
         for name in FILES:
@@ -60,14 +65,21 @@ class BootContractTest(unittest.TestCase):
             export_boot=self.boot, load_config=lambda: self.cfg,
             get_conn=lambda: self.conn,
         )
+        self.exp = exp
         self.run_ns = functions('scripts/fapi_bj_width_export.py', {'_export_products', 'main'}, {
             'exp': exp, 'json': json, 'sys': SimpleNamespace(argv=['fixture']),
             'REPO': self.data, '_now': lambda: 'fixture', '_upload_r2': self.upload,
+            'first_screen_contract': fx_contract_assert.first_screen_contract,
         })
 
     def write(self, path, payload):
         if self.fault == 'signals_soft_failure' and path.name == 'signals_today.json':
             raise OSError('synthetic signals write failure')
+        mark = self.fx
+        if path.name == 'signals_today.json' and self.fx_signals:
+            mark = self.fx_signals
+        if mark and path.name in ('overview.json', 'boot.json', 'signals_today.json'):
+            payload = dict(payload, _fx_activation=mark)
         path.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         return path.stat().st_size
 
@@ -177,6 +189,42 @@ class BootContractTest(unittest.TestCase):
         for fault in ('boot_missing', 'signals_missing'):
             with self.subTest(fault=fault):
                 self.assert_blocked(fault)
+
+    def test_fx_activation_marker_equal_is_accepted(self):
+        """真实 write_json 自 2026-11-30 起给三件套都加 `_fx_activation`; 相同 ⇒ 契约通过。"""
+        self.fx = 'active'
+        self.assertEqual(self.run_export(), 0, self.output.getvalue())
+        self.assertEqual(len(self.uploads), 1)
+        st = self.read('signals_today.json')
+        self.assertEqual(st['_fx_activation'], 'active')  # marker 保留, 不被断言删掉
+        self.assertEqual(self.read('overview.json')['_fx_activation'], 'active')
+        self.assertEqual(self.read('boot.json')['overview']['_fx_activation'], 'active')
+
+    def test_fx_activation_marker_mismatch_blocks_upload(self):
+        """signals_today 与 overview 的 marker 不同(active vs inactive) ⇒ 必须拒绝上传。"""
+        self.fx = 'active'
+        self.fx_signals = 'inactive'
+        self.assert_blocked(None)
+        self.assertIn('_fx_activation', self.output.getvalue())
+
+    def test_fx_activation_one_sided_marker_is_compatible(self):
+        """旧产物过渡期: 只有一侧带 marker ⇒ 兼容放行(新代码上线前写的老文件)。"""
+        self.fx = 'active'
+        # boot 阶段把 signals 的 marker 抹掉, 模拟旧 signals 文件 + 新 overview。
+        original_boot = self.boot
+
+        def boot_without_signals_marker():
+            result = original_boot()
+            payload = self.read('signals_today.json')
+            payload.pop('_fx_activation', None)
+            # 直接落盘(绕过 self.write 的 marker 注入), 模拟 11-30 之前的旧文件。
+            (self.data / 'signals_today.json').write_text(
+                json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+            return result
+
+        self.exp.export_boot = boot_without_signals_marker
+        self.assertEqual(self.run_export(), 0, self.output.getvalue())
+        self.assertEqual(len(self.uploads), 1)
 
     def test_real_boot_soft_failure_with_old_signals_blocks_upload(self):
         self.assert_blocked('signals_soft_failure')
