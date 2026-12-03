@@ -272,14 +272,16 @@ class BrokerIOLogger:
         path = self.path_for(now)
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
-            created = not path.exists()
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, FILE_MODE)
             try:
+                # 无论新建还是已存在,都强制 0600(私有日志,防继承宽松权限)。
+                try:
+                    os.fchmod(fd, FILE_MODE)
+                except (AttributeError, OSError):  # pragma: no cover - 平台不支持时回落
+                    os.chmod(path, FILE_MODE)
                 os.write(fd, line.encode("utf-8"))
             finally:
                 os.close(fd)
-            if created:
-                os.chmod(path, FILE_MODE)
         except OSError as exc:  # 日志失败不阻断交易,但必须显式可见
             print(f"[broker-io-log] 写日志失败 {path}: {exc}", file=sys.stderr)
             return None

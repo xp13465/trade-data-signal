@@ -391,6 +391,17 @@ def test_easytrader_io_log_fields_and_permissions(stub, tmp_path, monkeypatch):
     assert len(_read_log(path)) == before + 1
 
 
+def test_io_log_forces_0600_even_if_file_preexists(tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    logger = io_log.BrokerIOLogger(log_dir)
+    path = logger.path_for()
+    path.write_text("", encoding="utf-8")
+    path.chmod(0o644)
+    logger.log(action="health", trace_id="t")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_io_log_redacts_literal_secret_in_free_text(tmp_path):
     """即便服务端把 token 原样回显在自由文本里,也不落盘。"""
     logger = io_log.BrokerIOLogger(tmp_path / "logs")
