@@ -2998,8 +2998,14 @@ def cmd_upload_trade_sim():
     if not any(f.exists() for f in ts_dir.glob("trade_sim_*.html")):
         sys.exit(f"无 trade_sim html: {ts_dir}/trade_sim_*.html")
     # 失败时引擎内部已 print FAILED_FILES + exit 1
+    # #180①/G16(2026-12-03): 103 个 html 共 ~196MB, 一轮被看门狗 kill 后 marker 残留会让
+    # 下一轮无条件全量 204.8MB(循环风险)。开 resume_on_stale_marker + 分片 checkpoint:
+    # 有可用进度(指纹仍一致)就按进度续传, 无进度/进度损坏才全量(fail-closed 不削弱);
+    # 周日仍强制全量(每周一次全量校验, 设计保留, 见引擎内 _sunday_no_resume)。
     _incremental_upload(
         ts_dir, ["trade_sim_*.html"], "trade_sim", ".r2_trade_sim_html_state.json", label="trade-sim",
+        checkpoint_every=5,
+        resume_on_stale_marker=True,
         on_fail=_channel_on_fail(
             "trade-sim", "upload-trade-sim", "trade_sim",
             "(trade_sim/*.html 为首页模拟回测详情页)"))
@@ -3026,8 +3032,13 @@ def cmd_upload_trade_sim_json():
     if not any(f.exists() for f in ts_dir.glob("*.json")):
         sys.exit(f"无 trade_sim json: {ts_dir}")
     # 失败时引擎内部已 print FAILED_FILES + exit 1
+    # #180①/G16(2026-12-03): 同 trade-sim html 通道, 507 个 json 共 ~378MB, marker 残留
+    # 会整轮全量。开 resume_on_stale_marker + checkpoint(每 5 个落一次进度, 被打断最多重传
+    # 4 个文件); 周日仍强制全量(每周一次全量校验, 设计保留)。
     _, _, _, uploaded_keys = _incremental_upload(
         ts_dir, ["*.json"], "trade_sim_data", ".r2_trade_sim_json_state.json", label="trade-sim-json",
+        checkpoint_every=5,
+        resume_on_stale_marker=True,
         on_fail=_channel_on_fail(
             "trade-sim-json", "upload-trade-sim-json", "trade_sim_data",
             "(trade_sim/*.json 为首页模拟回测弹窗走势/统计卡数据源)"))
