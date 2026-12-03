@@ -103,3 +103,6 @@ python3 scripts/exec_compliance.py --reset-stop        # 人工恢复买入
 - `check_exec_ready.py` 的「客户端健康」只核配置,不连接;真实可用性由运行时 prepare 兜底。
 - `check_exec_ready.py` 第 6 项的对账 dry-run 是**内存空账本烟测**(证代码路径 + blocking=0、零写入),
   不含真实账户数据;真实 blocking=0 必须在切换演练当日用 live 账本另跑(见 checklist 第 6 项)。
+- **上传验收口径(2026-12-04 补)**:nextday 相关 R2 上传的验收按「**变化文件数**」计,不按「固定文件
+  清单总数」计。本轮 nextday 上传 2/2 是**设计内正常结果**(当日计划为空 → `nextday_plan.json` 未变化、
+  `auto_trade_steps.json` 未变化,无需上传),不是失败;只有「应传的变化文件未传 / 传后核验不一致」才算失败。
