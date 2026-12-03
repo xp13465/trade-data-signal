@@ -2482,6 +2482,8 @@ def _backup_overwritten_keys(r2_keys, label, md5_map=None, equivalent_md5_map=No
 #   全量对账用本地 date.today()。云上宿主=CST 同区 ⇒ 无差异;仅「zoneinfo 缺失 + 宿主非北京时区」
 #   两个条件同时成立才可能分裂(当前不存在),届时表现为两侧对「是否周日」判定差一天,已记录不改码。
 # 平日 / 夜间(≥23:00)/ 非这三通道 / 首次无状态全量(走 export-guard L3 原路)一律不受本开关影响。
+# 另两类 full「本轮必须跑完、不延后」:编码迁移轮(REV-1a)与进度因编码不符被整份丢弃的轮
+#   (REV-3,如「gzip 迁移轮被 kill + 切回明文 + 内容未变」)——延后成增量会以旧编码账目收口。
 # 依赖已核(L3694-3695):verify-r2 的「周日全量对账」独立按 weekday 判定,与上传通道 mode 无关 ⇒
 #   延后期间「R2 侧对象丢失/状态漂移」仍被周日 verify-r2 全量检出并自动补传(**漂移防护不丢**)。
 _NIGHT_FULL_DEFER_CHANNELS = frozenset({"trade-sim", "trade-sim-json", "index"})
@@ -2591,10 +2593,11 @@ force_verify_fn=None, confirmed_out=None,
         **例外(#253-c1)**: trade-sim / trade-sim-json / index 三通道的周日 full 落在白天禁窗
         (8:00-23:00)时延后到夜间/次日凌晨轮(白天轮走平日增量; 00:00-07:59 与 ≥23:00 放行 full),
         见本函数上方 _NIGHT_FULL_DEFER_CHANNELS 注释; **编码迁移轮不延后**(REV-1a, 见下);
+        **进度因编码不符被丢弃的轮也不延后**(REV-3, 见下);
       - 存储编码(G15 2026-12-03): 状态清单与 checkpoint 都带 encoding 字段;
         「切开关 / 迁移轮被 kill 后切开关」等编码不一致场景一律忽略旧进度整轮重传,
-        状态只在**目标编码整轮成功**后才改写 encoding(迁移轮亦不参与周日白天延后),
-        杜绝「state 已写新编码、R2 仍是旧编码」的谎报;
+        状态只在**目标编码整轮成功**后才改写 encoding(迁移轮/进度被忽略轮亦不参与周日
+        白天延后), 杜绝「state 已写新编码、R2 仍是旧编码」的谎报;
       - 增量 0 待传=正常完成(不报错, 防 deploy 把「今天没变化」当失败告警);
       - 状态只在全部上传成功后 tmp+os.replace 原子写; 部分失败保持旧状态下次重传面更大
         —— 失败方向宁多传不漏传;
@@ -2836,7 +2839,14 @@ force_verify_fn=None, confirmed_out=None,
     # 「R2 已全部换成新编码」而实际只换了少数, 同链 verify-r2 会误判大量不一致并补传。
     # 迁移体积可控(gzip 首轮 ~20/49MiB; 回滚到明文 ~205/378MB, 手工触发的低频事件),
     # 一次跑完换账目一致, 优先于白天禁窗。
+    # G15 批5复审 REV-3: **进度因编码不符被整份丢弃(ckpt_encoding_ignored)时同样不延后** ——
+    # 场景「gzip 迁移轮被 kill(R2 上已部分/全部是 gzip)+ 切回明文 + 内容未变」: state 与目标
+    # 都是 identity(want==state ⇒ encoding_mismatch 不触发), 但进度来自 gzip 那轮已被丢弃
+    # (resumed_rels 空 ⇒ force_full 由「周日 / marker 残留」给出)。若此时再延后成平日增量,
+    # 内容未变 ⇒ 待传 0, 收尾 _save_state 仍写 identity ⇒ state 谎称「R2 已是明文」而 R2
+    # 仍是 gzip。延后与否的分界是「本轮有没有可用的同编码账目」, 不是 full 的来源。
     if (force_full and old_files and today_weekday == 6 and not encoding_mismatch
+            and not ckpt_encoding_ignored
             and _NIGHT_FULL_DEFER_FROM_HOUR <= now.hour < _NIGHT_FULL_DEFER_HOUR
             and label in _NIGHT_FULL_DEFER_CHANNELS):
         print(f"[{label}] ⏸ 周日白天({_NIGHT_FULL_DEFER_FROM_HOUR}:00-{_NIGHT_FULL_DEFER_HOUR}:00)"
