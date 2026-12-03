@@ -5,9 +5,10 @@
         scripts/overfit_monitor.py B件套)与拆分前全量文件的数值**逐位一致**(§23.5 报告可复现;
         §23.2 三铁律②自测完成)。另提供 --make-fixtures 从旧全量格式派生拆分后两文件,
         供 playwright 本地验证用(只读生产源+输出独立, memory unreleased-feature-isolation)。
-【口径】拆分归属(2026-08-24 定稿): 主文件 = generated_at/version/config/accuracy/overfit/
+【口径】拆分归属(2026-08-24 定稿, 2026-12-03 追加 ma3): 主文件 = generated_at/version/config/accuracy/overfit/
         filtered/recent/alerts(默认首屏渲染所需——filtered 是降亏开+无K档默认路径 bank,
-        recent 是 new14 默认模式组集必需); ext 文件 = by_k/filtered_by_k(K档交互专用, 占原量 77%)。
+        recent 是 new14 默认模式组集必需); ext 文件 = by_k/filtered_by_k(K档交互专用, 占原量 77%)
+        + ma3(监控卡「MA3连3日」开关专用, 2026-12-03, 默认关时不拉取)。
 【断言】①六个数据块(accuracy/overfit/filtered/recent/by_k/filtered_by_k)canonical JSON 序列化
           逐位相等(recent 缺失=老数据, 跳过并标注; 仅 --src 提供时跑——src 是拆分前一次性对照物,
           数值随每日打点变化后逐位一致必然 FAIL, 故自动链不传 src)
@@ -38,7 +39,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from util_atomic import atomic_write_json  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 
 # 拆分归属单一事实源(与 overfit_monitor.py B件套产出/app.js _ovNeedsExtBank 判定同口径)
-EXT_KEYS = ("by_k", "filtered_by_k")
+EXT_KEYS = ("by_k", "filtered_by_k", "ma3")  # ma3 = 监控卡 MA3连3日过滤 bank(2026-12-03, 懒加载 ext)
 DATA_KEYS = ("accuracy", "overfit", "filtered", "recent") + EXT_KEYS
 
 

@@ -2435,6 +2435,16 @@ async function _appendOverfitCard(colA2, r, snap) {
             "AI降亏模式(预设一键套用): 切换后准确率/风险分两图按所选模式重算。v1.1.7(2026-08-26)起默认=s06·大盘领先切换(与全站一致); v1.1.5~v1.1.6 默认=new14·NEW 14键; p8=8键旧默认·对照(走老filtered bank); ⭐9键/A进攻王⭐⭐/B均衡卡⭐/C防守=叠9键口径(含牛市×辅备买全停); ⭐⭐NEW14+1·15键; ⭐S06+1·仅K1剔高评级(观察, 2026-08-29, 在 S06 基座上仅当 K=1 时从候选池剔除高评级信号, K=2/3/4 与 S06 完全一致Δ=0, 非默认)。⭐=推荐星标(v20260826 用户拍板), 下拉星多靠前、无星殿后沿用原相对序（2026-11-22 起下拉分两层: 主列表固定 S06/A进攻王/NEW14/B均衡卡 四档, 其余 5 档收「更多模式(5 档·已收纳)」折叠区, 默认收起、档位不删）; NEW2 18键对照档已从下拉移除(同日拍板\"不用对照啦\", 其组成对比区卡 2026-08-26 亦删——\"18和14键差异太小了\")。⚠非p8口径为 v1.1.2 四档判定源(recent明细), 与老filtered bank的MA60口径存在 excludeSpecialBear 微差; price_bin/ETF相关性组件信号级不可判已降级跳过(v4f 恒不命中); 北向流出×概念类(n2NorthOutConcept)已接入打标(2026-08-23 修复后端漏列), 评级维度回测曲线同步恢复出数(FIELD 列修复)。⚠模式记忆仅保留 18 小时(TDS_FADE_TTL 单源, 滑动过期=每次切换刷新计时, 超时回默认 s06 并清记忆); 存了已下线 new18 的旧记忆会自动校验失败回默认不报错。旧独立+1开关已删(2026-08-24), 牛市×辅备买全停由 9键/A/B/C 模式一并启用。S06=大盘领先动态切换默认档⭐️⭐️⭐️(v1.1.7 起): 非固定键组合, 组集按每行信号日期读快照生效基座(a9/new14); 快照缺失=该行不拦并警示(真降级); 日期超覆盖期=按 NEW14·14键 兜底规则过滤+轻标注(2026-09-02 用户拍板), 不静默回退。")
         : "") +
       '<span class="overfit-fade-state2" style="color:var(--text-3);font-size:11px;margin-left:6px"></span>' +
+      // 2026-12-03 用户拍板: 「MA3连3日」过滤开关(与首页信号区同款, 默认关, 独立键 tds_overfit_ma3)。
+      // 开启=准确率/风险分改用后端 MA3 bank(剔除成交 ma3=hit, miss/na 保留, post 口径), 关闭=原 bank 数字逐位不变。
+      // 与其他开关关系: MA3 bank 是独立人口(全信号按 MA3 剔除), 开启时优先于 AI降亏/K档/模式组集;
+      // 关闭即恢复上面的原逻辑。数据落 overfit_monitor_ext.json#ma3, 首次开启按需拉取。
+      '<span class="overfit-ma3-sep" style="width:1px;height:14px;background:var(--border-color,#ccc);margin:0 2px"></span>' +
+      '<span class="overfit-fade-label" data-tip="MA3连3日降亏过滤(2026-12-03, 默认关, 独立记忆): 开启=准确率/风险分按「剔除 MA3连3日命中」的样本重算(只剔 hit, miss/na 保留, 与首页 MA3 开关/凯利 lab post 口径逐字一致); 关闭=恢复上方 AI降亏/K档/模式原有口径, 数字逐位不变。回测侧用成交冻结 ma3 列, 实盘侧按同一笔成交打标, 前端不重算。开启时该 bank 为独立人口, 暂不与 AI降亏/K档/模式组集叠加; 点 ⓘ 看完整口径与回测数字。">MA3连3日</span>' +
+      '<span class="hot-new-badge" title="最新上线的筛选功能">NEW</span>' +
+      '<label class="overfit-fade-switch" title="MA3连3日降亏过滤(默认关)"><input type="checkbox" data-overfit-ma3="1"> <span class="ov-sw"></span></label>' +
+      '<span class="overfit-ma3-state" style="color:var(--text-3);font-size:11px;margin-left:2px"></span>' +
+      '<span class="overfit-ma3-note" data-overfit-ma3-note="1" style="cursor:pointer;text-decoration:underline;color:var(--text-3);font-size:11px">ⓘ公示</span>' +
       '</div>' +
       // 行2=AI仓位建议组: K档按钮组 + K读数徽章(2026-08-24 控件行重排)
       '<div class="overfit-fade-row">' +
@@ -2455,7 +2465,7 @@ async function _appendOverfitCard(colA2, r, snap) {
       '<span class="overfit-k-state" style="color:var(--text-3);font-size:11px;margin-left:6px"></span>' +
       '</div>' +
     '</div>' +
-    '<div class="overfit-tip" data-tip="双曲线监控 · 综合过拟合风险分(0-100)。显示范围(30/60/90/180日)=横轴截取最近 N 个交易日展示, 只影响显示不重算；统计口径(10/15/30/60/100日, 默认15)=两图(准确率+风险分)按选中口径滚动重算；评级/类型=看子集；K档(关/K1主推★)=每日最优先选K个买入信号(top-K), 与首页AI仓位建议同口径, 与AI降亏两开关独立(降亏开=过滤后选, 关=全信号选)；AI降亏=只统计未被AI宏删线过滤的信号；实盘线限定回测宇宙(与回测同批买入信号, 卖/情绪类不计入)；不设样本数下限, 样本少照常画线(看n判断可信度)。绿≤30正常 黄&gt;30至60关注 红&gt;60高风险。完整说明见标题❓">' +
+    '<div class="overfit-tip" data-tip="双曲线监控 · 综合过拟合风险分(0-100)。显示范围(30/60/90/180日)=横轴截取最近 N 个交易日展示, 只影响显示不重算；统计口径(10/15/30/60/100日, 默认15)=两图(准确率+风险分)按选中口径滚动重算；评级/类型=看子集；K档(关/K1主推★)=每日最优先选K个买入信号(top-K), 与首页AI仓位建议同口径, 与AI降亏两开关独立(降亏开=过滤后选, 关=全信号选)；AI降亏=只统计未被AI宏删线过滤的信号；MA3连3日(默认关, 2026-12-03)=开启后两图按「剔除成交MA3连3日命中」的样本重算(只剔hit, miss/na保留), 此时为独立人口, 与AI降亏/K档/模式组集不叠加; 实盘线限定回测宇宙(与回测同批买入信号, 卖/情绪类不计入)；不设样本数下限, 样本少照常画线(看n判断可信度)。绿≤30正常 黄&gt;30至60关注 红&gt;60高风险。完整说明见标题❓">' +
       '双曲线监控 · 综合过拟合风险分0-100 · <span class="overfit-legend">绿≤30正常 黄&gt;30至60关注 红&gt;60高风险</span>' +
       '<span class="overfit-tip-help" data-overfit-help="1" style="cursor:pointer;text-decoration:underline;margin-left:6px">❓完整指南</span></div>' +
     // 一行: 显示范围 + 统计口径(两个"范围类"合一行, 2026-08-16 布局重排)
@@ -2501,6 +2511,8 @@ async function _appendOverfitCard(colA2, r, snap) {
   // 无K档退化读 filtered/raw。
   function _ovBank() {
     if (!_overfitData) return null;
+    // 2026-12-03 MA3连3日开关: 开启时优先读 MA3 bank(ext#ma3, 独立人口); 关闭走下方原逻辑(默认零变化)。
+    if (_ovMa3) return _overfitData.ma3 || null;
     const k = _overfitState.k;
     // T3-2(2026-08-23): 模式≠p8(且降亏开关开)且 recent 明细可用 → 前端组集。
     // p8(默认态)=不走组集 → 现有 bank 原样读取(数字逐位不变 §23.7 默认零变化);
@@ -2530,6 +2542,9 @@ async function _appendOverfitCard(colA2, r, snap) {
   //   ④其余(K档×p8对照 / K档×降亏关 / K档×组集失败回退)→ 需要, 触发按需拉取
   function _ovNeedsExtBank() {
     if (!_overfitData || _extLoadState === "done") return false;
+    // 2026-12-03 MA3 开关: bank 落 ext(懒加载); 主文件无 ma3(新格式拆分)且开关开 → 需要拉 ext。
+    // 老格式全量主文件也不含 ma3, 同走 ext; 已有 ma3(本次已合并)则不需要。
+    if (_ovMa3 && !_overfitData.ma3) return true;
     if (_overfitData.by_k && _overfitData.filtered_by_k) return false;
     const k = _overfitState.k;
     if (!(k != null && k >= 1 && k <= 4)) return false;
@@ -2559,21 +2574,50 @@ async function _appendOverfitCard(colA2, r, snap) {
     // (键名与老格式一致, _ovBank 读法零改动)再重绘; 单例 promise 同页只拉一次; 失败给提示不裸崩,
     // 点「关」可恢复默认曲线。任务书「点 K 档按钮才按需拉 ext」即本机制(p8 对照/降亏关属同数据源
     // 消费点, §23.3 举一反三同覆盖)。
+    // MA3 fail-safe(2026-12-03): ext 已加载但无 ma3(老数据)/代际不一致 → 自动关闭开关并提示,
+    // 不拿旧/错的 bank 画图。下一次 sync 走默认 bank(关闭时数字与现状一致)。
+    if (_ovMa3 && !(_overfitData && _overfitData.ma3) && (_extLoadState === "done" || _extLoadState === "failed")) {
+      _ovMa3 = false;
+      try { localStorage.setItem("tds_overfit_ma3", "0"); } catch (e) {}
+      const cb0 = card.querySelector("[data-overfit-ma3]");
+      if (cb0) cb0.checked = false;
+      const st0 = card.querySelector(".overfit-ma3-state");
+      if (st0) { st0.dataset.err = "1"; st0.textContent = "· MA3明细不可用,已自动关闭"; }
+    }
     if (_ovNeedsExtBank()) {
       if (_extLoadState === "idle") {
         _extLoadState = "loading";
         const extLoadingEl0 = card.querySelector(".overfit-ext-loading");
-        if (extLoadingEl0) { extLoadingEl0.style.display = ""; extLoadingEl0.textContent = "K档明细加载中…"; }
+        if (extLoadingEl0) { extLoadingEl0.style.display = ""; extLoadingEl0.textContent = _ovMa3 ? "MA3明细加载中…" : "K档明细加载中…"; }
         _fetchOverfitExt().then((ext) => {
           const extLoadingEl = card.querySelector(".overfit-ext-loading");
           const ok = !!(ext && (ext.by_k || ext.filtered_by_k));
-          _extLoadState = ok ? "done" : "failed";
+          // MA3 bank 只有与主文件同代才合并(防老 ext 图与主文件不一致 §22); K 档保持原行为不动。
+          const ma3SameGen = !!(ext && ext.ma3 && ext.generated_at && _overfitData.generated_at && ext.generated_at === _overfitData.generated_at);
           if (ok) {
             if (ext.by_k) _overfitData.by_k = ext.by_k;
             if (ext.filtered_by_k) _overfitData.filtered_by_k = ext.filtered_by_k;
-          } else if (extLoadingEl) {
-            extLoadingEl.textContent = "K档明细加载失败,K档暂不可用(点「关」回默认);刷新页面重试";
-            return; // 失败提示保持可见, 不自动消失
+          }
+          if (ma3SameGen) _overfitData.ma3 = ext.ma3;
+          _extLoadState = ok ? "done" : "failed";
+          // 仅 MA3 不可用: 自动关开关 + 提示 + 回默认 bank, 不裸崩也不画错图。
+          if (_ovMa3 && !_overfitData.ma3) {
+            _ovMa3 = false;
+            try { localStorage.setItem("tds_overfit_ma3", "0"); } catch (e) {}
+            const cb2 = card.querySelector("[data-overfit-ma3]");
+            if (cb2) cb2.checked = false;
+            const st2 = card.querySelector(".overfit-ma3-state");
+            if (st2) { st2.dataset.err = "1"; st2.textContent = "· MA3明细不可用/非当日,已自动关闭"; }
+            if (extLoadingEl) extLoadingEl.style.display = "none";
+            syncOverfitCharts();
+            return;
+          }
+          if (!ok) {
+            if (extLoadingEl) {
+              extLoadingEl.textContent = "K档明细加载失败,K档暂不可用(点「关」回默认);刷新页面重试";
+              return; // 失败提示保持可见, 不自动消失
+            }
+            return;
           }
           if (extLoadingEl) extLoadingEl.style.display = "none";
           syncOverfitCharts();
@@ -2597,8 +2641,10 @@ async function _appendOverfitCard(colA2, r, snap) {
     const kStateEl = card.querySelector(".overfit-k-state");
     if (kStateEl) {
       // K档模式: 降亏开=filtered_by_k(过滤后top-K), 关=by_k(全信号top-K); 无K档=不显示读数
-      kStateEl.textContent = (inK && _ovFade !== undefined)
-        ? "K=" + _overfitState.k + (_ovFade ? " · 已过滤top-K" : " · 全信号top-K") : "";
+      kStateEl.textContent = _ovMa3
+        ? "K档暂不叠加(当前=MA3独立人口)"
+        : ((inK && _ovFade !== undefined)
+          ? "K=" + _overfitState.k + (_ovFade ? " · 已过滤top-K" : " · 全信号top-K") : "");
     }
     const modeStateEl = card.querySelector(".overfit-fade-state2");
     if (modeStateEl) {
@@ -2606,7 +2652,8 @@ async function _appendOverfitCard(colA2, r, snap) {
       // 本 span 只留当前模式 tag。
       // S06(codex-task-20260825-001): 动态档状态/降级提示必须可见——快照不可用=「过滤暂不生效」持续警示,
       // 真降级 fail-open 行数>0 时附笔数说明 + 覆盖期外兜底行数轻标注(§23.2 可见降级, 不静默; 2026-09-02 拆分)。
-      if (!_ovFade || !(_aggOn && _presetNow)) modeStateEl.textContent = "";
+      if (_ovMa3) modeStateEl.textContent = "· 模式组集暂不叠加(MA3独立人口)";
+      else if (!_ovFade || !(_aggOn && _presetNow)) modeStateEl.textContent = "";
       else {
         let _mtxt = "· " + _presetNow.name.replace(/\(默认\)$/, "");
         if (_ovModeId === "s06" || _ovModeId === "s06p1") {
@@ -2618,6 +2665,12 @@ async function _appendOverfitCard(colA2, r, snap) {
         }
         modeStateEl.textContent = _mtxt;
       }
+    }
+    // 2026-12-03 MA3 开关状态: 开启时明示当前口径; 自动关闭的失败提示(dataset.err)保留不清。
+    const ma3StateEl = card.querySelector(".overfit-ma3-state");
+    if (ma3StateEl) {
+      if (_ovMa3) ma3StateEl.textContent = "· MA3口径(已剔hit)";
+      else if (ma3StateEl.dataset.err !== "1") ma3StateEl.textContent = "";
     }
     // 明细缺失回退说明: 有回退时才附加到 ①AI降亏过滤标签 data-tip ②降亏模式下拉原生 title, 正常态不出现
     const fallbackTip = (_ovFade && _ovModeId !== "p8" && !hasRecent) ? "(明细缺失, 已回退p8对照bank)" : "";
@@ -2650,14 +2703,14 @@ async function _appendOverfitCard(colA2, r, snap) {
       const dimName = _overfitState.sigType ? (_overfitDimLabels.sig[_overfitState.sigType] || _overfitState.sigType)
         : (_overfitState.grade ? (_overfitDimLabels.grade[_overfitState.grade] || _overfitState.grade) : "总体");
       // 2026-08-17 方案B: 卖类无回测对照, 只画实盘实际单线
-      accSub.textContent = dimName + " · " + (isSell ? "仅实盘实际、无回测对照" : "实盘实际 vs 回测预期");
+      accSub.textContent = dimName + " · " + (isSell ? "仅实盘实际、无回测对照" : "实盘实际 vs 回测预期") + (_ovMa3 ? " · MA3口径" : "");
     }
     if (riskSub) {
       const dimName = _overfitState.sigType ? (_overfitDimLabels.sig[_overfitState.sigType] || "")
         : (_overfitState.grade ? (_overfitDimLabels.grade[_overfitState.grade] || "") : "");
       // 2026-08-17 方案B: 卖类无回测对照, 风险分不适用
       const isSell = _overfitState.sigType === "sell" || _overfitState.sigType === "sell_stop_loss";
-      riskSub.textContent = isSell ? (dimName + " · 风险分不适用") : (dimName ? dimName + " · 绿黄红分段" : "绿黄红分段");
+      riskSub.textContent = (isSell ? (dimName + " · 风险分不适用") : (dimName ? dimName + " · 绿黄红分段" : "绿黄红分段")) + (_ovMa3 ? " · MA3口径" : "");
     }
   }
   card.addEventListener("click", (e) => {
@@ -2726,6 +2779,21 @@ async function _appendOverfitCard(colA2, r, snap) {
   } catch (e) { _ovFade = true; }
   // T3-2(2026-08-23): 模式记忆(v1.1.5 起默认=new14; 旧独立+1开关已删, 2026-08-24 用户拍板)
   let _ovModeId = _readOverfitFadeMode();
+  // 2026-12-03 MA3连3日开关(默认关, 独立 localStorage 键 tds_overfit_ma3; 不偷改首页 tds_home_ma3)。
+  let _ovMa3 = false;
+  try { _ovMa3 = localStorage.getItem("tds_overfit_ma3") === "1"; } catch (e) { _ovMa3 = false; }
+  const ma3Cb = card.querySelector("[data-overfit-ma3]");
+  if (ma3Cb) {
+    ma3Cb.checked = _ovMa3;
+    ma3Cb.addEventListener("change", () => {
+      if (!_overfitData) return;
+      _ovMa3 = !!ma3Cb.checked;
+      try { localStorage.setItem("tds_overfit_ma3", _ovMa3 ? "1" : "0"); } catch (e2) {}
+      const st = card.querySelector(".overfit-ma3-state");
+      if (st) { st.dataset.err = ""; if (!_ovMa3) st.textContent = ""; }
+      syncOverfitCharts();
+    });
+  }
   // 回填开关初值(默认开, 首次无记忆=checked) + change 监听(用户点 label/开关均触发, 手动切换后写 localStorage 记住)
   const fadeCb = card.querySelector("[data-overfit-fade]");
   if (fadeCb) {
@@ -3161,6 +3229,43 @@ function _openMa3FilterNoteModal() {
     e.preventDefault();
     e.stopPropagation();
     _openMa3FilterNoteModal();
+  }, true);
+})();
+// 2026-12-03 监控卡「MA3连3日」开关公示弹窗: 读 purpose-notes.js overfit.ma3filter(§21 单一事实源,
+// 回测数字直接指向首页 home.ma3filter 同批, 不抄第二份)。
+function _openOverfitMa3NoteModal() {
+  const text = (typeof PURPOSE_NOTES !== "undefined" && PURPOSE_NOTES["overfit.ma3filter"]) ? PURPOSE_NOTES["overfit.ma3filter"] : "";
+  if (!text) return;
+  let modal = document.getElementById("overfitMa3NoteModal");
+  const isFirst = !modal;
+  if (isFirst) {
+    modal = document.createElement("div");
+    modal.id = "overfitMa3NoteModal";
+    modal.className = "rule-modal hidden";
+    document.body.appendChild(modal);
+  }
+  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  modal.innerHTML =
+    '<div class="rule-modal-overlay"></div>' +
+    '<div class="rule-modal-body"><div class="rule-modal-header"><h3>💡 监控卡 MA3连3日过滤 · 完整公示</h3><button class="rule-modal-close" aria-label="关闭">&times;</button></div>' +
+    '<div class="rule-modal-content"><div class="purpose-note" style="white-space:pre-line">' + text + '</div></div>' +
+    '<div class="rule-modal-footer">⚠ 研究标注，非交易指令；过往表现不代表未来收益。规则/口径/回测数字详见公示。</div>' +
+    '</div></div>';
+  modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
+  modal.querySelector(".rule-modal-close").addEventListener("click", _close);
+  if (isFirst) {
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+  }
+  modal.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+}
+(function _initOverfitMa3NoteDelegation() {
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-overfit-ma3-note]");
+    if (!el) return;
+    e.preventDefault();
+    e.stopPropagation();
+    _openOverfitMa3NoteModal();
   }, true);
 })();
 // 首页枯竭类提示共用的当前模式键集(单一事实源): 与首页判定链同一 preset(_readHomeFadeMode→_tdsFadeModeById)。
