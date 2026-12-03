@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""check_sell_due_reminder.py — D+10 到期卖出提醒(批 3b G11b;Phase1 人工确认)。
+
+每日 14:50 前(建议 14:50)扫两个来源,合并出「今日到期卖出」的 ETF:
+  ① ``sim_trade.db`` 的 ``v_sim_trade_position``: ``sell_due_date == today`` 且 ``closed=0``;
+  ② ``static-site/data/auto_trade_steps.json``: 卖出行为行 ``sell_date == today`` 且状态未落定
+     (pending/submitted/partial/partial_filled;人工确认后可经 nextday_exec_manual 写 done)。
+命中即发一条提醒(notify.py ``--severe`` + dedup key ``sell_due_{date}_{etf}`` 24h 去重);
+无到期 → 0 条、exit 0。
+
+红线(批 3b): 默认 **不真发**——``EXEC_ALERTS_ENABLED=1`` 才真发;测试/演练加
+``--notify-dry-run`` 走 notify.py 的 dry-run(打桩输出, 不写 dedup、不发邮件/飞书)。
+
+四元组(#264 包3 件F;登记 docs/ops/alert-checker-registry-20261015.md):
+- 默认 tier: critical(``--severe``)
+- dedup window: 86400 秒(``sell_due_{date}_{etf}`` 24h)
+- 聚合域: ``exec``(自动交易执行/到期提醒链)
+- 首报策略: 首报必达(每个到期 ETF 一条;同日同标的重复检查被 dedup 抑制)
+
+用法::
+
+    python3 scripts/check_sell_due_reminder.py --date 20261207 --notify-dry-run
+    EXEC_ALERTS_ENABLED=1 python3 scripts/check_sell_due_reminder.py   # 生产 timer 用
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from datetime import date as _date
+from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import exec_alerts  # noqa: E402
+
+try:  # 与其它 scripts 一致: 数据根由 pick_repo 决定(REPO 环境变量优先)
+    from pick_repo import data_root  # noqa: E402
+
+    REPO = data_root()
+except Exception:  # pragma: no cover - 独立运行兜底
+    REPO = Path(__file__).resolve().parents[1]
+
+DEFAULT_DB = REPO / "data" / "sim_trade.db"
+DEFAULT_STEPS = REPO / "static-site" / "data" / "auto_trade_steps.json"
+SELL_OPEN_STATUSES = ("pending", "submitted", "partial", "partial_filled")
+
+
+def _from_ledger(db_path: Path, day: str) -> list[dict]:
+    if not Path(db_path).exists():
+        return []
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = con.execute(
+            "SELECT etf_code, etf_name, signal_date, sell_due_date, buy_shares_real "
+            "FROM v_sim_trade_position WHERE sell_due_date=? AND closed=0 ORDER BY etf_code",
+            (day,)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _from_steps(steps_path: Path, day: str) -> list[dict]:
+    path = Path(steps_path)
+    if not path.exists():
+        return []
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = []
+    for st in doc.get("steps", []) if isinstance(doc, dict) else []:
+        if not isinstance(st, dict) or str(st.get("action") or "") != "sell":
+            continue
+        sell_date = str(st.get("sell_date") or st.get("date") or "")
+        status = str(st.get("status") or "")
+        if sell_date != str(day) or status not in SELL_OPEN_STATUSES:
+            continue
+        out.append({"etf_code": st.get("etf_code"), "etf_name": st.get("etf_name"),
+                    "signal_date": st.get("date"), "sell_due_date": sell_date,
+                    "status": status})
+    return out
+
+
+def collect_due(db_path: Path, steps_path: Path, day: str) -> list[dict]:
+    """合并账本 + 步骤表,按 etf 去重(账本为主,步骤表补状态)。"""
+    merged: dict[str, dict] = {}
+    for row in _from_ledger(db_path, day):
+        merged[str(row.get("etf_code"))] = row
+    for row in _from_steps(steps_path, day):
+        merged.setdefault(str(row.get("etf_code")), row)
+    return [merged[k] for k in sorted(merged) if k]
+
+
+def build_message(day: str, rows: list[dict]) -> tuple[str, str]:
+    etfs = ", ".join(f"{r.get('etf_code')}({r.get('etf_name') or ''})" for r in rows)
+    subject = f"[提醒] 模拟交易今日到期卖出 {day} 共 {len(rows)} 只"
+    lines = [
+        "今日到 A 模式 D+10 卖出日,以下持仓待卖出/人工确认:",
+        "",
+    ]
+    for r in rows:
+        lines.append(
+            f"- {r.get('etf_code')} {r.get('etf_name') or ''} "
+            f"(信号日 {r.get('signal_date')}, 到期 {r.get('sell_due_date')}"
+            + (f", 状态 {r.get('status')}" if r.get("status") else "") + ")")
+    lines += [
+        "",
+        "处置: 人工确认成交后执行 "
+        "python3 docs/auto-trade/scripts/nextday_exec_manual.py --status <date> 5 done",
+        "或由执行器 sell 阶段回写;同标的本日重复检查不再重复提醒(24h dedup)。",
+    ]
+    return subject, "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="D+10 到期卖出提醒(打桩默认,不真发)")
+    ap.add_argument("--date", default=_date.today().strftime("%Y%m%d"), help="业务日 YYYYMMDD")
+    ap.add_argument("--db", default=str(DEFAULT_DB))
+    ap.add_argument("--steps-path", default=str(DEFAULT_STEPS))
+    ap.add_argument("--notify-dry-run", action="store_true",
+                    help="走 notify.py --dry-run(打桩输出,不真发)")
+    args = ap.parse_args(argv)
+
+    rows = collect_due(Path(args.db), Path(args.steps_path), args.date)
+    summary = {"date": args.date, "due": len(rows), "etfs": [r.get("etf_code") for r in rows],
+               "alerts": []}
+    if rows:
+        subject, body = build_message(args.date, rows)
+        for r in rows:
+            key = f"sell_due_{args.date}_{r.get('etf_code')}"
+            res = exec_alerts.send_custom(subject=subject, body=body, dedup_key=key,
+                                          dry_run=args.notify_dry_run)
+            summary["alerts"].append(res)
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

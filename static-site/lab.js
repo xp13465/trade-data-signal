@@ -14395,7 +14395,8 @@ let _labEtfTrendPinReqSeq = 0;
  *                                  status_text,signal,track_score,entrust_no,trigger_note,updated_at,date}]}
  * 字段结构: PRD docs/auto-trade/next-day-buy-prd-20260910.md §6.2; 状态机 §6.3:
  *   pending待执行灰 / submitted已挂单蓝 / filled已成交绿 / partial_filled部分成交橙 /
- *   cancelled已撤销灰 / tailback已兜底紫 / skipped已跳过灰 / done已完成绿 / failed执行失败红
+ *   cancelled已撤销灰 / tailback已兜底紫 / skipped已跳过灰 / done已完成绿 / failed执行失败红 /
+ *   cancel_failed撤单失败(待对账)红
  * 交互(2026-09-06 改提醒视图, 用户拍板替代 #108 全量 16 行): 主表=提醒视图, 只显示「最近未过期交易日 T0 + 下一交易日 T1」两天,
  *   每天内按买入/卖出分类(该日 N 只 ETF 买入 = N 行买入, M 笔卖出到期 = M 行卖出);
  *   更早全部历史收「📄 查看全部计划」弹窗(含未到期, 卖出按 sell_date 独立成行); 点行弹所属日全时间线;
@@ -14404,7 +14405,7 @@ let _labEtfTrendPinReqSeq = 0;
  * ============================================================ */
 const _AT_URL_PLAN = "./data/nextday_plan.json";
 const _AT_URL_STEPS = "./data/auto_trade_steps.json";
-const _AT_STATUS_CLS = { pending: "gry", submitted: "blue", filled: "green", partial_filled: "orange", cancelled: "gry", tailback: "purple", skipped: "gry", done: "green", failed: "red" };
+const _AT_STATUS_CLS = { pending: "gry", submitted: "blue", filled: "green", partial_filled: "orange", cancelled: "gry", tailback: "purple", skipped: "gry", done: "green", failed: "red", cancel_failed: "red" };
 const _AT_ACTION_LABEL = { buy: "买入", sell: "卖出", summary: "总结" };
 let _atSched = null;      // {slot, timerId} 轮询调度(每次 render 新建 slot 时自停旧调)
 let _atStepsDoc = null;   // auto_trade_steps.json 最近一次成功拉取

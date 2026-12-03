@@ -6,7 +6,7 @@
      INSERT OR REPLACE / REPLACE INTO(唯一例外: 触发器 DDL 自身的 RAISE 文案)。
      ⚠️ 扫描范围只认 `sim_trade_*.py`; 目录里 0 个目标文件 ⇒ 直接 FAIL(fail-closed,
      防 `--scripts-dir` 指错目录时静态层空转假绿, 2026-11-21 F3)。
-  ② 结构: 临时库 --init 后 5 表 / 3 视图 / 10 触发器 / integrity_check=ok。
+  ② 结构: 临时库 --init 后 5 表 / 4 视图 / 10 触发器 / integrity_check=ok。
   ③ 实测: 向 5 张表各插 1 行, 逐表尝试 UPDATE 与 DELETE, 必须全部 IntegrityError(ABORT);
      再试 INSERT OR REPLACE 命中主键冲突, 必须同样 ABORT(REPLACE 先 DELETE 被拦)。
 

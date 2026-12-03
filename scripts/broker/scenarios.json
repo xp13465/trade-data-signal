@@ -55,6 +55,17 @@
       "fill_cap_shares": 3000,
       "note": "场景⑤:委托 8900 份仅成交 3000 份 → status=partial。"
     },
+    "no_fill": {
+      "date": "20260907",
+      "prev_close": 1.123,
+      "open": 1.125,
+      "high": 1.128,
+      "low": 1.124,
+      "close": 1.126,
+      "tail_price": 1.126,
+      "fill_disabled": true,
+      "note": "场景⑪(批3b G8b):高开未回落且当日未成交 → 委托 status=submitted、无 fill;账本触发 error/broker_unfilled,等 settle 第二来源复核。"
+    },
     "insufficient_funds": {
       "date": "20260907",
       "prev_close": 1.123,

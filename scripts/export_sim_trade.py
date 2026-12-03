@@ -181,7 +181,12 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
         FROM v_sim_fill_effective f
         JOIN sim_trade_order o ON o.order_id = f.order_id
         JOIN v_sim_signal_effective s ON s.signal_id = o.signal_id
+        JOIN v_sim_signal_executor e ON e.signal_id = s.signal_id
         WHERE f.price_kind <> 'mark'
+          -- R4(dual-executor 收敛): 同库 mock+real 两套成交时只列当前 active executor
+          -- (v_sim_signal_executor: 有 real 成交即 real, 否则 sim),与持仓视图/汇总同一口径,
+          -- 避免同一 signal 在成交列表出现两笔重复买入。
+          AND COALESCE(f.executor, 'sim') = e.executor
         ORDER BY f.fill_date DESC, f.created_at DESC
         LIMIT ?
         """, (recent,)).fetchall()
@@ -232,8 +237,13 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
         if not tid:
             item["legacy_events"] = legacy_events.get(r["order_id"], [])
         out.append(item)
+    # total 与上面列表同一口径(active executor), 否则 shown/total 对不上。
     total = con.execute(
-        "SELECT COUNT(*) FROM v_sim_fill_effective WHERE price_kind <> 'mark'").fetchone()[0]
+        "SELECT COUNT(*) FROM v_sim_fill_effective f"
+        " JOIN sim_trade_order o ON o.order_id = f.order_id"
+        " JOIN v_sim_signal_executor e ON e.signal_id = o.signal_id"
+        " WHERE f.price_kind <> 'mark' AND COALESCE(f.executor,'sim') = e.executor"
+    ).fetchone()[0]
     return out, {"shown": len(out), "total": total, "limit": recent}
 
 

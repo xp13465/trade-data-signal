@@ -26,6 +26,10 @@
 | 4 张表:`sim_trade_signal` / `sim_trade_order` / `sim_trade_fill` / `sim_trade_event` | `/Users/linhuichen/code/trade/scripts/sim_trade_db.py:31-158` |
 | 3 个视图:`v_sim_fill_effective` / `v_sim_signal_effective` / `v_sim_trade_position` | `sim_trade_db.py:160-216` |
 | 8 条 append-only 触发器(4 表 × BEFORE UPDATE/DELETE) | `sim_trade_db.py:218-233`;`check_db` 断言 4 表/3 视图/8 触发器 `sim_trade_db.py:342-357` |
+
+> **2026-12-03 批 3b 审查 R4 变更(追加,不改上方 11-30 快照)**:新增第 4 个视图
+> `v_sim_signal_executor`(dual-executor 同库时确定 active executor);`v_sim_trade_position`
+> 按 active executor 每 signal 只出一行;`check_db` 断言更新为 **5 表 / 4 视图 / 10 触发器**。
 | 4 个四阶段 timer:`signal 22:45` / `buy_fill 09:50` / `sell_order 14:55` / `settle 22:50` | `/Users/linhuichen/code/trade/docs/ops/systemd/trade-sim-trade-signal.timer:7`、`trade-sim-trade-buy-fill.timer:7`、`trade-sim-trade-sell-order.timer:7`、`trade-sim-trade-settle.timer:7` |
 | 统一服务模板:同一脚本 `--stage %i`、`SIM_TRADE_ENABLED=1`、`TZ=Asia/Shanghai`、`TimeoutStartSec=600` | `docs/ops/systemd/trade-sim-trade@.service:12-22` |
 | timer→实例映射:`buy-fill→@buy_fill`、`sell-order→@sell_order`、`settle→@settle`、`signal→@signal`;四者共用模板 ExecStart 的 `--stage %i` | 各 timer 的 `Unit=` 行(buy-fill/sell-order/settle 在 `:10`,signal 在 `:11`);模板 `trade-sim-trade@.service:17` |
@@ -666,7 +670,7 @@ trigger_id = sha1(
 | 失败原因可见 | 只有 stage 计数 | 每笔失败有 status+reason+error_detail(如 akshare 报错原文) |
 | 时延可见 | 无 | 每行有 action_time/intended_at/triggered_at/latency_ms/delay_ms |
 | `simtrade.json` | 无 triggers | `triggers` ≤200 行 + `trades[i].trigger_id` + `positions[i].buy_trigger_id` |
-| `sim_trade_db.py --check` | 4 表 / 3 视图 / 8 触发器 | 5 表 / 3 视图 / 10 触发器 |
+| `sim_trade_db.py --check` | 4 表 / 3 视图 / 8 触发器 | 5 表 / 3 视图 / 10 触发器(2026-12-03 R4 后为 4 视图) |
 | 历史成交 | 无标注 | `trigger_origin='legacy'`,页面显示「无日志(历史)」,不伪造 |
 
 ### 11.3 证据用例(实现前写定,可独立复现)
