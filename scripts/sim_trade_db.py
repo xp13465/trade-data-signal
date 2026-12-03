@@ -223,6 +223,7 @@ CREATE TABLE IF NOT EXISTS sim_trade_trigger (
   executor_order_id   TEXT,                      -- 未来真实客户端单号(本阶段 NULL)
   executor_fill_id    TEXT,                      -- 未来真实客户端成交号(本阶段 NULL)
   client_status       TEXT,                      -- 客户端原始状态字符串(本阶段 NULL)
+  trace_id            TEXT,                      -- 每笔委托全链串联键(批 7b;历史行 NULL=legacy)
   reconcile_status    TEXT,                      -- pending/matched/mismatch(本阶段 NULL)
   request_payload     TEXT,                      -- 未来发给客户端的原始指令(不进公开导出)
   response_payload    TEXT,                      -- 未来客户端回执(不进公开导出)
@@ -423,12 +424,31 @@ def _migrate_fill_executor(cur: sqlite3.Cursor) -> None:
             raise
 
 
+def _migrate_trigger_trace_id(cur: sqlite3.Cursor) -> None:
+    """存量库一次性加 sim_trade_trigger.trace_id(批 7b;历史行 NULL=legacy 不伪造)。
+
+    与 fill 两列迁移同一套机检:PRAGMA 预检 + duplicate column 容错(append-only
+    的 BEFORE UPDATE/DELETE 触发器不拦 ALTER TABLE ADD COLUMN,实测见批 4b)。
+    """
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(sim_trade_trigger)").fetchall()}
+    if "trace_id" in cols:
+        return
+    try:
+        cur.execute("ALTER TABLE sim_trade_trigger ADD COLUMN trace_id TEXT")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
+
 def ensure_schema(con: sqlite3.Connection) -> None:
     cur = con.cursor()
     for sql in TABLE_DDL:
         cur.execute(sql)
     _migrate_fill_trigger_id(cur)
     _migrate_fill_executor(cur)
+    _migrate_trigger_trace_id(cur)
+    # trace_id 索引必须等迁移补列之后再建(旧库 CREATE TABLE IF NOT EXISTS 不改列)。
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_trigger_trace ON sim_trade_trigger(trace_id)")
     for sql in TRIGGER_DDL:
         cur.execute(sql)
     for sql in drop_views_ddl():
@@ -470,6 +490,20 @@ def trigger_id_for(*, stage: str, business_date: str, action: str, signal_id=Non
                      signal_id or "", order_id or "", action, attempt_key)
 
 
+def trace_id_for(*, business_date: str, etf_code: str | None = "",
+                 side: str | None = "", seq: str | None = "") -> str:
+    """每笔委托的稳定全链 trace_id:``tr-{业务日}-{etf}-{side}-{seq}``。
+
+    seq 用委托/信号 ID(调用方传 order_id,没有委托时退 signal_id),取前 10 位
+    保证同一笔委托跨阶段/幂等重跑算出同一个 trace;无任何 ID 时用 ``0``。
+    与券商客户端单号(client_order_id)可共存:前者串账本/IO,后者防重复下单。
+    """
+    etf = str(etf_code or "na")
+    side_part = str(side or "na")
+    seq_part = (str(seq or "") or "0")[:10]
+    return f"tr-{business_date}-{etf}-{side_part}-{seq_part}"
+
+
 def _iso_ms_delta(later: str, earlier: str) -> int | None:
     try:
         d = (datetime.fromisoformat(later) - datetime.fromisoformat(earlier)).total_seconds()
@@ -480,10 +514,12 @@ def _iso_ms_delta(later: str, earlier: str) -> int | None:
 
 def record_trigger(con: sqlite3.Connection, *, trigger_id: str, stage: str, business_date: str,
                    action: str, intended_at: str, triggered_at: str, finished_at: str,
-                   status: str, reason: str, decision=None, snapshot=None, **fields) -> bool:
+                   status: str, reason: str, decision=None, snapshot=None,
+                   trace_id: str | None = None, **fields) -> bool:
     """追加一条触发器日志(append-only, INSERT OR IGNORE 幂等)。返回是否真的插入。
 
     decision/snapshot 接受 dict(落 JSON 文本)或已是 JSON 文本; 时间派生 latency_ms/delay_ms。
+    trace_id 非空时落 trace 列(每笔委托全链串联键;不传/NULL 保持 legacy 语义)。
     """
     if status not in TRIGGER_STATUSES:
         raise ValueError(f"非法 trigger status: {status!r}")
@@ -513,6 +549,8 @@ def record_trigger(con: sqlite3.Connection, *, trigger_id: str, stage: str, busi
     if snapshot is not None:
         row["snapshot_json"] = (snapshot if isinstance(snapshot, str)
                                 else json.dumps(snapshot, ensure_ascii=False, sort_keys=True))
+    if trace_id:
+        row["trace_id"] = trace_id
     row.update(fields)
     return insert_or_ignore(con, "sim_trade_trigger", row)
 

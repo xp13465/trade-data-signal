@@ -57,6 +57,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import sim_trade_db as db  # noqa: E402
 import exec_alerts  # noqa: E402  (批 3b G11:执行告警走 notify.py --severe + 24h dedup)
 import sim_file_lock  # noqa: E402  (批 3b ⑤:账本单写者文件锁)
+from broker import io_log  # noqa: E402  (批 7b:broker IO 日志 trace 上下文)
 
 # 费率档(与 kelly_posrating.FEE_ETF_MAIN / signal_kelly_backtest._KELLY_FEE_CONFIG 同款)
 FEE_PRESETS = {
@@ -275,19 +276,28 @@ def make_trigger_emitter(con: sqlite3.Connection, stage: str, business_date: str
 
     fields 必带 action/status/reason/attempt_key; attempt_key 决定确定性 ID(幂等)。
     executor 进 trigger_id 与 executor 列 ⇒ mock(sim)/real 同信号互不覆盖。
+    trace_id 由 (业务日, etf, side, order_id/signal_id) 确定性派生(批 7b):同一笔委托
+    跨阶段/幂等重跑算出同一个 trace,与 broker IO 日志按 trace 串起来。settle 补跑历史
+    执行日时可传 ``trace_date=<委托日>`` 让 trace 仍落在原委托上。
     """
     intended_at = iso_at(business_date, STAGE_INTENDED[stage])
 
     def emit(triggered_at: str, **fields):
         attempt = fields.pop("attempt_key")
+        trace_date = fields.pop("trace_date", None)
+        explicit_trace = fields.pop("trace_id", None)
         finished_at = db.now_iso()
         tid = db.trigger_id_for(stage=stage, business_date=business_date, action=fields["action"],
                                 signal_id=fields.get("signal_id"), order_id=fields.get("order_id"),
                                 attempt_key=attempt, executor=executor)
+        trace_id = explicit_trace or db.trace_id_for(
+            business_date=trace_date or business_date,
+            etf_code=fields.get("etf_code"), side=fields.get("side"),
+            seq=fields.get("order_id") or fields.get("signal_id"))
         inserted = db.record_trigger(con, trigger_id=tid, stage=stage,
                                      business_date=business_date, intended_at=intended_at,
                                      triggered_at=triggered_at, finished_at=finished_at,
-                                     executor=executor, **fields)
+                                     trace_id=trace_id, executor=executor, **fields)
         if inserted:
             buffer.append(con.execute("SELECT * FROM sim_trade_trigger WHERE trigger_id=?",
                                       (tid,)).fetchone())
@@ -504,11 +514,23 @@ def run_signal(args) -> dict:
                 "plan_prev_close": item.get("prev_close"),
                 "rule": f"A/K{k_cap}/top{k_rank}",
             }
+            # 批 7b:定格行的 trace 直接按「这笔委托」算(buy 单 ID 与 buy_fill/settle 同源),
+            # 让 signal 决策 → buy 触发 → 券商 IO → 委托/成交 → 对账 一条 trace 串到底。
+            # 入参口径必须与 buy_fill/settle 逐字一致(amount/prev_close 都按 REAL 取值),
+            # 否则 hash 不同 → trace 断开(单测 test_full_chain_trace_joins_signal_broker_order_fill_reconcile
+            # 里的 freeze/buy 同 trace 断言钉死)。
+            prev_close_raw = item.get("prev_close")
+            buy_order_id = order_id_for(ledger_executor(args), signal_id, "buy", "0930",
+                                        float(item.get("amount") or 10000), "market",
+                                        None if prev_close_raw is None else float(prev_close_raw))
+            freeze_trace = db.trace_id_for(business_date=exec_date, etf_code=code, side="buy",
+                                           seq=buy_order_id)
             _, trig_inserted = emit(
                 t0, action="freeze_signal",
                 status="submitted" if inserted else "skipped",
                 reason="signal_frozen" if inserted else "duplicate_gen",
-                attempt_key=plan_hash, signal_id=signal_id, etf_code=code,
+                attempt_key=plan_hash, trace_id=freeze_trace,
+                signal_id=signal_id, etf_code=code,
                 etf_name=item.get("etf_name"), side="buy",
                 action_time=iso_at(sig_date, STAGE_INTENDED["signal"]),
                 price_ref=item.get("prev_close"), price_kind="plan_prev_close",
@@ -652,7 +674,8 @@ def build_executor_broker(args):
         from broker.easytrader_client import EasyTraderClient  # noqa: PLC0415
         client = EasyTraderClient(base_url=settings.broker_url or "",
                                   token=settings.broker_token or "",
-                                  account_id=settings.broker_account)
+                                  account_id=settings.broker_account,
+                                  timeout=settings.broker_timeout)
         # 构造后必须 prepare(登录态/切账户读回核验);未就绪不下单(fail-closed)。
         try:
             diag = client.prepare()
@@ -830,9 +853,13 @@ def run_buy_fill(args) -> dict:
             result = None
             client_error = None
             if ordered_qty > 0:
+                coid = client_order_id_for(args, order_id, px)
                 try:
-                    result = broker.market_buy(code, ordered_qty,
-                                               client_order_id=client_order_id_for(args, order_id, px))
+                    # 批 7b:下单调用绑定本笔委托 trace(IO 日志/触发器行同一 trace_id)。
+                    with io_log.broker_trace(db.trace_id_for(
+                            business_date=date, etf_code=code, side="buy", seq=order_id),
+                            correlation_id=coid):
+                        result = broker.market_buy(code, ordered_qty, client_order_id=coid)
                 except Exception as exc:  # noqa: BLE001 (BrokerError/传输错误都落到本单失败)
                     client_error = f"{type(exc).__name__}: {exc}"
             if result is None:
@@ -1092,9 +1119,13 @@ def run_sell_order(args) -> dict:
                 broker.seed_position(code, int(qty), p["buy_price_raw"])
             result = None
             client_error = None
+            coid = client_order_id_for(args, order_id, px)
             try:
-                result = broker.market_sell(code, int(qty),
-                                            client_order_id=client_order_id_for(args, order_id, px))
+                # 批 7b:卖出调用绑定本笔委托 trace(与卖出触发器行同一 trace_id)。
+                with io_log.broker_trace(db.trace_id_for(
+                        business_date=date, etf_code=code, side="sell", seq=order_id),
+                        correlation_id=coid):
+                    result = broker.market_sell(code, int(qty), client_order_id=coid)
             except Exception as exc:  # noqa: BLE001
                 client_error = f"{type(exc).__name__}: {exc}"
             if result is None:
@@ -1298,7 +1329,7 @@ def run_settle(args) -> dict:
                                              "date": exec_date, "etf_code": s["etf_code"]},
                                     source="sim_trade_trigger")
                     _, ins = emit(t0, action="buy_backfill", status="error",
-                                  reason="no_etf_daily_open",
+                                  reason="no_etf_daily_open", trace_date=exec_date,
                                   attempt_key=f"no_etf_daily_open:{exec_date}:{s['etf_code']}",
                                   signal_id=s["signal_id"], order_id=order_id,
                                   etf_code=s["etf_code"], etf_name=s["etf_name"], side="buy",
@@ -1364,6 +1395,7 @@ def run_settle(args) -> dict:
             _, ins = emit(
                 t0, action="buy_backfill", status="filled" if fill_inserted else "skipped",
                 reason="buy_backfilled" if fill_inserted else "duplicate_fill",
+                trace_date=exec_date,
                 attempt_key=fill_id, signal_id=s["signal_id"], order_id=order_id, fill_id=link_fill,
                 etf_code=s["etf_code"], etf_name=s["etf_name"], side="buy",
                 action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
@@ -1414,7 +1446,7 @@ def run_settle(args) -> dict:
                                              "date": exec_date, "etf_code": s["etf_code"]},
                                     source="sim_trade_trigger")
                     _, ins = emit(t0, action="buy_confirm", status="error",
-                                  reason="no_etf_daily_open",
+                                  reason="no_etf_daily_open", trace_date=exec_date,
                                   attempt_key=f"no_etf_daily_open:{exec_date}:{s['etf_code']}",
                                   signal_id=s["signal_id"], order_id=s["order_id"],
                                   # 非产出行的 fill_id 必须为空:prev_fill_id 的 trigger_id 是
@@ -1472,6 +1504,7 @@ def run_settle(args) -> dict:
             _, ins = emit(
                 t0, action="buy_confirm", status="filled" if fill_inserted else "skipped",
                 reason="buy_confirmed" if fill_inserted else "duplicate_fill",
+                trace_date=exec_date,
                 attempt_key=fill_id, signal_id=s["signal_id"], order_id=s["order_id"],
                 fill_id=link_fill, etf_code=s["etf_code"], etf_name=s["etf_name"], side="buy",
                 action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),

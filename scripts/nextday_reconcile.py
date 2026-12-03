@@ -146,7 +146,8 @@ def build_broker(args):
     from broker.easytrader_client import EasyTraderClient  # noqa: PLC0415
     client = EasyTraderClient(base_url=settings.broker_url or "",
                               token=settings.broker_token or "",
-                              account_id=settings.broker_account)
+                              account_id=settings.broker_account,
+                              timeout=settings.broker_timeout)
     # 构造后必须 prepare(登录态/账户切换读回核验);失败 fail-closed, 不拿未就绪账户对账。
     try:
         diag = client.prepare()
@@ -439,18 +440,25 @@ def _emit_trigger(con, *, date: str, executor: str, ledger: dict | None, bucket:
         "broker_avg_price": b_avg,
     }
     snapshot = {"date": date, "executor": executor}
+    etf_code = (ledger["etf_code"] if ledger else
+                (bucket["security"] if bucket else verdict.get("etf_code")))
+    side = (ledger["side"] if ledger else (bucket["side"] if bucket else None))
+    # 批 7b:对账行沿用「这笔委托」的 trace(与 buy/sell 触发器同源,按 trace 可一次串起
+    # decision/broker IO/order/fill/reconcile);无 order/signal 的纯持仓差异行降级为
+    # etf+side 级 trace(seq=0),仍可定位。
+    trace_id = db.trace_id_for(business_date=date, etf_code=etf_code, side=side,
+                               seq=order_id or signal_id)
     inserted = db.record_trigger(
         con, trigger_id=tid, stage=STAGE, business_date=date, action=ACTION,
         intended_at=trig.iso_at(date, "15:10"), triggered_at=t0, finished_at=db.now_iso(),
         status=status, reason=reason, decision=decision, snapshot=snapshot,
-        executor=executor,
+        trace_id=trace_id, executor=executor,
         signal_id=signal_id, order_id=order_id,
         # 铁律: reconcile 行 fill_id 必须 NULL(否则撞双向闸门)。
         fill_id=None,
-        etf_code=(ledger["etf_code"] if ledger else
-                  (bucket["security"] if bucket else verdict.get("etf_code"))),
+        etf_code=etf_code,
         etf_name=(ledger["etf_name"] if ledger else None),
-        side=(ledger["side"] if ledger else (bucket["side"] if bucket else None)),
+        side=side,
         qty=(ledger["shares"] if ledger else (b_filled if bucket else verdict.get("qty"))),
         price_ref=(ledger["price"] if ledger else b_avg),
         price_kind="reconcile",

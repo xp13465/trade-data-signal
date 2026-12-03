@@ -239,6 +239,7 @@ scripts/export_sim_trade.py(只读,原子写)
 | `executor_order_id` | TEXT | 否 | 未来真实客户端 order_id(本阶段 NULL) |
 | `executor_fill_id` | TEXT | 否 | 未来真实客户端成交号(本阶段 NULL) |
 | `client_status` | TEXT | 否 | 客户端原始状态字符串(本阶段 NULL) |
+| `trace_id` | TEXT | 否 | **批 7b**:每笔委托全链串联键 `tr-{业务日}-{etf}-{side}-{seq}`;历史行 NULL=legacy(不伪造) |
 | `reconcile_status` | TEXT | 否 | `pending` / `matched` / `mismatch`(本阶段 NULL) |
 | `request_payload` | TEXT | 否 | 未来发给客户端的原始指令(**不进公开导出**) |
 | `response_payload` | TEXT | 否 | 未来客户端回执(**不进公开导出**) |
@@ -250,6 +251,23 @@ scripts/export_sim_trade.py(只读,原子写)
 - 「任务书字段清单」全部覆盖:trigger_id / triggered_at / signal_date→business_date+signal_id / signal_source / decision / instrument / side / qty|shares / price_ref / amount / executor / order_ref→order_id+executor_order_id / status / reason / latency_ms / snapshot / schema_version。
 - 额外加的三个对「未来接真实客户端」关键的字段:`action_time`/`intended_at`(区分业务动作时点与定时器时点)、`delay_ms`(定时器延迟)、`supersedes_trigger_id`(追加式状态推进)。
 - `signal_date` 不进触发器表,统一用 `business_date` + `signal_id`;信号日可从 signal 行取。
+
+### 4.1.1 `trace_id` 全链串联(批 7b,2026-12-03)
+
+- **定义**:`tr-{业务日}-{etf}-{side}-{seq}`,由 `sim_trade_db.trace_id_for()` 确定性生成;
+  `seq` 取委托 ID(没有委托时退 signal_id)前 10 位 ⇒ 同一笔委托跨阶段/幂等重跑算出同一个 trace。
+  与券商客户端单号 `client_order_id` 可共存:前者串账本/IO,后者防重复下单。
+- **写点**:`make_trigger_emitter` 按行字段自动派生;signal 定格行显式按「这笔 buy 委托」
+  计算(buy 单 ID 与 buy_fill/settle 同源),使 决策(decision_json)→ 触发 → 券商 IO →
+  委托(order)→ 成交(fill)→ 对账(reconcile)一条 trace 串到底。settle 补跑历史执行日时
+  传 `trace_date=exec_date`,trace 仍落在原委托日。
+- **关联方式**:trigger 新列 `trace_id`;order/fill 不新增列,按 `trigger.order_id` /
+  `trigger.trigger_id` 关联;reconcile 行沿用同一 trace(无 order/signal 的纯持仓差异行
+  降级为 `tr-{date}-{etf}-{side}-0`)。
+- **迁移**:存量库 `ensure_schema` 时 `ALTER TABLE ADD COLUMN`,历史行保持 NULL = legacy,
+  不补造;`idx_sim_trigger_trace` 在迁移后创建(旧库 CREATE TABLE IF NOT EXISTS 不改列)。
+- **IO 日志同键**:执行器下单时用 `io_log.broker_trace(trace_id, correlation_id=client_order_id)`
+  包住客户端调用,`exec_broker_io_*.jsonl` 每行 `trace_id` 与触发器行同值。
 
 ### 4.2 DDL / 索引 / append-only / CHECK
 
@@ -291,6 +309,7 @@ CREATE TABLE IF NOT EXISTS sim_trade_trigger (
   executor_order_id   TEXT,
   executor_fill_id    TEXT,
   client_status       TEXT,
+  trace_id            TEXT,   -- 批 7b:每笔委托全链串联(历史 NULL=legacy)
   reconcile_status    TEXT,
   request_payload     TEXT,
   response_payload    TEXT,
