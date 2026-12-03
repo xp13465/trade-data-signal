@@ -291,7 +291,8 @@ python3 -m pytest -q scripts/tests/test_realprobe_batch7_20261203.py   # 批 7:�
 - **自测**(`scripts/check_exec_integration.py`):默认只读 7 步(`health → prepare → account
   → balance → positions → today_entrusts → today_trades`),逐项 PASS/FAIL + 耗时 + 脱敏摘要;
   `--allow-order` 才追加「保护价限价买 100 股 → 查委托 → 撤单 → 查撤单」,幂等键透传、
-  单发不重试、绝不市价/绝不卖。失败列出已产生/已撤销委托并 exit 2。
+  单发不重试、绝不市价/绝不卖;`--allow-order` 强制必须知道资金账号(不知道账户不下单)。
+  失败列出已产生/已撤销委托并 exit 2。
 - **操作手册**:`docs/auto-trade/real-client-connect-test.md`(步骤、失败处置、回滚、能覆盖/不能覆盖)。
 - **测试**:`scripts/tests/test_realprobe_batch7_20261203.py`(本地 127.0.0.1 桩,零外网)。
 - **诚实边界**:真实响应字段/撮合/拒单语义仍需接入当天回放;配置里的

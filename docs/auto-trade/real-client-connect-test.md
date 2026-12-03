@@ -86,6 +86,8 @@ python3 scripts/check_exec_integration.py \
 - **只买、只限价**:调用 `POST /buy`;保护价 = 现价 ×(1 - 6%)(可用 `--protection-pct` 调,
   但必须落在 1%~20%),也可以用 `--price` 显式给,**必须低于现价**,否则拒绝下单;
 - **数量 100 股**(整百,可 `--qty` 改但不超过 1000);
+- **必须知道账户**:`--allow-order` 要求 `--account`(或 `EXECUTOR_BROKER_ACCOUNT` /
+  配置 `account_id`),不知道落在哪个账户就不下单(多账户写错账户 = 事故);只读模式可不给账户;
 - **绝不市价**:脚本不调用 `market_buy` / `market_sell`,也不卖出;
 - **单次发送不重试**(`max_attempts=1`),脚本自身没有重试循环;
 - **幂等键**:默认按「日期+代码+份额」生成(如 `EXECCHK-20261203-159023-100`),随请求头

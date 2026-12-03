@@ -342,6 +342,8 @@ def run_order_flow(
         detail = f"保护价 {value['price']:.3f}"
         if current is not None:
             detail += f"(现价 {float(current):.3f},低 {(1 - value['price'] / float(current)):.1%})"
+        else:
+            detail += "(持仓里读不到现价,无法自动校验低于市价,请人工确认)"
         return True, detail, value
 
     price_step = _run_step(steps, "protection_price", resolve_price, describe_price)
@@ -401,6 +403,27 @@ def run_order_flow(
         placed = _run_step(steps, "place_limit_buy", place, describe_place)
         entrust_no = str(placed.data.get("entrust_no") or entrust_no)
         if not placed.ok:
+            # 下单报错也可能是「服务端已受理但客户端超时/5xx」:按幂等键回查一次,
+            # 把已产生的委托查出来给人工处置,绝不留「不知道有没有下出去」的黑洞。
+            def reconcile_place() -> Any:
+                entrust = _find_entrust(client, entrust_no=None, key=key)
+                if entrust is None:
+                    raise BrokerError(
+                        "entrust_not_found",
+                        "下单报错后按幂等键回查不到委托(可能未受理;请到客户端人工确认当日委托)",
+                        raw={"client_order_id": key},
+                    )
+                return entrust
+
+            def describe_reconcile(entrust: Any) -> tuple[bool, str, dict[str, Any]]:
+                status = str(getattr(entrust, "status", "") or "")
+                number = str(getattr(entrust, "entrust_no", "") or "")
+                created.append({"entrust_no": number, "client_order_id": key,
+                                "status": status, "price": price, "qty": qty})
+                return True, (f"下单报错但查到同键委托 {number}({status});不重发,"
+                              f"请人工确认/撤销"), {"entrust_no": number, "status": status}
+
+            _run_step(steps, "place_reconcile", reconcile_place, describe_reconcile)
             return steps
     else:
         steps.append(Step(name="place_limit_buy", ok=True, latency_ms=0.0,
@@ -515,6 +538,11 @@ def main(argv: list[str] | None = None) -> int:
         if not (MIN_PROTECTION_PCT <= args.protection_pct <= MAX_PROTECTION_PCT):
             print(f"FAIL 参数: --protection-pct 必须在 "
                   f"{MIN_PROTECTION_PCT:.0%}~{MAX_PROTECTION_PCT:.0%}", file=sys.stderr)
+            return 2
+        if not resolved.account:
+            # 下单必须知道落在哪个账户:不知道账户就不下单(多账户下写错账户 = 事故)。
+            print("FAIL 参数: --allow-order 必须给 --account(或 EXECUTOR_BROKER_ACCOUNT / "
+                  "配置文件 account_id),否则不下单", file=sys.stderr)
             return 2
 
     logger = io_log.BrokerIOLogger(args.log_dir) if args.log_dir else io_log.BrokerIOLogger()

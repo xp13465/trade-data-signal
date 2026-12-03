@@ -44,7 +44,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 REDACTED = "***REDACTED***"
 LOG_DIR_ENV = "EXEC_BROKER_IO_LOG_DIR"
@@ -242,6 +242,7 @@ class BrokerIOLogger:
         error_kind: str | None = None,
         error: str | None = None,
         extra: Mapping[str, Any] | None = None,
+        secrets: Sequence[str] | None = None,
     ) -> Path | None:
         if not self.resolve_enabled():
             return None
@@ -263,6 +264,11 @@ class BrokerIOLogger:
             for key, value in extra.items():
                 record.setdefault(str(key), sanitize(value))
         line = json.dumps(record, ensure_ascii=False) + "\n"
+        # 字面量兜底:即使 token 被服务端原样回显在自由文本里,也不落盘。
+        for secret in secrets or ():
+            text = str(secret or "")
+            if len(text) >= 4:
+                line = line.replace(text, REDACTED)
         path = self.path_for(now)
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
@@ -355,6 +361,7 @@ def emit(
     error: str | None = None,
     correlation_id: str | None = None,
     extra: Mapping[str, Any] | None = None,
+    secrets: Sequence[str] | None = None,
 ) -> None:
     """给任意客户端实现写一条 IO 记录(easytrader 在 HTTP 层手动调用)。"""
     logger_for(owner).log(
@@ -368,6 +375,7 @@ def emit(
         error_kind=error_kind,
         error=error,
         extra=extra,
+        secrets=secrets,
     )
 
 

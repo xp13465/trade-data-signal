@@ -372,6 +372,17 @@ def test_easytrader_io_log_fields_and_permissions(stub, tmp_path, monkeypatch):
     assert len(_read_log(path)) == before + 1
 
 
+def test_io_log_redacts_literal_secret_in_free_text(tmp_path):
+    """即便服务端把 token 原样回显在自由文本里,也不落盘。"""
+    logger = io_log.BrokerIOLogger(tmp_path / "logs")
+    path = logger.log(action="buy", response={"echo": f"your token is {SECRET}"},
+                      secrets=[SECRET])
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert SECRET not in text
+    assert io_log.REDACTED in text
+
+
 def test_io_log_disabled_switch(tmp_path, monkeypatch):
     monkeypatch.setenv(io_log.LOG_SWITCH_ENV, "off")
     logger = io_log.BrokerIOLogger(tmp_path / "logs")
@@ -530,6 +541,41 @@ def test_cei_allow_order_requires_symbol_and_100_lot(stub, tmp_path, monkeypatch
     assert cei.main(_base_args(url, tmp_path / "logs") + ["--allow-order"]) == 2
     assert cei.main(_base_args(url, tmp_path / "logs")
                     + ["--allow-order", "--symbol", SYMBOL, "--qty", "150"]) == 2
+
+
+def test_cei_allow_order_place_error_reconciles_by_key(stub, tmp_path, monkeypatch, capsys):
+    """下单 5xx 不得重试;并要按幂等键回查一次,把已产生的委托查出来。"""
+    url, state = stub
+    state.fail["/buy"] = ("status", 500)
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    argv = _base_args(url, tmp_path / "logs") + [
+        "--allow-order", "--symbol", SYMBOL, "--price", "1.10", "--client-order-id", "KEY-500",
+    ]
+    rc = cei.main(argv)
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    steps = {step["name"]: step for step in report["steps"]}
+    assert steps["place_limit_buy"]["ok"] is False
+    assert steps["place_limit_buy"]["data"]["error_kind"] == "http_error"
+    assert steps["place_reconcile"]["ok"] is False  # stub 未落委托
+    assert len(state.buy_calls()) == 1  # 单发,绝不因 5xx 重试
+
+
+def test_cei_allow_order_requires_account(stub, tmp_path, monkeypatch, capsys):
+    url, state = stub
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    monkeypatch.delenv("EXECUTOR_BROKER_ACCOUNT", raising=False)
+    monkeypatch.setenv("EXEC_REAL_CONFIG", "/nonexistent/exec_real_config.json")
+    argv = [
+        "--base-url", url, "--token-env", "STUB_EXEC_TOKEN",
+        "--timeout", "2", "--min-interval", "0", "--log-dir", str(tmp_path / "logs"),
+        "--allow-order", "--symbol", SYMBOL,
+    ]
+    rc = cei.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "account" in (captured.err + captured.out).lower()
+    assert not state.calls  # 连只读探测都不做,直接拒绝
 
 
 def test_cei_missing_token_exits_2(stub, tmp_path, monkeypatch, capsys):

@@ -321,6 +321,7 @@ class EasyTraderClient(BrokerClient):
                     error_kind=exc.code,
                     error=exc.message,
                     correlation_id=correlation,
+                    secrets=(self.token,),
                 )
                 last_error = exc
                 if not exc.retryable or not retry_allowed or attempt >= self.max_attempts:
@@ -335,6 +336,7 @@ class EasyTraderClient(BrokerClient):
                     latency_ms=(time.monotonic() - started) * 1000.0,
                     result="ok",
                     correlation_id=correlation,
+                    secrets=(self.token,),
                 )
                 return parsed
         assert last_error is not None
