@@ -1321,7 +1321,18 @@ def run_settle(args) -> dict:
         rows = con.execute(
             "SELECT s.*, o.order_id, f.fill_id AS prev_fill_id, f.executor AS prev_executor "
             "FROM v_sim_signal_effective s "
-            "JOIN sim_trade_order o ON o.signal_id=s.signal_id AND o.side='buy' "
+            # R4(dual-executor 收敛): 同 signal 有 mock+real 两条买单时,每条各复核一次会
+            # 重复确认;只取「优先 real,其次 latest」这一条 order(与 v_sim_trade_position 同语义)。
+            "JOIN sim_trade_order o ON o.order_id = ("
+            "  SELECT o2.order_id FROM sim_trade_order o2"
+            "  WHERE o2.signal_id=s.signal_id AND o2.side='buy'"
+            "    AND EXISTS (SELECT 1 FROM v_sim_fill_effective f2"
+            "                WHERE f2.order_id=o2.order_id AND f2.side='buy'"
+            "                  AND f2.status='provisional')"
+            "  ORDER BY CASE WHEN EXISTS (SELECT 1 FROM sim_trade_fill f3"
+            "                            WHERE f3.order_id=o2.order_id AND f3.executor='real')"
+            "                THEN 0 ELSE 1 END,"
+            "           o2.created_at DESC, o2.order_id DESC LIMIT 1) "
             "JOIN v_sim_fill_effective f ON f.fill_id = ("
             "  SELECT f2.fill_id FROM v_sim_fill_effective f2"
             "  WHERE f2.order_id=o.order_id AND f2.side='buy' AND f2.status='provisional'"
@@ -1413,7 +1424,15 @@ def run_settle(args) -> dict:
             " ORDER BY CASE f.status WHEN 'confirmed' THEN 0 ELSE 1 END, f.created_at DESC LIMIT 1) AS prev_fill_id, "
             "(SELECT f.executor FROM v_sim_fill_effective f WHERE f.order_id=o.order_id AND f.side='sell' "
             " ORDER BY CASE f.status WHEN 'confirmed' THEN 0 ELSE 1 END, f.created_at DESC LIMIT 1) AS prev_executor "
-            "FROM v_sim_trade_position p JOIN sim_trade_order o ON o.signal_id=p.signal_id AND o.side='sell' "
+            # R4(dual-executor 收敛): 同 signal 有 mock+real 两条卖单时,旧 JOIN 会为每条 order
+            # 各确认一条卖出 fill(重复结算)。只取「优先 real,其次 latest」这一条 order。
+            "FROM v_sim_trade_position p JOIN sim_trade_order o ON o.order_id = ("
+            "  SELECT o2.order_id FROM sim_trade_order o2"
+            "  WHERE o2.signal_id=p.signal_id AND o2.side='sell'"
+            "  ORDER BY CASE WHEN EXISTS (SELECT 1 FROM sim_trade_fill f2"
+            "                            WHERE f2.order_id=o2.order_id AND f2.executor='real')"
+            "                THEN 0 ELSE 1 END,"
+            "           o2.created_at DESC, o2.order_id DESC LIMIT 1) "
             "WHERE p.sell_due_date=? AND NOT EXISTS ("
             "  SELECT 1 FROM sim_trade_fill f WHERE f.order_id=o.order_id AND f.side='sell'"
             "  AND f.status='confirmed')", (date,)).fetchall()

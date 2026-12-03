@@ -17,6 +17,7 @@ SCRIPTS = Path(__file__).resolve().parents[1]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import export_sim_trade as export_mod  # noqa: E402
 import sim_trade_db as db  # noqa: E402
 import sim_trade_trigger as trig  # noqa: E402
 import sim_file_lock  # noqa: E402
@@ -192,6 +193,32 @@ def test_mock_and_real_stub_do_not_overwrite(tmp_path, monkeypatch):
     assert sorted(f["executor"] for f in fills) == ["real", "sim"]
     assert sorted({t["executor"] for t in
                    _q(a.db, "SELECT * FROM sim_trade_trigger WHERE action='buy'")}) == ["real", "sim"]
+
+
+def test_mock_and_real_same_db_position_view_counts_once(tmp_path, monkeypatch):
+    """R4: 同库 mock+real 两套 order/fill 时,仓位视图/导出只计一次(不重复计数)。"""
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    assert trig.run_buy_fill(a)["fills"] == 1
+    monkeypatch.setattr(trig, "build_executor_broker", lambda args: _RealStub())
+    a.executor = "real"
+    assert trig.run_buy_fill(a)["fills"] == 1
+
+    con = db.connect(a.db)
+    try:
+        rows = con.execute("SELECT * FROM v_sim_trade_position").fetchall()
+        assert len(rows) == 1, [dict(r) for r in rows]
+        row = rows[0]
+        # 收敛语义:优先 real(真实执行优先于模拟)
+        assert row["buy_executor"] == "real"
+        assert row["buy_shares_real"] == 2400
+        positions = export_mod.export_positions(con)
+        assert len(positions) == 1
+        summary = export_mod.export_summary(con)
+        assert summary["counts"] == {"signals": 1, "closed": 0, "open": 1, "no_fill": 0}
+    finally:
+        con.close()
 
 
 def test_executor_real_unconfigured_fail_closed(tmp_path, monkeypatch):

@@ -253,12 +253,31 @@ CREATE VIEW IF NOT EXISTS v_sim_signal_effective AS
 SELECT s.* FROM sim_trade_signal s
 WHERE NOT EXISTS (SELECT 1 FROM sim_trade_signal g WHERE g.supersedes_signal_id = s.signal_id)
 """,
-    # 一笔持仓/平仓(买入+卖出): 每个 order 取「confirmed 优先, 否则 latest created_at」的有效 fill
+    # 每个 signal 的「当前 active executor」: 只要出现过 real 成交即 real,否则 sim(legacy NULL 视为 sim)。
+    # R4: 用于 dual-executor 同库时给下游一个确定的选择口径,避免 mock/real 混算。
+    """
+CREATE VIEW IF NOT EXISTS v_sim_signal_executor AS
+SELECT s.signal_id,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM sim_trade_fill f
+           JOIN sim_trade_order o ON o.order_id = f.order_id
+           WHERE o.signal_id = s.signal_id AND f.executor = 'real'
+       ) THEN 'real' ELSE 'sim' END AS executor
+FROM v_sim_signal_effective s
+""",
+    # 一笔持仓/平仓(买入+卖出): 每个 signal 只取「一个 active order」的有效 fill。
+    # R4(dual-executor 收敛): 同库同时存在 mock(sim)/real 两套 order+fill 时,旧写法按
+    # signal_id 直接 LEFT JOIN order ⇒ 同一 signal 出两行,页面/导出/仓位快照重复计数。
+    # 现按 v_sim_signal_executor 的「当前 active executor」(有 real 成交即 real,否则 sim)
+    # 各取一条 latest order 与 fill;并把选中的 executor 输出为 buy_executor/sell_executor,
+    # 消费方可明确当前生效来源。
     """
 CREATE VIEW IF NOT EXISTS v_sim_trade_position AS
 SELECT s.signal_id, s.strategy, s.signal_date, s.exec_date, s.sell_due_date,
        s.etf_code, s.etf_name, s.signal, s.rating, s.track_score, s.s06_effective_mode,
        s.amount, s.source AS signal_source,
+       COALESCE(ob.executor, 'sim') AS buy_executor,
+       COALESCE(os.executor, 'sim') AS sell_executor,
        ob.fill_id AS buy_fill_id, ob.fill_date AS buy_fill_date, ob.price_kind AS buy_fill_kind,
        ob.price_raw AS buy_price_raw, ob.price_equiv AS buy_price_equiv,
        ob.shares_real AS buy_shares_real, ob.shares_calc AS buy_shares_calc, ob.net AS buy_cost,
@@ -285,8 +304,21 @@ SELECT s.signal_id, s.strategy, s.signal_date, s.exec_date, s.sell_due_date,
             THEN json_extract(os.fee_config,'$.profit') END AS profit_mark,
        CASE WHEN os.fill_id IS NOT NULL AND os.price_kind <> 'mark' THEN 1 ELSE 0 END AS closed
 FROM v_sim_signal_effective s
-LEFT JOIN sim_trade_order bo ON bo.signal_id=s.signal_id AND bo.side='buy'
-LEFT JOIN sim_trade_order so ON so.signal_id=s.signal_id AND so.side='sell'
+JOIN v_sim_signal_executor e ON e.signal_id = s.signal_id
+LEFT JOIN sim_trade_order bo ON bo.order_id = (
+    SELECT o.order_id FROM sim_trade_order o
+    WHERE o.signal_id = s.signal_id AND o.side='buy'
+      AND EXISTS (SELECT 1 FROM v_sim_fill_effective f
+                  WHERE f.order_id=o.order_id AND f.side='buy'
+                    AND COALESCE(f.executor,'sim') = e.executor)
+    ORDER BY o.created_at DESC, o.order_id DESC LIMIT 1)
+LEFT JOIN sim_trade_order so ON so.order_id = (
+    SELECT o.order_id FROM sim_trade_order o
+    WHERE o.signal_id = s.signal_id AND o.side='sell'
+      AND EXISTS (SELECT 1 FROM v_sim_fill_effective f
+                  WHERE f.order_id=o.order_id AND f.side='sell'
+                    AND COALESCE(f.executor,'sim') = e.executor)
+    ORDER BY o.created_at DESC, o.order_id DESC LIMIT 1)
 LEFT JOIN v_sim_fill_effective ob ON ob.fill_id = (
     SELECT f.fill_id FROM v_sim_fill_effective f
     WHERE f.order_id = bo.order_id AND f.side='buy'
@@ -513,7 +545,7 @@ def trigger_names(con: sqlite3.Connection) -> list[str]:
 
 
 def check_db(con: sqlite3.Connection) -> dict:
-    """只读自检: 5 表 / 3 视图 / 10 触发器 / integrity_check。"""
+    """只读自检: 5 表 / 4 视图 / 10 触发器 / integrity_check。"""
     tables = {r[0] for r in con.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'sim_trade_%'").fetchall()}
     views = {r[0] for r in con.execute(
@@ -526,7 +558,7 @@ def check_db(con: sqlite3.Connection) -> dict:
         "triggers": trigs,
         "trigger_count": len(trigs),
         "integrity_check": integrity,
-        "ok": len(tables) == 5 and len(views) == 3 and len(trigs) == 10 and integrity == "ok",
+        "ok": len(tables) == 5 and len(views) == 4 and len(trigs) == 10 and integrity == "ok",
     }
 
 
