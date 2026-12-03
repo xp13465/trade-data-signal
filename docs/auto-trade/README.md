@@ -64,7 +64,7 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 
 - nextday_buy_exec.json / nextday_buy_full_loop.json(回测结果快照, 同目录 scripts/ 下)
 - nextday_steps_example.json(实操步骤表格 1:1 示例: 2026-09-04 真实信号→2026-09-07 执行日, 159023 养殖ETF万家, 昨收 1.123 挂单, 含判断条件链)
-- **nextday_plan.json**(生产, 生成器产出, 本地 data/ + static-site/data/ + R2: 当日计划 {date, plan:[{etf_code,etf_name,prev_close,amount,signal,track_score,signal_date,buy_date}]} / 空计划 {date,empty})
+- **nextday_plan.json**(生产, 生成器产出, 本地 data/ + static-site/data/ + R2: 当日计划 {date, plan:[{etf_code,etf_name,prev_close,amount,signal,track_score,signal_date,buy_date}]} / 空计划 {date,empty};K>1 实验档额外带 `k_cap/k_rank`,K=1 输出不含这两个字段、逐字不变)
 - **auto_trade_steps.json**(生产, 生成器产出, static-site/data/ + R2: 行为级状态机追加存档 {schema_version:"v1", steps:[...]}, seq1=9:15 挂单行为 pending, 幂等: 同执行日已存在则跳过)
 
 核心结论速查: 次日买入执行 = 集合竞价挂「昨收价」限价单(85.3% 成交, 其中 60% 低开按更低开盘价成交); 挂昨收+尾盘兜底全史 +156,260 元(2026-09-10 口径修正, 真·放弃 +135,969 / 开盘直买 +158,397); 尾盘市价兜底为最优补充; 用户假设「-0.5% 85%成交」实测 60.2%, 已按数据修正。
