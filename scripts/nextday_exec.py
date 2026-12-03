@@ -621,16 +621,23 @@ def backfill_prev_submitted(doc: dict[str, Any], today: str, broker: Any, *,
     except Exception as exc:  # noqa: BLE001
         log(f"[decision] 昨日 submitted 对账: 读取持仓失败({exc}) → 跳过")
         return 0
+    candidates = [st for st in list(doc.get("steps", []))
+                  if isinstance(st, dict) and str(st.get("action") or "") == "buy"
+                  and str(st.get("date") or "") and str(st.get("date")) < str(today)
+                  and str(st.get("status") or "") in ("submitted", "partial_filled")]
+    if not candidates:
+        return 0
+    # 只看「最近一个仍卡住的买入日」:更早的历史 stuck 行不能用当前持仓来猜(持仓可能属于
+    # 后来新的买入),避免把几个月前的 submitted 误补成 filled。
+    latest = max(str(st.get("date")) for st in candidates)
     backfilled = 0
-    for st in list(doc.get("steps", [])):
-        if not isinstance(st, dict) or str(st.get("action") or "") != "buy":
-            continue
+    for st in candidates:
         step_date = str(st.get("date") or "")
-        if not step_date or step_date >= str(today):
+        if step_date != latest:
+            log(f"[decision] 昨日 submitted 对账: {st.get('etf_code')} date={step_date}"
+                f" 早于最近卡单日 {latest} → 不猜,保持原状态")
             continue
         status = str(st.get("status") or "")
-        if status not in ("submitted", "partial_filled"):
-            continue
         etf = str(st.get("etf_code") or "")
         pos = positions.get(etf)
         if pos is None:
