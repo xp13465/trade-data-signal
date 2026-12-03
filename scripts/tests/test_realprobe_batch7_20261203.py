@@ -52,6 +52,7 @@ class _Stub:
         self.calls: list[dict] = []
         self.fail: dict[str, tuple[str, float | int]] = {}
         self.cancel_reject_message: str | None = None
+        self.positions: list[dict] | None = None  # None=默认有 159023;[]=空仓
         self._seq = 0
 
     def next_entrust_no(self) -> str:
@@ -138,9 +139,12 @@ class _Handler(BaseHTTPRequestHandler):
                              "market_value": 11000.0, "account_id": stub.account})
             return
         if raw_path == "/position":
-            self._send(200, {"data": [{"security": SYMBOL, "amount": 1000,
-                                       "available_amount": 1000, "current_price": 1.25,
-                                       "name": "测试ETF"}]})
+            rows = stub.positions
+            if rows is None:
+                rows = [{"security": SYMBOL, "amount": 1000,
+                         "available_amount": 1000, "current_price": 1.25,
+                         "name": "测试ETF"}]
+            self._send(200, {"data": rows})
             return
         if raw_path == "/today_entrusts":
             self._send(200, {"data": stub.entrusts})
@@ -603,6 +607,27 @@ def test_cei_allow_order_rejects_price_above_current(stub, tmp_path, monkeypatch
     price_step = next(step for step in report["steps"] if step["name"] == "protection_price")
     assert price_step["ok"] is False
     assert not state.buy_calls()
+
+
+def test_cei_price_without_position_requires_explicit_confirm(stub, tmp_path, monkeypatch, capsys):
+    """F5:标的无持仓读不到现价时,--price 不能默默放行,必须显式确认。"""
+    url, state = stub
+    state.positions = []
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    argv = _base_args(url, tmp_path / "logs") + [
+        "--allow-order", "--symbol", SYMBOL, "--price", "1.10", "--client-order-id", "KEY-NO-POS",
+    ]
+    rc = cei.main(argv)
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 2
+    price_step = next(step for step in report["steps"] if step["name"] == "protection_price")
+    assert price_step["ok"] is False and "confirm-unpriced-price" in price_step["detail"]
+    assert not state.buy_calls()
+
+    rc = cei.main(argv + ["--confirm-unpriced-price"])
+    report = json.loads(capsys.readouterr().out)
+    assert rc == 0, report
+    assert len(state.buy_calls()) == 1
 
 
 def test_cei_allow_order_derives_protection_price(stub, tmp_path, monkeypatch, capsys):

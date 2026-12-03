@@ -15,7 +15,8 @@
 
 安全约束(硬编码,不提供关闭开关):
 - 下单只走 **限价买**(``POST /buy``),价格必须 **低于现价**(默认低 6% 的保护价);
-  **绝不调用 market_buy/market_sell**,绝不卖;
+  标的无持仓读不到现价时,显式 ``--price`` 必须再加 ``--confirm-unpriced-price``
+  声明已人工核对;**绝不调用 market_buy/market_sell**,绝不卖;
 - 单次发送(``max_attempts=1``),脚本自身不重试;重跑同一天复用同一幂等键,
   发现同键委托已存在 → 不重发(终态则拒绝并提示换新键);
 - 任一步失败不吞:输出 FAIL 项 + 错误码 + 已产生/已撤销委托,exit 2;
@@ -138,6 +139,8 @@ def build_parser() -> argparse.ArgumentParser:
                       help="追加一笔 100 股保护价限价买单并立即撤单(显式风险确认)")
     ap.add_argument("--symbol", help="--allow-order 必填:ETF/股票代码(如 159023)")
     ap.add_argument("--price", type=float, help="--allow-order 可选:显式保护价(必须低于现价)")
+    ap.add_argument("--confirm-unpriced-price", action="store_true",
+                    help="--price 且标的无持仓(读不到现价)时,显式确认已人工核对低于市价")
     ap.add_argument("--qty", type=int, default=DEFAULT_QTY, help=f"下单份额(默认 {DEFAULT_QTY},整百)")
     ap.add_argument("--protection-pct", type=float, default=DEFAULT_PROTECTION_PCT,
                     help="保护价相对现价的折扣(默认 0.06,即低 6 个百分点)")
@@ -310,6 +313,7 @@ def run_order_flow(
     created: list[dict[str, Any]],
     cancelled: list[dict[str, Any]],
     report_note: Callable[[str], None],
+    confirm_unpriced_price: bool = False,
 ) -> list[Step]:
     steps: list[Step] = []
 
@@ -327,11 +331,20 @@ def run_order_flow(
                     f"显式保护价 {price} 不低于现价 {current},拒绝下单(限价买可能立即成交)",
                     raw={"price": price, "current": current},
                 )
+            if current is None and not confirm_unpriced_price:
+                # F5:持仓里读不到现价时无法自动校验;必须由调用者显式确认,不默默放行。
+                raise BrokerError(
+                    "invalid_request",
+                    f"持仓里读不到 {symbol} 现价,无法自动校验显式价 {price} 低于市价;"
+                    "如已人工核对,请加 --confirm-unpriced-price 再下单",
+                    raw={"symbol": symbol, "price": price},
+                )
             return {"price": price, "current": current, "source": "cli"}
         if current is None:
             raise BrokerError(
                 "invalid_request",
-                f"持仓里读不到 {symbol} 现价,无法算保护价;请用 --price 显式指定(必须低于现价)",
+                f"持仓里读不到 {symbol} 现价,无法算保护价;请用 --price 显式指定"
+                f"(必须低于现价;无现价时再加 --confirm-unpriced-price)",
                 raw={"symbol": symbol},
             )
         return {"price": _protection_price(float(current), protection_pct),
@@ -343,7 +356,7 @@ def run_order_flow(
         if current is not None:
             detail += f"(现价 {float(current):.3f},低 {(1 - value['price'] / float(current)):.1%})"
         else:
-            detail += "(持仓里读不到现价,无法自动校验低于市价,请人工确认)"
+            detail += "(持仓里读不到现价,已按 --confirm-unpriced-price 人工确认低于市价)"
         return True, detail, value
 
     price_step = _run_step(steps, "protection_price", resolve_price, describe_price)
@@ -617,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
                 created=created,
                 cancelled=cancelled,
                 report_note=report_note,
+                confirm_unpriced_price=bool(args.confirm_unpriced_price),
             ))
         elif allow_order:
             steps.append(Step(name="allow_order", ok=False, latency_ms=0.0,
