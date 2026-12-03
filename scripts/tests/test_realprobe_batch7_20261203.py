@@ -30,6 +30,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import check_exec_integration as cei  # noqa: E402
+import check_exec_ready as ready  # noqa: E402
 from broker import io_log  # noqa: E402
 from broker.base import REAL_REQUIRED_ENV, BrokerError, load_executor_settings  # noqa: E402
 from broker.easytrader_client import EasyTraderClient  # noqa: E402
@@ -289,6 +290,24 @@ def test_easytrader_from_env(tmp_path):
     assert client.token == "tok-abc"
     assert client.account_id == ACCOUNT
     assert client.timeout == 7
+
+
+def test_readiness_accepts_config_file(tmp_path):
+    """批 7 举一反三:readiness 的 client_health/account 也要认配置文件,否则只填地址仍报缺项。"""
+    config_path = _write_config(tmp_path / "exec_real_config.json")
+    caps_path = tmp_path / "auto_exec.json"
+    caps_path.write_text(json.dumps({"daily_amount_cap": 10000, "max_orders_per_day": 1,
+                                     "min_balance": 1000}), encoding="utf-8")
+    env = {
+        "EXEC_REAL_CONFIG": str(config_path),
+        "MY_EXEC_TOKEN": "tok-abc",
+        "EXEC_AUTO_CONFIG": str(caps_path),
+    }
+    ok, detail = ready.check_client_health(env)
+    assert ok is True, detail
+    ok, detail = ready.check_account(env)
+    assert ok is True, detail
+    assert ACCOUNT[-4:] in detail
 
 
 # ---------------------------------------------------------------- B 日志

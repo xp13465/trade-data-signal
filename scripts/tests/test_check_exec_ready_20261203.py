@@ -24,6 +24,8 @@ REAL_ENV = {
     "EXECUTOR_BROKER_ACCOUNT": "ACC1",
     "EXECUTOR_BROKER_URL": "http://stub.local",
     "EXECUTOR_BROKER_TOKEN": "TOKEN",
+    # 批 7:钉死配置文件路径,避免本机 data/exec_real_config.json 影响断言
+    "EXEC_REAL_CONFIG": "/nonexistent/exec_real_config.json",
 }
 
 

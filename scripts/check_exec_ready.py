@@ -71,11 +71,26 @@ def _auto_exec_config_path(env) -> Path:
         return SCRIPT_DIR.parent / "data" / "auto_exec.json"
 
 
+def _real_config(env):
+    """读 data/exec_real_config.json(批 7:只存 base_url + token 环境变量名)。
+
+    只读配置,不构造客户端、不触网;文件缺失返回 None。
+    """
+    try:
+        from broker.real_config import load_real_config  # noqa: PLC0415
+
+        return load_real_config(env)
+    except Exception:  # noqa: BLE001 - 配置非法时由对应检查项报缺项,不在此炸
+        return None
+
+
 def check_account(env) -> tuple[bool, str]:
     """账户号 + 资金/委托上限配置(设计 G20 第 2 项:账户资金/caps 合法)。"""
-    account = str(env.get("EXECUTOR_BROKER_ACCOUNT") or "").strip()
+    real_cfg = _real_config(env)
+    account = str(env.get("EXECUTOR_BROKER_ACCOUNT") or "").strip() \
+        or (real_cfg.account_id if real_cfg else "")
     if not account:
-        return False, "缺 EXECUTOR_BROKER_ACCOUNT"
+        return False, "缺 EXECUTOR_BROKER_ACCOUNT(或配置文件 account_id)"
     path = _auto_exec_config_path(env)
     try:
         config = json.loads(path.read_text(encoding="utf-8"))
@@ -112,11 +127,23 @@ def check_account(env) -> tuple[bool, str]:
 
 def check_client_health(env) -> tuple[bool, str]:
     # 只核配置齐全, 不连接、不构造客户端(红线)。
-    missing = [k for k in ("EXECUTOR_BROKER_URL", "EXECUTOR_BROKER_TOKEN")
-               if not str(env.get(k) or "").strip()]
+    # 批 7:支持 data/exec_real_config.json(base_url + token_env 变量名);token 只核
+    # 「该环境变量有值」,不打印值。
+    real_cfg = _real_config(env)
+    url = str(env.get("EXECUTOR_BROKER_URL") or "").strip() or (real_cfg.base_url if real_cfg else "")
+    token_env = (str(env.get("EXECUTOR_BROKER_TOKEN_ENV") or "").strip()
+                 or (real_cfg.token_env if real_cfg else "")
+                 or "EXECUTOR_BROKER_TOKEN")
+    token = str(env.get("EXECUTOR_BROKER_TOKEN") or "").strip() or str(env.get(token_env) or "").strip()
+    missing = []
+    if not url:
+        missing.append("EXECUTOR_BROKER_URL")
+    if not token:
+        missing.append(token_env)
     if missing:
         return False, "缺客户端配置: " + ", ".join(missing)
-    return True, "客户端 URL/Token 配置齐全(仅配置层,未连接)"
+    source = "配置文件 + " if real_cfg is not None else ""
+    return True, f"客户端 URL/Token 配置齐全({source}仅配置层,未连接)"
 
 
 def check_rate_limit(_env) -> tuple[bool, str]:
