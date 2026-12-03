@@ -10,14 +10,29 @@
 
 | 项 | 状态 | owner或时点 | 备注 |
 |---|---|---|---|
-| MA3 + 收尾文档集成分支合并 | scheduled | main-merge 23:02 | 合并后 force 生成 ma3 键 + 前端核验。分支 `feat/overfit-ma3-filter-20261203` @ `35a1a3fea`(未合 main)+ `feat/docs-closeout-20261203` @ `9fb872e5c`;报告 `/tmp/impl-report-overfit-ma3.md`、`/tmp/impl-report-docs-closeout.md`;台账 `/tmp/main-backlog-20261203.md` |
-| 今晚 21:00 备份 / 21:40 overfit gzip / 22:30 nextday 三跑观察 | observing | tester 只读核验 22:55 | 台账 `/tmp/main-backlog-20261203.md` |
-| timer 安装(AUTO_EXEC=false) | scheduled | ops implementer 23:50 | 台账 `/tmp/main-backlog-20261203.md` |
+| MA3 + 收尾文档集成分支合并 | done | main-merge 23:02 | 已合并;MA3 已 force 生成并上线;四支集成分支 CI 全绿 `578d7f713`。报告 `/tmp/impl-report-overfit-ma3.md`、`/tmp/impl-report-docs-closeout.md`;台账 `/tmp/main-backlog-20261203.md` |
+| 今晚 21:00 备份 / 21:40 overfit gzip / 22:30 nextday 三跑观察 | done | tester 只读核验 22:55 | 备份 5/5 + manifest 前进;overfit gzip PASS;nextday 2/2 按变化文件数计属设计(计划空、steps 未变)。台账 `/tmp/main-backlog-20261203.md` |
+| timer 安装(AUTO_EXEC=false) | done | ops implementer 23:50 | 12-04 00:00 已安装 7 个 timer(active),AUTO_EXEC=false、service 未启动;重叠与 dry-run 文件级副作用见 `docs/auto-trade/executor-systemd-sample.md` §0.0。台账 `/tmp/main-backlog-20261203.md` |
 | 3 个交易日观察后启 sim AUTO_EXEC,sell_cutoff=20261209 | scheduled | 12-08 23:10 设 enabled=true | 任一失败不启用;台账 `/tmp/main-backlog-20261203.md` |
 | K>1 保持默认关;备份时点 21:00→00:30 | observing | 今晚不达标则 12-04 再挪 | K>1 已拍板保持默认关;备份时点未实测;台账 `/tmp/main-backlog-20261203.md` |
-| lhb/rzhb 守卫推广 | running | `worktree-agent-adbaaf696915e04be` @ `4f11b794d` | 全量 pytest 后台跑中(`/tmp/pytest-lhb-rzhb-guard.log`、`/tmp/agent-progress-impl-lhb-rzhb-guard.md`);完成后审查/合并 |
+| lhb/rzhb 守卫推广 | done | 已合 main(集成分支 `feat/deploy-guard-lhb-rzhb-20261203`) | 守卫报告 `docs/ops/lhb-rzhb-guard-20261203.md`;机检登记见 `docs/ops/machine-check-registry.md` |
 | 真实客户端地址自测 | needs-decision | 等用户提供地址 + token | 台账 `/tmp/main-backlog-20261203.md` |
 | 收尾文档 / CI 核对 | done | `feat/docs-closeout-20261203` @ `9fb872e5c` | CI 12/12 success;报告 `/tmp/impl-report-docs-closeout.md`、`/tmp/check-ci-20261203.md`;台账 `/tmp/main-backlog-20261203.md` |
+
+### 2026-12-04 00:00 状态(昨晚结果 + 待办)
+
+**昨晚结果(已核验)**:
+- 备份 **5/5** + manifest 前进(21:00 备份);overfit gzip **PASS**(压缩产物三端一致)。
+- nextday 三跑 **2/2** 按「变化文件数」计属设计(计划空 → `nextday_plan.json` 未变、`auto_trade_steps.json` 未变),日期一致,不是失败。
+- 云上 standby **00:26 恢复**;四支集成分支 **CI 全绿**(`578d7f713`);**MA3 已 force 生成并上线**。
+- timer **12-04 00:00 装好**:7 个 timer active(`place` 09:15 / `confirm` 09:26 / `tail` 14:55 / `sell` 14:56 / `summary` 15:05 / reconcile 23:05 / 提醒 14:50),`AUTO_EXEC=false`、service 未启动;注意 confirm 09:26 与 `trade-nextday-gap-check.timer` 同点、tail 14:55 与 `trade-sim-trade-sell-order.timer` 同点,启用前须重评。
+
+**待办**:
+- **12-04 23:10** timer 首日核验(reconcile 23:05 跑完后)。
+- **12-08 23:10** 启 sim AUTO_EXEC(`sell_cutoff=20261209`)。
+- MA3 风险分核查。
+- 真实客户端地址待用户提供。
+- C4 capture manifest 配置项。
 
 ## 📍 当前会话状态（compact 恢复用,每次状态变化后 Edit 更新）
 
