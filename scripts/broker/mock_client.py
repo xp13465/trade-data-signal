@@ -53,8 +53,10 @@ try:
         OrderResult,
         Position,
     )
+    from . import io_log
 except ImportError:  # pragma: no cover - 直接以脚本方式运行(python3 scripts/broker/mock_client.py)
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from broker import io_log  # type: ignore[no-redef]
     from broker.base import (  # type: ignore[no-redef]
         STATUS_CANCELLED,
         STATUS_FILLED,
@@ -155,6 +157,8 @@ class MockBroker(BrokerClient):
         initial_cash: float = DEFAULT_INITIAL_CASH,
         reset: bool = False,
         price_overrides: Mapping[str, float] | None = None,
+        io_logger: io_log.BrokerIOLogger | None = None,
+        trace_id: str | None = None,
     ) -> None:
         self.scenario_name = scenario
         self.scenario = load_scenario(scenario, scenario_path)
@@ -167,6 +171,9 @@ class MockBroker(BrokerClient):
         self.initial_cash = float(initial_cash)
         self.state_path = Path(state_path) if state_path else default_state_path()
         self.account_id = DEFAULT_ACCOUNT_ID
+        # 批 7 B:mock 路径同样落 IO 日志(演练时与真实客户端同一套字段)。
+        self.io_logger = io_logger
+        self.trace_id = trace_id
 
         if reset or not self.state_path.exists():
             self.state = self._fresh_state()
@@ -259,6 +266,7 @@ class MockBroker(BrokerClient):
         return [fill for fill in self.state["fills"] if fill.get("date") == self.date]
 
     # ------------------------------------------------------------ 查询
+    @io_log.log_broker_call()
     def prepare(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -269,6 +277,7 @@ class MockBroker(BrokerClient):
             "state_path": str(self.state_path),
         }
 
+    @io_log.log_broker_call()
     def switch_account(self, account: str | None = None) -> dict[str, Any]:
         """Mock 单账户:只接受自身账户号,其他账户显式拒绝(fail-closed)。"""
         target = str(account if account is not None else self.account_id).strip()
@@ -281,6 +290,7 @@ class MockBroker(BrokerClient):
             )
         return {"ok": True, "msg": "switched", "active_account": self.account_id}
 
+    @io_log.log_broker_call()
     def health(self) -> dict[str, Any]:
         return {
             "ok": True,
@@ -290,6 +300,7 @@ class MockBroker(BrokerClient):
             "date": self.date,
         }
 
+    @io_log.log_broker_call()
     def balance(self) -> Balance:
         close = float(self.scenario["close"])
         market_value = 0.0
@@ -304,6 +315,7 @@ class MockBroker(BrokerClient):
             market_value=round(market_value, 4),
         )
 
+    @io_log.log_broker_call()
     def positions(self) -> list[Position]:
         close = float(self.scenario["close"])
         out: list[Position] = []
@@ -323,6 +335,7 @@ class MockBroker(BrokerClient):
             )
         return out
 
+    @io_log.log_broker_call()
     def today_entrusts(self) -> list[Entrust]:
         report_order = self.scenario.get("report_order")
         out: list[Entrust] = []
@@ -346,6 +359,7 @@ class MockBroker(BrokerClient):
             )
         return out
 
+    @io_log.log_broker_call()
     def today_trades(self) -> list[Fill]:
         out: list[Fill] = []
         for fill in self._today_fills():
@@ -557,6 +571,7 @@ class MockBroker(BrokerClient):
             return price, STATUS_FILLED
         return None, STATUS_SUBMITTED
 
+    @io_log.log_broker_call()
     def buy(
         self,
         security: str,
@@ -608,6 +623,7 @@ class MockBroker(BrokerClient):
             client_order_id=client_order_id,
         )
 
+    @io_log.log_broker_call()
     def sell(
         self,
         security: str,
@@ -723,6 +739,7 @@ class MockBroker(BrokerClient):
             message="market order @tail_price",
         )
 
+    @io_log.log_broker_call()
     def market_buy(
         self,
         security: str,
@@ -732,6 +749,7 @@ class MockBroker(BrokerClient):
     ) -> OrderResult:
         return self._market("buy", security, amount, client_order_id)
 
+    @io_log.log_broker_call()
     def market_sell(
         self,
         security: str,
@@ -741,6 +759,7 @@ class MockBroker(BrokerClient):
     ) -> OrderResult:
         return self._market("sell", security, amount, client_order_id)
 
+    @io_log.log_broker_call()
     def cancel_entrust(self, entrust_no: str) -> OrderResult:
         if not (entrust_no or "").strip():
             raise BrokerError("invalid_request", "cancel_entrust 需要 entrust_no")
@@ -777,6 +796,7 @@ class MockBroker(BrokerClient):
             message=f"未找到委托 {entrust_no}",
         )
 
+    @io_log.log_broker_call()
     def cancel_all(self) -> int:
         cancelled = 0
         for order in self._today_orders():

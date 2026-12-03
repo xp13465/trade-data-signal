@@ -322,6 +322,7 @@ class ExecutorSettings:
     broker_url: str | None = None
     broker_token: str | None = None
     broker_account: str | None = None
+    broker_timeout: float = 10.0
 
 
 def resolve_executor(env: Mapping[str, str] | None = None) -> str:
@@ -338,25 +339,25 @@ def resolve_executor(env: Mapping[str, str] | None = None) -> str:
 
 
 def load_executor_settings(env: Mapping[str, str] | None = None) -> ExecutorSettings:
-    """解析并校验执行器配置。real 缺项时抛 config_missing(raw.missing=缺项列表)。"""
+    """解析并校验执行器配置。real 缺项时抛 config_missing(raw.missing=缺项列表)。
+
+    批 7 A 起:real 模式支持 ``data/exec_real_config.json``(只存 base_url + token 的
+    环境变量名);环境变量仍然优先且完整可用。合成规则见 ``broker/real_config.py``。
+    """
     source = os.environ if env is None else env
     executor = resolve_executor(source)
     if executor != "real":
         return ExecutorSettings(executor)
 
-    missing = [key for key in REAL_REQUIRED_ENV if not (source.get(key) or "").strip()]
-    if missing:
-        raise BrokerError(
-            "config_missing",
-            "EXECUTOR=real 缺少必填配置: " + ", ".join(missing),
-            retryable=False,
-            raw={"missing": missing, "required": list(REAL_REQUIRED_ENV)},
-        )
+    from .real_config import resolve_real_credentials  # noqa: PLC0415 - 避免循环导入
+
+    credentials = resolve_real_credentials(source)
     return ExecutorSettings(
         executor="real",
-        broker_url=(source.get("EXECUTOR_BROKER_URL") or "").strip(),
-        broker_token=(source.get("EXECUTOR_BROKER_TOKEN") or "").strip(),
-        broker_account=(source.get("EXECUTOR_BROKER_ACCOUNT") or "").strip(),
+        broker_url=credentials.base_url,
+        broker_token=credentials.token,
+        broker_account=credentials.account_id,
+        broker_timeout=credentials.timeout_sec,
     )
 
 
@@ -370,6 +371,7 @@ def build_broker(env: Mapping[str, str] | None = None, **mock_kwargs: Any) -> Br
             base_url=settings.broker_url or "",
             token=settings.broker_token or "",
             account_id=settings.broker_account,
+            timeout=settings.broker_timeout,
         )
 
     from .mock_client import MockBroker
