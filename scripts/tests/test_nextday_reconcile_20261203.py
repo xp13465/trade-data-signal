@@ -488,6 +488,14 @@ def test_steps_mode_missing_file_is_info(tmp_path):
     assert stats["skipped"].get("steps_missing") == 1, stats
 
 
+def test_price_tolerance_out_of_range_rejected(tmp_path):
+    a = _prep(tmp_path)
+    for bad in ("0", "0.6", "-0.01"):
+        rc = rec.main(["--date", "20260106", "--db", a.db, "--log-dir", a.log_dir,
+                       "--dry-run", "--price-tolerance", bad])
+        assert rc == 2, bad
+
+
 def test_report_json_written_privately_and_static_site_rejected(tmp_path):
     a = _prep(tmp_path)
     out = tmp_path / "private" / "reconcile.json"
