@@ -17,6 +17,16 @@
 ``EXECUTOR=real`` 下缺 base_url / token / account 任一项 → ``BrokerError(config_missing)``
 列出缺项(fail-closed,调用方 exit 2);配置非法 → ``BrokerError(config_invalid)``。
 
+文件权限(批 7b)
+----------------
+配置文件含账户号/报备号等半敏感信息,读到时**必须 0600**(仅属主可读写);
+``stat().st_mode`` 出现任何 group/other 位(``mode & 0o077``)→ ``config_invalid`` 拒绝,
+错误消息给出实际权限与修复命令 ``chmod 600 <path>``,但**不回显文件内容**。
+选 fail-closed 而非仅告警的依据:EXECUTOR=real 整条链已是 fail-closed 口径(缺配置即
+拒绝启动),权限过宽属于「配置不安全」而非「可继续降级运行」;只告警会让「某次 umask
+放宽写出的 644 文件」长期带着账号/报备裸奔。本文件目前无代码创建路径(用户手工创建),
+所以「创建时 0600」以 runbook 指令为准,代码侧在读取入口兜底。
+
 样例(不含任何密钥)::
 
     {
@@ -126,12 +136,36 @@ def _as_str(value: Any, key: str, path: Path) -> str:
     return value.strip()
 
 
+def _require_private_mode(path: Path) -> None:
+    """配置文件必须 0600(group/other 任一位可读/可写即拒绝,fail-closed)。
+
+    只报权限数字与修复命令,不读也不回显文件内容(避免坏文件把内容带进错误日志)。
+    stat 失败(权限不足等)同样按配置不可信拒绝。
+    """
+    try:
+        mode = path.stat().st_mode & 0o777
+    except OSError as exc:
+        raise BrokerError(
+            "config_invalid",
+            f"真实客户端配置无法检查权限: {path}: {exc}",
+            raw={"path": str(path)},
+        ) from exc
+    if mode & 0o077:
+        raise BrokerError(
+            "config_invalid",
+            f"{path} 权限 {mode:04o} 过宽:含账号/报备信息,必须 0600"
+            f"(执行 chmod 600 {path})",
+            raw={"path": str(path), "mode": f"{mode:04o}"},
+        )
+
+
 def load_real_config(source: Mapping[str, str] | None = None) -> RealExecConfig | None:
     """读配置文件;不存在返回 None(不报错);JSON/类型非法抛 config_invalid。"""
     env = os.environ if source is None else source
     for path in _config_candidates(env):
         if not path.exists():
             continue
+        _require_private_mode(path)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except OSError as exc:

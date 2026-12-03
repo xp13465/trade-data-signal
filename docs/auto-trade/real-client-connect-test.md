@@ -58,7 +58,12 @@ python3 scripts/check_exec_integration.py \
   `pwd` / `secret` / `authorization` / `api_key`(含 `my_token`、`apiKey` 等别名)的字段直接
   `config_invalid` 拒绝(不静默忽略);
 - 环境变量优先于文件;`EXEC_REAL_CONFIG` 可指定文件路径;
-- 配置项缺任一项时 `EXECUTOR=real` 直接 fail-closed(exit 2),不会「半配置上路」。
+- **文件权限必须是 0600**(例:`chmod 600 data/exec_real_config.json`):group/other 任一位
+  可读/可写都会 `config_invalid` fail-closed(文件含账号/报备信息);错误消息只报实际权限与
+  修复命令,不回显内容;
+- 配置项缺任一项时 `EXECUTOR=real` 直接 fail-closed(exit 2),不会「半配置上路」;
+- `filing_no` / `strategy_id` 也会参与 `EXECUTOR=real` 启动校验(`exec_compliance` 与 readiness
+  同源):环境变量没填时用配置文件里的值,两边都没有 → `filing_missing` exit 2。
 
 ---
 
@@ -133,9 +138,19 @@ buy / sell / market_buy / market_sell / cancel_entrust / cancel_all`)。
 原样回显在自由文本里,**日志写盘前与报告输出前**都会按字面量替换掉;资金账号只留后 4 位;
 长响应截断(单串 1000 字符、列表 20 条)。**测试断言:日志与报告(含服务端业务拒单消息)均无 token 明文**。
 
-**trace_id 当前覆盖范围(诚实边界)**:本轮 `trace_id` 只贯穿「自测脚本整轮 → broker IO 日志」;
-执行器 decision → 账本 fill → 对账 的 `trace_id` 字段贯穿留待批 6 合并后补。**日常排障用单号对齐
-已经通**:`client_order_id`(账本 `request_payload` / 委托)与 `entrust_no`(委托 / 撤单 / 对账)。
+**trace_id 覆盖范围(批 7b 起)**:自测脚本整轮、执行器下单链路与账本对账共用同一 `trace_id`
+——`sim_trade_trigger.trace_id`(signal 定格/买入/卖出/settle 复核/reconcile 行)+ broker IO 日志
+（执行器下单时用 `broker_trace` 绑定）。按一个 trace 可一次查 决策(decision_json)→ 触发 →
+券商 IO → 委托(order)→ 成交(fill)→ 对账(reconcile)。历史触发器行 `trace_id=NULL` 表示
+「早于本功能上线」,不补造;日常排障仍可用 `client_order_id`(账本 `request_payload` / 委托)与
+`entrust_no`(委托 / 撤单 / 对账)按单号对齐。
+
+```bash
+# 按 trace 一次串出全链(示例)
+sqlite3 data/sim_trade.db "SELECT stage,action,status,trace_id FROM sim_trade_trigger
+  WHERE trace_id='tr-20261203-510300-buy-1a2b3c4d5e' ORDER BY rowid"
+grep '"trace_id": "tr-20261203-510300-buy-1a2b3c4d5e"' data/logs/exec_broker_io_$(date +%Y%m).jsonl
+```
 
 查看最近一次:
 

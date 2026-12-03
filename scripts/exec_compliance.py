@@ -95,12 +95,47 @@ def _clean(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _is_placeholder(value: str) -> bool:
+    return str(value or "").strip().lower() in PLACEHOLDER_VALUES
+
+
+def _config_filing(env: Mapping[str, str]) -> tuple[str, str]:
+    """配置文件的 filing_no/strategy_id(批 7b);缺文件/配置非法 → 返回空。
+
+    配置非法(内联密钥/权限过宽/坏 JSON)不在这里二次包装成 filing 缺项:该错误由
+    ``load_executor_settings``(启动 fail-closed)与 readiness 的 client_health 检查项
+    如实报出;本函数只负责「环境变量没填时,用配置文件里的报备信息补齐」。
+    """
+    from broker.base import BrokerError  # noqa: PLC0415
+    from broker.real_config import load_real_config  # noqa: PLC0415
+
+    try:
+        config = load_real_config(env)
+    except BrokerError:  # 配置错误另有专门检查项,不改变本函数的补齐职责
+        return "", ""
+    if config is None:
+        return "", ""
+    return _clean(config.filing_no), _clean(config.strategy_id)
+
+
 def load_filing(env: Mapping[str, str] | None = None) -> FilingInfo:
-    """从环境读报备信息(不含 token)。"""
+    """读报备信息(不含 token):环境变量优先,未填/占位时回落到配置文件。
+
+    批 7b:``data/exec_real_config.json`` 里的 ``filing_no`` / ``strategy_id`` 现在真正
+    参与 EXECUTOR=real 启动校验(与 readiness 同一口径),与 broker 配置同源。
+    """
     source = os.environ if env is None else env
+    filing_no = _clean(source.get("EXECUTOR_FILING_NO"))
+    strategy_id = _clean(source.get("EXECUTOR_STRATEGY_ID"))
+    if _is_placeholder(filing_no) or _is_placeholder(strategy_id):
+        cfg_filing_no, cfg_strategy_id = _config_filing(source)
+        if _is_placeholder(filing_no):
+            filing_no = cfg_filing_no
+        if _is_placeholder(strategy_id):
+            strategy_id = cfg_strategy_id
     return FilingInfo(
-        filing_no=_clean(source.get("EXECUTOR_FILING_NO")),
-        strategy_id=_clean(source.get("EXECUTOR_STRATEGY_ID")),
+        filing_no=filing_no,
+        strategy_id=strategy_id,
         account=_clean(source.get("EXECUTOR_BROKER_ACCOUNT")) or None,
     )
 
@@ -110,7 +145,7 @@ def missing_filing_fields(env: Mapping[str, str] | None = None) -> list[str]:
     missing = []
     for key, value in (("EXECUTOR_FILING_NO", info.filing_no),
                        ("EXECUTOR_STRATEGY_ID", info.strategy_id)):
-        if value.lower() in PLACEHOLDER_VALUES:
+        if _is_placeholder(value):
             missing.append(key)
     return missing
 

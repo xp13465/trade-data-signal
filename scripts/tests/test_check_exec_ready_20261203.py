@@ -9,6 +9,7 @@ dry-run 调用 / 绝不构造真实客户端 / CLI 退出码。
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -80,6 +81,7 @@ def test_client_health_rejects_inline_secret_config(tmp_path):
     cfg = tmp_path / "exec_real_config.json"
     cfg.write_text(json.dumps({"base_url": "http://127.0.0.1:1430",
                                "token": "raw-secret"}), encoding="utf-8")
+    os.chmod(cfg, 0o600)  # 批 7b:权限门槛先过,才测到内联密钥分支
     env = _real_env(tmp_path)
     env["EXEC_REAL_CONFIG"] = str(cfg)
     ok, detail = ready.check_client_health(env)
@@ -95,6 +97,7 @@ def test_client_health_rejects_base_url_without_scheme(tmp_path):
     cfg = tmp_path / "exec_real_config.json"
     cfg.write_text(json.dumps({"base_url": "127.0.0.1:1430",
                                "token_env": "MY_EXEC_TOKEN"}), encoding="utf-8")
+    os.chmod(cfg, 0o600)  # 批 7b:权限门槛先过,才测到 base_url 分支
     env = {"EXEC_REAL_CONFIG": str(cfg), "MY_EXEC_TOKEN": "tok-abc"}
     ok, detail = ready.check_client_health(env)
     assert ok is False, detail

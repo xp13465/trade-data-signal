@@ -21,6 +21,8 @@ PRD §1.1/§4.5 的端点表与 Node/HTTP 常规约定落地,字段兼容层见�
 """
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import math
 import socket
@@ -70,6 +72,51 @@ RETRY_WITH_IDEMPOTENCY_KEY = frozenset({"buy", "sell", "market_buy", "market_sel
 
 # IO 日志里统一用 BrokerClient 方法名(端点 key "switch" → 契约方法名 switch_account)。
 LOG_ACTION_ALIAS = {"switch": "switch_account"}
+
+
+def _log_local_violation(action: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """方法级兜底:本地校验/账户核验在发 HTTP 之前就失败时,也落一条脱敏 IO 行(批 7b 盲区)。
+
+    判定依据 = 调用前后 ``self.call_count`` 未变化(没有任何 HTTP 尝试):
+    - 未变 ⇒ 异常来自本地参数校验 / 账户核验 / 前置解析,补一条 ``result=error`` IO 行;
+    - 已变 ⇒ 该错误已在 ``_request`` 的 HTTP 层逐次记录,这里不再重复写(防双行)。
+    request 走 ``io_log.sanitize``(token/密码一律 REDACTED,资金账号只留后 4 位)。
+    """
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        signature = inspect.signature(fn)
+
+        @functools.wraps(fn)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            before = self.call_count
+            try:
+                return fn(self, *args, **kwargs)
+            except BrokerError as exc:
+                if self.call_count == before:
+                    arguments: dict[str, Any] = {}
+                    try:
+                        bound = signature.bind(self, *args, **kwargs)
+                        arguments = dict(bound.arguments)
+                        arguments.pop("self", None)
+                    except TypeError:  # pragma: no cover - 参数异常交给原函数报
+                        pass
+                    correlation = next(
+                        (str(arguments[key]).strip() for key in ("client_order_id", "entrust_no")
+                         if str(arguments.get(key) or "").strip()), None)
+                    io_log.emit(
+                        self,
+                        action=action,
+                        request=arguments or None,
+                        result="error",
+                        error_kind=exc.code,
+                        error=exc.message,
+                        correlation_id=correlation,
+                        secrets=(self.token,),
+                    )
+                raise
+
+        return wrapper
+
+    return decorator
 
 
 def _first(payload: Mapping[str, Any], *keys: str, default: Any = None) -> Any:
@@ -343,6 +390,7 @@ class EasyTraderClient(BrokerClient):
         raise last_error
 
     # ------------------------------------------------------------ 查询
+    @_log_local_violation("prepare")
     def prepare(self) -> dict[str, Any]:
         """就绪检查;配置了目标账户时切账户并读回核验(fail-closed)。"""
         # 入口先撤销核验状态:prepare 中途失败(切换/读回异常)后不得沿用旧核验继续下单。
@@ -369,6 +417,7 @@ class EasyTraderClient(BrokerClient):
             )
         return result
 
+    @_log_local_violation("switch_account")
     def switch_account(self, account: str | None = None) -> dict[str, Any]:
         """``GET /switch?account=...`` 切目标资金账号,并读回 ``active_account`` 核验。"""
         # 入口先撤销核验状态:切换失败/读回不一致时不得沿用旧核验继续下单(fail-closed)。
@@ -429,6 +478,7 @@ class EasyTraderClient(BrokerClient):
             if not math.isfinite(price_float) or price_float <= 0:
                 raise BrokerError("invalid_request", f"price 必须为有限正数,收到 {price!r}")
 
+    @_log_local_violation("health")
     def health(self) -> dict[str, Any]:
         parsed = self._request("health")
         if isinstance(parsed, dict):
@@ -437,6 +487,7 @@ class EasyTraderClient(BrokerClient):
             return result
         return {"ok": True, "raw": parsed}
 
+    @_log_local_violation("balance")
     def balance(self) -> Balance:
         parsed = self._request("balance")
         row = parsed if isinstance(parsed, dict) else {}
@@ -462,6 +513,7 @@ class EasyTraderClient(BrokerClient):
             raw=row,
         )
 
+    @_log_local_violation("positions")
     def positions(self) -> list[Position]:
         parsed = self._request("positions")
         out: list[Position] = []
@@ -484,6 +536,7 @@ class EasyTraderClient(BrokerClient):
             )
         return out
 
+    @_log_local_violation("today_entrusts")
     def today_entrusts(self) -> list[Entrust]:
         parsed = self._request("today_entrusts")
         out: list[Entrust] = []
@@ -509,6 +562,7 @@ class EasyTraderClient(BrokerClient):
             )
         return out
 
+    @_log_local_violation("today_trades")
     def today_trades(self) -> list[Fill]:
         parsed = self._request("today_trades")
         out: list[Fill] = []
@@ -580,6 +634,7 @@ class EasyTraderClient(BrokerClient):
             raw=row,
         )
 
+    @_log_local_violation("buy")
     def buy(
         self,
         security: str,
@@ -602,6 +657,7 @@ class EasyTraderClient(BrokerClient):
             client_order_id=client_order_id,
         )
 
+    @_log_local_violation("sell")
     def sell(
         self,
         security: str,
@@ -624,6 +680,7 @@ class EasyTraderClient(BrokerClient):
             client_order_id=client_order_id,
         )
 
+    @_log_local_violation("market_buy")
     def market_buy(
         self,
         security: str,
@@ -645,6 +702,7 @@ class EasyTraderClient(BrokerClient):
             client_order_id=client_order_id,
         )
 
+    @_log_local_violation("market_sell")
     def market_sell(
         self,
         security: str,
@@ -666,6 +724,7 @@ class EasyTraderClient(BrokerClient):
             client_order_id=client_order_id,
         )
 
+    @_log_local_violation("cancel_entrust")
     def cancel_entrust(self, entrust_no: str) -> OrderResult:
         if not (entrust_no or "").strip():
             raise BrokerError("invalid_request", "cancel_entrust 需要 entrust_no")
@@ -700,6 +759,7 @@ class EasyTraderClient(BrokerClient):
             raw=row,
         )
 
+    @_log_local_violation("cancel_all")
     def cancel_all(self) -> int:
         """GET /cancel_all_entrusts。返回撤单数。
 

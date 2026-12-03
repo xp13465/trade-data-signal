@@ -338,7 +338,8 @@ def build_broker(args: argparse.Namespace, config: Mapping[str, Any]) -> Any:
         from broker.easytrader_client import EasyTraderClient
         client = EasyTraderClient(base_url=settings.broker_url or "",
                                   token=settings.broker_token or "",
-                                  account_id=settings.broker_account)
+                                  account_id=settings.broker_account,
+                                  timeout=settings.broker_timeout)
         try:
             diag = client.prepare()
         except BrokerError as exc:

@@ -224,6 +224,8 @@ def _write_config(path: Path, **overrides) -> Path:
     }
     payload.update(overrides)
     path.write_text(json.dumps(payload), encoding="utf-8")
+    # 批 7b:配置文件必须 0600(权限过宽 fail-closed),测试造数据同口径。
+    os.chmod(path, 0o600)
     return path
 
 
@@ -294,6 +296,7 @@ def test_config_timeout_out_of_bounds(tmp_path):
 def test_config_invalid_json_is_loud(tmp_path):
     path = tmp_path / "exec_real_config.json"
     path.write_text("{not-json", encoding="utf-8")
+    os.chmod(path, 0o600)  # 批 7b:先过权限门槛,才测到坏 JSON 分支
     with pytest.raises(BrokerError) as exc_info:
         load_real_config({"EXEC_REAL_CONFIG": str(path)})
     assert exc_info.value.code == "config_invalid"

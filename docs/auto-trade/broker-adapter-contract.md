@@ -284,12 +284,24 @@ python3 -m pytest -q scripts/tests/test_realprobe_batch7_20261203.py   # 批 7:�
   (**键名子串**含 token/password/passwd/pwd/secret/authorization/api_key,如 `my_token`/`apiKey`;
   `token_env` 是变量名例外放行)直接 `config_invalid`。`base_url` 必须完整 `http(s)://主机[:端口]`,
   且不许内嵌用户名/密码。环境变量(旧方式)仍然优先且完整可用;缺项 `EXECUTOR=real` fail-closed。
+  **文件权限必须 0600**(批 7b):读到 group/other 任一位(`mode & 0o077`)即 `config_invalid`
+  fail-closed,错误只报权限数字 + `chmod 600` 修复命令,不回显文件内容。
 - **IO 日志**(`scripts/broker/io_log.py`):`data/logs/exec_broker_io_YYYYMM.jsonl`,
   0600、append-only、每次调用一行;字段 `ts/trace_id/correlation_id/action/request/response/
   latency_ms/result/error_kind`;覆盖全部 13 个契约方法(mock 路径同字段,便于演练);
   请求/响应统一脱敏(token 类 → `***REDACTED***`,资金账号只留后 4 位)并截断。
   `trace_id` 由 `broker_trace()` 上下文建立(或客户端自动生成一次),`correlation_id` =
   `client_order_id` / `entrust_no`,与账本、对账按同一键对齐。
+  **本地校验也留痕**(批 7b):easytrader 的方法级兜底在「未发生任何 HTTP 尝试」时
+  (`call_count` 未变化)补一条 `result=error` 的脱敏 IO 行(参数非法 / 账户未核验 / 前置解析),
+  HTTP 层错误仍由 `_request` 逐次记录,不重复写。
+- **trace 全链**(批 7b):执行器下单用 `broker_trace(trace_id, correlation_id=client_order_id)`
+  包住客户端调用;`trace_id` 同时落 `sim_trade_trigger.trace_id`(历史 NULL=legacy),按
+  trace 可一次串出 决策 → 触发 → 券商 IO → 委托(order)→ 成交(fill)→ 对账(reconcile)。
+  规则见 `docs/auto-trade/sim-trade-trigger-log-design-20261130.md` §4.1.1。
+- **报备/超时**(批 7b):`filing_no`/`strategy_id` 真正参与 `EXECUTOR=real` 启动校验
+  (`exec_compliance.load_filing`:环境变量优先,未填/占位时回落到配置文件,与 readiness 同源);
+  `timeout_sec` 已接到三处执行器客户端构造(`nextday_exec` / `sim_trade_trigger` / `nextday_reconcile`)。
 - **自测**(`scripts/check_exec_integration.py`):默认只读 7 步(`health → prepare → account
   → balance → positions → today_entrusts → today_trades`),逐项 PASS/FAIL + 耗时 + 脱敏摘要;
   `--allow-order` 才追加「保护价限价买 100 股 → 查委托 → 撤单 → 查撤单」,幂等键透传、
@@ -297,6 +309,7 @@ python3 -m pytest -q scripts/tests/test_realprobe_batch7_20261203.py   # 批 7:�
   失败列出已产生/已撤销委托并 exit 2。
 - **操作手册**:`docs/auto-trade/real-client-connect-test.md`(步骤、失败处置、回滚、能覆盖/不能覆盖)。
 - **测试**:`scripts/tests/test_realprobe_batch7_20261203.py`(本地 127.0.0.1 桩,零外网)。
-- **诚实边界**:真实响应字段/撮合/拒单语义仍需接入当天回放;配置里的
-  `filing_no`/`strategy_id` 只读取校验,报备校验仍以环境变量为准;`nextday_exec` 目前直接构造
-  客户端(超时默认 10 秒),`timeout_sec` 只对自测脚本与 `build_broker` 生效。
+- **诚实边界**:真实响应字段/撮合/拒单语义仍需接入当天回放;对账阶段的券商批量查询
+  (`today_entrusts/today_trades`)不按单笔 trace 标注(一次调用服务全部委托),按 trace 串联
+  的是下单链路 + reconcile 触发器行;`nextday_exec` 自己的 steps 文档未接入账本 trace 列
+  (两套执行器各自记账,同库不同表)。
