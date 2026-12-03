@@ -66,6 +66,9 @@ from pick_repo import code_root, data_root  # noqa: E402  (scripts/ 路径先注
 
 from broker.base import BrokerError, dedupe_fills  # noqa: E402  (F1:成交回报按 fill_id 去重)
 
+import exec_alerts  # noqa: E402  (批 3b G11:执行告警 --severe + 24h dedup)
+import sim_file_lock  # noqa: E402  (批 3b ⑤:执行器单写者文件锁)
+
 from exec_risk import (  # noqa: E402
     DEFAULT_BREAKER_DAYS,
     DEFAULT_FAIL_THRESHOLD,
@@ -117,6 +120,15 @@ class ConfigError(RuntimeError):
 
 def log(msg: str) -> None:
     print(msg, flush=True)
+
+
+def _alert(args, kind: str, *, etf: str | None = None, detail: str = "") -> dict:
+    """执行告警(默认不真发;--notify-dry-run 打桩输出,EXEC_ALERTS_ENABLED=1 才真发)。"""
+    res = exec_alerts.send_event(kind, date=args.date, etf=etf, detail=detail,
+                                 dry_run=bool(getattr(args, "notify_dry_run", False)))
+    if not res.get("skipped"):
+        log(f"[alert] {exec_alerts.summarize(res)}")
+    return res
 
 
 def _now() -> str:
@@ -473,6 +485,9 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
         if failed:
             d = failed[0]
             log(f"[decision] skip: 风控拒单 rule={d.rule} reason={d.reason}")
+            if d.rule in ("cash", "min_balance"):
+                _alert(args, "insufficient_funds", etf=etf,
+                       detail=f"place 风控拒单 {d.rule}: {d.reason}")
             if write:
                 _mark_step(doc, step, "skipped", note=d.reason, stage="place")
             else:
@@ -541,6 +556,8 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
                     reason = f"市价兜底异常: {exc}(限价失败: {last_error})"
                     log(f"[decision] error: {reason}")
                     _mark_step(doc, step, "skipped", note=reason, stage="place")
+                    _alert(args, "order_failed", etf=etf,
+                           detail=f"place 市价兜底异常: {reason}")
                     continue
                 status_text = str(getattr(order, "status", "") or "")
                 if status_text == "rejected":
@@ -548,6 +565,8 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
                               f"(限价失败: {last_error})")
                     log(f"[decision] error: {reason}")
                     _mark_step(doc, step, "skipped", note=reason, stage="place")
+                    _alert(args, "order_failed", etf=etf,
+                           detail=f"place 市价兜底拒单: {reason}")
                     continue
                 log(f"[decision] order: market buy {etf} qty={shares} idempotency={market_key}")
         if order is None:
@@ -586,8 +605,59 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
 
 
 # ---------------------------------------------------------------- stage: confirm
+def backfill_prev_submitted(doc: dict[str, Any], today: str, broker: Any, *,
+                            write: bool) -> int:
+    """昨日 submitted/partial 已成交未回写 → 按次日券商持仓对账补写 filled(3a 前置)。
+
+    ``today_entrusts/today_trades`` 只覆盖当日,查不到昨日回报;持仓是跨日可见的权威事实:
+    上一交易日行为行仍停在 submitted/partial_filled,而券商持仓已达计划份额 ⇒ 视为已成交,
+    按持仓成本价补写 filled(附 note 标明来源=持仓对账,价格不是回报原价)。
+    持仓不足/无持仓 → 保持原状态不猜(交由人工或后续对账)。
+    """
+    if broker is None:
+        return 0
+    try:
+        positions = {str(getattr(p, "security", "")): p for p in broker.positions()}
+    except Exception as exc:  # noqa: BLE001
+        log(f"[decision] 昨日 submitted 对账: 读取持仓失败({exc}) → 跳过")
+        return 0
+    backfilled = 0
+    for st in list(doc.get("steps", [])):
+        if not isinstance(st, dict) or str(st.get("action") or "") != "buy":
+            continue
+        step_date = str(st.get("date") or "")
+        if not step_date or step_date >= str(today):
+            continue
+        status = str(st.get("status") or "")
+        if status not in ("submitted", "partial_filled"):
+            continue
+        etf = str(st.get("etf_code") or "")
+        pos = positions.get(etf)
+        if pos is None:
+            continue
+        held = int(getattr(pos, "available_amount", 0) or getattr(pos, "amount", 0) or 0)
+        planned = int(st.get("shares_planned") or 0)
+        if held <= 0 or (planned and held < planned):
+            log(f"[decision] 昨日 submitted 对账: {etf} 持仓 {held}/{planned} 不足 → 保持 {status}")
+            continue
+        price = getattr(pos, "cost_price", None)
+        log(f"[decision] 昨日 submitted 对账: {etf} date={step_date} 持仓已达 {held} 份 → 补写 filled"
+            + ("" if write else "(DRY_RUN 不写)"))
+        if not write:
+            continue
+        if _mark_step(doc, st, "filled",
+                      note=f"次日持仓对账补写: 持有 {held} 份(价格为持仓成本,非成交回报)",
+                      price=price, shares=held, extra={"reconcile_source": "position"},
+                      stage="reconcile"):
+            backfilled += 1
+    return backfilled
+
+
 def stage_confirm(args, config, today, doc, plan, broker, prices, *, write: bool) -> int:
     updated = 0
+    # 批 3b 3a 前置: 先把昨日已成交但没回写的 submitted/partial 行补写掉,
+    # 避免它们永久卡在 submitted(次日持仓是跨日唯一可核事实)。
+    updated += backfill_prev_submitted(doc, today, broker, write=write)
     for etf in _buy_etfs(doc, today):
         step2 = _seq_step(doc, today, etf, 2) or _seq_step(doc, today, etf, 1)
         if step2 is None:
@@ -728,6 +798,7 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             except Exception as exc:
                 log(f"[decision C2] 余额读取异常 {exc} → failed")
                 _mark_step(doc, active, "failed", note=f"余额读取异常: {exc}", stage="tail")
+                _alert(args, "tail_failed", etf=etf, detail=f"tail 余额读取异常: {exc}")
                 updated += 1
                 continue
             tail_checks = [
@@ -743,6 +814,9 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             tail_failed = [c for c in tail_checks if not c.ok]
             if tail_failed:
                 first = tail_failed[0]
+                if first.rule in ("cash", "min_balance"):
+                    _alert(args, "insufficient_funds", etf=etf,
+                           detail=f"tail 风控拒单 {first.rule}: {first.reason}")
                 # 复审 N2:风控拒单时原限价委托可能仍在券商侧存活。先尝试撤掉原委托,
                 # 再标 failed —— 否则本地已 failed 而挂单稍后成交,状态与真实持仓背离。
                 log(f"[decision C2] 风控拒单 rule={first.rule} reason={first.reason} → 先撤原委托再标 failed")
@@ -756,6 +830,8 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                     _mark_step(doc, active, "cancel_failed",
                                note=f"风控拒单({first.reason});撤单失败: {cancel_detail}(待对账)",
                                stage="tail")
+                    _alert(args, "tail_failed", etf=etf,
+                           detail=f"tail 风控拒单后撤单失败: {cancel_detail}(待对账)")
                     if step3 is not None and step3 is not active and step3.get("status") == "pending":
                         _mark_step(doc, step3, "skipped",
                                    note=f"尾盘兜底撤单失败: {cancel_detail}(待对账)", stage="tail")
@@ -786,6 +862,8 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                     f"不继续市价兜底")
                 _mark_step(doc, active, "cancel_failed",
                            note=f"14:55 撤单失败: {cancel_detail}(待对账)", stage="tail")
+                _alert(args, "tail_failed", etf=etf,
+                       detail=f"tail 14:55 撤单失败: {cancel_detail}(待对账); 未继续市价兜底")
                 if step3 is not None and step3 is not active and step3.get("status") == "pending":
                     _mark_step(doc, step3, "skipped",
                                note=f"尾盘兜底撤单失败: {cancel_detail}(待对账)", stage="tail")
@@ -837,6 +915,7 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                 log(f"[decision C2] {reason} → failed")
                 _mark_step(doc, active, "cancelled", note="14:55 撤单成功", stage="tail")
                 _mark_step(doc, active, "failed", note=reason, stage="tail")
+                _alert(args, "tail_failed", etf=etf, detail=f"tail 市价兜底失败: {reason}")
             updated += 1
         else:
             log("[decision C/C2] DRY_RUN 未成交将撤单市价兜底(零写入)")
@@ -845,6 +924,35 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
 
 
 # ---------------------------------------------------------------- stage: summary
+def detect_reconcile_mismatch(doc: dict[str, Any], today: str, broker: Any) -> list[str]:
+    """账本状态 vs 券商当日成交回报的粗对账(批 3b G11「对账不一致」告警源)。
+
+    只查当日买入:行为行已写 filled/tailback 但券商当日无成交,或券商有成交但行为行
+    仍停在 pending/submitted/skipped/failed。返回差异描述列表(空=一致)。
+    故意不做「份额逐笔配对」——精细对账属 G13,本批只负责把明显不一致报出来。
+    """
+    if broker is None:
+        return []
+    mismatches: list[str] = []
+    try:
+        trades = broker.today_trades()
+    except Exception as exc:  # noqa: BLE001
+        return [f"读取券商当日成交失败: {exc}"]
+    for etf in _buy_etfs(doc, today):
+        rows = [s for s in (_seq_step(doc, today, etf, 1), _seq_step(doc, today, etf, 2),
+                            _seq_step(doc, today, etf, 3)) if s is not None]
+        statuses = {str(s.get("status") or "") for s in rows}
+        has_trade = any(str(getattr(f, "security", "")) == etf for f in trades)
+        book_filled = bool(statuses & {"filled", "tailback", "done"})
+        if book_filled and not has_trade:
+            mismatches.append(f"{etf} 账本已成交但券商无当日成交回报")
+        elif has_trade and not book_filled and (statuses & {"pending", "submitted",
+                                                           "skipped", "failed",
+                                                           "cancel_failed"}):
+            mismatches.append(f"{etf} 券商有成交但账本未回写(status={sorted(statuses)})")
+    return mismatches
+
+
 def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool,
                   breaker: dict[str, Any], breaker_path: Path,
                   trading_days: list[str] | None = None) -> int:
@@ -878,6 +986,11 @@ def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool
                 elif s.get("status") == "pending":
                     _mark_step(doc, s, "skipped", note="15:05 汇总: 未执行", stage="summary")
 
+    mismatches = detect_reconcile_mismatch(doc, today, broker)
+    if mismatches:
+        log("[decision] reconcile: " + "; ".join(mismatches))
+        _alert(args, "reconcile_mismatch", detail="; ".join(mismatches))
+
     if write:
         new_state = record_day(breaker, today, any_failed,
                                threshold=int(config.get("fail_threshold") or DEFAULT_FAIL_THRESHOLD),
@@ -905,10 +1018,17 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
                                   str(s.get("date") or "")))
     # 同一跑批同 etf 只允许真正卖一次:记录本批已处理的行身份,后续同 etf 行显式 skipped。
     handled_etfs: dict[str, str] = {}
+    cutoff = str(getattr(args, "sell_cutoff", None) or "")
     for st in sell_rows:
         sell_date = str(st.get("sell_date") or st.get("date") or "")
         if not sell_date or sell_date > str(today):
             continue  # 未到期(含未来日期)
+        if cutoff and sell_date < cutoff:
+            # 批 3b 3a 前置: dry-run 期遗留的过期 pending 卖出行(无真实持仓)不参与真实执行,
+            # 由 --sell-cutoff 启用日划断;这些历史行保持原状,不写 skipped/failed(不改历史)。
+            log(f"[decision D] skip 历史过期行 {st.get('etf_code')} sell_date={sell_date}"
+                f" < cutoff={cutoff}(--sell-cutoff, 不写状态)")
+            continue
         status = str(st.get("status") or "")
         # 复审 N1:到期日未成交(submitted/partial)不能永久卡单 —— 次日继续卖;
         # 到期日之前漏跑的 pending 行也补执行。已成交/已失败/已跳过不重复卖。
@@ -1086,9 +1206,46 @@ def build_parser() -> argparse.ArgumentParser:
                     help="交易日历(熔断按交易日计;缺失回落自然日并告警)")
     ap.add_argument("--retry-interval-sec", type=float, default=30.0,
                     help="9:15 挂单失败重试间隔秒(测试传 0 免等待)")
+    ap.add_argument("--sell-cutoff", default=None, metavar="YYYYMMDD",
+                    help="卖出只处理 sell_date >= 该日的行为行(启用日划断历史过期行,默认不限)")
+    ap.add_argument("--baseline-report", action="store_true",
+                    help="只读盘点: 打印卖出行到期分布(过期 pending 数等),零写入,供启用前基线确认")
+    ap.add_argument("--notify-dry-run", action="store_true",
+                    help="执行告警走 notify.py --dry-run(打桩输出, 不真发)")
     ap.add_argument("--order-retry-attempts", type=int, default=3,
                     help="9:15 限价挂单最多尝试次数(PRD §6.6 L350:3 次)")
     return ap
+
+
+def _baseline_report(steps_path: Path, today: str) -> int:
+    """只读盘点卖出行到期分布(启用前基线确认;零写入)。"""
+    doc = load_doc(steps_path)
+    sells = [st for st in doc.get("steps", [])
+             if isinstance(st, dict) and str(st.get("action") or "") == "sell"]
+    expired_open = []
+    by_status: dict[str, int] = {}
+    for st in sells:
+        sell_date = str(st.get("sell_date") or st.get("date") or "")
+        status = str(st.get("status") or "")
+        by_status[status] = by_status.get(status, 0) + 1
+        if sell_date and sell_date < str(today) and status in (
+                "pending", "submitted", "partial", "partial_filled"):
+            expired_open.append({"date": st.get("date"), "sell_date": sell_date,
+                                 "etf_code": st.get("etf_code"), "status": status,
+                                 "seq": st.get("seq")})
+    etfs = sorted({str(x.get("etf_code")) for x in expired_open})
+    print(json.dumps({
+        "steps_path": str(steps_path),
+        "today": today,
+        "sell_rows": len(sells),
+        "sell_status": by_status,
+        "expired_open_rows": len(expired_open),
+        "expired_open_etfs": len(etfs),
+        "expired_open_detail": expired_open,
+        "recommend": ("启用日执行 sell 时传 --sell-cutoff <启用日> 划断这些历史行"
+                      if expired_open else "无历史过期行,可直接启用"),
+    }, ensure_ascii=False, indent=1))
+    return 0
 
 
 def run(args: argparse.Namespace) -> int:
@@ -1119,10 +1276,17 @@ def run(args: argparse.Namespace) -> int:
     if breaker_active(breaker, args.date):
         log(f"[decision] breaker=on until={breaker.get('breaker_until')} "
             f"(consecutive_failures={breaker.get('consecutive_failures')}) → exit 0,零 order")
+        _alert(args, "breaker",
+               detail=f"执行熔断生效 until={breaker.get('breaker_until')} "
+                      f"consecutive_failures={breaker.get('consecutive_failures')}; "
+                      f"需人工 --reset-breaker 恢复")
         return 0
 
     write = bool(config.get("enabled")) and not args.dry_run
     broker = None
+
+    if getattr(args, "baseline_report", False):
+        return _baseline_report(Path(args.steps_path), args.date)
 
     if not args.stage:
         raise ConfigError("需要 --stage 或 --cancel-all/--toggle/--reset-breaker")
@@ -1136,36 +1300,45 @@ def run(args: argparse.Namespace) -> int:
     if write:
         broker = build_broker(args, config)
 
-    doc = load_doc(steps_path)
-    doc_snapshot = json.dumps(doc, ensure_ascii=False, sort_keys=True)
-    plan = load_plan(plan_path)
-    prices = load_prices(Path(args.prices_json) if args.prices_json else None)
-
+    # 批 3b ⑤: 写模式同一 steps 文件只允许一个执行器进程;抢不到锁 → exit 3(不交错写)。
+    lock_ok, lock_handle = (sim_file_lock.try_acquire(steps_path) if write else (True, None))
+    if not lock_ok:
+        print(f"FAIL: 另一个执行器进程正在写 {steps_path}(锁 {steps_path}.lock); 本轮退出",
+              file=sys.stderr)
+        return 3
     try:
-        if args.stage == "place":
-            code = stage_place(args, config, args.date, doc, plan, broker, prices, write=write)
-        elif args.stage == "confirm":
-            code = stage_confirm(args, config, args.date, doc, plan, broker, prices, write=write)
-        elif args.stage == "tail":
-            code = stage_tail(args, config, args.date, doc, plan, broker, prices, write=write)
-        elif args.stage == "summary":
-            trading_days = load_trading_days(Path(args.trade_dates_path))
-            code = stage_summary(args, config, args.date, doc, plan, broker, prices, write=write,
-                                 breaker=breaker, breaker_path=breaker_path,
-                                 trading_days=trading_days)
-        else:
-            code = stage_sell(args, config, args.date, doc, plan, broker, prices, write=write)
-    except StateTransitionError as exc:
-        log(f"[warn] 状态流转失败(不静默): {exc}")
-        return 1
+        doc = load_doc(steps_path)
+        doc_snapshot = json.dumps(doc, ensure_ascii=False, sort_keys=True)
+        plan = load_plan(plan_path)
+        prices = load_prices(Path(args.prices_json) if args.prices_json else None)
 
-    if write and json.dumps(doc, ensure_ascii=False, sort_keys=True) != doc_snapshot:
         try:
-            save_doc(steps_path, doc)
-        except OSError as exc:  # 磁盘写失败必须响亮(不许静默丢状态)
-            print(f"FAIL: steps 落盘失败 {steps_path}: {exc}", file=sys.stderr)
+            if args.stage == "place":
+                code = stage_place(args, config, args.date, doc, plan, broker, prices, write=write)
+            elif args.stage == "confirm":
+                code = stage_confirm(args, config, args.date, doc, plan, broker, prices, write=write)
+            elif args.stage == "tail":
+                code = stage_tail(args, config, args.date, doc, plan, broker, prices, write=write)
+            elif args.stage == "summary":
+                trading_days = load_trading_days(Path(args.trade_dates_path))
+                code = stage_summary(args, config, args.date, doc, plan, broker, prices, write=write,
+                                     breaker=breaker, breaker_path=breaker_path,
+                                     trading_days=trading_days)
+            else:
+                code = stage_sell(args, config, args.date, doc, plan, broker, prices, write=write)
+        except StateTransitionError as exc:
+            log(f"[warn] 状态流转失败(不静默): {exc}")
             return 1
-    return code
+
+        if write and json.dumps(doc, ensure_ascii=False, sort_keys=True) != doc_snapshot:
+            try:
+                save_doc(steps_path, doc)
+            except OSError as exc:  # 磁盘写失败必须响亮(不许静默丢状态)
+                print(f"FAIL: steps 落盘失败 {steps_path}: {exc}", file=sys.stderr)
+                return 1
+        return code
+    finally:
+        sim_file_lock.release(lock_handle)
 
 
 def main(argv: list[str] | None = None) -> int:
