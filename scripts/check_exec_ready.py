@@ -17,7 +17,8 @@
                      max_orders_per_day)配置合法。
   3. client_health   券商 URL + Token 配置齐全(仅配置层,不连接)。
   4. rate_limit      合规模块可加载;限速参数在硬上限内(<=15/秒,>=15 需 allow_hf)。
-  5. log_retention   月度归档 + 留存巡检已纳入 exec_audit_*.jsonl。
+  5. log_retention   月度归档 + 留存巡检已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl,
+                     并实测月度券商 IO 文件名(YYYYMM)能被收集解析(防空转覆盖)。
   6. reconcile       对账脚本存在, 公开导出已过滤 stage='reconcile';
                      并真实调用一次 reconcile dry-run(内存空账本烟测)确认 blocking=0、零写入。
                      真实账户数据的 blocking=0 必须在切换演练当日用 live 账本另跑(见 checklist)。
@@ -186,9 +187,27 @@ def check_log_retention(_env) -> tuple[bool, str]:
         bad.append("archive_sim_trade_logs.py 未纳入 exec_broker_io_*.jsonl")
     if "exec_broker_io_*.jsonl" not in retention:
         bad.append("check_sim_trade_retention.py 未纳入 exec_broker_io_*.jsonl")
+    # 批 7 返修:光看源码里出现 glob 字符串会「假覆盖」——实测走一遍真实月度文件名
+    # (exec_broker_io_YYYYMM.jsonl)的收集路径,确认 collect_evidence 真能解析出月份,
+    # 否则覆盖恒空(用 DATE_RE 8 位解析不到 6 位月份)。临时目录一次性,不碰 DB/审计/状态。
+    import tempfile
+
+    import check_sim_trade_retention as _ret
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "data" / "logs"
+            logs.mkdir(parents=True)
+            (logs / "exec_broker_io_202611.jsonl").write_text("", encoding="utf-8")
+            (logs / "exec_broker_io_202612.jsonl").write_text("", encoding="utf-8")
+            ev = _ret.collect_evidence(Path(td), skip_r2=True, max_age_days=2, today="20261203")
+        if ev.get("broker_dates") != ["202611", "202612"]:
+            bad.append(f"retention 无法解析月度券商 IO 文件名 exec_broker_io_YYYYMM.jsonl"
+                       f"(实测 broker_dates={ev.get('broker_dates')!r})")
+    except Exception as exc:  # noqa: BLE001 - 解析自检本身失败 = 覆盖不可信
+        bad.append(f"retention 月度日志收集自检异常: {type(exc).__name__}: {exc}")
     if bad:
         return False, "; ".join(bad)
-    return True, "归档/留存已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl(含月份连续性)"
+    return True, "归档/留存已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl(月度实测解析 PASS)"
 
 
 def check_reconcile(_env) -> tuple[bool, str]:

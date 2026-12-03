@@ -107,6 +107,45 @@ def test_broker_io_absent_is_not_failure():
     assert any("exec_broker_io 日志: 无" in line for line in ok), ok
 
 
+def test_collect_evidence_parses_real_monthly_broker_files(tmp_path):
+    """批 7 返修:真实月粒度文件名 `exec_broker_io_YYYYMM.jsonl` 必须被收集解析。
+
+    修前 `_log_dates` 用 \\d{8} 解析 6 位月份恒返回 [],导致 broker 覆盖为空转;
+    本用例直接放真实文件名 + 走 collect_evidence,不经 judge 合成 dates 绕过。
+    """
+    logs = tmp_path / "data" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "exec_broker_io_202611.jsonl").write_text("", encoding="utf-8")
+    (logs / "exec_broker_io_202612.jsonl").write_text("", encoding="utf-8")
+    ev = ret.collect_evidence(tmp_path, skip_r2=True, max_age_days=2, today=TODAY)
+    assert ev["broker_dates"] == ["202611", "202612"], ev["broker_dates"]
+
+
+def test_real_monthly_broker_files_detect_gap_end_to_end(tmp_path):
+    """真实文件名 202609/202611(缺 202610)→ collect_evidence → judge 必须判缺月 FAIL。"""
+    logs = tmp_path / "data" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "exec_broker_io_202609.jsonl").write_text("", encoding="utf-8")
+    (logs / "exec_broker_io_202611.jsonl").write_text("", encoding="utf-8")
+    ev = ret.collect_evidence(tmp_path, skip_r2=True, max_age_days=2, today=TODAY)
+    rc, _ok, fails = ret.judge(ev)
+    assert rc == 1
+    assert any("exec_broker_io 日志 月份断档" in f and "202610" in f for f in fails), fails
+
+
+def test_real_monthly_broker_files_detect_stop_end_to_end(tmp_path):
+    """真实文件名 202601/202602(today=20261203)→ judge 必须判券商 IO 日志停写 FAIL。"""
+    logs = tmp_path / "data" / "logs"
+    logs.mkdir(parents=True)
+    (logs / "exec_broker_io_202601.jsonl").write_text("", encoding="utf-8")
+    (logs / "exec_broker_io_202602.jsonl").write_text("", encoding="utf-8")
+    ev = ret.collect_evidence(tmp_path, skip_r2=True, max_age_days=2, today=TODAY)
+    rc, _ok, fails = ret.judge(ev)
+    assert rc == 1
+    assert any("exec_broker_io 日志 最新日志月 202602 落后于上一自然月 202611" in f
+               for f in fails), fails
+
+
 def test_no_audit_key_keeps_legacy_behavior():
     rc, ok, fails = ret.judge(_ev())
     assert rc == 0 and not fails and len(ok) == 3

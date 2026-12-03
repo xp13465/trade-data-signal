@@ -60,6 +60,9 @@ TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill",
           "sim_trade_event", "sim_trade_trigger")
 DEFAULT_MAX_AGE_DAYS = 2
 DATE_RE = re.compile(r"(\d{8})")
+# 券商 IO 日志是**月粒度** `exec_broker_io_YYYYMM.jsonl`(broker/io_log.py:path_for 用 %Y%m),
+# 必须用 6 位月份正则单独解析;用 DATE_RE(\d{8}) 会一个都匹配不到 ⇒ 覆盖恒空(批7返修)。
+MONTH_RE = re.compile(r"_(\d{6})\.jsonl$")
 BACKUP_DATE_RE = re.compile(r"sim_trade_(\d{8})_\d{4,6}\.db$")
 
 
@@ -73,16 +76,31 @@ def _counts(db_path: Path) -> dict[str, int | None]:
         con.close()
 
 
-def _log_dates(log_dir: Path, patterns: tuple[str, ...] = ("sim_trade_*.jsonl",)) -> list[str]:
-    """按文件族收集日志日期(模拟交易日志与执行合规审计**分开判**,防互相掩盖断档)。"""
+def _parse_log_name(name: str, *, month_granularity: bool = False) -> str | None:
+    """从日志文件名解析日期:日粒度族取 YYYYMMDD,月粒度族(券商 IO)取 YYYYMM。
+
+    抽成独立纯函数,readiness(check_exec_ready)可对真实文件名直接实测,
+    不再靠「源码里出现 glob 字符串」假 PASS(批7返修)。
+    """
+    rx = MONTH_RE if month_granularity else DATE_RE
+    m = rx.search(name)
+    return m.group(1) if m else None
+
+
+def _log_dates(log_dir: Path, patterns: tuple[str, ...] = ("sim_trade_*.jsonl",),
+               *, month_granularity: bool = False) -> list[str]:
+    """按文件族收集日志日期(模拟交易日志与执行合规审计**分开判**,防互相掩盖断档)。
+
+    month_granularity=True 用于券商 IO 月粒度文件(`exec_broker_io_YYYYMM.jsonl`)。
+    """
     dates = []
     if not log_dir.is_dir():
         return dates
     paths = [p for pat in patterns for p in log_dir.glob(pat)]
     for p in paths:
-        m = DATE_RE.search(p.name)
-        if m:
-            dates.append(m.group(1))
+        token = _parse_log_name(p.name, month_granularity=month_granularity)
+        if token:
+            dates.append(token)
     return sorted(set(dates))
 
 
@@ -104,7 +122,7 @@ def _log_layer(dates: list[str], today: str | None, label: str) -> tuple[int, li
             fails.append(f"{label} 最新日志月 {stale[0]} 落后于上一自然月 {stale[1]}"
                          f"(日志停写? 最新一条 {dates[-1]})")
         return 1, [], fails
-    return 0, [f"{label} 月份连续: {dates[0][:6]}~{dates[-1][:6]}({len(dates)} 天)"], []
+    return 0, [f"{label} 月份连续: {dates[0][:6]}~{dates[-1][:6]}({len(dates)} 条)"], []
 
 
 def _newest_backup(backup_dir: Path) -> tuple[Path | None, str | None]:
@@ -240,7 +258,8 @@ def collect_evidence(repo: Path, *, skip_r2: bool, max_age_days: int, today: str
           "live_counts": {}, "backup_counts": {}, "backup_file": None,
           "log_dates": _log_dates(log_dir, ("sim_trade_*.jsonl",)),
           "audit_dates": _log_dates(log_dir, ("exec_audit_*.jsonl",)),
-          "broker_dates": _log_dates(log_dir, ("exec_broker_io_*.jsonl",)),
+          "broker_dates": _log_dates(log_dir, ("exec_broker_io_*.jsonl",),
+                                     month_granularity=True),
           "r2_keys": None, "r2_error": None}
     if ev["db_present"]:
         ev["live_counts"] = _counts(db_path)
