@@ -1,9 +1,27 @@
-# 自动执行器 / 到期提醒 systemd 单元样本(批 3b 建立,批 6 补安装清单;**仍未安装**)
+# 自动执行器 / 到期提醒 systemd 单元样本(批 3b 建立,批 6 补安装清单;**2026-12-04 00:00 已安装**)
 
-> 用途:批 3b 只产出样本与安装步骤,供主控验收后单独走 ops 步骤安装。
-> **本批红线**:不装生产 timer、不接真实券商客户端、不发真实通知;`data/auto_exec.json`
-> `enabled` 默认 false,AUTO_EXEC 未启用时执行器只打印将执行动作(零写入/零下单)。
+> 用途:批 3b 产出样本与安装步骤;**2026-12-04 00:00 已在云上安装**(安装实况见 §0.0,
+> 本节以下 §0.1/§3/§4/§5 的「未安装/未执行/不装」描述为安装前历史状态,现已被 §0.0 覆盖)。
+> **红线(安装期仍守)**:不接真实券商客户端、不发真实通知;`data/auto_exec.json`
+> `enabled` 保持 false,AUTO_EXEC 未启用时执行器只打印将执行动作(零写入/零下单)。
 > 生产定时任务全在云上 systemd timer,本地 mac 不跑定时任务(见 CLAUDE.md §14)。
+
+## 0.0 安装实况(2026-12-04 00:00,云上实测)
+
+- **已安装 7 个 timer**(均 enable + active,service 未启动):
+  `place` 09:15 / `confirm` 09:26 / `tail` 14:55 / `sell` 14:56 / `summary` 15:05 /
+  `trade-sim-reconcile` 23:05(mock 对账)/ `trade-sell-due-reminder` 14:50。
+- **AUTO_EXEC=false**:`data/auto_exec.json` 的 `enabled` 为 false;干跑实测 rc=0、
+  只输出「将执行动作」,执行前后关键文件 sha256 无变化。
+- **service 未启动**:7 个 service 全部 inactive/dead,`ExecMainStartTimestamp=n/a`,
+  `journalctl --since 23:45` 对这 7 个 unit 为 `-- No entries --`。
+- **注意①(时点重叠,启用前须重评)**:`confirm` 09:26 与既有 `trade-nextday-gap-check.timer`
+  同点;`tail` 14:55 与既有 `trade-sim-trade-sell-order.timer` 同点。当前 AUTO_EXEC=false
+  零写入无实际冲突;**切 `enabled=true` 前须重新评估这两处重叠**(尤其 14:55 的 steps/DB 写)。
+- **注意②(「零写」须按行/按文件区分)**:`nextday_reconcile.py --dry-run` 的**数据行零写成立**
+  (无 reconcile 行入库),但 `db.init_db()` 内部的 DROP/CREATE VIEW + commit 会重写 DB 文件页,
+  实测 `sim_trade.db` sha256 由 `cf10d3a5…` 变 `15647c9a…`(mtime=运行时刻)。
+  故文档里的「--dry-run 零写」按**数据行**口径成立,按**文件字节**不完全成立。
 >
 > 路径按云上真实布局(2026-12-03 审查只读实测):
 > - 数据根 / WorkingDirectory:`/home/ubuntu/code/trade-data`
