@@ -128,6 +128,16 @@ def idem_key(date: str, etf: str, seq: int) -> str:
     return f"{date}-{etf}-{seq}"
 
 
+def sell_idem_key(date: str, etf: str, seq: int, row_date: str, sell_date: str) -> str:
+    """卖出幂等键:在 date+etf+seq 基础上纳入卖出行身份(买行日期+到期日)。
+
+    复审 N1a:同一跑批可能同时处理同 etf 的多条过期卖出行,若只按 date+etf+seq 作键,
+    券商按同键幂等会一笔真实成交返回给多行(或真实券商不幂等时重复卖)。加入行身份后
+    每行键唯一;同一条行重复执行(同日重跑)仍复用同一键,保持幂等。
+    """
+    return f"{date}-{etf}-{seq}-{row_date}-{sell_date}"
+
+
 def shares_planned(amount: float, price: float) -> int:
     """100 份整数倍向下取整(PRD §6.6:金额÷昨收 向下取整到 100 份)。"""
     if not price or price <= 0 or not amount:
@@ -764,22 +774,21 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             if not write:
                 log("[decision C2] DRY_RUN 将撤单并市价兜底(零写入)")
                 continue
-            cancel_ok = False
             if entrust_no:
-                try:
-                    res = broker.cancel_entrust(str(entrust_no))
-                    cancel_ok = str(getattr(res, "status", "")) != "rejected"
-                    if not cancel_ok:
-                        log(f"[decision C2] 撤单失败 {getattr(res, 'reject_reason', '')} → failed")
-                except Exception as exc:
-                    log(f"[decision C2] 撤单异常 {exc} → failed")
+                # 复审 N2b:正常 C2 撤单失败与「风控拒单先撤」同根因 —— 原委托可能仍存活,
+                # 不能直接标 failed(孤儿单会在券商侧继续成交);统一写 cancel_failed 待对账。
+                cancel_ok, cancel_detail = _cancel_live_entrust(broker, entrust_no)
             else:
-                cancel_ok = True  # 无委托号(未真正挂出)直接市价兜底
+                cancel_ok, cancel_detail = True, ""  # 无委托号(未真正挂出)直接市价兜底
                 log("[decision C2] 无委托号,直接市价兜底")
             if not cancel_ok:
-                _mark_step(doc, active, "failed", note="14:55 撤单失败", stage="tail")
-                if step3 is not None:
-                    _mark_step(doc, step3, "skipped", note="撤单失败", stage="tail")
+                log(f"[decision C2] **撤单失败** {cancel_detail} → cancel_failed(待 3b 对账);"
+                    f"不继续市价兜底")
+                _mark_step(doc, active, "cancel_failed",
+                           note=f"14:55 撤单失败: {cancel_detail}(待对账)", stage="tail")
+                if step3 is not None and step3 is not active and step3.get("status") == "pending":
+                    _mark_step(doc, step3, "skipped",
+                               note=f"尾盘兜底撤单失败: {cancel_detail}(待对账)", stage="tail")
                 updated += 1
                 continue
 
@@ -889,11 +898,14 @@ def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool
 # ---------------------------------------------------------------- stage: sell
 def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -> int:
     sold = 0
-    for st in list(doc.get("steps", [])):
-        if not isinstance(st, dict):
-            continue
-        if str(st.get("action") or "") != "sell":
-            continue
+    sell_rows = [st for st in list(doc.get("steps", []))
+                 if isinstance(st, dict) and str(st.get("action") or "") == "sell"]
+    # 复审 N1a:同 etf 多条到期行时优先处理到期日最早的一条;稳定排序保持文档序兜底。
+    sell_rows.sort(key=lambda s: (str(s.get("sell_date") or s.get("date") or ""),
+                                  str(s.get("date") or "")))
+    # 同一跑批同 etf 只允许真正卖一次:记录本批已处理的行身份,后续同 etf 行显式 skipped。
+    handled_etfs: dict[str, str] = {}
+    for st in sell_rows:
         sell_date = str(st.get("sell_date") or st.get("date") or "")
         if not sell_date or sell_date > str(today):
             continue  # 未到期(含未来日期)
@@ -904,6 +916,16 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
             log(f"[decision D] {st.get('etf_code')} 已终态({status}) → 无事")
             continue
         etf = str(st.get("etf_code") or "")
+        row_identity = f"date={st.get('date')}/sell_date={sell_date}"
+        if etf in handled_etfs:
+            log(f"[decision D] {etf} 同一跑批已由 {handled_etfs[etf]} 行处理 → 本行 skipped"
+                f"(同 etf 只卖一次,防一卖多记)")
+            if write:
+                _mark_step(doc, st, "skipped",
+                           note=f"同一跑批同 etf 已由 {handled_etfs[etf]} 行卖出/处理,本行跳过",
+                           stage="sell")
+            continue
+        handled_etfs[etf] = row_identity
         if status != "pending" or sell_date < str(today):
             log(f"[decision D] {etf} 卖出到期({sell_date})未完成 status={status} → 继续卖")
         log(f"[decision D] 到 A 模式到期日({today}) {etf} → 市价卖出")
@@ -947,10 +969,11 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
         last_order = None
         failed_reason = ""
         submitted = False
+        base_key = sell_idem_key(str(today), etf, 5, str(st.get("date") or sell_date), sell_date)
         for attempt in range(1, 4):
             if remaining <= 0:
                 break
-            key = idem_key(today, etf, 5) if attempt == 1 else f"{idem_key(today, etf, 5)}-s{attempt}"
+            key = base_key if attempt == 1 else f"{base_key}-s{attempt}"
             try:
                 order = broker.market_sell(etf, remaining, client_order_id=key)
             except Exception as exc:
@@ -958,13 +981,13 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
                 log(f"[decision D] 第{attempt}笔卖出异常 {exc}")
                 break
             last_order = order
-            status = str(getattr(order, "status", "") or "")
-            log(f"[decision D] 卖出 第{attempt}笔 {status} "
+            order_status = str(getattr(order, "status", "") or "")
+            log(f"[decision D] 卖出 第{attempt}笔 {order_status} "
                 f"filled={order.filled_amount}@{order.filled_price} 剩余={remaining}")
-            if status == "rejected":
+            if order_status == "rejected":
                 failed_reason = f"卖出拒单: {getattr(order, 'reject_reason', '') or order.message}"
                 break
-            if status == "submitted":
+            if order_status == "submitted":
                 submitted = True
                 failed_reason = "市价卖出未成交(可能跌停/流动性不足)"
                 break
@@ -982,9 +1005,14 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
                        extra={"entrust_no": getattr(last_order, "entrust_no", None)}, stage="sell")
             sold += 1
         elif submitted:
-            log(f"[decision D] {failed_reason} → submitted(次日继续)")
-            _mark_step(doc, st, "submitted", note=f"{failed_reason},次日继续卖",
-                       extra={"entrust_no": getattr(last_order, "entrust_no", None)}, stage="sell")
+            log(f"[decision D] {failed_reason} → 次日继续卖")
+            if status in ("partial", "partial_filled"):
+                # partial 已是「部分成交」语义:倒退到 submitted 是非法流转;保持原状态,
+                # 下一日仍在可执行集合,继续卖剩余份额(复审 N1-partial)。
+                log(f"[decision D] {etf} 保持 {status},次日继续卖剩余")
+            else:
+                _mark_step(doc, st, "submitted", note=f"{failed_reason},次日继续卖",
+                           extra={"entrust_no": getattr(last_order, "entrust_no", None)}, stage="sell")
         else:
             reason = failed_reason or f"市价卖出未完成: 剩余 {remaining} 份"
             if total_shares > 0:

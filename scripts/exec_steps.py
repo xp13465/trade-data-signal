@@ -11,6 +11,9 @@
 状态机(PRD §6.3):
     pending / submitted / filled / partial_filled / cancelled / tailback / skipped / done / failed
     cancel_failed(2026-12-03 复审 N2):风控拒单后撤原委托失败 → 待对账处理(3b 接住)
+    partial(2026-12-03 复审 N1-partial):真实券商 Entrust 状态族里的「部分成交」写法;
+        本模块统一归一到 canonical ``partial_filled``(见 ``STATUS_ALIASES``),同时保留
+        同名流转白名单,供未经 ``load_doc`` 归一的历史文档/手动工具安全流转。
 """
 from __future__ import annotations
 
@@ -23,16 +26,29 @@ from typing import Any, Iterable, Mapping
 
 STATUS_TEXT: dict[str, str] = {
     "pending": "待执行", "submitted": "已挂单", "filled": "已成交",
-    "partial_filled": "部分成交", "cancelled": "已撤销", "tailback": "已兜底",
+    "partial_filled": "部分成交", "partial": "部分成交(兼容)",
+    "cancelled": "已撤销", "tailback": "已兜底",
     "skipped": "已跳过", "done": "已完成", "failed": "执行失败",
     "cancel_failed": "撤单失败(待对账)",
 }
+
+# 状态别名(2026-12-03 复审 N1-partial):真实券商/历史文档可能写 ``partial``;
+# 语义与 canonical ``partial_filled`` 完全一致,读写统一归一到后者。
+STATUS_ALIASES: dict[str, str] = {"partial": "partial_filled"}
+
+
+def canonical_status(status: Any) -> str:
+    """把状态别名归一到 canonical 名字(未知状态原样返回,不吞掉)。"""
+    text = str(status or "")
+    return STATUS_ALIASES.get(text, text)
 
 # 允许流转白名单(§6.3 状态机); 空集 = 终态。
 TRANSITIONS: dict[str, set[str]] = {
     "pending": {"submitted", "skipped"},
     "submitted": {"filled", "partial_filled", "cancelled", "skipped", "failed", "cancel_failed"},
-    "partial_filled": {"filled", "cancelled", "tailback", "skipped", "cancel_failed"},
+    "partial_filled": {"filled", "cancelled", "tailback", "skipped", "failed", "cancel_failed"},
+    # partial 与 partial_filled 同语义(别名):保留同名白名单,防未经 load_doc 归一的历史行非法流转。
+    "partial": {"filled", "cancelled", "tailback", "skipped", "failed", "cancel_failed"},
     "cancelled": {"tailback", "skipped", "failed"},
     "tailback": {"done", "failed"},
     "filled": {"done"},
@@ -172,6 +188,11 @@ def load_doc(path: str | Path) -> dict[str, Any]:
     for st in doc["steps"]:
         if isinstance(st, dict) and st.get("date") is None and doc_date:
             st["date"] = doc_date
+        if isinstance(st, dict) and str(st.get("status") or "") in STATUS_ALIASES:
+            # N1-partial:别名归一(canonical 化)。同一语义状态,不是一次流转,故不写 _history;
+            # 下次落盘即以 canonical 名字持久化。
+            st["status"] = canonical_status(st.get("status"))
+            st["status_text"] = STATUS_TEXT.get(st["status"], st["status"])
     return doc
 
 

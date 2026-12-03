@@ -650,6 +650,94 @@ def test_sell_filled_not_sold_twice(tmp_path, capsys):
     assert _order_count(env) == orders_after_first  # 不重复卖
 
 
+# ---------------- N1a(复审第三轮):同 etf 多行过期只卖一次 + 键含行身份 ----------------
+def _two_overdue_sell_rows():
+    """同 etf、同买行日期/seq,两条不同 sell_date 的过期卖出行(复审 N1a 探针形态)。"""
+    rows = _steps()
+    return rows[:-1] + [rows[-1], dict(rows[-1], sell_date="20261002")]
+
+
+def _sell_rows(env):
+    return [s for s in env.doc()["steps"] if s.get("action") == "sell"]
+
+
+def _sell_orders(env):
+    state = json.loads(env.mock_state.read_text(encoding="utf-8"))
+    return [o for o in state["orders"] if o.get("side") == "sell"]
+
+
+def test_sell_same_etf_multiple_overdue_rows_only_sells_once(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open", step_rows=_two_overdue_sell_rows())
+    assert env.run("place") == 0  # 建立 8900 份持仓
+    capsys.readouterr()
+    assert env.run("sell", date="20261203") == 0
+    out = capsys.readouterr().out
+    assert "同一跑批" in out  # 第二行显式跳过
+    # 券商侧只有 1 笔卖单,幂等键含卖出行身份(买行日期+到期日)
+    sells = _sell_orders(env)
+    assert len(sells) == 1
+    assert sells[0]["client_order_id"] == nex.sell_idem_key("20261203", ETF, 5, DATE, SELL_DATE)
+    # 到期日最早的一行成交,另一行 skipped,绝不双记 actual_shares
+    by_date = {s["sell_date"]: s for s in _sell_rows(env)}
+    assert by_date[SELL_DATE]["status"] == "filled"
+    assert by_date[SELL_DATE]["actual_shares"] == 8900
+    assert by_date["20261002"]["status"] == "skipped"
+    assert by_date["20261002"].get("actual_shares") in (None, 0)
+    assert "sold=1" in out
+
+
+# ---------------- N1-partial(复审第三轮):partial 别名可写回 ----------------
+def _rows_with_sell_status(status):
+    rows = _steps()
+    rows[-1] = dict(rows[-1], status=status)
+    return rows
+
+
+def test_load_doc_normalizes_partial_alias(tmp_path):
+    path = tmp_path / "steps.json"
+    path.write_text(json.dumps({"schema_version": "v1", "steps": [
+        {"date": DATE, "seq": 5, "action": "sell", "status": "partial"}]}), encoding="utf-8")
+    st = load_doc(path)["steps"][0]
+    assert st["status"] == "partial_filled"  # alias 归一(canonical)
+    assert st["status_text"] == "部分成交"
+
+
+def test_sell_partial_status_writes_back_filled(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open", step_rows=_rows_with_sell_status("partial"))
+    assert env.run("place") == 0
+    capsys.readouterr()
+    assert env.run("sell", date=SELL_DATE) == 0
+    out = capsys.readouterr().out
+    assert "非法流转" not in out  # 状态机认识 partial(别名),不再卡死
+    sell = _sell_rows(env)[0]
+    assert sell["status"] == "filled"
+    assert sell["status_text"] == "已成交"
+    assert sell["actual_shares"] == 8900
+    assert sell["actual_price"]
+    assert any(e.get("etf") == ETF and e.get("to") == "filled" for e in env.doc()["events"])
+
+
+def test_sell_partial_status_next_day_continues(tmp_path, capsys):
+    env = Env(tmp_path, scenario="low_open", step_rows=_rows_with_sell_status("partial"))
+    assert env.run("place") == 0
+    capsys.readouterr()
+    assert env.run("sell", date="20260921") == 0  # 到期日已过,partial 行次日续卖
+    out = capsys.readouterr().out
+    assert "未完成 status=partial_filled" in out and "继续卖" in out
+    assert _sell_rows(env)[0]["status"] == "filled"
+
+
+def test_sell_partial_unfilled_keeps_status_without_illegal_transition(tmp_path, capsys, monkeypatch):
+    env = Env(tmp_path, scenario="low_open", step_rows=_rows_with_sell_status("partial"))
+    assert env.run("place") == 0
+    capsys.readouterr()
+    monkeypatch.setattr(nex, "build_broker", lambda args, config: _SubmittedSellBroker())
+    assert env.run("sell", date="20260921") == 0
+    out = capsys.readouterr().out
+    assert "非法流转" not in out
+    assert _sell_rows(env)[0]["status"] == "partial_filled"  # 不倒退到 submitted,次日仍可执行
+
+
 # ---------------- N2(复审):tail 风控拒单先撤原委托 ----------------
 class _CancelFailBroker:
     """撤单通道异常的最小包装:验证拒单 + 撤单失败 → cancel_failed。"""
@@ -701,6 +789,27 @@ def test_tail_risk_reject_cancel_failure_marks_cancel_failed(tmp_path, capsys, m
     assert st["status"] == "cancel_failed"
     assert "撤单通道异常" in st["remark"]
     assert env.step(3)["status"] == "skipped"  # 尾盘兜底跳过,待对账
+
+
+def test_tail_normal_cancel_failure_marks_cancel_failed_no_fallback(tmp_path, capsys, monkeypatch):
+    """复审 N2b:正常 C2(风控通过)撤单失败也必须写 cancel_failed,不继续市价兜底。"""
+    env = Env(tmp_path, scenario="high_open_no_pullback")
+    original = nex.build_broker
+    monkeypatch.setattr(nex, "build_broker",
+                        lambda args, config: _CancelFailBroker(original(args, config)))
+    assert env.run("place") == 0  # 限价单挂出 submitted
+    capsys.readouterr()
+    assert env.run("tail") == 0
+    out = capsys.readouterr().out
+    assert "撤单失败" in out and "cancel_failed" in out and "不继续市价兜底" in out
+    st = env.step(1)
+    assert st["status"] == "cancel_failed"
+    assert "14:55 撤单失败" in st["remark"] and "撤单通道异常" in st["remark"]
+    assert env.step(3)["status"] == "skipped"
+    # 没有市价兜底单;券商侧原委托仍 submitted(孤儿单如实保留,待 3b 对账)
+    assert _order_count(env) == 1
+    state = json.loads(env.mock_state.read_text(encoding="utf-8"))
+    assert state["orders"][0]["status"] == "submitted"
 
 
 # ---------------- N3(复审):重试复用同一幂等键 + 已受理不重发 ----------------
