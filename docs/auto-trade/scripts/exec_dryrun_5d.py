@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -51,7 +52,7 @@ CASES = [
     ("20261027", "510300", "high_open_pullback", "高开回落,限价单按昨收成交", None),
     ("20261028", "510300", "high_open_no_pullback", "高开不回落,14:55 撤单市价兜底", None),
     ("20261029", "510300", "low_open", "低开,按开盘价成交", None),
-    ("20261104", "510500", "partial_fill", "首笔部分成交 900 份,尾盘补齐", "half"),
+    ("20261104", "510500", "partial_fill", "首笔部分成交 700 份,尾盘补齐", "half"),
 ]
 
 
@@ -145,6 +146,15 @@ def _build_case_files(case, workdir: Path, etf_db: Path) -> dict:
     }
 
 
+def _force_notify_off() -> None:
+    """F3(批 6 审查): 演练强制关闭真实告警, 不依赖调用环境。
+
+    演练若在 EXEC_ALERTS_ENABLED=1 的外壳/环境里跑, exec_alerts 会走 notify.py 真发。
+    双保险: ①清掉环境变量 ②每阶段固定传 --notify-dry-run(见 _run_stages)。
+    """
+    os.environ.pop("EXEC_ALERTS_ENABLED", None)
+
+
 def _run_stages(ctx: dict, trade_dates: Path) -> dict:
     files = ctx["files"]
     day, code, scenario = ctx["day"], ctx["code"], ctx["scenario"]
@@ -162,7 +172,8 @@ def _run_stages(ctx: dict, trade_dates: Path) -> dict:
             "--mock-state-path", str(files["mock_state"]),
             "--prices-json", str(files["prices"]),
             "--trade-dates-path", str(trade_dates),
-            # 告警默认关闭(EXEC_ALERTS_ENABLED 未开):只打印 [alert][off],不触达 notify 子进程。
+            # 演练强制打桩告警: 不依赖外部环境变量, 任何阶段都不会触达 notify 子进程。
+            "--notify-dry-run",
         ]
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -266,6 +277,7 @@ def main(argv=None) -> int:
     ap.add_argument("--json-out", default=None, help="演练结果 JSON 落盘路径(可选)")
     args = ap.parse_args(argv)
 
+    _force_notify_off()  # 红线: 演练零真发通知(不依赖外部环境变量)
     workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="sim-dryrun-5d-"))
     workdir.mkdir(parents=True, exist_ok=True)
     dr = data_root()

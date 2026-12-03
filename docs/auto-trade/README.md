@@ -13,7 +13,7 @@
 | 对账(reconcile) | 已实现,**未接真实券商/timer** | `scripts/nextday_reconcile.py`;`exec-reconcile-compliance-ops.md` |
 | 执行合规(compliance) | 已实现(代码侧护栏),**未接真实券商** | `scripts/exec_compliance.py`;`exec-reconcile-compliance-ops.md` |
 | 执行器 timer | **仅样本,未安装** | `executor-systemd-sample.md` |
-| mock 5 日全链演练 | 已完成(真实历史日回放) | `exec_dryrun-report.md`;`scripts/exec_dryrun_5d.py` |
+| mock 5 日全链演练 | 已完成(真实历史日回放) | `exec-dryrun-report.md`;`docs/auto-trade/scripts/exec_dryrun_5d.py` |
 
 ## 文档
 
@@ -39,6 +39,18 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 冻结表 top1 + _ai_macro_hit_filters ∩ S06 基座), 数据就绪 gate 防误导空计划(etf_daily<T → exit 2)。
 详见方案A设计 `nextday-plan-signal-daily-design-20260910.md`, 旧 v0 实施报告
 `nextday-plan-backend-implement-20260910.md` 仅留档历史。
+
+### K>1 与执行器风控(实验档,云上默认 K=1)
+
+- 生成器 `--k N`(N>1)每档独立 1 万元,计划条目带 `k_cap/k_rank`;同一 ETF 被多个信号
+  选中时按 `etf_code` 去重(只留排序最优一档,空位由后续不同标的递补)。
+- 执行器聚合口径:**每档 = 一笔独立委托**。`daily_amount_cap` 按**单档金额**校验;
+  `max_orders_per_day` 必须 ≥ K,否则第 K+1 档起必被风控规则②拒绝 → 只成交前几档,
+  计划/账本静默不一致。
+- `stage_place` 启动时校验 K>1 计划与配置一致,不匹配直接 fail-closed(exit 2),
+  提示按 `max_orders_per_day>=K` / `daily_amount_cap>=单档金额` 调整,或改回 K=1 计划。
+- K>1 非 `--dry-run` 运行生成器需显式加 `--allow-experimental`(会真实落盘两树
+  static-site、上传 R2 并发送通知,防误发布)。
 
 ## 脚本(scripts/)
 

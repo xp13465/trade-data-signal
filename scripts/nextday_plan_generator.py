@@ -1337,9 +1337,17 @@ def main():
     ap.add_argument("--k", type=int, default=K,
                     help=f"每日保留标的数(默认 {K};K>1 为实验档,计划输出多项并带 k_cap/k_rank,"
                          "云上默认仍 K=1)")
+    ap.add_argument("--allow-experimental", action="store_true",
+                    help="确认运行 K>1 实验档: 非 --dry-run 的 K>1 会真实落盘两树/R2/通知,"
+                         "必须显式加此开关(防误发布)")
     args = ap.parse_args()
     if args.k < 1:
         ap.error(f"--k 必须是 >=1 的整数,收到 {args.k}")
+    if args.k > 1 and not args.dry_run and not args.allow_experimental:
+        # 批 6 审查低分项(实验闸): K>1 非 dry-run 会走正常发布路径(data/两树 static-site/
+        # R2/通知), 云上账本 timer 会消费; 防误发布必须显式 --allow-experimental。
+        ap.error("--k>1 为实验档: 非 --dry-run 会真实落盘两树 static-site、上传 R2 并发送通知,"
+                 " 需显式加 --allow-experimental 确认后再跑")
 
     T = args.date or _today()
     capture_identity(session_date=T)

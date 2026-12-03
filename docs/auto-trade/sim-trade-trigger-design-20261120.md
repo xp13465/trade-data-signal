@@ -218,6 +218,10 @@ trade-sim-trade-{signal,buy-fill,sell-order,settle}.timer`)+ 不合并新代码�
 4. ~~**K>1 扩展待办**~~ **已收口(2026-12-03 批 6 G3)**:生成器增 `--k`(默认 1,K>1 计划输出多项并带
    `k_cap/k_rank`);signal supersede 在 K>1 时按 `(etf_code OR k_rank)` 各档独立、两标的互不顶替,K=1 保持
    原行为;新增 `scripts/tests/test_sim_trade_k_gt_1.py`(K=2 两 signal/两 fill/互不 supersede)。云上仍默认 K=1。
+   **审查差集收口(同日)**:①生成器 K>1 按 `etf_code` 去重(同 ETF 多信号只留排序最优一档,空位递补),
+   防同标的两次 selected 被 supersede 互顶;②执行器 `stage_place` 校验 K>1 与风控上限(每档一笔独立委托,
+   `max_orders_per_day>=K`、`daily_amount_cap>=单档金额`),不匹配 fail-closed exit 2;③K>1 非 `--dry-run`
+   生成器需显式 `--allow-experimental`(防误发布两树/R2/通知)。见 README「K>1 与执行器风控」。
 
 ## 10. 展示层:admin 私有工作台「模拟交易」tab(2026-11-21)
 
