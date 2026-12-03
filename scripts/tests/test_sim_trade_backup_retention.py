@@ -93,6 +93,20 @@ def test_audit_gap_fails_separately():
     assert rc == 1 and any("exec_audit 日志 月份断档" in f and "202611" in f for f in fails)
 
 
+def test_broker_io_gap_fails_separately():
+    """批 7:券商 IO 日志族单独判缺月,不能被模拟交易/审计日志的日期并集掩盖。"""
+    rc, _ok, fails = ret.judge(_ev(broker_dates=["20261031", "20261201"]))
+    assert rc == 1
+    assert any("exec_broker_io 日志 月份断档" in f and "202611" in f for f in fails), fails
+
+
+def test_broker_io_absent_is_not_failure():
+    """从未产生券商 IO 日志(新功能首日/长期未跑)记「无」,不误报断档。"""
+    rc, ok, fails = ret.judge(_ev(broker_dates=[]))
+    assert rc == 0 and not fails
+    assert any("exec_broker_io 日志: 无" in line for line in ok), ok
+
+
 def test_no_audit_key_keeps_legacy_behavior():
     rc, ok, fails = ret.judge(_ev())
     assert rc == 0 and not fails and len(ok) == 3

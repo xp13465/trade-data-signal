@@ -17,6 +17,8 @@
      判绿; 停写同样让 5 年留存断档)。
      **2026-12-03 返修:模拟交易日志与 `exec_audit_*.jsonl` 分开判**——两族日期并集会让
      「模拟交易日志停写」被「审计日志还在写」掩盖;现在各自查缺月/停写,互不兜底。
+     **2026-12-03 批7返修:券商 IO 日志(`exec_broker_io_YYYYMM.jsonl`)同口径补月份连续性**
+     (有日志时查缺月/停写;从未产生记「无,不计断档」)。
   ③ 台账行数单调不减: 最新本地热备 `data/backups/sim_trade_*.db` vs 活库, 5 张表逐表
      `活库 >= 备份`; 备份库比活库多 = 本地丢数据/回滚过, FAIL。无任何本地热备 = FAIL「无备份」。
      语义边界: 只证明「自最近一次热备以来没有变少」, 不是跨全历史的单调证明(历史单调由
@@ -189,6 +191,17 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
             rc_audit, audit_ok, audit_fails = _log_layer(audit_dates, today, "exec_audit 日志")
             ok.extend(audit_ok)
             fails.extend(audit_fails)
+    # 批 7 返修:券商 IO 日志同口径月份连续性(缺失键=兼容旧证据,不判;[] = 尚未产生)。
+    broker_dates = ev.get("broker_dates")
+    rc_broker = 0
+    if broker_dates is not None:
+        if not broker_dates:
+            ok.append("exec_broker_io 日志: 无(尚未产生,不计为断档)")
+        else:
+            rc_broker, broker_ok, broker_fails = _log_layer(
+                broker_dates, today, "exec_broker_io 日志")
+            ok.extend(broker_ok)
+            fails.extend(broker_fails)
     # ③ 行数单调
     live, backup = ev.get("live_counts"), ev.get("backup_counts")
     if not ev.get("db_present"):
@@ -214,7 +227,7 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
             rc_cnt = 0
     # 退出码优先级: 确定性失败(1) > 无法判定(2) > 通过(0)。
     # 一层 FAIL + 另一层未知时必须报 1(确有缺失), 不能让「未知」把已知失败盖掉。
-    layers = [rc_r2, rc_log, rc_audit, rc_cnt]
+    layers = [rc_r2, rc_log, rc_audit, rc_broker, rc_cnt]
     rc = 1 if 1 in layers else (2 if 2 in layers else 0)
     return rc, ok, fails
 
@@ -227,6 +240,7 @@ def collect_evidence(repo: Path, *, skip_r2: bool, max_age_days: int, today: str
           "live_counts": {}, "backup_counts": {}, "backup_file": None,
           "log_dates": _log_dates(log_dir, ("sim_trade_*.jsonl",)),
           "audit_dates": _log_dates(log_dir, ("exec_audit_*.jsonl",)),
+          "broker_dates": _log_dates(log_dir, ("exec_broker_io_*.jsonl",)),
           "r2_keys": None, "r2_error": None}
     if ev["db_present"]:
         ev["live_counts"] = _counts(db_path)

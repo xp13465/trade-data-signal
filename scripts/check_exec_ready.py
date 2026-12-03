@@ -181,12 +181,14 @@ def check_log_retention(_env) -> tuple[bool, str]:
         bad.append("archive_sim_trade_logs.py 未纳入 exec_audit_*.jsonl")
     if "exec_audit_*.jsonl" not in retention:
         bad.append("check_sim_trade_retention.py 未纳入 exec_audit_*.jsonl")
-    # 批 7:券商 IO 日志同样属 5 年留存私密面(月度归档覆盖)。
+    # 批 7:券商 IO 日志同样属 5 年留存私密面(月度归档 + 留存连续性)。
     if "exec_broker_io_*.jsonl" not in archive:
         bad.append("archive_sim_trade_logs.py 未纳入 exec_broker_io_*.jsonl")
+    if "exec_broker_io_*.jsonl" not in retention:
+        bad.append("check_sim_trade_retention.py 未纳入 exec_broker_io_*.jsonl")
     if bad:
         return False, "; ".join(bad)
-    return True, "归档/留存已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl"
+    return True, "归档/留存已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl(含月份连续性)"
 
 
 def check_reconcile(_env) -> tuple[bool, str]:
