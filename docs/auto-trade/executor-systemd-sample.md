@@ -48,7 +48,7 @@
 | 2 | 计划/步骤数据就绪 | `ls -l static-site/data/nextday_plan.json auto_trade_steps.json`;22:30 生成成功 | 当日文件存在且日期正确 | 未安装,未核 |
 | 3 | readiness mock 全绿 | `python3 scripts/check_exec_ready.py --mode mock` | rc=0,ready=True | 已有单测;装载前复跑 |
 | 4 | readiness real 缺项 fail-closed | `python3 scripts/check_exec_ready.py --mode real` | rc=2 并列缺项(未接线前必须失败) | 预期 rc=2 |
-| 5 | mock 5 日全链演练 PASS | `exec_dryrun_report.md` §2 命令 | `all_ok=True` | 2026-12-03 PASS |
+| 5 | mock 5 日全链演练 PASS | `exec-dryrun-report.md` §2 命令 | `all_ok=True` | 2026-12-03 PASS |
 | 6 | 总开关默认关 | `data/auto_exec.json` `enabled=false` | 干跑零 order/零写入 | 样本期保持 false |
 | 7 | 卖出划断日持久配置 | 基线报告建议值写入 `sell_cutoff` | 写模式 sell 不缺配置 | 装载前写入 |
 | 8 | 告警默认关闭 / 演练打桩 | `EXEC_ALERTS_ENABLED=0` 或 `--notify-dry-run` | 无真实通知 | 样本保持 0 |
