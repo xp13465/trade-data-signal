@@ -77,7 +77,7 @@
 |---|---|---|
 | 输入域 | 载荷情况：overview 一致 / 数据面变化 / 仅易变字段变化；序列一致 / 序列变化 / 序列产物缺失 / 磁盘缺受管指标 / 磁盘带非受管指标 | 测：纯判定 8 例 + 端到端 DB 改行、仅序列改行；历史回填改变序列 ⇒ deploy（覆盖全历史，不再受 overview 6 个月窗口限制） |
 | 状态组合 | A 真/B 真、A 真/B 假（push 失败）、A 假/B 真、A 假/B 假 | 测：A真B真跳过、A真B假 deploy、A假B真 deploy、A假B假 deploy（隐含） |
-| 时序 | 采集+重算后立即判定；判定与并发 writer 的竞态 | 测：判定只读 DB + overview.json，不写任何产物；采集时间类字段已剔除，时段切换（full→evening）不误判 |
+| 时序 | 采集+重算后立即判定；判定与并发 writer 的竞态 | 测：判定只读 DB + overview.json + a-stock-all.json（判定不只读 overview），不写任何产物；采集时间类字段已剔除，时段切换（full→evening）不误判 |
 | 上下游依赖 | 依赖 `queries.overview` / `fetchers.load_config` / `deploy_fail_state.json` | 测：CI 缺库桩用例；状态文件沿用 `deploy_fail_tracker.py` 现行格式 |
 | 极端值 | 状态文件损坏、overview 大体积（~1.6MB 真产物）、缺失表 | 测：状态损坏 → deploy；空库 overview 可算（缺表降级）；真实镜像只读自检见 §5 |
 | 回退路径 | 判定异常 / 人工补部署 | 测：任何异常 exit 1（deploy）；两个逃生开关各 1 例强推 |
