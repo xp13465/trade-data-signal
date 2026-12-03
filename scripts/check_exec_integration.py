@@ -484,25 +484,53 @@ def run_order_flow(
 
 
 # ---------------------------------------------------------------- 主流程
+def _redact_value(value: Any, secret: str) -> Any:
+    """递归把字符串值里的敏感形态/token 字面量替换掉(报告 data/notes 用)。"""
+    if isinstance(value, dict):
+        return {key: _redact_value(item, secret) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_value(item, secret) for item in value]
+    if isinstance(value, str):
+        return io_log.redact_text(value, [secret])
+    return value
+
+
+def _sanitized_steps(steps: list[Step], secret: str) -> list[dict[str, Any]]:
+    """报告输出前的最后一道脱敏:详情/数据里即便夹带服务端回显的 token 也不落报告。"""
+    out: list[dict[str, Any]] = []
+    for step in steps:
+        item = step.as_dict()
+        item["detail"] = io_log.redact_text(item["detail"], [secret])
+        if "data" in item:
+            item["data"] = _redact_value(item["data"], secret)
+        out.append(item)
+    return out
+
+
 def _emit_report(
     report: dict[str, Any],
     steps: list[Step],
     *,
     json_mode: bool,
     log_file: str | None,
+    secret: str = "",
 ) -> None:
+    clean_steps = _sanitized_steps(steps, secret)
+    payload = dict(report)
+    payload["notes"] = _redact_value(list(report.get("notes") or []), secret)
+    payload["orders"] = _redact_value(report.get("orders") or {}, secret)
     if json_mode:
-        payload = dict(report, steps=[step.as_dict() for step in steps])
+        payload["steps"] = clean_steps
         print(json.dumps(payload, ensure_ascii=False, indent=1))
         return
     print(f"exec_integration mode={report['mode']} ok={report['ok']} "
           f"trace_id={report['trace_id']}")
     print(f"  base_url={report['base_url']} account={report['account'] or '(未指定)'} "
           f"token_env={report['token_env']}")
-    for step in steps:
-        mark = "PASS" if step.ok else "FAIL"
-        print(f"  [{mark}] {step.name:<22} {step.latency_ms:7.1f}ms  {step.detail}")
-    orders = report.get("orders") or {}
+    for step in clean_steps:
+        mark = "PASS" if step["ok"] else "FAIL"
+        print(f"  [{mark}] {step['name']:<22} {step['latency_ms']:7.1f}ms  {step['detail']}")
+    orders = payload.get("orders") or {}
     if orders.get("created") or orders.get("cancelled"):
         print(f"  委托记录: created={orders.get('created')} cancelled={orders.get('cancelled')}")
     if log_file:
@@ -520,11 +548,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         resolved = resolve_args(args)
     except BrokerError as exc:
+        safe_message = io_log.redact_text(
+            exc.message, [str(os.environ.get(token_env_name) or "")])
         if args.json:
-            print(json.dumps({"ok": False, "error_kind": exc.code, "error": exc.message,
+            print(json.dumps({"ok": False, "error_kind": exc.code, "error": safe_message,
                               "steps": []}, ensure_ascii=False, indent=1))
         else:
-            print(f"FAIL 配置: {exc.code}: {exc.message}", file=sys.stderr)
+            print(f"FAIL 配置: {exc.code}: {safe_message}", file=sys.stderr)
         return 2
 
     allow_order = bool(args.allow_order)
@@ -563,8 +593,9 @@ def main(argv: list[str] | None = None) -> int:
 
     def report_note(text: str) -> None:
         """下单前的风险确认必须**当场**打印(不能等报告收尾)。"""
-        notes.append(text)
-        print(text, file=sys.stderr if args.json else sys.stdout, flush=True)
+        safe_text = io_log.redact_text(text, [resolved.token])
+        notes.append(safe_text)
+        print(safe_text, file=sys.stderr if args.json else sys.stdout, flush=True)
 
     mode_label = "allow_order" if allow_order else "read_only"
 
@@ -609,7 +640,8 @@ def main(argv: list[str] | None = None) -> int:
     if logger.resolve_enabled():
         report["log_file"] = str(log_file)
 
-    _emit_report(report, steps, json_mode=bool(args.json), log_file=report["log_file"])
+    _emit_report(report, steps, json_mode=bool(args.json), log_file=report["log_file"],
+                 secret=resolved.token)
     return 0 if ok else 2
 
 

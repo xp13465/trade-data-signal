@@ -36,6 +36,7 @@ import functools
 import inspect
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -59,8 +60,15 @@ _MAX_ITEMS = 20
 _MAX_STR = 1000
 
 _TOKEN_PARTS = (
-    "token", "password", "passwd", "secret", "authorization", "cookie",
+    "token", "password", "passwd", "pwd", "secret", "authorization", "cookie",
     "session", "api_key", "apikey", "private_key", "access_key",
+)
+# 自由文本里的「敏感键=值」形态(token=xxx / my_token=xxx / Authorization: Bearer xxx /
+# "api_key":"xxx")。键名允许子串(与配置拒绝键同一口径),但显式放过 token_env(变量名)。
+_SECRET_TEXT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.\-])(?!token_env\b)"
+    r"([\w.\-]*(?:access_token|broker_token|api[_-]?key|apikey|authorization|password|passwd|pwd|secret|cookie|session|token)[\w.\-]*)"
+    r"(\s*[=:]\s*)([\"']?)(?:Bearer\s+|Basic\s+)?([^\s,;&\"']+)\3"
 )
 _ACCOUNT_KEYS = frozenset(
     {
@@ -76,8 +84,32 @@ def _is_sensitive_key(key: Any) -> bool:
     return any(part in text for part in _TOKEN_PARTS)
 
 
+def is_sensitive_key(key: Any) -> bool:
+    """公开版键名判定(复用于配置拒绝键:my_token/api_key/pwd/authorization 等)。"""
+    return _is_sensitive_key(key)
+
+
 def _is_account_key(key: Any) -> bool:
     return str(key or "").strip().lower() in _ACCOUNT_KEYS
+
+
+def redact_text(text: Any, secrets: Sequence[str] | None = None) -> str:
+    """自由文本脱敏(报告/错误消息用):敏感键=值 + 已知 token 字面量一律替换。
+
+    与 ``sanitize`` 的区别:``sanitize`` 按结构键名脱敏,本函数处理「服务端把 token
+    回显在一句话里」的场景(如 ``撤单未成功: token=abc server busy``)。
+    """
+    if text is None:
+        return ""
+    out = str(text)
+    out = _SECRET_TEXT_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}{m.group(3)}", out
+    )
+    for secret in secrets or ():
+        value = str(secret or "")
+        if len(value) >= 4:
+            out = out.replace(value, REDACTED)
+    return out
 
 
 def mask_account(value: Any) -> Any:

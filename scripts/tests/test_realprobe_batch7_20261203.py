@@ -51,6 +51,7 @@ class _Stub:
         self.trades: list[dict] = []
         self.calls: list[dict] = []
         self.fail: dict[str, tuple[str, float | int]] = {}
+        self.cancel_reject_message: str | None = None
         self._seq = 0
 
     def next_entrust_no(self) -> str:
@@ -168,6 +169,12 @@ class _Handler(BaseHTTPRequestHandler):
             if row is None or row["status"] not in ("已报", "部成"):
                 self._send(200, {"ok": False, "code": "entrust_not_found",
                                  "entrust_no": entrust_no})
+                return
+            if stub.cancel_reject_message is not None:
+                # 模拟服务端把 token 原样回显在业务拒单消息里(F1 回归)。
+                self._send(200, {"ok": False, "code": "cancel_rejected",
+                                 "entrust_no": entrust_no,
+                                 "message": stub.cancel_reject_message})
                 return
             row["status"] = "已撤"
             self._send(200, {"ok": True, "entrust_no": entrust_no, "status": "已撤"})
@@ -426,6 +433,18 @@ def test_io_log_redacts_literal_secret_in_free_text(tmp_path):
     assert io_log.REDACTED in text
 
 
+def test_redact_text_sensitive_key_patterns():
+    """自由文本里的敏感键=值(含 my_token/api_key/pwd/authorization)都要替换。"""
+    text = ("token=abc123 my_token=zz9 api_key: k-9-9 pwd=hunter2 "
+            "Authorization: Bearer sess-1 你的secret=中文值")
+    out = io_log.redact_text(text)
+    for leaked in ("abc123", "zz9", "k-9-9", "hunter2", "sess-1", "中文值"):
+        assert leaked not in out, (leaked, out)
+    assert io_log.REDACTED in out
+    # token_env 是「环境变量名」而不是密钥值,不能被误脱敏。
+    assert io_log.redact_text("token_env=EXEC_BROKER_TOKEN") == "token_env=EXEC_BROKER_TOKEN"
+
+
 def test_io_log_disabled_switch(tmp_path, monkeypatch):
     monkeypatch.setenv(io_log.LOG_SWITCH_ENV, "off")
     logger = io_log.BrokerIOLogger(tmp_path / "logs")
@@ -514,6 +533,34 @@ def test_cei_allow_order_pass(stub, tmp_path, monkeypatch, capsys):
     assert state.entrusts and state.entrusts[0]["status"] == "已撤"
     assert report["orders"]["created"][0]["entrust_no"] == state.entrusts[0]["entrust_no"]
     assert report["orders"]["cancelled"][0]["entrust_no"] == state.entrusts[0]["entrust_no"]
+
+
+def test_cei_cancel_message_token_redacted(stub, tmp_path, monkeypatch, capsys):
+    """F1 回归:服务端业务拒单消息里回显 token,报告(JSON/文本)与日志都不得出现明文。"""
+    url, state = stub
+    state.cancel_reject_message = f"token={SECRET} server busy"
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    argv = _base_args(url, tmp_path / "logs") + [
+        "--allow-order", "--symbol", SYMBOL, "--price", "1.10", "--client-order-id", "KEY-LEAK",
+    ]
+    rc = cei.main(argv)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert SECRET not in captured.out and SECRET not in captured.err
+    report = json.loads(captured.out)
+    cancel = next(step for step in report["steps"] if step["name"] == "cancel_entrust")
+    assert cancel["ok"] is False
+    assert "cancel_rejected" in cancel["detail"]
+    assert io_log.REDACTED in cancel["detail"]
+    assert SECRET not in json.dumps(report, ensure_ascii=False)
+    assert SECRET not in Path(report["log_file"]).read_text(encoding="utf-8")
+
+    # 文本模式同一脱敏路径(第二次同键会复用委托再撤单,仍走拒单分支)。
+    argv_text = [arg for arg in argv if arg != "--json"]
+    assert cei.main(argv_text) == 2
+    captured_text = capsys.readouterr()
+    assert SECRET not in captured_text.out and SECRET not in captured_text.err
+    assert io_log.REDACTED in captured_text.out
 
 
 def test_cei_allow_order_rejects_price_above_current(stub, tmp_path, monkeypatch, capsys):
