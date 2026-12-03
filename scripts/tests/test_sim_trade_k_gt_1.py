@@ -171,6 +171,67 @@ def test_generator_k2_outputs_two_ranked_items_and_k1_stays_byte_shape(monkeypat
     assert "k_cap" not in plan1[0] and "k_rank" not in plan1[0]  # K=1 计划字段逐字不变
 
 
+def test_generator_k2_dedupes_same_etf_from_different_indices(monkeypatch, tmp_path):
+    """F1(批 6 审查): 同一 ETF 被两个 index 同时选中(真实冻结表 161/4384 日有此情形)。
+
+    K>1 生成器必须按 etf_code 去重: 同标的只保留排序最优一档, 空位由后续不同标的递补,
+    否则计划两档同 etf 会被 trigger 的 K>1 supersede 互顶 → 计划/账本静默不一致。
+    """
+    def _cand(index_id, code, ts):
+        return {"index_id": index_id, "signal": "buy", "_bt_in_universe": True,
+                "_rating": "high",
+                "_top1": {"code": code, "name": code, "track_score": ts,
+                          "track_tier": None, "_bk_ts": None}}
+
+    monkeypatch.setattr(gen, "_signal_candidates",
+                        lambda *a, **k: [_cand("thsc_301085", "512480", 99.0),
+                                         _cand("thsc_308700", "512480", 97.5),
+                                         _cand("idx_510300", "510300", 90.0)])
+    monkeypatch.setattr(gen, "_ai_fade_hit", lambda *a, **k: False)
+    monkeypatch.setattr(gen, "_next_trading_day", lambda dates, t: "20260106")
+    monkeypatch.setattr(gen, "_prev_close",
+                        lambda db, code, t: (t, 4.0 if code == "510300" else 2.5))
+    monkeypatch.setattr(gen, "_next_open", lambda db, code, t: None)
+    s06 = SimpleNamespace(filters_for_date=lambda t: {})
+    base = dict(conn=None, cfg=None, db_path=tmp_path / "etf.db",
+                trade_dates=["20260105", "20260106"], T="20260105",
+                freeze=None, sig_stats=None, s06=s06)
+
+    plan2 = gen._build_plan_for_day(k=2, **base)
+    assert [(p["etf_code"], p["k_rank"], p["k_cap"]) for p in plan2] == \
+        [("512480", 1, 2), ("510300", 2, 2)], plan2
+    codes = [p["etf_code"] for p in plan2]
+    assert len(codes) == len(set(codes)), f"K>1 计划仍有重复 ETF: {codes}"
+
+    # K=1 回归: 仍取排序最优的一档, 输出字段形状不变。
+    plan1 = gen._build_plan_for_day(k=1, **base)
+    assert [p["etf_code"] for p in plan1] == ["512480"]
+    assert "k_cap" not in plan1[0] and "k_rank" not in plan1[0]
+
+
+def test_generator_k2_dedup_may_yield_fewer_than_k(tmp_path, monkeypatch):
+    """同 ETF 去重后无其他候选可递补 → 计划条目数 < K(不伪造重复标的凑数)。"""
+    def _cand(index_id, code, ts):
+        return {"index_id": index_id, "signal": "buy", "_bt_in_universe": True,
+                "_rating": "high",
+                "_top1": {"code": code, "name": code, "track_score": ts,
+                          "track_tier": None, "_bk_ts": None}}
+
+    monkeypatch.setattr(gen, "_signal_candidates",
+                        lambda *a, **k: [_cand("i1", "512480", 99.0),
+                                         _cand("i2", "512480", 98.0)])
+    monkeypatch.setattr(gen, "_ai_fade_hit", lambda *a, **k: False)
+    monkeypatch.setattr(gen, "_next_trading_day", lambda dates, t: "20260106")
+    monkeypatch.setattr(gen, "_prev_close", lambda db, code, t: (t, 2.5))
+    monkeypatch.setattr(gen, "_next_open", lambda db, code, t: None)
+    s06 = SimpleNamespace(filters_for_date=lambda t: {})
+    plan2 = gen._build_plan_for_day(
+        conn=None, cfg=None, db_path=tmp_path / "etf.db",
+        trade_dates=["20260105", "20260106"], T="20260105",
+        freeze=None, sig_stats=None, s06=s06, k=2)
+    assert [(p["etf_code"], p["k_rank"]) for p in plan2] == [("512480", 1)]
+
+
 def test_generator_invalid_k_exits_2(monkeypatch):
     # --dry-run 使操作跟踪保持 live=False(不留半开 token);argparse 校验先于任何数据访问。
     monkeypatch.setattr(sys, "argv", ["nextday_plan_generator.py", "--k", "0",

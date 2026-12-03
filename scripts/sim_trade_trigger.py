@@ -449,9 +449,12 @@ def run_signal(args) -> dict:
                     "SELECT signal_id FROM v_sim_signal_effective WHERE exec_date=? AND signal_id<>? "
                     "ORDER BY created_at DESC LIMIT 1", (exec_date, signal_id)).fetchone()
             else:
+                # 同秒写入时 created_at 无 tie-break, 加 signal_id DESC 保证取哪条确定
+                # (批 6 审查 F1: 生成器已按 etf_code 去重, 这里只消除重跑同秒的残留不确定)。
                 prev = con.execute(
                     "SELECT signal_id FROM v_sim_signal_effective WHERE exec_date=? AND signal_id<>? "
-                    "AND (etf_code=? OR k_rank=?) ORDER BY created_at DESC LIMIT 1",
+                    "AND (etf_code=? OR k_rank=?) "
+                    "ORDER BY created_at DESC, signal_id DESC LIMIT 1",
                     (exec_date, signal_id, code, k_rank)).fetchone()
             supersedes = prev[0] if prev else None
             row = {

@@ -49,7 +49,8 @@
     - static-site/data/nextday_plan.json(用户页面可见, 同内容)
     - static-site/data/auto_trade_steps.json({schema_version:"v1", steps:[...]}, 幂等: 同 date 已存在且 etf_code 一致则跳过, 漂移则删旧行重写)
 关键参数(常量, 与 kelly_posrating/前端逐位对齐, 改参数必须同步 §22):
-    - K=1(默认;`--k N` 实验档,K>1 时计划输出 N 项并带 k_cap/k_rank,云上仍默认 K=1),
+    - K=1(默认;`--k N` 实验档,K>1 时计划输出 N 项并带 k_cap/k_rank,云上仍默认 K=1;
+      K>1 按 etf_code 去重, 同标的多信号只保留排序最优一档, 空位由后续不同标的递补),
       BUY_AMOUNT=10000(每档 1 万,与 K 档回测口径一致), PSEUDO_GAP=signal_kelly_backtest.PSEUDO_GAP_EXCLUDE(伪跳空剔除阈值同源)
 复现命令:
     REPO=/Users/linhuichen/code/trade-data GIT_REPO=/Users/linhuichen/code/trade python3 scripts/nextday_plan_generator.py --date 20260910 --dry-run
@@ -829,6 +830,24 @@ def _build_plan_for_day(conn, cfg, db_path, trade_dates, T, freeze, sig_stats, s
             } for c in kept_signals if not c.get("_bt_late")]
             _logp(f"📌 快照固化 {T}: {len(_snap_days[T])} 条排序结果(剔除晚到 "
                   f"{sum(1 for c in kept_signals if c.get('_bt_late'))} 条)")
+    if _k > 1:
+        # F1(批 6 审查 2026-12-03): K>1 同 ETF 去重。真实冻结表存在「同一 ETF 被多个
+        # index|signal 同时选中」的日期(161/4384 日, 例 20261028 512480 被 thsc_301085 与
+        # thsc_308700 同时选中)。若不去重, 计划里同一 etf_code 出现两档, trigger 的 K>1
+        # supersede(etf_code=? OR k_rank=?)会让后一档顶掉前一档 → 计划 2 档 / 账本 1 条静默不一致。
+        # 规则: 已按 _kelly_sort_key 排序, 每个 etf_code 只保留首现档(排序最优), 被去掉的位次
+        # 由后续不同标的候选递补, 再截 top-K。
+        _deduped, _dup_dropped, _seen_codes = [], [], set()
+        for _c in kept_signals:
+            _code = str(_c.get("etf_code") or "")
+            if _code and _code in _seen_codes:
+                _dup_dropped.append(f"{_c['index_id']}|{_c['signal']}|{_code}")
+                continue
+            _seen_codes.add(_code)
+            _deduped.append(_c)
+        if _dup_dropped:
+            _logp(f"K>1 同 ETF 去重: 丢弃后位档 {_dup_dropped}(同标的只保留排序最优一档, 空位由后续候选递补)")
+        kept_signals = _deduped
     kept_signals = kept_signals[:_k]
     _kept_desc = [f"{c['index_id']}|{c['signal']}|{c['etf_code']} ts={c['track_score']}" for c in kept_signals]
     _logp(f"K={_k} 保留信号={_kept_desc}")
