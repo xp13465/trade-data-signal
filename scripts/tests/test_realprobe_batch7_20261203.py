@@ -391,6 +391,19 @@ def test_easytrader_io_log_fields_and_permissions(stub, tmp_path, monkeypatch):
     assert len(_read_log(path)) == before + 1
 
 
+def test_archive_includes_broker_io_month_file(tmp_path):
+    """批 7 举一反三:新日志族(月度文件)要纳入 5 年归档,不能成为留存盲区。"""
+    import archive_sim_trade_logs as arch
+
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "sim_trade_run_20261130.jsonl").write_text("{}\n", encoding="utf-8")
+    (log_dir / "exec_broker_io_202611.jsonl").write_text("{}\n", encoding="utf-8")
+    (log_dir / "exec_broker_io_202612.jsonl").write_text("{}\n", encoding="utf-8")
+    names = {path.name for path in arch.collect_month_files(log_dir, "202611")}
+    assert names == {"sim_trade_run_20261130.jsonl", "exec_broker_io_202611.jsonl"}
+
+
 def test_io_log_forces_0600_even_if_file_preexists(tmp_path):
     log_dir = tmp_path / "logs"
     log_dir.mkdir()

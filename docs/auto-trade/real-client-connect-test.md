@@ -124,7 +124,9 @@ buy / sell / market_buy / market_sell / cancel_entrust / cancel_all`)。
 | 撤单/对账 | `correlation_id` = `entrust_no`(对账 `nextday_reconcile` 用的也是它) |
 | 成交流水 | 日志 `response` 里的 `entrust_no` / 成交回报 `fill_id` |
 
-脱敏:token/password/secret/cookie/authorization 等键一律 `***REDACTED***`;资金账号只留后 4 位;
+留存:月度文件随 `scripts/archive_sim_trade_logs.py` 一起打包到私有 R2(5 年留存),
+不会成为「只在本地」的盲区。脱敏:token/password/secret/cookie/authorization 等键一律 `***REDACTED***`;
+即使服务端把 token 原样回显在自由文本里,写盘前也会按字面量替换掉;资金账号只留后 4 位;
 长响应截断(单串 1000 字符、列表 20 条)。**token 在任何日志/报告里都不会出现**(有测试断言)。
 
 查看最近一次:
