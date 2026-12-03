@@ -1322,20 +1322,24 @@ def run_settle(args) -> dict:
             "SELECT s.*, o.order_id, f.fill_id AS prev_fill_id, f.executor AS prev_executor "
             "FROM v_sim_signal_effective s "
             # R4(dual-executor 收敛): 同 signal 有 mock+real 两条买单时,每条各复核一次会
-            # 重复确认;只取「优先 real,其次 latest」这一条 order(与 v_sim_trade_position 同语义)。
+            # 重复确认;只处理「当前 active executor」(v_sim_signal_executor: 有 real 成交即
+            # real, 否则 sim)的 provisional,与 v_sim_trade_position 同一口径。
+            # 第 1 次 settle 把 real provisional 升 confirmed 后, 第 2 次 settle 不会再把
+            # mock 的 provisional 选出来确认(防同 signal 双确认)。
             "JOIN sim_trade_order o ON o.order_id = ("
             "  SELECT o2.order_id FROM sim_trade_order o2"
             "  WHERE o2.signal_id=s.signal_id AND o2.side='buy'"
             "    AND EXISTS (SELECT 1 FROM v_sim_fill_effective f2"
             "                WHERE f2.order_id=o2.order_id AND f2.side='buy'"
-            "                  AND f2.status='provisional')"
-            "  ORDER BY CASE WHEN EXISTS (SELECT 1 FROM sim_trade_fill f3"
-            "                            WHERE f3.order_id=o2.order_id AND f3.executor='real')"
-            "                THEN 0 ELSE 1 END,"
-            "           o2.created_at DESC, o2.order_id DESC LIMIT 1) "
+            "                  AND f2.status='provisional'"
+            "                  AND COALESCE(f2.executor,'sim') = (SELECT e.executor"
+            "                        FROM v_sim_signal_executor e WHERE e.signal_id=s.signal_id))"
+            "  ORDER BY o2.created_at DESC, o2.order_id DESC LIMIT 1) "
             "JOIN v_sim_fill_effective f ON f.fill_id = ("
             "  SELECT f2.fill_id FROM v_sim_fill_effective f2"
             "  WHERE f2.order_id=o.order_id AND f2.side='buy' AND f2.status='provisional'"
+            "    AND COALESCE(f2.executor,'sim') = (SELECT e.executor"
+            "          FROM v_sim_signal_executor e WHERE e.signal_id=s.signal_id)"
             "  ORDER BY f2.created_at DESC, f2.fill_id LIMIT 1) "
             "WHERE s.exec_date<=? AND s.trigger_source<>'backfill' "
             "ORDER BY s.exec_date, s.signal_id", (date,)).fetchall()
@@ -1425,14 +1429,17 @@ def run_settle(args) -> dict:
             "(SELECT f.executor FROM v_sim_fill_effective f WHERE f.order_id=o.order_id AND f.side='sell' "
             " ORDER BY CASE f.status WHEN 'confirmed' THEN 0 ELSE 1 END, f.created_at DESC LIMIT 1) AS prev_executor "
             # R4(dual-executor 收敛): 同 signal 有 mock+real 两条卖单时,旧 JOIN 会为每条 order
-            # 各确认一条卖出 fill(重复结算)。只取「优先 real,其次 latest」这一条 order。
+            # 各确认一条卖出 fill(重复结算)。只取「属于当前 active executor」的卖单:
+            # 有其它 executor 成交的卖单排除(与 v_sim_trade_position 同一口径);
+            # 完全无成交的卖单保留 —— settle 用收盘价兜底正是为它设计的。
             "FROM v_sim_trade_position p JOIN sim_trade_order o ON o.order_id = ("
             "  SELECT o2.order_id FROM sim_trade_order o2"
             "  WHERE o2.signal_id=p.signal_id AND o2.side='sell'"
-            "  ORDER BY CASE WHEN EXISTS (SELECT 1 FROM sim_trade_fill f2"
-            "                            WHERE f2.order_id=o2.order_id AND f2.executor='real')"
-            "                THEN 0 ELSE 1 END,"
-            "           o2.created_at DESC, o2.order_id DESC LIMIT 1) "
+            "    AND NOT EXISTS (SELECT 1 FROM v_sim_fill_effective f2"
+            "                    WHERE f2.order_id=o2.order_id AND f2.side='sell'"
+            "                      AND COALESCE(f2.executor,'sim') <> (SELECT e.executor"
+            "                            FROM v_sim_signal_executor e WHERE e.signal_id=p.signal_id))"
+            "  ORDER BY o2.created_at DESC, o2.order_id DESC LIMIT 1) "
             "WHERE p.sell_due_date=? AND NOT EXISTS ("
             "  SELECT 1 FROM sim_trade_fill f WHERE f.order_id=o.order_id AND f.side='sell'"
             "  AND f.status='confirmed')", (date,)).fetchall()

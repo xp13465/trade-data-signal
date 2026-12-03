@@ -221,6 +221,43 @@ def test_mock_and_real_same_db_position_view_counts_once(tmp_path, monkeypatch):
         con.close()
 
 
+def test_settle_twice_with_dual_executor_confirms_active_only(tmp_path, monkeypatch):
+    """R4 残留: 双 executor 同库 + settle 连跑两次 ⇒ 第二次不确认 mock 的 provisional。
+
+    第 1 次 settle 只确认 active executor(real)的 provisional; 第 2 次不得把 mock 的
+    provisional 也升成 confirmed。同时 export_trades 只列 active executor 成交(1 行),
+    避免同 signal 在成交列表出现两笔重复买入。
+    """
+    a = _env(tmp_path)
+    trig.run_signal(a)
+    a.date, a.prices_json = "20260106", str(Path(a.data_dir) / "prices_buy.json")
+    assert trig.run_buy_fill(a)["fills"] == 1
+    monkeypatch.setattr(trig, "build_executor_broker", lambda args: _RealStub())
+    a.executor = "real"
+    assert trig.run_buy_fill(a)["fills"] == 1
+
+    a.prices_json = None
+    s1 = trig.run_settle(a)
+    assert s1["buy_confirmed"] == 1, s1
+    # 第二次 settle: mock 的 provisional 不能被选中确认
+    s2 = trig.run_settle(a)
+    assert s2["buy_confirmed"] == 0, s2
+
+    confirmed = _q(a.db, "SELECT executor, status FROM sim_trade_fill"
+                         " WHERE side='buy' AND status='confirmed'")
+    assert len(confirmed) == 1, [dict(r) for r in confirmed]
+    assert confirmed[0]["executor"] == "real"
+
+    con = db.connect(a.db)
+    try:
+        trades, meta = export_mod.export_trades(con)
+        assert len(trades) == 1, trades
+        assert (trades[0]["side"], trades[0]["status"]) == ("buy", "confirmed")
+        assert meta["shown"] == meta["total"] == 1, meta
+    finally:
+        con.close()
+
+
 def test_executor_real_unconfigured_fail_closed(tmp_path, monkeypatch):
     for key in ("EXECUTOR_BROKER_URL", "EXECUTOR_BROKER_TOKEN", "EXECUTOR_BROKER_ACCOUNT"):
         monkeypatch.delenv(key, raising=False)
