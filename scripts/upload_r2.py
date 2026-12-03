@@ -2625,14 +2625,17 @@ force_verify_fn=None, confirmed_out=None,
         ckpt_path = state_path.with_name(state_name.replace("_state.json", "_ckpt.json"))
         ckpt_files, ckpt_readable, ckpt_encoding = _read_checkpoint(ckpt_path)
         if ckpt_files:
-            # G15 返修 REV-1b(2026-12-03): 进度只对「同一存储编码」有效。
-            # 旧版进度无 encoding 字段: 明文通道按 identity 兼容(gzip_compress=False 且
-            # 无迁移 ⇒ 状态与进度都来自明文轮, 续传安全); gzip 通道/迁移轮无从判定,
-            # 忽略并重传 —— 否则「gzip 迁移轮被 kill + 切回明文」时状态仍是 identity、
-            # 目标也是 identity(want==state, 不触发 encoding_mismatch), 但进度里那些文件
-            # 在 R2 上其实是 gzip, 会被当成「已上传」提前收口(实传 0)。
+            # G15 返修 REV-1b: 进度只对「同一存储编码」有效。
+            # 旧版进度无 encoding 字段:
+            #   · 目标 gzip(gzip_compress=True) ⇒ 无从判定, 一律忽略重传;
+            #   · 目标 identity ⇒ 按 identity 兼容(明文轮遗留的正常形态)。回滚/迁移轮
+            #     (encoding_mismatch=True)由下方 `if encoding_mismatch: resumed_rels=set()`
+            #     守卫兜底 —— 两道防线各管一条兼容路径, 互为备份。
+            # 否则「gzip 迁移轮被 kill + 切回明文」时状态仍是 identity、目标也是 identity
+            # (want==state, 不触发 encoding_mismatch), 但进度里那些文件在 R2 上其实是
+            # gzip, 会被当成「已上传」提前收口(实传 0)。
             if ckpt_encoding is None:
-                if gzip_compress or encoding_mismatch:
+                if gzip_compress:
                     ckpt_encoding_ignored = True
                     ckpt_files = {}
                 else:
