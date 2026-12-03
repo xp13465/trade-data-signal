@@ -29,6 +29,10 @@ REAL_ENV = {
     "EXEC_REAL_CONFIG": "/nonexistent/exec_real_config.json",
 }
 
+# 批 7b F1:「空环境」用例同样必须钉死配置文件路径。filing 在占位/未填时会回落到
+# 默认 data/exec_real_config.json,本机一旦按 runbook 建了该文件,断言就会随环境漂移。
+NO_REAL_CONFIG = {"EXEC_REAL_CONFIG": "/nonexistent/exec_real_config.json"}
+
 
 def _write_config(tmp_path: Path, **overrides) -> Path:
     cfg = {"enabled": False, "executor": "sim", "daily_amount_cap": 10000,
@@ -45,7 +49,7 @@ def _real_env(tmp_path: Path, **config_overrides) -> dict:
 
 
 def test_mock_mode_ready_with_empty_env():
-    out = ready.run("mock", env={})
+    out = ready.run("mock", env=dict(NO_REAL_CONFIG))
     assert out["ready"] is True, out
     assert out["missing"] == []
     names = [c["name"] for c in out["checks"]]
@@ -59,7 +63,7 @@ def test_mock_mode_ready_with_empty_env():
 
 
 def test_real_mode_missing_items():
-    out = ready.run("real", env={})
+    out = ready.run("real", env=dict(NO_REAL_CONFIG))
     assert out["ready"] is False
     joined = " ".join(out["missing"])
     # 环境类 1-3 缺;代码类 4-7 在仓库里应就绪且 real 模式全为必过项。
@@ -129,7 +133,7 @@ def test_core_checks_4_to_7_fail_never_fake_green(tmp_path, monkeypatch):
     for name in cores:
         assert name in joined, joined
 
-    out_mock = ready.run("mock", env={})
+    out_mock = ready.run("mock", env=dict(NO_REAL_CONFIG))
     assert out_mock["ready"] is False, out_mock
     assert {m.split(":", 1)[0] for m in out_mock["missing"]} == set(cores)
 

@@ -246,17 +246,20 @@ def test_enforce_blocks_buy_after_stop(tmp_path):
 # 7) 报备占位:real 缺项拒绝启动;mock 不要求
 # ---------------------------------------------------------------------------
 def test_filing_required_for_real_only():
+    # F1:钉死配置文件路径——未填/占位时 filing 会回落到默认 data/exec_real_config.json,
+    # 不钉死会让本机建了真实配置后断言随环境漂移(CI 无该文件,故只有本机会红)。
+    env = {"EXEC_REAL_CONFIG": "/nonexistent/exec_real_config.json"}
     with pytest.raises(comp.ComplianceError) as e:
-        comp.require_filing({}, "real")
+        comp.require_filing(dict(env), "real")
     assert e.value.code == "filing_missing"
-    assert comp.require_filing({}, "mock").filing_no == ""
-    ok = comp.require_filing({"EXECUTOR_FILING_NO": "F123",
-                              "EXECUTOR_STRATEGY_ID": "S9"}, "real")
+    assert comp.require_filing(dict(env), "mock").filing_no == ""
+    ok = comp.require_filing(dict(env, EXECUTOR_FILING_NO="F123",
+                                  EXECUTOR_STRATEGY_ID="S9"), "real")
     assert ok.filing_no == "F123"
     # 占位值不算填
     with pytest.raises(comp.ComplianceError):
-        comp.require_filing({"EXECUTOR_FILING_NO": "TODO",
-                             "EXECUTOR_STRATEGY_ID": "S9"}, "real")
+        comp.require_filing(dict(env, EXECUTOR_FILING_NO="TODO",
+                                 EXECUTOR_STRATEGY_ID="S9"), "real")
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +274,8 @@ def test_real_prepare_fail_closed_exit_2(tmp_path, monkeypatch):
     monkeypatch.setenv("EXECUTOR_BROKER_ACCOUNT", "ACC1")
     monkeypatch.setenv("EXECUTOR_FILING_NO", "F123")
     monkeypatch.setenv("EXECUTOR_STRATEGY_ID", "S9")
+    # F1:钉死配置文件路径,避免本机 data/exec_real_config.json(尤其 0644)改变失败路径
+    monkeypatch.setenv("EXEC_REAL_CONFIG", "/nonexistent/exec_real_config.json")
 
     def _boom(self):
         raise BrokerError("prepare_failed", "stub 未就绪")
@@ -284,19 +289,30 @@ def test_real_prepare_fail_closed_exit_2(tmp_path, monkeypatch):
     assert e.value.code == 2
 
 
-def test_real_missing_filing_exit_2(tmp_path, monkeypatch):
+def test_real_missing_filing_exit_2(tmp_path, monkeypatch, capsys):
     import sim_trade_trigger as trig
+    import broker.easytrader_client as et
     monkeypatch.setenv("EXECUTOR_BROKER_URL", "http://stub.local")
     monkeypatch.setenv("EXECUTOR_BROKER_TOKEN", "TOKEN")
     monkeypatch.setenv("EXECUTOR_BROKER_ACCOUNT", "ACC1")
     monkeypatch.delenv("EXECUTOR_FILING_NO", raising=False)
     monkeypatch.delenv("EXECUTOR_STRATEGY_ID", raising=False)
+    # F1:钉死配置文件路径。不钉死时 filing 会回落到本机 data/exec_real_config.json,
+    # 导致本用例走不到 filing 检查(假过),甚至继续构造客户端发 HTTP。
+    monkeypatch.setenv("EXEC_REAL_CONFIG", "/nonexistent/exec_real_config.json")
+
+    def _no_construct(*_a, **_k):
+        raise AssertionError("filing 缺失时必须在下单前 fail-closed,不得构造客户端")
+
+    monkeypatch.setattr(et, "EasyTraderClient", _no_construct)
     args = Namespace(date="20261203", db=str(tmp_path / "sim.db"), log_dir=str(tmp_path),
                      executor="real", scenario="low_open", mock_state=None,
                      notify_dry_run=True, dry_run=False, force=True)
     with pytest.raises(SystemExit) as e:
         trig.build_executor_broker(args)
     assert e.value.code == 2
+    # 真走到 filing 检查(而不是构造客户端后 HTTP 502 也返回 exit 2 的假通过)
+    assert "报备信息缺失" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
