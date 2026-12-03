@@ -4,6 +4,21 @@
 
 > **历史已完成/关闭/远期项已按 2026-08-20 任务治理归档(4 态/4 文件流转,非删)**:①真完成 → [docs/tasks-done-list.md](docs/tasks-done-list.md)(**完成文件**,53 条标注完成态 = 43 TASKS治理 + 10 费率改造;呆满 7 天自动归档到 docs/archive/TASKS-done.md)②用户关闭 → [docs/archive/TASKS-done.md](docs/archive/TASKS-done.md)「2026-08-20 任务治理归档段」留关闭记录;③早期历史交接/旧需求 → [docs/archive/TASKS-history-archive-20260820.md](docs/archive/TASKS-history-archive-20260820.md);④远期/搁置待办(场外方案C/性能P2/管理端看板/场外阶段) + 8 项被归档的活跃需求(留言箱/ETF485扩采/公募筛选器/板块轮动/真pin/PWA/订阅推送/overlap delta) → [docs/pending-features-index.md](docs/pending-features-index.md) **模块十六 #79-90**,用户要远期明说再捞回。**本文件只留活跃待办 + 大纲 + 工作约定 + 最新交接**。治理报告:docs/tasks-active-only-clean-20260820.md。前序瘦身归档指针见 [docs/archive/TASKS-done.md](docs/archive/TASKS-done.md)。
 
+## 📌 2026-12-03 会话状态(活台账,主控每批收尾回写)
+
+> 本段为 2026-12-03 最新状态,旧会话状态段保留仅作历史。
+
+| 项 | 状态 | owner或时点 | 备注 |
+|---|---|---|---|
+| MA3 + 收尾文档集成分支合并 | scheduled | main-merge 23:02 | 合并后 force 生成 ma3 键 + 前端核验。分支 `feat/overfit-ma3-filter-20261203` @ `35a1a3fea`(未合 main)+ `feat/docs-closeout-20261203` @ `9fb872e5c`;报告 `/tmp/impl-report-overfit-ma3.md`、`/tmp/impl-report-docs-closeout.md`;台账 `/tmp/main-backlog-20261203.md` |
+| 今晚 21:00 备份 / 21:40 overfit gzip / 22:30 nextday 三跑观察 | observing | tester 只读核验 22:55 | 台账 `/tmp/main-backlog-20261203.md` |
+| timer 安装(AUTO_EXEC=false) | scheduled | ops implementer 23:50 | 台账 `/tmp/main-backlog-20261203.md` |
+| 3 个交易日观察后启 sim AUTO_EXEC,sell_cutoff=20261209 | scheduled | 12-08 23:10 设 enabled=true | 任一失败不启用;台账 `/tmp/main-backlog-20261203.md` |
+| K>1 保持默认关;备份时点 21:00→00:30 | observing | 今晚不达标则 12-04 再挪 | K>1 已拍板保持默认关;备份时点未实测;台账 `/tmp/main-backlog-20261203.md` |
+| lhb/rzhb 守卫推广 | running | `worktree-agent-adbaaf696915e04be` @ `4f11b794d` | 全量 pytest 后台跑中(`/tmp/pytest-lhb-rzhb-guard.log`、`/tmp/agent-progress-impl-lhb-rzhb-guard.md`);完成后审查/合并 |
+| 真实客户端地址自测 | needs-decision | 等用户提供地址 + token | 台账 `/tmp/main-backlog-20261203.md` |
+| 收尾文档 / CI 核对 | done | `feat/docs-closeout-20261203` @ `9fb872e5c` | CI 12/12 success;报告 `/tmp/impl-report-docs-closeout.md`、`/tmp/check-ci-20261203.md`;台账 `/tmp/main-backlog-20261203.md` |
+
 ## 📍 当前会话状态（compact 恢复用,每次状态变化后 Edit 更新）
 
 > compact 后第一动作:读本小节恢复 transient 状态(活跃 agent/cron/commit 链/正在等什么)。详见 memory `compact-recovery-checklist`。
