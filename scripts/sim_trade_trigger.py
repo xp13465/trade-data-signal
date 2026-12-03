@@ -604,7 +604,16 @@ def order_id_for(executor: str, *parts) -> str:
 
 
 def build_executor_broker(args):
-    """按 --executor 构建客户端。real 未配置 → fail-closed(exit 2,不触网)。"""
+    """按 --executor 构建客户端(批 4b 起统一用 ComplianceBroker 包一层)。
+
+    - real:未配置 → fail-closed(exit 2,不触网);构造后 **prepare + 账户读回核验 +
+      报备信息核验**(缺一 exit 2),再包合规闸门(限速/撤单率/审计)。
+    - mock:包一层 enforce=False 的合规代理(完全透传, 便于统一调用面)。
+    """
+    from exec_compliance import (  # noqa: PLC0415
+        AuditLog, ComplianceBroker, ComplianceError, CompliancePolicy,
+        require_filing,
+    )
     name = executor_name(args)
     if name == "real":
         from broker.base import BrokerError, load_executor_settings  # noqa: PLC0415
@@ -615,14 +624,43 @@ def build_executor_broker(args):
         except BrokerError as exc:
             print(f"FAIL: EXECUTOR=real 未配置, fail-closed: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
+        try:
+            require_filing(env, "real")
+        except ComplianceError as exc:
+            print(f"FAIL: real 报备信息缺失, fail-closed: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
         from broker.easytrader_client import EasyTraderClient  # noqa: PLC0415
-        return EasyTraderClient(base_url=settings.broker_url or "",
-                                token=settings.broker_token or "",
-                                account_id=settings.broker_account)
+        client = EasyTraderClient(base_url=settings.broker_url or "",
+                                  token=settings.broker_token or "",
+                                  account_id=settings.broker_account)
+        # 构造后必须 prepare(登录态/切账户读回核验);未就绪不下单(fail-closed)。
+        try:
+            diag = client.prepare()
+        except BrokerError as exc:
+            print(f"FAIL: real 客户端 prepare 未就绪, fail-closed: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        if settings.broker_account and not getattr(client, "_account_verified", False):
+            print("FAIL: 配置了账户但 prepare 未读回核验(account_unverified), 拒绝执行",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        if isinstance(diag, dict) and diag.get("account_verified") is False \
+                and settings.broker_account:
+            print(f"FAIL: prepare 报告 account_verified=False: {diag}", file=sys.stderr)
+            raise SystemExit(2)
+        policy = CompliancePolicy(
+            state_path=os.environ.get("EXEC_COMPLIANCE_STATE", "data/exec_compliance_state.json"),
+            business_date=args.date)
+        audit = AuditLog(Path(args.log_dir) / f"exec_audit_{args.date}.jsonl",
+                         business_date=args.date, executor="real")
+        sink = lambda trip: _alert(args, "compliance_stop",  # noqa: E731
+                                   detail=f"撤单率 {trip.get('rate')} 超限, 停止买入, 需人工 reset")
+        return ComplianceBroker(client, policy=policy, audit=audit, enforce=True,
+                                alert_sink=sink)
     from broker.mock_client import MockBroker  # noqa: PLC0415
     state_path = getattr(args, "mock_state", None) or str(Path(str(args.db) + ".mock_broker.json"))
-    return MockBroker(scenario=getattr(args, "scenario", "low_open") or "low_open",
+    mock = MockBroker(scenario=getattr(args, "scenario", "low_open") or "low_open",
                       date=args.date, state_path=state_path)
+    return ComplianceBroker(mock, enforce=False)
 
 
 def _apply_price_overrides(broker, prices: dict) -> None:

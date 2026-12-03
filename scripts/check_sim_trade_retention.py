@@ -70,10 +70,12 @@ def _counts(db_path: Path) -> dict[str, int | None]:
 
 
 def _log_dates(log_dir: Path) -> list[str]:
+    """日志日期覆盖:模拟交易运行/触发器日志 + 执行合规审计(exec_audit_*, G14)。"""
     dates = []
     if not log_dir.is_dir():
         return dates
-    for p in log_dir.glob("sim_trade_*.jsonl"):
+    paths = list(log_dir.glob("sim_trade_*.jsonl")) + list(log_dir.glob("exec_audit_*.jsonl"))
+    for p in paths:
         m = DATE_RE.search(p.name)
         if m:
             dates.append(m.group(1))
@@ -152,7 +154,7 @@ def judge(ev: dict) -> tuple[int, list[str], list[str]]:
     # ② JSONL 月份
     dates = ev.get("log_dates") or []
     if not dates:
-        fails.append("无日志: data/logs 下没有任何 sim_trade_*.jsonl")
+        fails.append("无日志: data/logs 下没有任何 sim_trade_*.jsonl / exec_audit_*.jsonl")
         rc_log = 1
     else:
         gaps = missing_months(dates)

@@ -313,17 +313,50 @@ def prices_for(prices: Mapping[str, Any], broker: Any, etf: str) -> dict[str, An
 
 
 def build_broker(args: argparse.Namespace, config: Mapping[str, Any]) -> Any:
+    """按配置构建客户端(批 4b 起统一用 ComplianceBroker 包一层)。
+
+    - real:报备信息/配置缺失 or prepare 未就绪/账户未核验 → ConfigError(exit 2, fail-closed)。
+      本批红线仍是不实际接真券商运行(无配置即拒绝),但代码路径已就绪并过合规闸门。
+    - mock:包 enforce=False 的合规代理(完全透传)。
+    """
+    from exec_compliance import (  # noqa: PLC0415
+        AuditLog, ComplianceBroker, ComplianceError, CompliancePolicy, require_filing,
+    )
     executor = (args.executor or config.get("executor") or "sim").strip().lower()
     if args.mock:
         executor = "sim"  # --mock 强制模拟客户端(本批默认,也是一键回 mock 的保险)
     if executor == "real":
-        # 批 3a 不接真实客户端(红线:禁真实外网/真实下单);即使配齐环境变量也拒绝。
         from broker.base import load_executor_settings, BrokerError
         try:
-            load_executor_settings()
+            settings = load_executor_settings()
         except BrokerError as exc:
             raise ConfigError(f"EXECUTOR=real 未配置,fail-closed: {exc}") from exc
-        raise ConfigError("EXECUTOR=real 本批未接入(批 3a 仅 mock 骨架),fail-closed 拒绝运行")
+        try:
+            require_filing(os.environ, "real")
+        except ComplianceError as exc:
+            raise ConfigError(f"real 报备信息缺失,fail-closed: {exc}") from exc
+        from broker.easytrader_client import EasyTraderClient
+        client = EasyTraderClient(base_url=settings.broker_url or "",
+                                  token=settings.broker_token or "",
+                                  account_id=settings.broker_account)
+        try:
+            diag = client.prepare()
+        except BrokerError as exc:
+            raise ConfigError(f"real 客户端 prepare 未就绪,fail-closed: {exc}") from exc
+        if settings.broker_account and not getattr(client, "_account_verified", False):
+            raise ConfigError("配置了账户但 prepare 未读回核验(account_unverified),拒绝执行")
+        if isinstance(diag, dict) and diag.get("account_verified") is False \
+                and settings.broker_account:
+            raise ConfigError(f"prepare 报告 account_verified=False: {diag}")
+        policy = CompliancePolicy(
+            state_path=os.environ.get("EXEC_COMPLIANCE_STATE", "data/exec_compliance_state.json"),
+            business_date=args.date)
+        audit = AuditLog(REPO / "data" / "logs" / f"exec_audit_{args.date}.jsonl",
+                         business_date=args.date, executor="real")
+        sink = lambda trip: _alert(args, "compliance_stop",  # noqa: E731
+                                   detail=f"撤单率 {trip.get('rate')} 超限, 停止买入, 需人工 reset")
+        return ComplianceBroker(client, policy=policy, audit=audit, enforce=True,
+                                alert_sink=sink)
     if executor not in ("sim", "mock"):
         raise ConfigError(f"--executor 只能是 sim|real,收到 {executor!r}")
 
@@ -332,7 +365,7 @@ def build_broker(args: argparse.Namespace, config: Mapping[str, Any]) -> Any:
     kwargs: dict[str, Any] = {"scenario": args.scenario, "date": args.date}
     if args.mock_state_path:
         kwargs["state_path"] = args.mock_state_path
-    return MockBroker(**kwargs)
+    return ComplianceBroker(MockBroker(**kwargs), enforce=False)
 
 
 # ---------------------------------------------------------------- 行为行筛选

@@ -1,0 +1,77 @@
+# 次日对账 + 执行合规:设计 / 运维 / 回退(批 4b)
+
+> 建立:2026-12-03(批 4 G13/G14/G20)。本批**不接真券商、不下真实单、不装 timer、不启 AUTO_EXEC**,
+> 只落地「账本 ↔ 券商回报对账」和「执行合规护栏(代码侧)」。
+> **口径诚实标注**:15 笔/秒、15% 撤单率、50ms 间隔是**项目自设更严内控**,不是交易所官方阈值
+> (官方程序化交易高频线常见口径 300 笔/秒 或 20000 笔/日)。
+
+## 一、对账 G13 —— `scripts/nextday_reconcile.py`
+
+**做什么**:把账本 `sim_trade_fill.source='realtime'` 的成交,按 `(signal_id, side)` 分组,
+与券商当日 `today_entrusts`/`today_trades`(按 `entrust_no` 聚合)配对:
+- 一致 → 写一条 `sim_trade_trigger`, `stage=reconcile`, `status=filled`, `reconcile_status=matched`;
+- 不一致 → `status=error`, `reconcile_status=mismatch`, `error_detail` 记差异原文(截断);
+- 差异只落 **DB + 私有 JSONL**,公开 `simtrade.json` 的触发器列表/计数/统计都过滤 `stage='reconcile'`。
+
+**判定(9 类 block + warn/info)**:ledger_overfill / broker_overfill / price_mismatch /
+side_mismatch / security_mismatch / broker_rejected_ledger_filled /
+broker_unfilled_ledger_filled / ledger_fill_broker_missing / broker_trade_ledger_missing;
+warn/info:matched、price_drift_warn(0.1%~0.5%)、broker_pending;
+skipped(不计 mismatch):second_source(etf_daily 等)、legacy(无 trigger 行)、no_broker_call(无客户端单号)。
+
+**关键铁律**:
+- `reconcile` 触发器行 `fill_id` 恒为 NULL —— 否则撞 `check_sim_trade_trigger_consistency` 双向闸门
+  (fill.trigger_id 指向的是原 buy/sell 行,不是对账行)。
+- 同数据重跑幂等:trigger_id 由业务键决定(INSERT OR IGNORE);日报 `record_event('reconcile_report')`
+  用确定性 event_at + 纯数据 payload,重跑不重复。
+- K>1 歧义(同 signal+side 多条有效 realtime 成交 / 券商委托无法唯一回退配对)→ exit 2,不猜。
+- 写模式抢不到 `<db>.lock` → exit 3;real 只允许对账当日 + `prepare()` 账户读回核验,否则 exit 2。
+
+**运行**:
+```bash
+python3 scripts/nextday_reconcile.py --date 20261203 --dry-run            # 只看不写
+python3 scripts/nextday_reconcile.py --date 20261203 --force              # mock 写库
+python3 scripts/nextday_reconcile.py --date <今天> --executor real --force # real(仅当日)
+```
+**建议调度(本批未装)**:每个交易日 15:10 后跑 mock 对账,避 15:35/17:50 等盘后任务;真实券商对账同日收盘后。
+
+## 二、合规 G14 —— `scripts/exec_compliance.py`
+
+**组件**:
+- `CompliancePolicy`:令牌桶(默认 1/秒,硬上限 15/秒,`>=15` 需 `allow_hf`)+ 1 秒窗口跨进程共享
+  (状态文件 `data/exec_compliance_state.json` + flock)+ 最小下单间隔 50ms + 撤单驻留 50µs +
+  日撤单率 ≤15%(**最小分母默认 10 单/日**,防低频 1 单 1 撤=100% 自锁)。超限置 stop,**只拦买**,
+  sell/cancel 放行;人工 `--reset-stop` 恢复。
+- `AuditLog`:两阶段(`intent` 先写、`result` 后写)append-only,文件 0600;**绝不写 token/密码**;
+  默认落 `data/logs/exec_audit_<date>.jsonl`(私有面,只随月度归档进私有桶,不进公开 R2)。
+- `ComplianceBroker`:套在任意 `BrokerClient` 外面,下单/撤单先过闸再调券商,前后各写一条审计;
+  查询类透传。`enforce=False` 时完全透传(mock 用)。
+- `require_filing`:real 必须填 `EXECUTOR_FILING_NO` / `EXECUTOR_STRATEGY_ID`,缺任一拒绝启动。
+
+**接线**:`sim_trade_trigger.build_executor_broker` 与 `nextday_exec.build_broker` 已统一用
+`ComplianceBroker` 包装;real 构造后 **prepare + 账户读回核验 + 报备核验**,缺一 fail-closed(exit 2)。
+合规 stop 触发时发 `compliance_stop` 告警(经 `exec_alerts`,默认打桩不真发)。
+
+**运行/恢复**:
+```bash
+python3 scripts/exec_compliance.py --status            # 看当日委托/撤单计数 + stop
+python3 scripts/exec_compliance.py --reset-stop        # 人工恢复买入
+```
+**留存**:`archive_sim_trade_logs.py` 与 `check_sim_trade_retention.py` 已把 `exec_audit_*.jsonl`
+纳入月度归档与月份连续性检查(NOTES §48 AO 5 年留存)。
+
+## 三、回退
+
+| 场景 | 动作 |
+|---|---|
+| 合规 stop 误伤 / 需要恢复买入 | `exec_compliance.py --reset-stop`(排查撤单率后) |
+| 对账差异需要重跑 | 同一 `--date` 重跑即可(幂等);mismatch 行 append-only 保留为审计历史 |
+| 想临时关闭合规拦截 | 本批唯一入口是 `enforce` 参数;生产已包装 real 时,**回退方式 = 不上 real**(总开关 off),不做「关合规跑 real」 |
+| 归档/留存发现缺月 | 先补本地日志再重跑 `archive_sim_trade_logs.py --month YYYYMM --force`;不要删本地(§25) |
+
+## 四、诚实边界(本批未做/未验证)
+
+- 未接真实券商:`real` 路径的 prepare/账户核验只做了「代码 + fail-closed」,真实登录态/回报格式未压测。
+- 未装 systemd timer:对账/归档的调度建议见上,本批不安装。
+- 撤单率分母默认 10 单/日,真实账户的合理阈值需按实测成交量级再定(未验证)。
+- `check_exec_ready.py` 的「客户端健康」只核配置,不连接;真实可用性由运行时 prepare 兜底。

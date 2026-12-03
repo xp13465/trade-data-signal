@@ -68,6 +68,7 @@
 | scripts/check_sim_trade_days.py | 模拟交易四阶段缺日巡检(2026-12-03 G2 新增),schedule_monitor 尾部每 15min 以 `--notify --strict` 入聚合队列(warning/21600s/plan,dedup `sim_missing_{stage}_{date}`),**不是守门员**(只判账本有没有跑过,只读 DB+告警,不拦部署/merge),未挂 CI/merge 链;用例 scripts/tests/test_sim_trade_days_check.py(10 例) |
 | scripts/check_sim_trade_retention.py | 模拟交易账本备份+日志留存巡检(2026-12-03 G4 新增):R2 备份存在且≤2天 / JSONL 月份连续且最新日志月≥上一自然月 / 活库行数≥最新热备;无备份/缺月/日志停写/回退判 FAIL,不发通知。**本批未装云上 timer、未挂 CI/merge 链**(安装命令见 docs/backup-restore.md;接入调度时须移入上表闸门并补失效/误伤/接手三栏);用例 scripts/tests/test_sim_trade_backup_retention.py |
 | scripts/check_sell_due_reminder.py | D+10 到期卖出提醒(2026-12-03 批 3b G11b 新增):扫账本 `sell_due_date==today` 未平仓 + 步骤表到期未落定卖出,每 ETF 一条提醒(notify --severe,dedup `sell_due_{date}_{etf}` 24h);**不是守门员**(只读扫描+提醒,不拦部署/merge),**本批只出 systemd 样本未安装 timer、未挂 CI/merge 链**(样本 docs/auto-trade/executor-systemd-sample.md;接入调度时须移入上表闸门并补失效/误伤/接手三栏);用例 scripts/tests/test_sell_due_reminder_20261203.py |
+| scripts/check_exec_ready.py | 自动交易接真客户端 readiness 自检(2026-12-03 批 4b G20 新增):7 项(报备/账户/客户端配置/限速/日志留存/对账/熔断)只读自检,默认 mock、real 缺项 exit 2;**绝不构造 EasyTraderClient、零写入、不触网**;不是守门员(人工在真切前手跑,不拦部署/merge),**本批未装 timer、未挂 CI/merge 链**;接入时须移入上表闸门并补失效/误伤/接手三栏;用例 scripts/tests/test_check_exec_ready_20261203.py |
 | scripts/check_kelly_unique_parts_restore.py | 凯利唯一化片段恢复核对,一次性/手动跑,未挂链 |
 | scripts/check_kelly_unique_restore.py | 凯利唯一化恢复核对,一次性/手动跑,未挂链 |
 | scripts/check_large_json_excluded.py | 大 JSON 出仓核对,手动跑,未挂链 |

@@ -40,6 +40,7 @@ ALERT_EVENTS: dict[str, str] = {
     "insufficient_funds": "委托资金不足",
     "reconcile_mismatch": "执行对账不一致",
     "price_unavailable": "模拟交易实时价失败",
+    "compliance_stop": "合规撤单率超限停买",
 }
 
 

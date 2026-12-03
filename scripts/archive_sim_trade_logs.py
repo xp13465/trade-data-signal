@@ -57,10 +57,16 @@ def prev_month(now: datetime) -> str:
 
 
 def collect_month_files(log_dir: Path, month: str) -> list[Path]:
+    """收集该月日志:模拟交易运行/触发器日志 + 执行合规审计(exec_audit_*, G14)。
+
+    合规审计(R4 私密面)同样受 NOTES §48 AO 5 年留存约束, 与 sim_trade_*.jsonl 一起打包归档;
+    只归档不删本地(§25)。
+    """
     out = []
     if not log_dir.is_dir():
         return out
-    for p in sorted(log_dir.glob("sim_trade_*.jsonl")):
+    paths = sorted(log_dir.glob("sim_trade_*.jsonl")) + sorted(log_dir.glob("exec_audit_*.jsonl"))
+    for p in paths:
         parts = p.stem.rsplit("_", 1)
         if len(parts) == 2 and len(parts[1]) == 8 and parts[1].isdigit() and parts[1][:6] == month:
             out.append(p)
