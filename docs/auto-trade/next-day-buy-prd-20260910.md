@@ -301,6 +301,9 @@ S0-挂昨收+tail(尾盘兜底 80 笔):      +156,260 元  收益率 +2.87%  成
 | skipped | 已跳过 | 无信号 / 非交易日 / 资金不足 / 涨停无法买入 / 放弃模式 |
 | done | 已完成 | 买入成交 + A 模式到期卖出成交(全闭环) |
 | failed | 执行失败 | 兜底也失败 / 接口持续异常 |
+| cancel_failed | 撤单失败(待对账) | 14:55 撤未成交单被券商拒绝/异常;**原委托可能仍存活**,不继续市价兜底,留待对账(自动执行器批 3a 写入,前端 3b 补红着色) |
+
+> 别名:`partial` 与 `partial_filled` 同语义(真实券商/历史文档可能写 `partial`);`exec_steps.py` 读入即归一到 `partial_filled` 并保留同名流转白名单(批 3a 复审 N1-partial)。
 
 **流转图**(用户拍板核心「待执行→已成交/已撤销/已完成」的完整化):
 
@@ -311,7 +314,8 @@ pending ──9:15挂单成功──→ submitted ──成交──→ filled �
   │                        ├──14:55未成交撤单──→ cancelled ──市价兜底──→ tailback ──D+10卖出成交──→ done
   │                        │                     │
   │                        │                     └──放弃模式/无法买入──→ skipped
-  │                        └──涨停/资金不足/废单──→ skipped
+  │                        ├──涨停/资金不足/废单──→ skipped
+  │                        └──14:55撤单被拒/异常──→ cancel_failed(终态,待人工对账)
   (任一态, 兜底+重试全失败) ─────────────────────────────────────────→ failed
 ```
 
@@ -334,7 +338,7 @@ pending ──9:15挂单成功──→ submitted ──成交──→ filled �
 
 - **位置**: AI仓位建议卡片下方新增区块(不动既有布局; 具体落点实施时定)
 - **主表**: 每日 1 行, `date DESC`(最新在顶); 列 = 日期 | 计划动作 | 挂单价 | 状态(着色) | 实际成交价 | 触发条件摘要
-- **状态着色**: pending 灰 / submitted 蓝 / filled 绿 / partial 橙 / cancelled 灰 / tailback 紫 / skipped 灰 / done 绿 / failed 红(与既有信号灯风格一致)
+- **状态着色**: pending 灰 / submitted 蓝 / filled 绿 / partial 橙 / cancelled 灰 / tailback 紫 / skipped 灰 / done 绿 / failed 红 / cancel_failed 红(与既有信号灯风格一致)
 - **「现在该干嘛」高亮**: 当前时点对应的 pending/submitted 行为行高亮边框 + 顶部提示条(如「09:25 已成交: 159023 成交价 1.123」); 无待执行 = 提示条收起
 - **「查看更多」**: 点行 → 弹窗读 `auto_trade_steps.json` 渲染该日全部行为时间线(seq 排序, 历史多天可翻)
 - **盘中刷新**: 60s 轮询拉 JSON, 状态列/提示条就地更新, 不整页刷新

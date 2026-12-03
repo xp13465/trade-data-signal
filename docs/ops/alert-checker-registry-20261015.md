@@ -218,6 +218,17 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
   (`scripts/notify.py` `_flush_digest_locked` 逐片传入)。审计时同一 subject 的多行**先看 part**:
   有 part = 同一封摘要的分片,不是重复推送;无 part 的同秒两行才是真重复候选。
 
+### 2.5 2026-12-03 模拟交易执行链(批 3b G11/G11b)
+
+来源:`/tmp/research-simtrade-gap-20261203.md` §3 C 组 G11/G11b;分支 `feat/sim-ledger-batch3b-20261203`。
+本批**默认关闭真实通知**(`EXEC_ALERTS_ENABLED` 未置 1 时只打 `[alert][off]` 日志,不触达 notify.py;
+测试用 `--notify-dry-run` 打桩),AUTO_EXEC 仍默认 false、不装 timer。
+
+| # | 脚本 | 触发方式 / 时点 | 默认 tier | dedup window | 聚合域 | 首报策略 |
+|---|---|---|---|---|---|---|
+| 48 | `scripts/exec_alerts.py`(被 `nextday_exec.py`/`sim_trade_trigger.py` 调用) | 执行器 place/tail/summary 与账本 buy_fill/sell_order 的 6 类事件:`order_failed` 挂单失败 / `tail_failed` 尾盘兜底失败 / `breaker` 熔断 / `insufficient_funds` 资金不足 / `reconcile_mismatch` 对账不一致 / `price_unavailable` 实时价失败 | critical(`--severe`) | 86400(键 `exec_{kind}_{date}_{etf\|all}`) | `exec`(建议域,264b 对齐时归 `plan` 或独立 `exec`) | 首报必达(每事件+日期+标的一条,24h 内同键抑制) |
+| 49 | `scripts/check_sell_due_reminder.py` | 每日 14:50 到期卖出提醒(G11b;timer 样本见 `docs/auto-trade/executor-systemd-sample.md`,**本批不安装**) | critical(`--severe`) | 86400(键 `sell_due_{date}_{etf}`) | `exec` | 首报必达(每个到期 ETF 一条) |
+
 ---
 (报告完;本文件随 #264 包3 落档。生成:2026-10-15;§2.3 于 2026-10-25 #309 审查修复时同步;
-§2.4 于 2026-11-30 体检第一批增补。)
+§2.4 于 2026-11-30 体检第一批增补;§2.5 于 2026-12-03 批 3b 增补。)

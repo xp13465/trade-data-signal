@@ -11,7 +11,7 @@
 | nextday-plan-signal-daily-design-20260910.md | **方案A根治**(用户拍板): 生成器改走首页 AI建议 1:1 同一条选取链(signal_daily 当日信号 + 冻结表 top1 + _ai_macro_hit_filters ∩ S06 基座, 不再读 trades); 数据就绪 gate(etf_daily<T → exit 2); 20260910 真跑 513080 与首页逐位对账; 复现段 | 2026-09-10 已实施并真跑验证 |
 | sim-trade-trigger-design-20261120.md | 模拟交易账本第一阶段设计(四表/三视图/append-only/四阶段 timer/页面五区块) | 2026-11-20 已实施 |
 | sim-trade-trigger-log-design-20261130.md | **触发器日志设计与实施**: 新增 `sim_trade_trigger`(5 表/10 触发器)+ `sim_trade_fill.trigger_id` 迁移(历史 NULL=legacy 不伪造)+ 四阶段 22 个状态写入点 + DB 权威/按日 JSONL 镜像 + `simtrade.json` triggers/双向关联 + admin 成交↔触发器详情 + 未来真实客户端字段占位 + 一致性闸门挂 22:55 发布脚本 | 2026-11-30 已实施(见同文件末「实施状态」) |
-| broker-adapter-contract.md | **券商适配层契约(批 2 G5-G7)**: 统一 `BrokerClient` 接口(下单/撤单/查询/持仓/资金)、错误码与 `retryable` 语义、幂等键 `client_order_id`、`EXECUTOR=sim\|real\|dryrun` 开关(real 缺配置 fail-closed)、MockBroker 10 场景矩阵 | 2026-12-03 已实施(mock 干跑) |
+| broker-adapter-contract.md | **券商适配层契约(批 2 G5-G7)**: 统一 `BrokerClient` 接口(下单/撤单/查询/持仓/资金)、错误码与 `retryable` 语义、幂等键 `client_order_id`、`EXECUTOR=sim\|real\|dryrun` 开关(real 缺配置 fail-closed)、MockBroker 10 场景矩阵 | 2026-12-03 已实施(mock 干跑);批 3b 起模拟账本 buy_fill/sell_order 也走同一适配层(见下) |
 
 ## 计划生成器(scripts/ 根, 生产链路)
 
@@ -31,9 +31,13 @@ PRD 阶段一后端产物的生产入口在 `scripts/nextday_plan_generator.py`(
 | nextday_buy_full_loop_backtest.py | 完整环路对比(S0-baseline / 挂昨收 / 折扣 skip / 折扣 tail, 接入 A 模式卖出价) | `python3 docs/auto-trade/scripts/nextday_buy_full_loop_backtest.py` |
 | nextday_buy_stability.py | 按年/分半稳定性 + 用户假设验证 | `python3 docs/auto-trade/scripts/nextday_buy_stability.py` |
 | nextday_exec_manual.py | 实操步骤表格手动状态更新(阶段一跟单工具: --list / --status 状态机白名单校验;状态机单源=`scripts/exec_steps.py`) | `python3 docs/auto-trade/scripts/nextday_exec_manual.py --status <date> <seq> <new_status>` |
-| `scripts/nextday_exec.py` | **自动执行器骨架(批 3a G8/G9)**: place/confirm/tail/summary/sell 五阶段按 PRD §6.6 decision A/B/C/C2/D 机械执行; 默认 MockBroker,`--dry-run` 零写入,`data/auto_exec.json` 总开关默认关,`--cancel-all`/`--toggle`/`--reset-breaker` | `python3 scripts/nextday_exec.py --stage place --date 20260907 --mock --dry-run` |
+| `scripts/nextday_exec.py` | **自动执行器骨架(批 3a G8/G9 + 批 3b 前置/告警)**: place/confirm/tail/summary/sell 五阶段按 PRD §6.6 decision A/B/C/C2/D 机械执行; 默认 MockBroker,`--dry-run` 零写入,`data/auto_exec.json` 总开关默认关,`--cancel-all`/`--toggle`/`--reset-breaker`;批 3b 增文件锁、6 类执行告警、`--sell-cutoff`/`--baseline-report`(历史过期卖出行划断)、confirm 阶段昨日 submitted 按持仓对账补写 | `python3 scripts/nextday_exec.py --stage place --date 20260907 --mock --dry-run`;`python3 scripts/nextday_exec.py --baseline-report --date 20261203` |
 | `scripts/exec_risk.py` | **风控/熔断纯函数库(批 3a G10)**: 单笔上限/当日委托数/可用资金/重复建仓/涨跌停/涨跌停开盘不可成交/连续失败熔断/最低资金 8 条; 熔断状态 `data/exec_breaker.json` | `pytest -q scripts/tests/test_exec_risk.py` |
 | `scripts/exec_steps.py` | 行为状态机单源(PRD §6.3 白名单 + `_history` + 原子写),自动执行器与手动工具共用 | `pytest -q scripts/tests/test_nextday_exec.py` |
+| `scripts/exec_alerts.py` | **执行链路告警(批 3b G11)**: 6 类事件(挂单失败/兜底失败/熔断/资金不足/对账不一致/实时价失败)走 `notify.py --severe`,dedup 24h;默认不真发(`EXEC_ALERTS_ENABLED=1` 才发,测试 `--notify-dry-run`) | `pytest -q scripts/tests/test_exec_alerts_20261203.py` |
+| `scripts/check_sell_due_reminder.py` | **D+10 到期卖出提醒(批 3b G11b)**: 每日 14:50 扫账本 `sell_due_date==today` 未平仓 + 步骤表到期未落定卖出;每个到期 ETF 一条提醒(dedup `sell_due_{date}_{etf}` 24h);默认打桩不真发 | `python3 scripts/check_sell_due_reminder.py --date 20261207 --notify-dry-run` |
+| `scripts/sim_file_lock.py` | **账本/执行器单写者文件锁(批 3b ⑤)**: `<对象>.lock` 非阻塞 flock;抢不到锁 → 账本 exit 3,不交错写 | `pytest -q scripts/tests/test_sim_trade_executor_20261203.py` |
+| `scripts/broker/mock_client.py` | **确定性模拟券商**: 场景矩阵(低开成交/高开未成交/拒单/部分成交/资金不足/撤单失败/重复回报/乱序回报…);批 3b 增 `price_overrides`(账本实抓价锚定)与 `seed_position`(settle 第二来源持仓补位) | `pytest -q scripts/tests/test_broker_contract.py` |
 
 ## 数据产物
 
