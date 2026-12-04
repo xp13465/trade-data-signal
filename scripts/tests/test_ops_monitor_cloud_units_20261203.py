@@ -63,7 +63,7 @@ class CloudManagedUnitsTests(unittest.TestCase):
     def test_cloud_managed_units_read_as_pure_data(self):
         got = m.load_cloud_managed_units(str(self.temp))
         self.assertEqual(got, tuple(gss.CLOUD_MANAGED_UNITS))
-        self.assertEqual(len(got), 15)
+        self.assertEqual(len(got), 17)
         self.assertIn('trade-sim-trade@.service', got)
 
     def test_cloud_managed_units_are_not_reported_as_extra(self):
@@ -84,7 +84,7 @@ class CloudManagedUnitsTests(unittest.TestCase):
         installed = set(self.wanted)  # 云上专属族全部缺席
         check = self._registration_check(installed)
         self.assertEqual(check['status'], 'warning')
-        self.assertEqual(check['evidence']['cloud_missing_count'], 15)
+        self.assertEqual(check['evidence']['cloud_missing_count'], 17)
 
 
 if __name__ == '__main__':

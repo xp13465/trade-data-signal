@@ -11,10 +11,12 @@
 
 【口径(单事实源复用, 不新造第三份清单)】
   - 登记表侧: `gen_schedule_stats.UNIT_REGISTRY`(47 个 `.service`, 含 3 个自监控)
-    ∪ `gen_schedule_stats.CLOUD_MANAGED_UNITS` 的 `.service`(4 个云上专属, 以常量
+    ∪ `gen_schedule_stats.CLOUD_MANAGED_UNITS` 的 `.service`(5 个云上专属, 以常量
     `len` 为准: sim-trade 模板 `trade-sim-trade@.service` / 执行器模板
     `trade-nextday-exec@.service` / 到期提醒 `trade-sell-due-reminder.service` /
-    对账 `trade-sim-reconcile.service`; 2026-12-04 起现共 **51 个** `.service` 参与对称差);
+    对账 `trade-sim-reconcile.service` / 执行器 timer 看门狗
+    `trade-exec-timer-watch.service`(2026-12-05 登记, 安装包已入库尚未装云上);
+    2026-12-05 起现共 **52 个** `.service` 参与对称差);
   - 真实侧: 仿 `check_failed_units.collect_real_units()` = 静态(`docs/deploy/systemd-units-*.md`
     经 `gen_systemd_units.parse_units` 枚举) ∪ 动态(`systemctl list-unit-files` 现状);
   - 动态取不到(dev/CI 无 systemd)⇒ 回退静态集合 + 打 INFO(不崩、不因此放行);

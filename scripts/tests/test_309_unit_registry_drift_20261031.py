@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """#309/#310 收尾 A: UNIT_REGISTRY 漂移机检单测(2026-10-31)。
 
-V1 现状: 51/51 无漂移(2026-12-04 F0 补登记执行器/对账/到期提醒 4 个 .service 后:
-        47 条 UNIT_REGISTRY 执行单元 + 4 个云上专属 .service)。
+V1 现状: 52/52 无漂移(2026-12-05 补登记执行器 timer 看门狗 .service 后:
+        47 条 UNIT_REGISTRY 执行单元 + 5 个云上专属 .service)。
 V2 注入: 多/少一个 timer ⇒ FAIL 并明列差异。
 V3 main-merge 闸门: 走 check_drift() 入口, 漂移非零退出, 正常零退出。
 
@@ -31,10 +31,11 @@ def drift_mod(monkeypatch):
 
 
 def _real_set():
-    """取当前 51 个 .service 作为「真实集」基线(与登记侧一致)。
+    """取当前 52 个 .service 作为「真实集」基线(与登记侧一致)。
 
-    = 47 条 UNIT_REGISTRY 执行单元 ∪ 4 个云上专属 .service(2026-12-04 F0 后:
-    sim-trade 模板 + 执行器模板 + sell-due-reminder + sim-reconcile;
+    = 47 条 UNIT_REGISTRY 执行单元 ∪ 5 个云上专属 .service(2026-12-05 起:
+    sim-trade 模板 + 执行器模板 + sell-due-reminder + sim-reconcile +
+    exec-timer-watch(安装包已入库 ops/auto-trade/install/, 尚未装云上);
     2026-11-28 P1: 云上专属 unit 族由同模块 CLOUD_MANAGED_UNITS 声明)。
     """
     import gen_schedule_stats as gss
@@ -44,7 +45,7 @@ def _real_set():
 
 
 def test_v1_no_drift_registry_services(drift_mod, monkeypatch, capsys):
-    """V1: 现状 51/51 → PASS (rc=0); 且 docs 实际解析集与登记集一致。"""
+    """V1: 现状 52/52 → PASS (rc=0); 且 docs 实际解析集与登记集一致。"""
     baseline = _real_set()
     real_docs = drift_mod._static_real_services()
     assert real_docs == baseline, "docs 解析集与登记集不一致: %s" % (real_docs ^ baseline)
