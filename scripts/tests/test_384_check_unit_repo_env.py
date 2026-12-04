@@ -11,7 +11,7 @@
   6. shell 包装「默认拒绝 + 显式例外」(2026-12-04 二轮复审后换方案):未登记 sh -c 一律 FAIL;
      唯一登记 unit(`trade-sim-reconcile.service`)整串精确匹配 PASS,改一字符/换路径/换序/
      `$()` 内控制符/`sh evil.sh -c`/`--`/wrapper `-c|-m`/`/tmp/env` 全部 FAIL;
-     云上快照(`docs/deploy/systemd-units-cloud-snapshot.txt`)51 个 service 全部 PASS。
+     云上快照(`docs/deploy/systemd-units-cloud-snapshot.txt`)52 个 service 全部 PASS。
 零网络、只读文本,不执行任何 unit/业务脚本(L50 探针 static-only)。
 """
 import re
@@ -204,12 +204,12 @@ def test_nonstandard_env_path_fails():
 
 
 def test_cloud_snapshot_units_all_pass_and_registry_marked(tmp_path):
-    """云上快照 51 service 全部 PASS;唯一 sh -c unit 走登记例外(note 可见)。"""
+    """云上快照 52 service 全部 PASS;唯一 sh -c unit 走登记例外(note 可见)。"""
     snapshot = REPO / "docs" / "deploy" / "systemd-units-cloud-snapshot.txt"
     parts = re.split(r"^@@@FILE:(.+)$", snapshot.read_text(encoding="utf-8"), flags=re.M)
     units = {parts[i].strip(): parts[i + 1] for i in range(1, len(parts), 2)}
     services = [k for k in units if k.startswith("trade-") and k.endswith(".service")]
-    assert len(services) >= 51, f"快照 service 数异常: {len(services)}"
+    assert len(services) >= 52, f"快照 service 数异常: {len(services)}"
     for name in services:
         (tmp_path / name).write_text(units[name], encoding="utf-8")
     assert cur.run_audit(tmp_path, verbose=False) == 0

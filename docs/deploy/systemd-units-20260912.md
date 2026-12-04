@@ -1849,8 +1849,9 @@ TimeoutStartSec=900
 > 采集/推送契约见 `ops/monitoring/contract.md`。此节 ini 是 canonical 唯一源;
 > `gen_systemd_units.py` 从本文件生成,`ops/monitoring/install/` 两份安装副本由
 > `scripts/tests/test_ops_monitor_registry.py` 逐字节校验,修改任一侧必须同步另一侧。
-> 当前源码共 **109 unit = 51 service + 58 timer**(含 §2.44 云上专属 sim-trade 模板族
-> 1 service + 4 timer、§2.45 执行器/对账/到期提醒 3 service + 7 timer;其中 47 对为业务/基础 unit);登记表保留原 44 条并新增 `ops_monitor`,
+> 当前源码共 **111 unit = 52 service + 59 timer**(含 §2.44 云上专属 sim-trade 模板族
+> 1 service + 4 timer、§2.45 执行器/对账/到期提醒 3 service + 7 timer、§2.46 执行器
+> timer 看门狗 1 service + 1 timer;其中 47 对为业务/基础 unit);登记表保留原 44 条并新增 `ops_monitor`,
 > include=True,共 44 条业务+基础统计行(2026-11-17 相位拆分再增 `fof_nav_backfill`,
 > 2026-11-21 再增 `simtrade_export`,见 §2.43),原 3 条自监控不变。
 > 旧章节的迁移数量为历史记录。
