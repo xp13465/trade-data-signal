@@ -15,6 +15,7 @@ import argparse
 import os
 import sys
 
+from . import io_log
 from .base import REAL_REQUIRED_ENV, BrokerError, load_executor_settings
 
 
@@ -41,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[executor] executor={settings.executor} ok")
     if settings.executor == "real":
         print(f"[executor] broker_url={settings.broker_url}")
-        print(f"[executor] broker_account={settings.broker_account}")
+        print(f"[executor] broker_account={io_log.mask_account(settings.broker_account)}")
         print("[executor] 本次仅校验配置,未连接券商")
     else:
         print("[executor] 使用 MockBroker(确定性撮合,不连接真实券商)")

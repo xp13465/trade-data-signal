@@ -306,6 +306,8 @@ def test_triggers_export_and_bidirectional_links(tmp_path):
     tid = "trg_new_1"
     _fill(con, "f_new", "o_new", "buy", "20260106", 4.02, 2400.0, trigger_id=tid)
     _fill(con, "f_old", "o_old", "buy", "20260107", 5.00, 2000.0)
+    # 模拟未来 SELECT * 新增的账号列:公开导出必须按列名显式排除。
+    con.execute("ALTER TABLE sim_trade_trigger ADD COLUMN broker_account TEXT")
     db.record_trigger(
         con, trigger_id=tid, stage="buy_fill", business_date="20260106", action="buy",
         intended_at="2026-01-06T09:50:00+08:00", triggered_at="2026-01-06T09:50:00+08:00",
@@ -315,7 +317,8 @@ def test_triggers_export_and_bidirectional_links(tmp_path):
         error_detail="FileNotFoundError: /home/ubuntu/code/trade-data/data/x 不存在",
         decision={"mode": "a9", "plan_hash": "abc"}, snapshot={"open_positions": 1},
         request_payload='{"secret": "do-not-export"}',
-        response_payload='{"ack": "do-not-export"}')
+        response_payload='{"ack": "do-not-export"}',
+        broker_account="ACC-1234-5678")
     db.record_event(con, "fill_failed", order_id="o_old", signal_id="s_old",
                     payload={"reason": "no_price"}, event_at="2026-01-07T09:50:00+08:00")
     con.commit()
@@ -330,9 +333,10 @@ def test_triggers_export_and_bidirectional_links(tmp_path):
     trig = payload["triggers"][0]
     assert trig["trigger_id"] == tid and trig["decision"]["mode"] == "a9"
     assert trig["snapshot"]["open_positions"] == 1 and trig["legacy"] is False
-    # 公开面白名单: 原始报文绝不导出
+    # 公开面白名单: 原始报文/资金账号绝不导出(skip 按列名显式列出)
     raw = out.read_text(encoding="utf-8")
     assert "request_payload" not in raw and "response_payload" not in raw
+    assert "broker_account" not in raw and "ACC-1234-5678" not in raw
     assert "do-not-export" not in raw
     # 公开面不得泄服务器绝对路径(C9): error_detail 里的 /home/... 被替换
     assert "/home/" not in raw and "<path>" in trig["error_detail"]

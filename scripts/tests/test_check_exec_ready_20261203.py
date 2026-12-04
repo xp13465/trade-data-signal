@@ -117,6 +117,44 @@ def test_account_rejects_illegal_caps(tmp_path):
     assert "daily_amount_cap" in account["detail"] and "max_orders_per_day" in account["detail"]
 
 
+def test_account_detail_masks_full_account(tmp_path, monkeypatch, capsys):
+    """account 项 detail(含非法 caps 分支)与 CLI 输出/JSON 都只留账号后四位。"""
+    full = "ACC-1234-5678"
+    good_dir = tmp_path / "good"
+    bad_dir = tmp_path / "bad"
+    good_dir.mkdir()
+    bad_dir.mkdir()
+    env = _real_env(good_dir)
+    env["EXECUTOR_BROKER_ACCOUNT"] = full
+    out = ready.run("real", env=env)
+    account = next(c for c in out["checks"] if c["name"] == "account")
+    assert account["ok"] is True, account
+    assert full not in json.dumps(out, ensure_ascii=False)
+    assert "***5678" in account["detail"]
+
+    bad = _real_env(bad_dir, daily_amount_cap=0)
+    bad["EXECUTOR_BROKER_ACCOUNT"] = full
+    out_bad = ready.run("real", env=bad)
+    account_bad = next(c for c in out_bad["checks"] if c["name"] == "account")
+    assert account_bad["ok"] is False
+    assert full not in json.dumps(out_bad, ensure_ascii=False)
+    assert "***5678" in account_bad["detail"]
+
+    for key in REAL_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("EXEC_AUTO_CONFIG", raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert ready.main(["--mode", "real", "--json"]) == 0
+    json_text = capsys.readouterr().out
+    assert full not in json_text
+    assert "***5678" in json_text
+    assert ready.main(["--mode", "real"]) == 0
+    plain_text = capsys.readouterr().out
+    assert full not in plain_text
+    assert "***5678" in plain_text
+
+
 def test_core_checks_4_to_7_fail_never_fake_green(tmp_path, monkeypatch):
     """必修 1:4-7 全部换成失败桩 ⇒ real 必须 ready=False + 列 4 项;mock 也必须 False。"""
     cores = ("rate_limit", "log_retention", "reconcile", "breaker_self_test")
