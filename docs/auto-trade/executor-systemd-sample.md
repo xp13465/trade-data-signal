@@ -310,3 +310,97 @@ sudo systemctl daemon-reload
 - 只关执行:把 `data/auto_exec.json` 的 `enabled` 改回 `false`(或 `--toggle off` 写审计)。
 - 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),告警退化为 `[alert][off]` 日志。
 - 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。
+
+## 6. 静默停止看门狗(2026-12-04,建议 timer **未安装**,启 AUTO_EXEC 前装)
+
+> 病灶:上面 7 个 timer 全部 `Persistent=false`,漏跑不自动补;而 ops_monitor 只比「unit 集合
+> + 调度态」、schedule_monitor 的 47 个任务清单不含它们 ⇒ **timer 被停/计划点没触发**只有人
+> 肉发现。AUTO_EXEC 打开后漏跑 = 漏挂单/漏撤单/漏卖,必须有独立数据级告警。
+> 脚本:`scripts/check_exec_timers_fresh.py`;用例:`scripts/tests/test_exec_timers_freshness.py`。
+> **本轮只交代码 + 本文样本 + 单元测试,不安装、不改云上、不启 AUTO_EXEC**(任务红线)。
+
+### 6.1 判据与宽限(与脚本 `DEFAULT_TIMERS` 逐条对齐;改时点必须两处一起改)
+
+| 脚本 timer | 计划(Asia/Shanghai) | 宽限 | 说明 |
+|---|---|---|---|
+| `trade-nextday-exec@place.timer` | 09:15 | 10 分钟 | 挂单 |
+| `trade-nextday-exec@confirm.timer` | 09:45 | 10 分钟 | 成交确认 |
+| `trade-sell-due-reminder.timer` | 14:50 | 10 分钟 | 到期卖出提醒 |
+| `trade-nextday-exec@tail.timer` | 14:57 | 10 分钟 | 尾盘兜底 |
+| `trade-nextday-exec@sell.timer` | 14:58 | 10 分钟 | 到期卖出 |
+| `trade-nextday-exec@summary.timer` | 15:05 | **20 分钟** | 当日汇总(历史耗时较长,口径按任务书) |
+| `trade-sim-reconcile.timer` | 23:05 | **20 分钟** | 模拟账本对账 |
+
+判定(只读 `systemctl show <timer> -p LoadState -p ActiveState -p SubState -p LastTriggerUSec`):
+- **非交易日/周末/节假日**:直接退出 0,不判定、不告警(日历源 `data/trade_dates.txt`);
+- **timer 不存在/未加载**(LoadState≠loaded):告警「unit 不存在/未加载」;
+- **timer 被停**(ActiveState∉active/activating/reloading,含 failed):告警「timer 已停止」;
+- **到点+宽限后仍未触发**(LastTriggerUSec 为空或早于应触发点):告警「静默未触发」。
+「最近应触发点」= 过去 5 个交易日内已过 `计划点+宽限` 的最大者(支持跨周末回看,如周一
+09:58 回看上周五 23:05 的 reconcile)。
+
+### 6.2 建议 timer 样本(非交易关键点 09:58 / 15:15 / 23:15;**未安装**)
+
+时点理由:09:58 避开 `trade-intraday-snapshot` 的 09:55 档(原任务书建议 09:55,与它同点,故后移 3 分钟);
+15:15 无既有任务;23:15 与 reconcile 23:05 可能同窗,但本检查只读 systemd、不写任何业务数据,
+且 reconcile 是否触发在 23:05 当下就写入 LastTriggerUSec,不需要等它跑完。
+
+`trade-exec-timer-watch.service`(建议,未安装):
+```ini
+[Unit]
+Description=Executor 7 timer silent-stop watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+# 与执行器同一开关:12-08 启 AUTO_EXEC 时一起置 1;未启用时保持 0 = 只打印不发
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_exec_timers_fresh.py --notify
+TimeoutStartSec=180
+```
+
+`trade-exec-timer-watch.timer`(建议,未安装):
+```ini
+[Unit]
+Description=09:58/15:15/23:15 executor timer freshness watchdog
+
+[Timer]
+Unit=trade-exec-timer-watch.service
+OnCalendar=Mon..Fri 09:58 Asia/Shanghai
+OnCalendar=Mon..Fri 15:15 Asia/Shanghai
+OnCalendar=Mon..Fri 23:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+```
+
+> 注意:这 3 个时点写成一行一个 `OnCalendar=`(systemd 允许多行,等价于三次)。
+> 安装属于启 AUTO_EXEC 的前置批次,由主控统一走 main-merge + 云上 ops,本轮不做。
+
+**接线备选与取舍**:
+- ①**独立 timer(默认采用)**:09:58/15:15/23:15 三次/天,覆盖盘中与夜间关键点;只读 systemctl,零业务写。
+- ②**挂 `schedule_monitor.sh` 尾部每 15 分钟**(与 `check_sim_trade_days.py` 同款):漏跑检测延迟
+  ≤15min,但多 96 次/天 systemctl 读、且把「执行器专有告警」混进全站监控链;不采用。
+- ③**挂 `cloud_unit_patrol.sh`(08:27 一天一次)**:它只跑早上,覆盖不到 14:50~23:05 的下午/夜间
+  执行器;要在它里面补 15:15/23:15 就变成新增时点副本(与①②等价但更隐晦),不采用。
+
+### 6.3 告警文案 / 静音 / 恢复
+
+- 告警 subject:`[告警][执行器] {阶段} timer 异常(stale|inactive|missing) MM-DD HH:MM`;
+  正文含 timer 名、计划点+宽限、应触发点、实际 LastTriggerUSec、LoadState/ActiveState、
+  处置命令(`systemctl status` / `journalctl -u <service> --since today`)、`dedup_key`。
+- 去重:key = `exec_timer_{kind}|{unit}|{应触发时点}`,24h 内同 key 不重复;跨日换新 key。
+- 恢复:同一 unit 下一轮判定健康 → 发一次 `[恢复][执行器] ...`,并清掉状态键。
+- **临时静音**:timer 环境加 `EXEC_TIMER_WATCH_MUTE=1`(或手动跑加 `--mute`),整轮不判定/不告警/不写状态。
+- 状态文件:`data/alerts/exec_timer_watch_state.json`(运行时数据,不进 git;30 天未恢复的键自动清理)。
+- 退出码:0=全部健康/非交易日/静音;1=有异常(含被 24h 窗抑制的持续异常);2=无法判定
+  (无 systemd / systemctl 读不到 / 交易日历缺失)——2 只是本检查自身可见,不发明告警。

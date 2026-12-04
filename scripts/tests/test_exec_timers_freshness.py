@@ -1,0 +1,363 @@
+# -*- coding: utf-8 -*-
+"""check_exec_timers_fresh.py —— 执行器 7 timer 静默停止看门狗 正反例(2026-12-04)。
+
+覆盖任务书「测试(必须)」清单:
+  交易日正常触发不告警 / 超过 grace 告警 / 非交易日不告警 / timer inactive 告警 /
+  重复运行去重 / 恢复发一次 recovery; 另加 missing / unreadable / 冻结时钟 / 零外发。
+
+零外发铁律(§18 L48 / memory notify-script-selftest-must-stub): 全部用例 notify 子进程
+  均指向桩脚本(只写 argv 日志 + 打 sent 标记), 并在真实发送用例外套 ZeroOutboundTrap,
+  收尾断言零真实外发。时钟一律 --now 注入(§18 L51: 禁依赖真实 today)。
+
+跑法: /Users/linhuichen/code/trade/.venv/bin/python -m pytest -q scripts/tests/test_exec_timers_freshness.py
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+TESTS_DIR = Path(__file__).resolve().parent
+SCRIPTS = TESTS_DIR.parent
+for p in (str(TESTS_DIR), str(SCRIPTS)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import check_exec_timers_fresh as chk  # noqa: E402
+from _zero_outbound import ZeroOutboundTrap  # noqa: E402
+
+D3 = "20261203"  # 周四
+D4 = "20261204"  # 周五
+D7 = "20261207"  # 下周一
+CAL = (D3, D4, D7)
+
+PLACE = "trade-nextday-exec@place.timer"
+CONFIRM = "trade-nextday-exec@confirm.timer"
+TAIL = "trade-nextday-exec@tail.timer"
+SELL = "trade-nextday-exec@sell.timer"
+SUMMARY = "trade-nextday-exec@summary.timer"
+DUE = "trade-sell-due-reminder.timer"
+RECON = "trade-sim-reconcile.timer"
+
+SENT = "[notify] 汇总：已发出 email/feishu\n"
+
+
+def _props(last="2026-12-04 09:15:01", load="loaded", active="active"):
+    return {"LoadState": load, "ActiveState": active, "SubState": "waiting",
+            "LastTriggerUSec": f"Fri {last} CST" if last else "n/a"}
+
+
+def _all_fresh(now_date="2026-12-04"):
+    """09:55 视角: place/confirm 当日已触发; 其余取最近已到点的上一交易日触发值。"""
+    return {
+        PLACE: _props(f"{now_date} 09:15:01"),
+        CONFIRM: _props(f"{now_date} 09:45:01"),
+        DUE: _props("2026-12-03 14:50:00"),
+        TAIL: _props("2026-12-03 14:57:00"),
+        SELL: _props("2026-12-03 14:58:00"),
+        SUMMARY: _props("2026-12-03 15:05:00"),
+        RECON: _props("2026-12-03 23:05:00"),
+    }
+
+
+def _env(tmp_path: Path, dump: dict, dates=CAL) -> dict:
+    (tmp_path / "data").mkdir(exist_ok=True)
+    cal = tmp_path / "trade_dates.txt"
+    cal.write_text("\n".join(dates) + "\n", encoding="utf-8")
+    d = tmp_path / "units.json"
+    d.write_text(json.dumps(dump), encoding="utf-8")
+    stub = tmp_path / "stub_notify.py"
+    log = tmp_path / "calls.txt"
+    stub.write_text(
+        "import sys\n"
+        f"open({str(log)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"sys.stderr.write({SENT!r})\n",
+        encoding="utf-8",
+    )
+    return {"cal": cal, "dump": d, "stub": stub, "log": log,
+            "state": tmp_path / "state.json", "repo": tmp_path}
+
+
+def _run(env, now, *extra):
+    argv = ["--repo", str(env["repo"]), "--trade-dates", str(env["cal"]),
+            "--state", str(env["state"]), "--systemctl-dump", str(env["dump"]),
+            "--now", now, *extra]
+    return chk.main(argv)
+
+
+# ══════════════════════ ⓪ 打桩生效自证(§18 L48) ══════════════════════
+def test_00_zero_outbound_trap_armed():
+    with ZeroOutboundTrap() as trap:
+        import urllib.request
+        with pytest.raises(AssertionError):
+            urllib.request.urlopen("http://127.0.0.1:1/")
+        assert trap.hits, "trap 未生效"
+
+
+# ══════════════════════ ① 纯判定 ══════════════════════
+def test_parse_last_trigger_cst_and_usec():
+    got = chk.parse_last_trigger("Thu 2026-12-04 09:15:01 CST")
+    assert got is not None and got.strftime("%Y-%m-%d %H:%M:%S") == "2026-12-04 09:15:01"
+    assert got.utcoffset().total_seconds() == 8 * 3600  # 显式按 Asia/Shanghai 解释, 不随本机 TZ 漂移
+    assert chk.parse_last_trigger("n/a") is None
+    assert chk.parse_last_trigger("") is None
+    assert chk.parse_last_trigger("garbage-not-a-time") is None  # 坏值 → 未知, 不猜
+    usec = chk.parse_last_trigger("1796344501000000")  # 绝对 epoch, 不猜墙钟
+    assert usec is not None
+
+
+def test_latest_due_point_plan_time_and_grace():
+    place = next(t for t in chk.DEFAULT_TIMERS if t.unit == PLACE)
+    assert chk.latest_due_point(place, list(CAL), chk.parse_now("2026-12-04T09:24:00+08:00")) \
+        .strftime("%m-%d %H:%M") == "12-03 09:15"  # 09:15+10 未到, 取上一交易日
+    assert chk.latest_due_point(place, list(CAL), chk.parse_now("2026-12-04T09:25:00+08:00")) \
+        .strftime("%m-%d %H:%M") == "12-04 09:15"
+    # 周一 09:55 回看上周五 23:05 的 reconcile(跨周末)
+    recon = next(t for t in chk.DEFAULT_TIMERS if t.unit == RECON)
+    assert chk.latest_due_point(recon, list(CAL), chk.parse_now("2026-12-07T09:55:00+08:00")) \
+        .strftime("%m-%d %H:%M") == "12-04 23:05"
+
+
+def test_evaluate_trading_day_all_fresh():
+    now = chk.parse_now("2026-12-04T09:55:00+08:00")
+    r = chk.evaluate(chk.DEFAULT_TIMERS, _all_fresh(), list(CAL), now)
+    assert r["trading_day"] and r["findings"] == []
+    assert r["healthy_units"] == {t.unit for t in chk.DEFAULT_TIMERS}
+
+
+def test_evaluate_stale_has_unit_and_expected_key():
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    r = chk.evaluate(chk.DEFAULT_TIMERS, dump, list(CAL), chk.parse_now("2026-12-04T09:55:00+08:00"))
+    assert [f["kind"] for f in r["findings"]] == ["stale"]
+    key = r["findings"][0]["key"]
+    assert key == f"exec_timer_stale|{PLACE}|20261204T0915"
+    assert PLACE in key and "20261204T0915" in key  # 键含 unit + 应触发时点
+
+
+def test_evaluate_non_trading_day_no_findings():
+    now = chk.parse_now("2026-12-05T10:00:00+08:00")  # 周六
+    r = chk.evaluate(chk.DEFAULT_TIMERS, {}, list(CAL), now)
+    assert r["trading_day"] is False and r["findings"] == []
+
+
+def test_evaluate_missing_and_inactive_distinct():
+    dump = _all_fresh()
+    dump[PLACE] = {"LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead"}
+    dump[CONFIRM] = _props("2026-12-04 09:45:01", active="inactive")
+    r = chk.evaluate(chk.DEFAULT_TIMERS, dump, list(CAL), chk.parse_now("2026-12-04T09:55:00+08:00"))
+    kinds = {f["unit"]: f["kind"] for f in r["findings"]}
+    assert kinds[PLACE] == "missing"
+    assert kinds[CONFIRM] == "inactive"
+    place = next(f for f in r["findings"] if f["unit"] == PLACE)
+    confirm = next(f for f in r["findings"] if f["unit"] == CONFIRM)
+    assert "不存在" in place["detail"] and "已停止" in confirm["detail"]
+    assert place["key"].startswith("exec_timer_missing|")
+    assert confirm["key"].startswith("exec_timer_inactive|")
+
+
+def test_evaluate_never_triggered_is_stale():
+    dump = _all_fresh()
+    dump[PLACE] = _props(None)
+    r = chk.evaluate(chk.DEFAULT_TIMERS, dump, list(CAL), chk.parse_now("2026-12-04T09:55:00+08:00"))
+    assert r["findings"][0]["kind"] == "stale"
+    assert "从未触发" in r["findings"][0]["detail"]
+
+
+def test_evaluate_unreadable_is_not_healthy_and_not_finding():
+    dump = _all_fresh()
+    dump[PLACE] = {}
+    r = chk.evaluate(chk.DEFAULT_TIMERS, dump, list(CAL), chk.parse_now("2026-12-04T09:55:00+08:00"))
+    assert r["findings"] == []
+    assert r["unreadable_units"] == {PLACE}
+    assert PLACE not in r["healthy_units"]  # 不能拿「读不到」当健康(否则会发假恢复)
+
+
+# ══════════════════════ ② CLI: dry / 开关 / 无法判定 ══════════════════════
+def test_dry_run_zero_side_effects(tmp_path, monkeypatch):
+    monkeypatch.delenv("EXEC_ALERTS_ENABLED", raising=False)
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    assert _run(env, "2026-12-04T09:55:00+08:00") == 1
+    assert not env["log"].exists(), "dry 模式不得 spawn notify"
+    assert not env["state"].exists(), "dry 模式不得写状态"
+
+
+def test_notify_flag_without_env_is_still_dry(tmp_path, monkeypatch):
+    monkeypatch.delenv("EXEC_ALERTS_ENABLED", raising=False)
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    assert _run(env, "2026-12-04T09:55:00+08:00", "--notify", "--notify-script", str(env["stub"])) == 1
+    assert not env["log"].exists()
+    assert not env["state"].exists()
+
+
+def test_non_trading_day_cli_ok(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    assert _run(env, "2026-12-05T10:00:00+08:00", "--notify",
+                "--notify-script", str(env["stub"])) == 0
+    assert not env["log"].exists() and not env["state"].exists()
+
+
+def test_all_unreadable_exit_2(tmp_path):
+    env = _env(tmp_path, {})  # 7 条全 {}
+    assert _run(env, "2026-12-04T09:55:00+08:00") == 2
+
+
+def test_missing_calendar_exit_2(tmp_path):
+    env = _env(tmp_path, _all_fresh())
+    env["cal"].unlink()
+    assert _run(env, "2026-12-04T09:55:00+08:00") == 2
+
+
+def test_mute_zero_side_effects(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    assert _run(env, "2026-12-04T09:55:00+08:00", "--mute") == 0
+    assert not env["log"].exists() and not env["state"].exists()
+
+
+# ══════════════════════ ③ CLI: 真发 / 去重 / 恢复(桩) ══════════════════════
+def test_real_send_once_then_dedup(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    extra = ("--notify", "--notify-script", str(env["stub"]))
+    with ZeroOutboundTrap() as trap:
+        assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1
+        calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
+        assert len(calls) == 1
+        assert "--severe" in calls[0] and "--dedup-key" in calls[0]
+        assert "--dedup-window 86400" in calls[0]
+        assert f"exec_timer_stale|{PLACE}|20261204T0915" in calls[0]
+        assert env["state"].exists()
+        # 同日再跑(12:00): 同 key 24h 内不重复
+        assert _run(env, "2026-12-04T12:00:00+08:00", *extra) == 1
+        assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 1
+        assert trap.hits == [], f"零外发被破坏: {trap.hits}"
+
+
+def test_recovery_sent_once_then_cleared(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    stale = _all_fresh()
+    stale[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, stale)
+    extra = ("--notify", "--notify-script", str(env["stub"]))
+    with ZeroOutboundTrap() as trap:
+        assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1
+        # 15:15 恢复: place 当日已触发 + 全链健康
+        fresh = _all_fresh()
+        fresh[TAIL] = _props("2026-12-04 14:57:00")
+        fresh[SELL] = _props("2026-12-04 14:58:00")
+        fresh[SUMMARY] = _props("2026-12-04 15:05:00")
+        fresh[DUE] = _props("2026-12-04 14:50:00")
+        _env_write_dump(env, fresh)
+        assert _run(env, "2026-12-04T15:15:00+08:00", *extra) == 0
+        calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
+        assert len(calls) == 2
+        assert "[恢复][执行器]" in calls[1]
+        assert "_recovery" in calls[1]
+        assert json.loads(env["state"].read_text(encoding="utf-8")) == {}
+        # 再跑一次: 不得重复恢复
+        assert _run(env, "2026-12-04T15:20:00+08:00", *extra) == 0
+        assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 2
+        assert trap.hits == []
+
+
+def test_no_false_recovery_when_unit_not_due(tmp_path, monkeypatch):
+    """键还 open 时, 本轮该 unit 未到点(not_due)不得发恢复。"""
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    stale = _all_fresh()
+    stale[RECON] = _props("2026-12-03 22:00:00")  # 12-03 23:05 未触发
+    env = _env(tmp_path, stale)
+    extra = ("--notify", "--notify-script", str(env["stub"]))
+    assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1  # 回看 12-03 reconcile → stale
+    assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 1
+    # 只保留今天一天日历, 08:00 时 place 等均未到点 → 全部 not_due/unreadable 不判
+    _env_write_cal(env, (D4,))
+    fresh = _all_fresh()
+    _env_write_dump(env, fresh)
+    assert _run(env, "2026-12-04T08:00:00+08:00", *extra) == 0
+    assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 1  # 没多发恢复
+    assert json.loads(env["state"].read_text(encoding="utf-8")) != {}
+
+
+def test_failed_notify_does_not_land_state_and_retries(tmp_path, monkeypatch):
+    """判据 = notify_state 三态: 全渠道未发出(failed) ⇒ 不落签, 下一轮重试(不吞真故障)。"""
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    fail_stub = tmp_path / "fail_notify.py"
+    fail_log = tmp_path / "fail_calls.txt"
+    fail_stub.write_text(
+        "import sys\n"
+        f"open({str(fail_log)!r}, 'a', encoding='utf-8').write('x\\n')\n"
+        "sys.stderr.write('[notify] 汇总：全部渠道未发出（email/feishu）\\n')\n",
+        encoding="utf-8")
+    extra = ("--notify", "--notify-script", str(fail_stub))
+    assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1
+    assert not env["state"].exists(), "未确认发出不得落签"
+    assert _run(env, "2026-12-04T10:30:00+08:00", *extra) == 1  # 同 key 无落签 ⇒ 重试
+    assert len(fail_log.read_text(encoding="utf-8").strip().splitlines()) == 2
+
+
+def test_cross_day_new_expected_new_key_alerts_again(tmp_path, monkeypatch):
+    """跨日(隔周末)应触发点前进 ⇒ 新 key, 24h 窗已过 ⇒ 再报(不把昨天的抑制套到今天)。"""
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    dump = _all_fresh()
+    dump[PLACE] = _props("2026-12-03 09:15:01")
+    env = _env(tmp_path, dump)
+    extra = ("--notify", "--notify-script", str(env["stub"]))
+    assert _run(env, "2026-12-04T09:58:00+08:00", *extra) == 1
+    # 周一: 其余 unit 用 12-04/12-07 的触发值保持健康, 只有 place 仍旧(12-03)
+    monday = {
+        PLACE: _props("2026-12-04 09:15:01"),
+        CONFIRM: _props("2026-12-07 09:45:01"),
+        DUE: _props("2026-12-04 14:50:00"),
+        TAIL: _props("2026-12-04 14:57:00"),
+        SELL: _props("2026-12-04 14:58:00"),
+        SUMMARY: _props("2026-12-04 15:05:00"),
+        RECON: _props("2026-12-04 23:05:00"),
+    }
+    _env_write_dump(env, monday)
+    assert _run(env, "2026-12-07T09:58:00+08:00", *extra) == 1
+    calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
+    assert len(calls) == 2
+    assert "20261204T0915" in calls[0] and "20261207T0915" in calls[1]
+    assert json.loads(env["state"].read_text(encoding="utf-8")).keys() >= {
+        f"exec_timer_stale|{PLACE}|20261204T0915",
+        f"exec_timer_stale|{PLACE}|20261207T0915",
+    }
+
+
+def test_missing_timer_key_stable_before_due(tmp_path, monkeypatch):
+    """未到点时(日历只有今天)缺 timer: 键锚用「今天的计划点」, 不随 now 分钟变化轰炸。"""
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "1")
+    dump = _all_fresh()
+    dump[PLACE] = {"LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead"}
+    env = _env(tmp_path, dump, dates=(D4,))
+    extra = ("--notify", "--notify-script", str(env["stub"]))
+    assert _run(env, "2026-12-04T08:00:00+08:00", *extra) == 1
+    assert _run(env, "2026-12-04T08:07:00+08:00", *extra) == 1  # 同 key → 24h 去重
+    calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
+    assert len(calls) == 1
+    assert f"exec_timer_missing|{PLACE}|20261204T0915" in calls[0]
+
+
+def _env_write_dump(env, dump):
+    env["dump"].write_text(json.dumps(dump), encoding="utf-8")
+
+
+def _env_write_cal(env, dates):
+    env["cal"].write_text("\n".join(dates) + "\n", encoding="utf-8")
