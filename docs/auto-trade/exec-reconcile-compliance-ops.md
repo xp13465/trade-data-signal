@@ -2,6 +2,9 @@
 
 > 建立:2026-12-03(批 4 G13/G14/G20)。本批**不接真券商、不下真实单、不装 timer、不启 AUTO_EXEC**,
 > 只落地「账本 ↔ 券商回报对账」和「执行合规护栏(代码侧)」。
+> **状态更新(2026-12-04 00:00)**:对账 timer 已安装 —— `trade-sim-reconcile.timer` 每日
+> **23:05** 跑 mock 对账(云上 12-04 00:00 装)。下文所有「本批未装/不装 timer」均为
+> **批 4(2026-12-03)历史表述**,保留可反查,不追改。
 > **口径诚实标注**:15 笔/秒、15% 撤单率、50ms 间隔是**项目自设更严内控**,不是交易所官方阈值
 > (官方程序化交易高频线常见口径 300 笔/秒 或 20000 笔/日)。
 
@@ -53,7 +56,10 @@ python3 scripts/nextday_reconcile.py --date <今天> --executor real --force # r
 # 可调项:--price-tolerance 0.01 / --include-legacy / --steps-mode warn --steps-file <path>
 #        / --report-json /tmp/reconcile.json(私密路径;写 static-site/ 会被拒绝)
 ```
-**建议调度(本批未装)**:每个交易日 15:10 后跑 mock 对账,避 15:35/17:50 等盘后任务;真实券商对账同日收盘后。
+**建议调度(批 4 历史,本批未装)**:每个交易日 15:10 后跑 mock 对账,避 15:35/17:50 等盘后任务;真实券商对账同日收盘后。
+**实际状态(2026-12-04 00:00 已装)**:`trade-sim-reconcile.timer` 每日 **23:05** 触发 mock 对账
+(`trade-sim-reconcile.service`,`/bin/sh -c 'exec ...nextday_reconcile.py --date $(date +%Y%m%d) --force'`);
+23:05 在全部盘后任务(15:35/16:00/17:50/20:35/22:00)之后,不撞车。
 
 ## 二、合规 G14 —— `scripts/exec_compliance.py`
 
@@ -98,7 +104,9 @@ python3 scripts/exec_compliance.py --reset-stop        # 人工恢复买入
 ## 四、诚实边界(本批未做/未验证)
 
 - 未接真实券商:`real` 路径的 prepare/账户核验只做了「代码 + fail-closed」,真实登录态/回报格式未压测。
-- 未装 systemd timer:对账/归档的调度建议见上,本批不安装。
+- 未装 systemd timer:**批 4(2026-12-03)历史事实,保留可反查**。**状态更新(2026-12-04 00:00)**:
+  `trade-sim-reconcile.service/.timer` 已安装,每日 23:05 跑 mock 对账;归档类 timer 以云上
+  `systemctl list-timers` 实文为准(本文件不另行声明)。
 - 撤单率分母默认 10 单/日,真实账户的合理阈值需按实测成交量级再定(未验证)。
 - `check_exec_ready.py` 的「客户端健康」只核配置,不连接;真实可用性由运行时 prepare 兜底。
 - `check_exec_ready.py` 第 6 项的对账 dry-run 是**内存空账本烟测**(证代码路径 + blocking=0、零写入),

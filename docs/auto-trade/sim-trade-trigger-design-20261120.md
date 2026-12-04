@@ -161,6 +161,9 @@ $PY scripts/sim_trade_review.py --db /tmp/sim_page.db --caliber real --include-m
 > **现状**:4 个账本 timer 已在云上安装(signal/buy_fill/sell_order/settle,2026-11-21,见安装报告);
 > 展示层 export timer 见 §10,样本同目录。**执行器/适配层/mock/对账/合规代码已实现**(见 §后续阶段与
 > `README.md` 实现状态表),但执行器 5 个 stage timer 仍**只有样本、未安装**(`executor-systemd-sample.md`)。
+> **状态更新(2026-12-04 00:00)**:执行器 5 个 stage timer(place 09:15 / confirm 09:45 / tail 14:57 /
+> sell 14:58 / summary 15:05)+ 到期提醒 14:50 + mock 对账 23:05 共 7 个 timer 已在云上安装
+> (`executor-systemd-sample.md` §0.0);service 未启用、AUTO_EXEC=false。上一句「未安装」是 2026-12-03 历史状态。
 
 放 `docs/ops/systemd/` 下的 5 个文件:`trade-sim-trade@.service` + 4 个 `.timer`。
 安装前必须先核当天定时任务清单(§14),并确认账本路径、`SIM_TRADE_ENABLED=1`、日志目录权限。
@@ -194,6 +197,9 @@ ABORT,行数不变)。任一不过 `pass=false` 非零退出。
 账本链路本身不改既有生产数据、不接通知;回滚 = 停 4 个账本 timer(`systemctl disable --now
 trade-sim-trade-{signal,buy-fill,sell-order,settle}.timer`)+ 不合并新代码。
 执行器 timer 尚未安装(只有样本),无需停。
+> **状态更新(2026-12-04 00:00)**:执行器/提醒/对账 7 个 timer 已安装(service 未启用)。
+> 回滚时**除停 4 个账本 timer 外**,还要停 `trade-nextday-exec@*.timer`(5 个 stage)、
+> `trade-sell-due-reminder.timer`、`trade-sim-reconcile.timer`;上一句「尚未安装」是 2026-11-20~12-03 历史状态。
 账本库是独立文件(`data/sim_trade.db`),删掉重建不影响任何既有数据(删除前按 §25 先备份)。
 
 ## 9. 已知限制(第一阶段,装 timer 前必读)

@@ -283,7 +283,7 @@ class BrokerClient(ABC):
         *,
         client_order_id: str | None = None,
     ) -> OrderResult:
-        """市价买入(14:55 尾盘兜底)。"""
+        """市价买入(14:57 尾盘兜底;执行器 tail 档 14:57)。"""
 
     @abstractmethod
     def market_sell(
