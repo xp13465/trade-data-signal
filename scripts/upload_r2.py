@@ -99,7 +99,9 @@ REPO_EXPLICIT = bool(_RAW_REPO)
 
 # A 类与 REPO 无关(读显式路径或私有桶固定 key)→ 放行
 # upload-large-json(2026-09-25): 读 STATICDATA_REPO 显式路径 + 私有桶 signal-backup 固定 key, 与 REPO/STATIC_DIR 无关 → A 类
-_A_CLASS = {"list", "upload", "upload-claude-backup", "upload-decommissioned", "download-db", "delete", "clean-data-backup", "upload-large-json"}
+_A_CLASS = {"list", "upload", "upload-claude-backup", "upload-decommissioned", "download-db", "delete", "clean-data-backup", "upload-large-json",
+            # channel-fail-report(2026-12-04): 只读显式路径的记录文件并打印摘要, 与 REPO/STATIC_DIR 无关。
+            "channel-fail-report"}
 # B 类 design 合法回退:生成器按 __file__ 写 trade 树,trade-data 侧天然缺/滞后(update_lab.sh rsync 补偿)→ 白名单放行
 _TRADE_FALLBACK_OK = {"upload-lab", "upload-trade-sim", "upload-trade-sim-json"}
 
@@ -130,7 +132,7 @@ _PRIVATE_ONLY_CMDS = {"upload-db", "upload-large-json", "upload-claude-backup", 
                       "standby-manifest",
                       "upload-state-capture"}
 # 不写 R2 对象的命令；verify-r2 会自动补传，必须经过公共桶写门禁。
-_READ_ONLY_CMDS = {"list", "download-db", "verify-channels", "purge-low-freq"}
+_READ_ONLY_CMDS = {"list", "download-db", "verify-channels", "purge-low-freq", "channel-fail-report"}
 
 
 def _is_public_bucket_write(cmd: str) -> bool:
@@ -3576,6 +3578,55 @@ def cmd_upload_public_fund():
     purge_cache(uploaded_keys, cache_prefix="/r2/")
 
 
+# ---- 通道级告警「可延后」契约(2026-12-04, R2 通道告警降噪试点) ----
+# 背景: 包装层 r2_upload_async.sh 收尾已有「先 verify-channels 轻量对账、真缺口才告警」的降噪,
+#   但本文件的通道级 notify 在**对账之前**就发了 critical(12-03 all-data 22/33 案例: 同轮日志
+#   明确写「轻量对账通过, 疑似看门狗超时噪音, 不告警」, 用户仍收到通道级 critical)。
+# 契约(只给包装层用, 独立运行默认不变):
+#   R2_DEFER_CHANNEL_ALERT=1 且 R2_CHANNEL_FAIL_RECORD=<path>  ⇒ 通道失败只**追加一行 JSON**到记录
+#   文件(任务/通道/前缀/计数/失败文件清单), 不发 critical; 由包装层在对账后统一判定:
+#     对账通过 → 结构化日志(不发告警); 对账失败 → 一条聚合 critical(含任务/通道/数字/对账结果)。
+#   记录写失败 ⇒ 回退即时 critical(绝不静默)。
+#   未设开关(独立 `python scripts/upload_r2.py upload-xxx`) ⇒ 逐字保持改动前的 severe 即时告警。
+_R2_DEFER_CHANNEL_ALERT_ENV = "R2_DEFER_CHANNEL_ALERT"
+_R2_CHANNEL_FAIL_RECORD_ENV = "R2_CHANNEL_FAIL_RECORD"
+# 包装层 R2_FAIL 里的 desc → 本文件通道 label(仅 upload-feed 名字不同: 它调 upload-data-files)。
+_R2_DESC_TO_CHANNEL = {"upload-feed": "data-files"}
+
+
+def _channel_fail_defer_enabled():
+    return (os.environ.get(_R2_DEFER_CHANNEL_ALERT_ENV) or "").strip() == "1"
+
+
+def _record_channel_fail(label, cmd_name, r2_prefix, ok, total, failed_rels, impact_note):
+    """把一次通道失败追加到延后记录文件(JSONL)。返回 True=已记录(调用方应跳过即时告警)。
+
+    只做「数据落到文件」, 不做任何判定 —— 判定/聚合在包装层 r2_upload_async.sh finalize_verify(),
+    避免把 wrapper 逻辑塞进上传器(2026-12-04 任务书约束)。
+    """
+    path = (os.environ.get(_R2_CHANNEL_FAIL_RECORD_ENV) or "").strip()
+    if not path:
+        return False
+    rec = {
+        "ts": datetime.datetime.now().isoformat(timespec="seconds"),
+        "channel": label,
+        "cmd": cmd_name,
+        "prefix": r2_prefix,
+        "ok": ok,
+        "total": total,
+        "failed": len(failed_rels or []),
+        "files": sorted(str(r) for r in failed_rels or []),
+        "impact": impact_note,
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception as _e:
+        print(f"⚠ R2 通道失败记录写入失败(回退即时告警, 不静默): {_e}", file=sys.stderr)
+        return False
+
+
 def _notify_channel_upload_fail(label, cmd_name, r2_prefix, ok, total, failed_rels,
                                 impact_note="(fund_score 为场外基金评分 fallback 数据源)"):
     """R2 通道上传失败 loud 告警(#193, 2026-10-05, §18 L48 同族静默根治第一批)。
@@ -3592,7 +3643,16 @@ def _notify_channel_upload_fail(label, cmd_name, r2_prefix, ok, total, failed_re
     ⚠️ 自测涉及本路径必须先打桩 notify(§18 L48 / memory notify-script-selftest-must-stub):
     test_193_r2_channel_coverage.py 已 monkeypatch notify.send/check_dedup/update_dedup,
     并先证打桩生效(未产生真实外发)。
+    2026-12-04: 入口先过「可延后」契约(见 _R2_DEFER_CHANNEL_ALERT_ENV): 包装层传开关时只落记录
+    不发 critical; 记录不可写则**落回下面的即时告警**(防延后机制变成静默黑洞)。
     """
+    if _channel_fail_defer_enabled():
+        if _record_channel_fail(label, cmd_name, r2_prefix, ok, total, failed_rels, impact_note):
+            print(f"R2_CHANNEL_FAIL_DEFERRED: channel={label} cmd={cmd_name} prefix={r2_prefix} "
+                  f"ok={ok} total={total} failed={len(failed_rels or [])} "
+                  f"files={_fmt_name_list(sorted(str(r) for r in failed_rels or []))} "
+                  f"notice=已延后, 由包装层对账后统一判定(本次不发 critical)", file=sys.stderr)
+            return
     names = _fmt_name_list(sorted(str(r) for r in failed_rels)) if failed_rels else "无明细"
     try:
         sys.path.insert(0, str(ROOT / "scripts"))
@@ -7032,10 +7092,121 @@ def cmd_verify_channels(desc_list):
         print("LIGHT_CHECK_PENDING: 本轮未完成任何有效轻量对账；对象状态待验，未确认缺口。")
         sys.exit(1)
     if bad:
-        print(f"LIGHT_CHECK_FAILED: {'; '.join(bad)}")
+        # bad=<n>(2026-12-04): 供包装层把「对账缺口条数」写进聚合 critical 正文(只加数字, 不改判据)。
+        print(f"LIGHT_CHECK_FAILED: bad={len(bad)} {'; '.join(bad)}")
         sys.exit(1)
     print("轻量对账通过: 失败通道 R2 数据完整, 降级为普通日志不告警")
     sys.exit(0)
+
+
+def _html_escape_text(s):
+    return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def _load_channel_fail_records(path):
+    """读 R2_CHANNEL_FAIL_RECORD(JSONL) → 记录 dict 列表。坏行跳过并打 stderr(不静默吞)。"""
+    rows = []
+    if not path:
+        return rows
+    p = Path(path)
+    if not p.exists():
+        return rows
+    for raw in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            row = json.loads(raw)
+        except Exception:
+            print(f"⚠ 无法解析 R2 通道失败记录行(已跳过): {raw[:120]}", file=sys.stderr)
+            continue
+        if isinstance(row, dict) and row.get("channel"):
+            rows.append(row)
+    return rows
+
+
+def cmd_channel_fail_report(args):
+    """把延后记录(JSONL)聚合成可读摘要(2026-12-04, 配对 _record_channel_fail)。
+
+    用法: upload_r2.py channel-fail-report <record_path> [--format text|html] [--expect <desc...>]
+      --expect: 包装层本轮 R2_FAIL 的通道 desc; 用于点名「有失败但无记录」的通道
+                (被看门狗 kill / 前置检查退出 / 未走到通道告警点), 防这些通道在聚合正文里消失。
+    同通道多行记录 = 同轮多次尝试, 取**最后一次**并在摘要里标尝试次数; 计数各自取最后一次。
+    本命令只做「记录→摘要」, 判定走不走 critical 仍由包装层(finalize_verify)负责。
+    """
+    path = args[0] if args else ""
+    fmt = "text"
+    expect = []
+    i = 1
+    while i < len(args):
+        a = args[i]
+        if a == "--format" and i + 1 < len(args):
+            fmt = args[i + 1]
+            i += 2
+        elif a == "--expect":
+            expect = list(args[i + 1:])
+            break
+        else:
+            i += 1
+    fmt = "html" if fmt == "html" else "text"
+
+    rows = _load_channel_fail_records(path)
+    groups, order = {}, []
+    for row in rows:
+        label = str(row.get("channel"))
+        if label not in groups:
+            groups[label] = []
+            order.append(label)
+        groups[label].append(row)
+
+    def _failed_count(r):
+        """失败文件数单一口径: 优先记录里的 failed 字段, 缺失退文件清单长度。
+
+        (2026-12-04 返修 F1: 旧文案把 ok(成功数)当失败数与明细矛盾; 头部/明细统一走本函数。)
+        """
+        n = r.get("failed")
+        if isinstance(n, int) and n >= 0:
+            return n
+        return len(r.get("files") or [])
+
+    lines = []
+    total_failed = sum(_failed_count(g[-1]) for g in groups.values())
+    # 不打印记录文件路径: 该文件是本轮临时文件, 实例退出即删(§25), 指向已删除路径反而误导。
+    lines.append(f"通道失败记录: {len(groups)} 个通道, {total_failed} 个文件失败")
+    for label in order:
+        g = groups[label]
+        r = g[-1]
+        files = [str(x) for x in (r.get("files") or [])]
+        sample = ", ".join(files[:8])
+        if len(files) > 8:
+            sample += f" ...(共 {len(files)} 个)"
+        line = (f"- {label}(命令 {r.get('cmd', '?')}, R2 前缀 {r.get('prefix', '?')}/): "
+                f"失败 {_failed_count(r)} 个文件(成功 {r.get('ok', '?')}/{r.get('total', '?')})")
+        if files:
+            line += f"; 失败文件: {sample}"
+        if len(g) > 1:
+            line += f"; 本轮尝试 {len(g)} 次(取最后一次)"
+        lines.append(line)
+
+    missing = []
+    for desc in expect:
+        guessed = _R2_DESC_TO_CHANNEL.get(desc, desc[len("upload-"):] if desc.startswith("upload-") else desc)
+        if guessed not in groups:
+            missing.append(desc)
+    # verify-r2 是「对账命令本身」, 本来就不写通道失败记录 —— 别把「进程被 kill/前置退出」套到它头上。
+    verify_missing = [d for d in missing if d == "verify-r2"]
+    other_missing = [d for d in missing if d != "verify-r2"]
+    if verify_missing:
+        lines.append("verify-r2 本轮对账未完成(该命令本身不做通道级失败记录): 缺口状态以 verify-channels 输出为准")
+    if other_missing:
+        lines.append("无本轮通道失败记录(可能已在对账通过后清空 / 进程被看门狗 kill / 前置检查退出 / "
+                     "未走到通道告警点, 对象状态以对账为准): " + ", ".join(other_missing))
+
+    if fmt == "html":
+        print("<br>".join(_html_escape_text(line) for line in lines))
+    else:
+        print("\n".join(lines))
+    return 0
 
 
 # --skip-if-locked 拿不到锁时的哨兵返回值(区别于正常持锁 fd 与 None=锁不可用)。
@@ -7501,7 +7672,7 @@ if __name__ == "__main__":
     guard_repo_default(cmd)                     # #75 分级闸:REPO 缺省且非白名单命令 → exit 3
     # ④ R2 上传统一互斥锁: 只读/单文件小命令豁免, 其余 upload_*/verify_*/purge_* 持锁排队。
     #    A 方案(2026-10-23): upload-data-files 小载荷改走独立小锁(其余命令不变), 见 _acquire_lock_for_command。
-    if cmd and cmd not in {"list", "delete", "download-db", "clean-data-backup", "upload"}:
+    if cmd and cmd not in {"list", "delete", "download-db", "clean-data-backup", "upload", "channel-fail-report"}:
         _lock = _acquire_lock_for_command(cmd, sys.argv[2:], skip_if_locked=_SKIP_IF_LOCKED)
         if _lock is _SKIP_R2_LOCKED:
             sys.exit(0)   # SKIPPED_LOCKED 已在 _acquire 内打印到 stderr; 退出码 0 不触发告警邮件
@@ -7580,6 +7751,10 @@ if __name__ == "__main__":
         # 对 R2_FAIL 失败通道抽查关键文件 R2 HEAD, 数据完整 exit 0(改普通日志不告警),
         # 真缺文件 exit 1(照常告警)。
         cmd_verify_channels(sys.argv[2:])
+    elif cmd == "channel-fail-report":
+        # channel-fail-report <record> [--format text|html] [--expect <desc...>]
+        # 2026-12-04: 包装层降噪用 —— 把 R2_CHANNEL_FAIL_RECORD(JSONL) 聚合成聚合告警/notice 正文。
+        sys.exit(cmd_channel_fail_report(sys.argv[2:]))
     elif cmd == "upload-db":
         cmd_upload_db()
     elif cmd == "upload-state-capture":
@@ -7634,5 +7809,6 @@ if __name__ == "__main__":
             "upload <local> <key>|delete <key> [bucket]|clean-data-backup|"
             "upload-claude-backup [path]|upload-decommissioned <local> <key_name>|"
             "upload-state-capture <set_dir>|standby-manifest <set_dir> <db_proof> <state_proof>|"
-            "upload-turnover <small|large>|upload-all-data|upload-intraday|purge-low-freq|verify-r2|verify-channels <desc...>]"
+            "upload-turnover <small|large>|upload-all-data|upload-intraday|purge-low-freq|verify-r2|"
+            "verify-channels <desc...>|channel-fail-report <record> [--format text|html] [--expect <desc...>]]"
         )

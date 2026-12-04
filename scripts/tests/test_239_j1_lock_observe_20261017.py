@@ -102,7 +102,9 @@ def test_queue_branch_static_contract():
     s = R2SH.read_text(encoding="utf-8")
     p = UR_PY.read_text(encoding="utf-8")
     # 默认排队: 只读/单文件小命令豁免, 其余持锁排队; skip 仅在显式 flag 下生效
-    assert 'if cmd and cmd not in {"list", "delete", "download-db", "clean-data-backup", "upload"}:' in p
+    # 2026-12-04 增加 channel-fail-report: 纯本地读记录文件, 零 R2 接触 ⇒ 与 list 等同类豁免排队。
+    assert ('if cmd and cmd not in {"list", "delete", "download-db", "clean-data-backup", "upload", '
+            '"channel-fail-report"}:') in p
     # 2026-10-23 A 方案(小文件独立锁): __main__ 取锁改为单点 _acquire_lock_for_command(按命令路由到
     # 小锁/全局锁), 契约不变 —— 默认排队、skip 仅在显式 flag 下生效(helper 内部照旧传 skip_if_locked)。
     assert "_acquire_lock_for_command(cmd, sys.argv[2:], skip_if_locked=_SKIP_IF_LOCKED)" in p, "排队分支接线丢失"
