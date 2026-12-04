@@ -23,8 +23,9 @@
         `queries.metric_series(*range_for("all"))` 现算受管指标序列，与磁盘
         a-stock-all.json 中同指标 `metrics[id].data` **逐位比对**（不写第二套哈希/序列实现）。
         `all` 是各短区间的超集 ⇒ all 一致即可推知 3m/6m/1y/3y/5y 的同指标切片一致。
-        受管指标从 config 动态派生：`group=lhb` 的全部指标 + `func in
-        (stock_margin_sse, stock_margin_szse)`（即龙虎榜与两市融资余额），新增/换源无需改脚本。
+        受管指标从 config 动态派生：`group=lhb` 的全部指标 + `func` 以 `stock_margin`
+        开头（即两市融资余额，当前 sse/szse，新增/换源如 stock_margin_bse 自动纳入），
+        与 rzhb_backfill.sh 的现有语义（sse/szse）一致且无需改脚本。
   B. 已成功部署：`$REPO/data/deploy_fail_state.json` 的 `last_success_at` **不早于**
      overview.json 与 a-stock-all.json 的**最大 mtime** —— 即「磁盘上这版产物本身已经随
      一次成功的 deploy 上线」。只做 A 不够：若上一轮 export 写完文件但 git push 失败，
@@ -75,9 +76,10 @@ from check_futures_deploy_needed import (  # noqa: E402
 # 全历史日序列，前端龙虎榜/资金面分组图直接渲染）。任一缺失/坏文件 ⇒ 按需要 deploy。
 ARTIFACTS = ("overview.json", "a-stock-all.json")
 
-# 两融链写入的抓取函数（config.indicators.yaml 里 func 字段）；与同 group=lhb 的指标一起
-# 组成「本守卫必须比对的受管指标集」。
-MARGIN_FUNCS = frozenset({"stock_margin_sse", "stock_margin_szse"})
+# 两融链写入的抓取函数前缀（config.indicators.yaml 里 func 字段）；与同 group=lhb 的指标一起
+# 组成「本守卫必须比对的受管指标集」。用前缀而非枚举集合：新增/换源（如 stock_margin_bse）
+# 自动纳入，避免与 rzhb_backfill.sh 的硬编码集合形成两份副本、改一处漏一处（§22 登记点一致性）。
+MARGIN_FUNC_PREFIX = "stock_margin"
 
 # 不参与内容比对的顶层字段（否则每次采集/每个时段都会误判成「内容变化」）：
 #   collected_at   ← collect_log.run_at / intraday snapshot 时间（采集时间，非数据）
@@ -166,7 +168,8 @@ def guarded_metric_ids(cfg) -> list[str]:
     for m in cfg.get("metrics", []):
         if not m.get("enabled"):
             continue
-        if m.get("group") == "lhb" or m.get("func") in MARGIN_FUNCS:
+        func = m.get("func") or ""
+        if m.get("group") == "lhb" or func.startswith(MARGIN_FUNC_PREFIX):
             ids.append(m["id"])
     return list(dict.fromkeys(ids))
 
