@@ -72,14 +72,16 @@ _SECRET_TEXT_RE = re.compile(
     r"([\w.\-]*(?:access_token|broker_token|api[_-]?key|apikey|authorization|password|passwd|pwd|secret|cookie|session|token)[\w.\-]*)"
     r"(\s*[=:]\s*)([\"']?)(?:Bearer\s+|Basic\s+)?([^\s,;&\"']+)\3"
 )
-# 自由文本/路径里的「资金账号键=值」形态(account=xxx / "account":"xxx" /
-# \"account\":\"xxx\" / active_account: xxx / ?account=xxx&...)。支持引号与转义,
-# 但值必须「像账号」(>=6 位或纯数字)才打码,避免把「账户: 不存在」这类文案误伤。
+# 自由文本/路径里的「资金账号键...(值)」形态:
+#   account=xxx / "account":"xxx" / \"account\":\"xxx\" / ?account=xxx
+#   account 'xxx' not found / account "xxx" not found / account xxx not found
+# 支持引号与转义;值必须「像账号」(纯数字 / >=6 位且含数字 / 引号包裹)才打码,
+# 避免把「account: active」这类散文误伤。
 _ACCOUNT_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_.\-])"
     r"(?P<head>(?:\\?[\"']?)"
     r"(?:broker_account|active_account|account_id|account_no|account|资金账号|资金账户|账号|账户)"
-    r"(?:\\?[\"']?)\s*[=:]\s*(?:\\?[\"']?))"
+    r"(?:\\?[\"']?)(?:\s*[=:]\s*|\s+)(?:\\?[\"']?))"
     r"(?P<val>[^\s,;&\"'}\]\\]+)"
     r"(?P<tail>\\?[\"']?)"
 )
@@ -119,19 +121,22 @@ def _is_account_list_key(key: Any) -> bool:
     return str(key or "").strip().lower() in _ACCOUNT_LIST_KEYS
 
 
-def _looks_like_account(value: Any) -> bool:
-    """文本里的值是否「像账号」:纯数字或 >=6 位;已打码值幂等通过。
+def _looks_like_account(value: Any, *, quoted: bool = False) -> bool:
+    """文本里的值是否「像账号」:引号包裹 / 纯数字 / >=6 位且含数字;已打码幂等。
 
-    门槛存在的意义:``账户: 不存在`` / ``price: 0.1234`` 这类非账号文本不能误打码。
+    门槛存在的意义:``账户: 不存在`` / ``account: active`` / ``price: 0.1234``
+    这类非账号文本不能误打码;1-5 位纯数字短号仍要打码。
     """
     text = str(value or "").strip()
     if not text:
         return False
     if text.startswith("***"):
         return True
+    if quoted:
+        return True
     if text.isdigit():
         return True
-    return len(text) >= 6
+    return len(text) >= 6 and any(ch.isdigit() for ch in text)
 
 
 def _literal_secret_values(secrets: Sequence[str] | None) -> list[str]:
@@ -149,11 +154,14 @@ def _literal_secret_values(secrets: Sequence[str] | None) -> list[str]:
 
 
 def mask_account_text(text: str) -> str:
-    """自由文本里的「账号键=值」形态打码(引号/转义兼容);已是打码值则原样幂等。"""
+    """自由文本里的「账号键...(值)」形态打码(引号/转义/无分隔符兼容);幂等。"""
     def _replace(match: re.Match[str]) -> str:
-        if not _looks_like_account(match.group("val")):
+        head = match.group("head")
+        tail = match.group("tail")
+        quoted = head[-1:] in ("'", '"') and bool(tail)
+        if not _looks_like_account(match.group("val"), quoted=quoted):
             return match.group(0)
-        return f"{match.group('head')}{mask_account(match.group('val'))}{match.group('tail')}"
+        return f"{head}{mask_account(match.group('val'))}{tail}"
 
     return _ACCOUNT_TEXT_RE.sub(_replace, text)
 
@@ -223,6 +231,27 @@ def _mask_account_collection(value: Any, *, _depth: int = 0) -> Any:
     return mask_account(value)
 
 
+def sanitize_with_secrets(value: Any, secrets: Sequence[str] | None = None) -> Any:
+    """``sanitize`` + 已知账号/token 字面量兜底(响应体等「内容不可控」场景用)。
+
+    先按结构/JSON 键名脱敏,再对已知敏感值做全文替换;保留 dict/list 结构,
+    解析失败时退化为字符串。
+    """
+    cleaned = sanitize(value)
+    literals = _literal_secret_values(secrets)
+    if not literals:
+        return cleaned
+    text = cleaned if isinstance(cleaned, str) else json.dumps(cleaned, ensure_ascii=False)
+    for literal in literals:
+        text = text.replace(literal, REDACTED)
+    if isinstance(cleaned, str):
+        return text
+    try:
+        return json.loads(text)
+    except ValueError:  # pragma: no cover - 防御:json.dumps 输出必然可解析
+        return text
+
+
 def sanitize(value: Any, *, _depth: int = 0) -> Any:
     """递归脱敏 + 截断,输出可直接 json.dumps 的结构。"""
     if _depth > _MAX_DEPTH:
@@ -238,7 +267,11 @@ def sanitize(value: Any, *, _depth: int = 0) -> Any:
                 out[name] = REDACTED
             elif _is_account_key(name):
                 out[name] = mask_account(item)
-            elif _is_account_list_key(name):
+            elif _is_account_list_key(name) and isinstance(
+                    item, (list, tuple, set, frozenset)):
+                # 只有列表/元组才按「账号集合」逐项打码;标量
+                # {"accounts": 2} / {"available": 50000.0} / {"available": true}
+                # 是计数/金额/开关,必须原样保留(防过脱敏)。
                 out[name] = _mask_account_collection(item, _depth=_depth + 1)
             else:
                 out[name] = sanitize(item, _depth=_depth + 1)

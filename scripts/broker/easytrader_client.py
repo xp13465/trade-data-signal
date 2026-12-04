@@ -293,14 +293,20 @@ class EasyTraderClient(BrokerClient):
         auth: bool,
         extra_headers: Mapping[str, str] | None = None,
         display_path: str | None = None,
+        secret_values: tuple[str, ...] | None = None,
     ) -> Any:
         url = self.base_url + path
         # 错误消息/raw 只放脱敏路径:query 里的资金账号不得进日志/报告。
         safe_path = display_path or path
 
         def safe_body(raw_body: bytes) -> Any:
-            """响应体落 raw 前同样脱敏:JSON 走结构化键掩码,非 JSON 走文本兜底。"""
-            return io_log.sanitize(raw_body[:500].decode("utf-8", errors="replace"))
+            """响应体落 raw 前同样脱敏:JSON/文本两路 + 本次账号字面量兜底。
+
+            真实服务端 404 会返回 ``{"error": "account '1234567' not found"}``
+            这类「引号+空格、无 =/: 」形态,文本正则已覆盖;字面量兜底再防其他拼法。
+            """
+            detail = raw_body[:500].decode("utf-8", errors="replace")
+            return io_log.sanitize_with_secrets(detail, secret_values)
 
         headers = {"Accept": "application/json"}
         data = None
@@ -402,7 +408,8 @@ class EasyTraderClient(BrokerClient):
             }
             try:
                 parsed = self._http_once(http_method, path, payload, auth, extra_headers,
-                                         display_path=display_path)
+                                         display_path=display_path,
+                                         secret_values=self._log_secrets(query))
             except BrokerError as exc:
                 io_log.emit(
                     self,

@@ -699,7 +699,7 @@ def test_easytrader_404_raw_body_and_io_log_hide_available_accounts(stub, tmp_pa
     state.fail["/switch"] = ("status", 404)
     state.fail_body["/switch"] = {
         "ok": False,
-        "message": f"account={ACCOUNT} not found",
+        "error": f"account '{ACCOUNT}' not found",
         "available": [{"account": "ACC-1111-2222"}, "ACC-3333-4444"],
     }
     log_dir = tmp_path / "logs"
@@ -714,11 +714,13 @@ def test_easytrader_404_raw_body_and_io_log_hide_available_accounts(stub, tmp_pa
     dumped = json.dumps(exc.raw, ensure_ascii=False)
     assert ACCOUNT not in dumped
     assert "ACC-1111-2222" not in dumped and "ACC-3333-4444" not in dumped
-    assert "***5678" in dumped and "***2222" in dumped and "***4444" in dumped
+    assert "account '***5678' not found" in dumped
+    assert "***2222" in dumped and "***4444" in dumped
     log_text = (log_dir / io_log.BrokerIOLogger(log_dir).path_for().name).read_text(
         encoding="utf-8")
     assert ACCOUNT not in log_text
     assert "ACC-1111-2222" not in log_text and "ACC-3333-4444" not in log_text
+    assert "account '***5678' not found" in log_text
     assert "***2222" in log_text and "***4444" in log_text
 
 
@@ -726,26 +728,61 @@ def test_easytrader_500_raw_body_masks_account(stub):
     """500 响应体里的 account= 文本,raw.body 也不得留全号。"""
     url, state = stub
     state.fail["/switch"] = ("status", 500)
-    state.fail_body["/switch"] = {"ok": False, "message": f"account={ACCOUNT} busy"}
+    state.fail_body["/switch"] = {
+        "error": f"account \"{ACCOUNT}\" busy",
+        # 服务端也可能把账号裸回显在无键名文本里:只有 secrets 字面量兜底能覆盖。
+        "detail": f"{ACCOUNT} busy",
+    }
     client = _client_for(stub)
     with pytest.raises(BrokerError) as caught:
         client.switch_account(ACCOUNT)
     dumped = json.dumps(caught.value.raw, ensure_ascii=False)
     assert ACCOUNT not in dumped
-    assert "account=***5678" in dumped
+    assert 'account \\"***5678\\" busy' in dumped
+    assert io_log.REDACTED + " busy" in dumped
 
 
 def test_easytrader_bad_json_raw_body_masks_account(stub):
     """200 但不是合法 JSON:bad_response 的 raw.body 同样按文本兜底打码。"""
     _, state = stub
-    state.raw_body["/balance"] = b'{"account": "ACC-1234-5678", broken'
+    state.raw_body["/balance"] = (
+        b'{"error": "account \'ACC-1234-5678\' not found", broken')
     client = _client_for(stub)
     with pytest.raises(BrokerError) as caught:
         client.balance()
     exc = caught.value
     assert exc.code == "bad_response"
     assert ACCOUNT not in str(exc.raw["body"])
-    assert "***5678" in str(exc.raw["body"])
+    assert "account '***5678' not found" in str(exc.raw["body"])
+
+
+def test_easytrader_404_short_account_masks(stub):
+    """真实服务端形态 account '12345' not found:5 位数字短号也必须打码。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 404)
+    state.fail_body["/switch"] = {"error": "account '12345' not found",
+                                  "available": ["12345"]}
+    client = EasyTraderClient(
+        base_url=url, token=SECRET, timeout=2, min_interval=0, max_attempts=1)
+    with pytest.raises(BrokerError) as caught:
+        client.switch_account("12345")
+    dumped = json.dumps(caught.value.raw, ensure_ascii=False)
+    assert "12345" not in dumped
+    assert "account '***2345' not found" in dumped
+
+
+def test_io_log_account_scalars_and_prose_not_over_redacted():
+    """over-redaction:计数/金额/开关标量与 account: active 散文都必须原样。"""
+    assert io_log.sanitize({"accounts": 2}) == {"accounts": 2}
+    assert io_log.sanitize({"available": 50000.0}) == {"available": 50000.0}
+    assert io_log.sanitize({"available": True}) == {"available": True}
+    assert io_log.mask_account_text("account: active") == "account: active"
+    assert io_log.mask_account_text("账户: 不存在") == "账户: 不存在"
+    # 反例:真账号形态仍要打码(短号 / 引号 / 无分隔符)。
+    assert io_log.mask_account_text("account 12345 not found") == \
+        "account ***2345 not found"
+    assert io_log.mask_account_text("account '12345' not found") == \
+        "account '***2345' not found"
 
 
 def test_easytrader_switch_mismatch_message_and_raw_masked(stub):

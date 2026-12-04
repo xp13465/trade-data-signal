@@ -18,7 +18,9 @@
   6. triggers   逐笔触发器日志(近 N 条, --trigger-recent, 默认 200) + trigger_meta/trigger_stats
 
 公开面白名单: 触发器行的 request_payload/response_payload/broker_account 等未来真实客户端
-原始报文一律不导出(simtrade.json 是公开静态产物)。
+原始报文/资金账号一律不导出(simtrade.json 是公开静态产物)。``export_triggers`` 的
+``skip`` 集合按**列名显式**列出 ``broker_account``,不依赖 SELECT 列表形状;即使未来
+``SELECT *`` 新增列或列顺序变化,也不会把账号带进公开产物。
 
 空库/账本尚未建立也必须产出合法 JSON(空数组 + 状态说明), 前端不白屏。
 所有账本读取走 sim_trade_db.connect(), 不裸连(保证 recursive_triggers=ON 的同一路径)。
@@ -258,8 +260,9 @@ def export_triggers(con, recent: int = 200) -> tuple[list[dict], dict, dict]:
         "SELECT * FROM sim_trade_trigger WHERE stage != 'reconcile'"
         " ORDER BY triggered_at DESC, trigger_id DESC LIMIT ?",
         (recent,)).fetchall()
-    # 公开白名单: 排除未来真实客户端原始报文
-    skip = {"request_payload", "response_payload"}
+    # 公开静态产物白名单:原始报文与券商资金账号**显式排除**。即使未来
+    # SELECT * 新增列/列顺序变化,也在这里按列名兜底,不依赖 SELECT 列表。
+    skip = {"request_payload", "response_payload", "broker_account"}
     out = []
     for r in rows:
         item = {k: r[k] for k in r.keys() if k not in skip}
