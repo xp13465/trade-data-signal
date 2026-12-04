@@ -9,15 +9,36 @@
 ## 0.0 安装实况(2026-12-04 00:00,云上实测)
 
 - **已安装 7 个 timer**(均 enable + active,service 未启动):
-  `place` 09:15 / `confirm` 09:26 / `tail` 14:55 / `sell` 14:56 / `summary` 15:05 /
+  `place` 09:15 / `confirm` 09:45 / `tail` 14:58 / `sell` 14:56 / `summary` 15:05 /
   `trade-sim-reconcile` 23:05(mock 对账)/ `trade-sell-due-reminder` 14:50。
+
+**时点调整(2026-12-04 10:00,云上已实际生效)**:`confirm` 09:26 → **09:45**、`tail` 14:55 → **14:58**。
+调整原因:原 `confirm` 09:26 与既有 `trade-nextday-gap-check.timer` 同点,且 gap-check 失败会按
+09:28/09:31/09:35/09:40 重试,整段是它的重试窗;原 `tail` 14:55 与既有
+`trade-sim-trade-sell-order.timer` 同点。挪到 09:45 / 14:58 即绕开这两处同点。
+
+| timer | 当前时点(2026-12-04 10:00 起) | 原时点 | 说明 |
+|---|---|---|---|
+| `place` | 09:15 | 09:15 | 未变 |
+| `confirm` | **09:45** | 09:26 | 避开 `trade-nextday-gap-check` 09:26 及其 09:28/31/35/40 重试窗 |
+| `tail` | **14:58** | 14:55 | 避开 `trade-sim-trade-sell-order` 14:55 |
+| `sell` | 14:56 | 14:56 | 未变(仍在 tail 之前 2 分钟;见下方互斥说明) |
+| `summary` | 15:05 | 15:05 | 未变 |
+| `trade-sim-reconcile` | 23:05 | 23:05 | 未变(mock 对账) |
+| `trade-sell-due-reminder` | 14:50 | 14:50 | 未变 |
+
+> 「启用 AUTO_EXEC 前仍须实测 gap-check 实际结束时刻与 tail/sell-order 实际耗时,确认不重叠」
+> ——上表的 09:45 / 14:58 是按当前已知时点避让,**不是**耗时实测结论;真正切 `enabled=true`
+> 前要把 gap-check 的实际结束时刻、sell-order 的实际耗时记下来再对一遍。
 - **AUTO_EXEC=false**:`data/auto_exec.json` 的 `enabled` 为 false;干跑实测 rc=0、
   只输出「将执行动作」,执行前后关键文件 sha256 无变化。
 - **service 未启动**:7 个 service 全部 inactive/dead,`ExecMainStartTimestamp=n/a`,
   `journalctl --since 23:45` 对这 7 个 unit 为 `-- No entries --`。
-- **注意①(时点重叠,启用前须重评)**:`confirm` 09:26 与既有 `trade-nextday-gap-check.timer`
-  同点;`tail` 14:55 与既有 `trade-sim-trade-sell-order.timer` 同点。当前 AUTO_EXEC=false
-  零写入无实际冲突;**切 `enabled=true` 前须重新评估这两处重叠**(尤其 14:55 的 steps/DB 写)。
+- **注意①(时点重叠,已于 2026-12-04 10:00 调整;启用前仍须实测耗时)**:原 `confirm` 09:26 与
+  `trade-nextday-gap-check.timer` 同点(gap-check 失败会按 09:28/31/35/40 重试)、原 `tail` 14:55 与
+  `trade-sim-trade-sell-order.timer` 同点,现分别后移到 **09:45 / 14:58**(云上已生效)。
+  「启用 AUTO_EXEC 前仍须实测 gap-check 实际结束时刻与 tail/sell-order 实际耗时,确认不重叠」
+  ——避让只解决「同点」,不解决「前一个跑太久压到后一个」;实测通过后再切 `enabled=true`。
 - **注意②(「零写」须按行/按文件区分)**:`nextday_reconcile.py --dry-run` 的**数据行零写成立**
   (无 reconcile 行入库),但 `db.init_db()` 内部的 DROP/CREATE VIEW + commit 会重写 DB 文件页,
   实测 `sim_trade.db` sha256 由 `cf10d3a5…` 变 `15647c9a…`(mtime=运行时刻)。
@@ -116,10 +137,10 @@ WantedBy=timers.target
 ```ini
 # /etc/systemd/system/trade-nextday-exec@confirm.timer
 [Unit]
-Description=09:26 成交确认 + 昨日 submitted 持仓对账
+Description=09:45 成交确认 + 昨日 submitted 持仓对账
 [Timer]
 Unit=trade-nextday-exec@confirm.service
-OnCalendar=Mon-Fri 09:26 Asia/Shanghai
+OnCalendar=Mon-Fri 09:45 Asia/Shanghai
 AccuracySec=1s
 Persistent=false
 [Install]
@@ -129,10 +150,10 @@ WantedBy=timers.target
 ```ini
 # /etc/systemd/system/trade-nextday-exec@tail.timer
 [Unit]
-Description=14:55 尾盘兜底(撤单+市价)
+Description=14:58 尾盘兜底(撤单+市价)
 [Timer]
 Unit=trade-nextday-exec@tail.service
-OnCalendar=Mon-Fri 14:55 Asia/Shanghai
+OnCalendar=Mon-Fri 14:58 Asia/Shanghai
 AccuracySec=1s
 Persistent=false
 [Install]
@@ -142,7 +163,7 @@ WantedBy=timers.target
 ```ini
 # /etc/systemd/system/trade-nextday-exec@sell.timer
 [Unit]
-Description=14:56 D+10 到期市价卖出(tail 之后 1 分钟,避让同一 steps 写锁)
+Description=14:56 D+10 到期市价卖出(现早于 tail 14:58 两分钟,共用 steps 写锁,见 §1.1)
 [Timer]
 Unit=trade-nextday-exec@sell.service
 OnCalendar=Mon-Fri 14:56 Asia/Shanghai
@@ -168,15 +189,17 @@ WantedBy=timers.target
 | 实例 | 时点 | 说明 |
 |---|---|---|
 | `place` | 09:15 | 限价挂单 + 失败重试/市价兜底骨架 |
-| `confirm` | 09:26 | 查 today_entrusts/today_trades → filled/submitted;含昨日 submitted 持仓对账补写(仅最近 2 个交易日) |
-| `tail` | 14:55 | decision C/C2 撤单+市价兜底(撤单失败写 cancel_failed 待对账) |
+| `confirm` | 09:45 | 查 today_entrusts/today_trades → filled/submitted;含昨日 submitted 持仓对账补写(仅最近 2 个交易日) |
+| `tail` | 14:58 | decision C/C2 撤单+市价兜底(撤单失败写 cancel_failed 待对账) |
 | `sell` | 14:56 | 到期市价卖出(`sell_cutoff` 来自持久配置,无需命令行参数) |
 | `summary` | 15:05 | 汇总 done/failed + 熔断记账 + 对账不一致告警 |
 
 **同一 steps 文件写锁互斥**:tail 与 sell 共用 `auto_trade_steps.json.lock`,执行器锁是
-**非阻塞**的(抢不到直接 exit 3,不交错写)。本样本把 sell 排在 tail 之后 1 分钟;
-若某天 tail 超过 1 分钟仍未结束,sell 会打印失败并 exit 3 —— 这是**有意的互斥**,不是故障:
-等 tail 结束后手工补跑 `sudo systemctl start trade-nextday-exec@sell.service` 即可,
+**非阻塞**的(抢不到直接 exit 3,不交错写)。⚠️ **2026-12-04 10:00 时点调整后,tail 已后移到 14:58,
+而 sell 仍是 14:56,即 sell 现在跑在 tail 之前 2 分钟**(原设计是「sell 排在 tail 之后 1 分钟」)。
+锁互斥机制本身仍成立,但两跑先后顺序已被时点调整打乱,需主控确认 sell 是否随 tail 一起后移;
+在此之前若某天 sell 超过 2 分钟未结束,tail 会打印失败并 exit 3 —— 这是**有意的互斥**,不是故障:
+等对方结束后手工补跑 `sudo systemctl start trade-nextday-exec@<stage>.service` 即可,
 不要改成同一分钟双跑。
 
 ## 2. 到期卖出提醒单元样本(`trade-sell-due-reminder`)
@@ -249,7 +272,7 @@ sudo journalctl -u trade-nextday-exec@place.service -n 50 --no-pager
 | ExecStart 脚本路径 | `/home/ubuntu/code/trade-data/scripts/nextday_exec.py`(symlink→trade-data-signal) | PASS |
 | 日期来源 | 脚本内部 `--date` 缺省今天,unit 无 `${EXEC_DATE}` 未定义变量 | PASS |
 | 模板→实例 | timer 均显式 `Unit=trade-nextday-exec@<stage>.service` | PASS |
-| 时点互斥 | tail 14:55 / sell 14:56;锁非阻塞 exit 3 已在 §1.1 说明处置 | PASS |
+| 时点互斥 | tail 14:58 / sell 14:56(见 §1.1 时点调整说明);锁非阻塞 exit 3 已在 §1.1 说明处置 | PASS |
 | 时区 | 每个 timer `OnCalendar=... Asia/Shanghai` + `TZ=Asia/Shanghai` | PASS |
 | `sell_cutoff` | 持久配置(§0.2),不出现在 ExecStart,避免漏传 | PASS |
 | 安装 | 本批未写云上 `/etc/systemd/system`、未 daemon-reload、未 enable/start | 未执行(红线) |
