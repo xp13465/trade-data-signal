@@ -126,8 +126,8 @@
   调参窗口 = 过去5年(如 2016-2020)
   检验窗口 = 下一年(2021)
   用调参窗口选出最优组合(模式×K×降亏键)
-  衰减率 = (检验窗口胜率 - 调参窗口胜率) / 调参窗口胜率
-  oos 风险分: 衰减率 >20% → 90 / 10-20% → 60 / <10% → 20
+  衰减率 = (调参窗口胜率 - 检验窗口胜率) / 调参窗口胜率   # 正=检验窗口更差=衰减
+  oos 风险分: 衰减率 >20% → 90 / 10%-20% → 60 / <10% → 20(恰 20% 归 60, 恰 10% 归 20)
 ```
 **数据来源**:trades 已含 9 模式×16 象限,按年切分重算即可(无需重跑回测)。
 **语义**:调出的最优组合只在调参窗口好、窗外差 = 过拟合的教科书定义。
@@ -196,7 +196,10 @@ risk_score = 0.40×D1 + 0.25×D2 + 0.20×D3 + 0.15×D4
     "rolling": [{"date":"2026-08-15", "w30":{"actual":..,"backtest":..}, "w60":.., "w90":..}]
   },
   "overfit": {
-    "daily": [{"date":"2026-08-15", "d1_deviation":0.35, "d2_oos":0.12, "d3_param":0.08, "d4_quadrant":0.0, "risk_score":48, "level":"yellow", "alerts":[]}]
+    "daily": [{"date":"2026-08-15", "d1_deviation":0.35, "d3_param":0.08, "d4_quadrant":0.0, "risk_score":48, "level":"yellow", "alerts":[]}],
+    "current": {"date":"2026-08-15", "d1":30, "d2":90, "d3":50, "d4":0, "risk_score":48, "level":"yellow",
+                "d2_detail": {"train_years":["2016","2017","2018","2019","2020"], "test_year":"2021",
+                              "train_n":.., "test_n":.., "train_win":.., "test_win":.., "train_wr":.., "test_wr":.., "drop":..}}
   },
   "quadrant_health": {"sig_main": {"last_n_win_rate":.., "backtest_exp":.., "degraded":false}, ...},
   "alerts": [{"date":"2026-08-15", "type":"overfit_high", "subject":"...", "sent":true, "channels":["email"]}]
@@ -320,3 +323,11 @@ node --check static-site/app.js
 ```
 
 浏览器通过本机已有websocket-client调用本地Chrome DevTools，覆盖设备视口为390或1440（不把Chrome CLI最小500宽当390），页面CSP与Network.setBlockedURLs禁网。执行当前源app.js的实际card、组集、SVG及hover代码；ECharts仅检查真实fallback生成的option，未加载线上ECharts包。测试通过不是生产部署/通知送达证明，也不是业务ROI。最终构建、Claude独立复核及生产安装/上线由父任务完成。
+
+### 8.4 D2 符号修正（2026-12-04，用户拍板只修符号、保留 2026 YTD 检验年口径）
+
+- **原缺陷**：代码为 `(te_wr - tr_wr) / tr_wr`（正值=检验更好），却仍按“>20% = 高风险”映射，方向与设计本意相反，导致样本外衰减被漏报、好年份被误报。复核证据见 `/tmp/research-d2-sign-20261204.md`（11 个历史检验年 10 个方向相反）。
+- **修正后**：`drop = (tr_wr - te_wr) / tr_wr`（调参窗口胜率 − 检验窗口胜率，再除以调参窗口胜率；正=检验更差=衰减）。阈值映射不变：`>20%→90 / 10%-20%→60 / <10%→20`（恰 20% 归 60，恰 10% 归 20）。检验年选择不改：仍为最后一个有数据年份（2026 为 YTD 未完整年），是否改“最后完整年”另议。
+- **产物**：`overfit.current` 新增 `d2_detail`（`train_years/test_year/train_n/test_n/train_win/test_win/train_wr/test_wr/drop`），样本不足无评估时不出现；产物 `version` 由 `v2` 升 `v3`，字段无前端消费者。
+- **预期变化**：线上 2026 raw AFG 检验年胜率 40.64% vs 前五年 56.94%，drop=+28.62% → d2 由 20 变 90；raw 综合分 42→60（仍黄区），新增 `overfit_high`（SEVERE）与 `oos_fail`（WARN）告警，属修正后应有的真实告警。各 by_k/filtered_by_k 的 d2 也由 20 变 90。
+- **历史产物不回写**：`overfit.daily` 是 D1 派生的近似曲线（不引用 current_risk），历史 `overfit.current` 每次打点覆盖、未逐日留档；旧产物里的 d2=20 属历史事实，按 §23.7/§25 保持原样，不做批量重写。下一次 21:40 正常打点会用全量成交自动重算为新口径。
