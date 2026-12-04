@@ -51,7 +51,7 @@
 
 ## 二、存量豁免 legacy-frozen(显式豁免 + 理由,防首日全红)
 
-> 依据设计报告 §B1「存量冻结原则」:一次性要求全部 30 个存量检查脚本(check_gate_registry.py ④ 2026-12-04 实测:仓内 49 个 check_*.py = 闸门行 19 + 存量豁免 30)都拿出真实样本证据
+> 依据设计报告 §B1「存量冻结原则」:一次性要求全部 31 个存量检查脚本(check_gate_registry.py ④ 2026-12-04 实测:仓内 50 个 check_*.py = 闸门行 19 + 存量豁免 31)都拿出真实样本证据
 > = 首日 20 红不可行,且多数根本不在 CI/merge 链上跑。故**显式冻结**:只登记、不追溯证据要求;
 > 门(④ 覆盖检查)只保证「**新增**守卫一定被登记」这一半,**不假装**存量已达标。
 > 重建条件:某脚本若被挂进 CI/merge 链,必须从本表**移出**、补进上面闸门表(带样本证据方式)。
@@ -72,6 +72,7 @@
 | scripts/check_sell_due_reminder.py | D+10 到期卖出提醒(2026-12-03 批 3b G11b 新增):扫账本 `sell_due_date==today` 未平仓 + 步骤表到期未落定卖出,每 ETF 一条提醒(notify --severe,dedup `sell_due_{date}_{etf}` 24h);**不是守门员**(只读扫描+提醒,不拦部署/merge),**本批只出 systemd 样本未安装 timer、未挂 CI/merge 链**(样本 docs/auto-trade/executor-systemd-sample.md;接入调度时须移入上表闸门并补失效/误伤/接手三栏);**状态更新(2026-12-04 00:00):`trade-sell-due-reminder.timer` 每日 14:50 已在云上安装**(service 未启用),「本批未装」为批 3b 历史;用例 scripts/tests/test_sell_due_reminder_20261203.py |
 | scripts/check_exec_ready.py | 自动交易接真客户端 readiness 自检(2026-12-03 批 4b G20 新增):7 项(报备/账户/客户端配置/限速/日志留存/对账/熔断)只读自检,默认 mock、real 缺项 exit 2;**绝不构造 EasyTraderClient、零写入、不触网**;不是守门员(人工在真切前手跑,不拦部署/merge),**本批未装 timer、未挂 CI/merge 链**;接入时须移入上表闸门并补失效/误伤/接手三栏;用例 scripts/tests/test_check_exec_ready_20261203.py |
 | scripts/check_exec_integration.py | 对接当天一条命令自测(2026-12-03 批 7 新增):默认只读 7 步(`--allow-order` 才下 100 股保护价限价单并撤单,幂等键/单发/绝不市价),逐项 PASS/FAIL + 脱敏摘要,失败 exit 2,**只连用户提供的客户端地址**;不是守门员(人工在接入当天手跑,不拦部署/merge),**本批未装 timer、未挂 CI/merge 链**;接入时须移入上表闸门并补失效/误伤/接手三栏;用例 scripts/tests/test_realprobe_batch7_20261203.py |
+| scripts/check_exec_timers_fresh.py | 执行器 7 timer 静默停止看门狗(2026-12-04 新增,启 AUTO_EXEC 前必须项):交易日按「计划点+宽限」判 `LastTriggerUSec`,inactive/missing/stale 三类分键,critical/86400s/`exec`/首报必达,恢复对已告警 unit 发一次 `[恢复]`;默认 dry,`--notify`+`EXEC_ALERTS_ENABLED=1` 才真发(自测全桩,零外发)。**不是守门员**(只读 systemctl + 告警,不拦部署/merge),**本批只出建议 timer 样本未安装、未挂 CI/merge 链**(样本 docs/auto-trade/executor-systemd-sample.md §6;接入调度时须移入上表闸门并补失效/误伤/接手三栏);用例 scripts/tests/test_exec_timers_freshness.py(28 例) |
 | scripts/check_kelly_unique_parts_restore.py | 凯利唯一化片段恢复核对,一次性/手动跑,未挂链 |
 | scripts/check_kelly_unique_restore.py | 凯利唯一化恢复核对,一次性/手动跑,未挂链 |
 | scripts/check_large_json_excluded.py | 大 JSON 出仓核对,手动跑,未挂链 |
