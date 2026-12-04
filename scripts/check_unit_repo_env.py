@@ -13,6 +13,10 @@
 R1  执行 `.sh` 的 unit:要么 `REPO`+`GIT_REPO` 齐;要么该脚本自身 source
     `lib/repo_paths.sh` 且调用 `resolve_repo`(推导证明,FOF 两单元即此形态)。
 R2  直调 python 的 unit(ExecStart 含 `.py`):必须 `REPO`+`GIT_REPO`;否则登记例外。
+    `ExecStart=/bin/sh -c 'exec <venv-python> <脚本> ...'` 包装形态(2026-12-04 补,云上
+    `trade-sim-reconcile` 即此形):剥壳后按内层命令做同样的 R1/R2 校验,并额外要求内层是
+    简单 `exec <绝对路径命令>`(纯 shell 控制流无法静态校验 ⇒ 拒绝放行,不静默 PASS)、
+    内层解释器是项目 `.venv/bin/python*`(非 venv 解释器不保证读到主库/依赖)。
 R3  别名 env(`OPS_CODE_ROOT`/`CODE`/`TRADE_DIR`)已登记映射到「代码根=GIT_REPO」;
     用了别名却没给 canonical `GIT_REPO` ⇒ FAIL(先登记、后改名,不一把梭)。
 R4  恒在自检(防 §18 L49 空转):每次运行都喂一个内嵌标准坏样本,必须判 FAIL;
@@ -28,7 +32,7 @@ R4  恒在自检(防 §18 L49 空转):每次运行都喂一个内嵌标准坏样
 ----
   python3 scripts/check_unit_repo_env.py                    # 默认 /etc/systemd/system(云上只读)
   python3 scripts/check_unit_repo_env.py --units-dir DIR    # CI/fixture
-  python3 scripts/check_unit_repo_env.py --selftest         # 变异自检(负对照 + 两个变异必红)
+  python3 scripts/check_unit_repo_env.py --selftest         # 变异自检(负对照 + 四个变异必红)
 
 出口码:0 = 全部通过;1 = 有 unit 不满足规则;2 = 参数/目录错误;3 = 审计器自检失效。
 """
@@ -36,6 +40,7 @@ R4  恒在自检(防 §18 L49 空转):每次运行都喂一个内嵌标准坏样
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import sys
 import tempfile
@@ -66,6 +71,33 @@ Description=R4 embedded bad sample (must FAIL)
 Type=oneshot
 ExecStart=/usr/bin/python3 /home/ubuntu/code/trade-data-signal/scripts/ops_monitor.py --once
 """
+
+# R4 正向样本:sh -c 'exec <venv-python> <仓内脚本>' 包装 + repo env 齐 —— 必须 PASS。
+# 若剥壳逻辑被改坏(退回「无法识别」),R4 会判审计器失效而不是静默全绿。
+SELFTEST_SHELL_C_GOOD_UNIT = """\
+[Unit]
+Description=R4 embedded sh -c wrapper good sample (must PASS)
+
+[Service]
+Type=oneshot
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python scripts/ops_monitor.py --once'
+"""
+
+# R4 坏样本:sh -c 内层不是 exec(纯 shell 形态)—— 必须判 FAIL(拒绝放行)。
+SELFTEST_SHELL_C_NO_EXEC_UNIT = """\
+[Unit]
+Description=R4 embedded sh -c without exec sample (must FAIL)
+
+[Service]
+Type=oneshot
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+ExecStart=/bin/sh -c 'python scripts/ops_monitor.py --once'
+"""
+
+VENV_PYTHON_RE = re.compile(r"python(3(\.\d+)?)?$")
 
 
 class UnitReport:
@@ -129,6 +161,78 @@ def classify_exec(exec_start: str) -> tuple[list[str], list[str]]:
     return shells, pys
 
 
+def _split_shell_c(exec_start: str) -> str | None:
+    """`<sh|bash|dash> -c '<内层命令>'` 形态 ⇒ 返回内层命令串;其他形态返回 None。
+
+    只认「解释器 + -c + 一段引号内命令」这一种静态形状;带额外参数/管道的形态不在这里
+    猜测(systemd 允许 `sh -c '...' name arg...`,那种情况交回通用分支报「无法识别」)。
+    """
+    tokens = _split_exec_tokens(exec_start)
+    if len(tokens) == 3 and tokens[1] == "-c" and Path(tokens[0]).name in {"sh", "bash", "dash"}:
+        return tokens[2]
+    return None
+
+
+def _is_venv_python(tok: str) -> bool:
+    """`.../.venv/bin/python|python3|python3.x`(绝对路径)。"""
+    p = Path(tok)
+    return (
+        p.is_absolute()
+        and VENV_PYTHON_RE.fullmatch(p.name) is not None
+        and p.parent.name == "bin"
+        and p.parent.parent.name == ".venv"
+    )
+
+
+def _classify_shell_c(inner: str) -> tuple[list[str], list[str], list[str]]:
+    """剥 sh -c 壳后按内层命令归类,返回 (shell 脚本, python 脚本, 问题列表)。
+
+    拒绝而不静默:内层不是简单 `exec <绝对路径命令>`(含管道/&&/变量展开等)时,静态校验
+    不可靠 ⇒ 直接判 FAIL,要求改成直调或 `exec <绝对路径 python> <脚本>` 包装。
+    """
+    problems: list[str] = []
+    try:
+        tokens = shlex.split(inner)
+    except ValueError:
+        return [], [], [f"R3 sh -c 内层命令无法解析: {inner!r}"]
+    if not tokens or tokens[0] != "exec":
+        return [], [], [
+            "R3 sh -c 内层不是简单 `exec <命令>` 形态(纯 shell 控制流/管道/变量展开无法静态校验 "
+            "⇒ 拒绝放行;请改成直调或 `exec <绝对路径 venv-python> <脚本>` 包装)"
+        ]
+    cmd = tokens[1:]
+    if not cmd:
+        return [], [], ["R3 sh -c 内层 `exec` 后没有命令"]
+
+    interpreter = cmd[0]
+    shells: list[str] = []
+    pys: list[str] = []
+    for tok in cmd[1:]:
+        base = tok.split("=", 1)[-1] if tok.startswith("--") else tok
+        if base.endswith(".sh"):
+            shells.append(base)
+        elif base.endswith(".py"):
+            pys.append(base)
+
+    if not Path(interpreter).is_absolute():
+        problems.append(f"R3 sh -c 内层解释器不是绝对路径: {interpreter!r}")
+    if pys and not _is_venv_python(interpreter):
+        problems.append(
+            f"R2 sh -c 内层解释器非项目 venv python: {interpreter!r}"
+            "(期望 .../.venv/bin/python*;非 venv 解释器不保证读到 trade-data 主库/依赖)"
+        )
+    # 内层脚本存在性:只判「能解析到本仓」的路径(相对路径按仓库根);仓外云上绝对路径本地
+    # 无法验证,不误判(与 R2 只看 env 的口径一致)。
+    for script in shells + pys:
+        p = Path(script)
+        if p.is_absolute() and REPO_ROOT not in p.parents:
+            continue
+        if _resolve_script(script) is None:
+            problems.append(f"R3 sh -c 内层脚本不存在: {script!r}")
+
+    return shells, pys, problems
+
+
 def _resolve_script(path: str) -> Path | None:
     """脚本路径:绝对路径原样;相对路径按仓库根解析(fixture/CI 用)。"""
     p = Path(path)
@@ -158,7 +262,15 @@ def audit_unit(name: str, text: str) -> UnitReport:
 
     env = parse_env(text)
     exec_start = parse_exec_start(text)
-    shells, pys = classify_exec(exec_start)
+    inner = _split_shell_c(exec_start)
+    if inner is not None:
+        shells, pys, wrapper_problems = _classify_shell_c(inner)
+        if wrapper_problems:
+            # 剥壳失败即 FAIL:不退回「放过」,也不静默按未识别处理后再补一条更弱的错。
+            return UnitReport(name, wrapper_problems, notes)
+        notes.append("R3 sh -c 包装:已剥壳,按内层命令做 R1/R2 校验")
+    else:
+        shells, pys = classify_exec(exec_start)
     has_repo = bool(env.get("REPO", "").strip())
     has_git = bool(env.get("GIT_REPO", "").strip())
     pair = has_repo and has_git
@@ -317,17 +429,50 @@ def run_selftest(fixture_dir: Path) -> int:
                     f"ok={report.ok}, problems={report.problems})"
                 )
 
+        # 4) 变异 C:sh -c 内层不是 exec(纯 shell) ⇒ 必须 FAIL(拒绝放行,不许静默通过)
+        report = audit_unit("trade-selftest-shellc-noexec.service", SELFTEST_SHELL_C_NO_EXEC_UNIT)
+        hit_exec = any("exec" in p for p in report.problems)
+        print(f"selftest ④ 变异(sh -c 内层无 exec):{'OK' if (not report.ok and hit_exec) else 'FAIL'}")
+        if report.ok or not hit_exec:
+            failures.append(
+                f"变异 C 未判红(sh -c 内层无 exec 后 ok={report.ok}, problems={report.problems})"
+            )
+
+        # 5) 变异 D:sh -c 内层解释器非 venv ⇒ 必须 FAIL 且点名 venv
+        mutated = SELFTEST_SHELL_C_GOOD_UNIT.replace(
+            "/home/ubuntu/code/trade-data/.venv/bin/python", "/usr/bin/python3"
+        )
+        report = audit_unit("trade-selftest-shellc-nonvenv.service", mutated)
+        hit_venv = any("venv" in p for p in report.problems)
+        print(f"selftest ⑤ 变异(sh -c 内层解释器非 venv):{'OK' if (not report.ok and hit_venv) else 'FAIL'}")
+        if report.ok or not hit_venv:
+            failures.append(
+                f"变异 D 未判红(sh -c 内层解释器非 venv 后 ok={report.ok}, problems={report.problems})"
+            )
+
     if failures:
         print("\n✗ selftest FAIL:")
         for f in failures:
             print(f"  - {f}")
         return 1
-    print("\n✓ selftest PASS(负对照 + 两个变异均按预期)")
+    print("\n✓ selftest PASS(负对照 + 四个变异均按预期)")
     return 0
 
 
 def _embedded_selfcheck() -> int:
-    """R4 恒在自检:内嵌坏样本必须被判 FAIL,否则审计器空转(§18 L49)。"""
+    """R4 恒在自检:内嵌坏样本必须被判 FAIL,否则审计器空转(§18 L49)。
+
+    另加正向样本:sh -c 'exec <venv-python> <仓内脚本>' 包装必须 PASS —— 剥壳逻辑被改坏
+    (退回「无法识别」)时当场判审计器失效,而不是把 51 个云上 unit 判成 50 PASS。
+    """
+    good_wrapper = audit_unit("trade-selftest-shellc-good.service", SELFTEST_SHELL_C_GOOD_UNIT)
+    if not good_wrapper.ok:
+        print(
+            "✗ R4 恒在自检失效:内嵌 sh -c 包装好样本被判 FAIL —— 剥壳支持退化,"
+            f"problems={good_wrapper.problems}",
+            file=sys.stderr,
+        )
+        return 3
     report = audit_unit("trade-selftest-bad.service", SELFTEST_BAD_UNIT)
     if report.ok:
         print(
