@@ -4,9 +4,9 @@
 凭证从 .env 读(.gitignore 已忽略)。用法:
   python3 scripts/upload_r2.py list                       # 列 bucket 对象
   python3 scripts/upload_r2.py upload <本地> <r2key>      # 上传单文件
-  python3 scripts/upload_r2.py upload-lab                 # 上传 lab/*.json
+  python3 scripts/upload_r2.py upload-lab                 # 上传 lab/*.json (gzip 压缩上传)
   python3 scripts/upload_r2.py upload-trade-sim           # 上传 trade_sim_*.html -> trade_sim/
-                                                          # (默认 gzip 压缩上传; R2_TRADESIM_GZIP=0 回滚明文)
+                                                          # (gzip 压缩上传; R2_TRADESIM_GZIP=0 全体回滚明文)
   python3 scripts/upload_r2.py upload-index               # 上传 data/index/*.json -> index/
   python3 scripts/upload_r2.py upload-industry            # 上传 data/industry-* -> industry/
   python3 scripts/upload_r2.py upload-public-fund         # 上传 data/public_fund* -> public_fund/
@@ -1194,6 +1194,7 @@ def cmd_upload_lab():
     # 失败时引擎内部已 print FAILED_FILES + exit 1
     _incremental_upload(
         lab, ["*.json"], "lab", ".r2_lab_state.json", label="lab",
+        gzip_compress=_channel_gzip_enabled("lab"),
         on_fail=_channel_on_fail(
             "lab", "upload-lab", "lab",
             "(lab/*.json 为首页「策略实验室」参数/回测/权重表数据源)"))
@@ -1205,21 +1206,23 @@ def _infer_content_type(key):
     return _CONTENT_TYPE_MAP.get(ext, "application/octet-stream")
 
 
-# ---- trade_sim 上行压缩(G15, 2026-12-03) ----------------------------------
-# 只给 trade-sim / trade-sim-json 两通道用: 本地 gzip 后以「Content-Encoding: gzip」
-# 上传, 上游字节降到 ~7-12%。浏览器/ fetch 透明解压, 前端零改动。
+# ---- R2 上行压缩(G15, 2026-12-03 起; 2026-12-04 推广到 lab/kelly-parts*) --------
+# 凡 `_R2_CHANNELS` 标 `gzip: True` 的通道: 本地 gzip 后以「Content-Encoding: gzip」
+# 上传, 上游字节降到 ~7-16%。浏览器/ fetch 透明解压, 前端零改动。
+# 当前启用: trade-sim / trade-sim-json / lab / kelly-parts / kelly-parts-sdc。
 # 选择依据(docs/ops 同批报告, 2026-12-03 隔离 key A/B 实测):
 #   · 23.9MB html: gzip 1.70MB(7.1%), 上传 0.69-0.83s vs 原样 2.6-15.4s;
 #     ssd.fx8.store 回读 br/gzip/identity 三形态解出的都是同一份明文(无双重编码)。
 #   · 20.2MB json: gzip 2.45MB(12.1%), 上传 0.63s vs 3.04s; 三形态回读逐字节 == 源文件。
 #   · .gz 独立对象(方案②)不带 CE 时浏览器直接打开是乱码, 需前端改造 ⇒ 不选;
 #     Worker 侧压缩(方案③)不覆盖 ssd.fx8.store 的 R2 自定义域直链 ⇒ 不选。
-# 回滚开关: R2_TRADESIM_GZIP=0(或 false/no/off) ⇒ 两通道回到原样明文上传。
+# 回滚开关: R2_TRADESIM_GZIP=0(或 false/no/off) ⇒ 所有 gzip 通道回到原样明文上传。
 #   状态清单里 encoding 字段与目标编码不符时, 下次上传自动整轮迁移(明文↔gzip 各一次),
-#   不需要人工清状态文件。
+#   不需要人工清状态文件。单通道回滚 = 把 `_R2_CHANNELS` 该行 gzip 改 False(同样触发一次
+#   明文重传, 只影响该通道)。
 #   ⚠ 操作口径(2026-12-03 审查 REV-1 运营项): 该开关必须**同时**作用于 upload 与 verify-r2
-#   两个进程(同一条 deploy/r2_upload_async 链, 同一份 .env/环境变量)。verify-r2 的
-#   `_check` / `_light_check_single_file` 按运行时 `_tradesim_gzip_enabled()` 判定对账编码:
+#   两个进程(同一条 deploy/r2_upload_async 链, 同一份 .env/环境变量)。两侧统一走
+#   `_channel_gzip_enabled(label)`(唯一判据 = 通道表 gzip 标记 × 本开关):
 #   只给 upload 开而 verify 没开(或反过来), verify 会把整池判为不一致 → 自动补传回它认为
 #   的编码 = 悄悄把迁移/回滚撤销, 并触发「R2 可能被异源覆盖」误报。
 def _tradesim_gzip_enabled():
@@ -1227,9 +1230,24 @@ def _tradesim_gzip_enabled():
     return v not in ("0", "false", "no", "off")
 
 
-def _gzip_bytes(data):
-    """确定性 gzip(mtime=0): 同一输入恒得同一字节, ETag/备份减量判定才稳定。"""
-    return gzip.compress(data, compresslevel=6, mtime=0)
+def _channel_gzip_enabled(label):
+    """通道级上行 gzip 的唯一判据 = `_R2_CHANNELS` 该通道 `gzip: True` × 全局回滚开关。
+
+    2026-12-04 R2 gzip 推广批1: 上传侧与 verify-r2 侧**必须同源**判定存储编码 —— 通道表是
+    唯一事实源, 环境开关(`R2_TRADESIM_GZIP`)是所有 gzip 通道共用的总闸(设 0 全体回滚明文)。
+    只把开关接到一侧(或把「是否 gzip」写死在调用点)会让另一侧按另一种编码对账整池判不一致
+    并自动补传回它认为的编码 = 迁移/回滚被悄悄撤销(见上方 2026-12-03 G15 操作口径)。
+    通道未登记或未标 gzip ⇒ False(明文), 与历史通道逐字兼容。"""
+    for ch in _R2_CHANNELS:
+        if ch["label"] == label:
+            return bool(ch.get("gzip")) and _tradesim_gzip_enabled()
+    return False
+
+
+# 确定性 gzip 字节统一由下方 `_gzip_bytes(raw)`(流式分块, level=6 / mtime=0)承担。
+# ⚠ 2026-12-04 批1: 此处原有同名 `_gzip_bytes(data)` 定义(2026-12-03 G15 新增)被下方旧定义
+#   静默覆盖 = 第二份实现, 已删除(行为零变化: 下方定义一直生效)。两版字节仅 gzip 头 OS 字节
+#   不同, 改动其中一版会让 ETag/备份减量判据漂移, 故收敛为单一实现。
 
 
 def _header_lookup(hdrs, name):
@@ -2627,8 +2645,10 @@ force_verify_fn=None, confirmed_out=None,
         state 长期落后于 R2(243/256 md5 不一致)。安全边界: 只记录本轮校验通过的指纹;
         失败项本地指纹≠旧状态时从清单剔除(=下轮必重传), 本地指纹==旧状态时保留旧条目
         (=内容没变, R2 上是上一轮已确认的同一内容) —— 绝不把未确认内容记为已上传。
-      - gzip_compress(2026-12-03 G15, 默认 False = 其余通道逐字不变): 只给 trade-sim /
-        trade-sim-json 两通道开。开启后每个文件本地 gzip(确定性 mtime=0)后以
+      - gzip_compress(2026-12-03 G15, 2026-12-04 推广批1; 默认 False = 明文通道逐字不变):
+        由调用方传 `_channel_gzip_enabled(label)`(通道表 gzip 标记 × 总闸), 当前 trade-sim /
+        trade-sim-json / lab / kelly-parts / kelly-parts-sdc。开启后每个文件本地 gzip
+        (确定性 level=6 mtime=0)后以
         Content-Encoding: gzip 上传, 上游字节降到 ~7-12%; 状态指纹仍记**源文件** md5
         (内容语义不变), 状态文件带 encoding=gzip。开/关切换时若状态 encoding 与目标不符
         ⇒ 自动整轮迁移一次(明文↔gzip), 无需人工清状态。ETag 对账/备份减量按**压缩后**
@@ -3278,7 +3298,7 @@ def cmd_upload_trade_sim():
         ts_dir, ["trade_sim_*.html"], "trade_sim", ".r2_trade_sim_html_state.json", label="trade-sim",
         checkpoint_every=5,
         resume_on_stale_marker=True,
-        gzip_compress=_tradesim_gzip_enabled(),
+        gzip_compress=_channel_gzip_enabled("trade-sim"),
         on_fail=_channel_on_fail(
             "trade-sim", "upload-trade-sim", "trade_sim",
             "(trade_sim/*.html 为首页模拟回测详情页)"))
@@ -3315,7 +3335,7 @@ def cmd_upload_trade_sim_json():
         ts_dir, ["*.json"], "trade_sim_data", ".r2_trade_sim_json_state.json", label="trade-sim-json",
         checkpoint_every=5,
         resume_on_stale_marker=True,
-        gzip_compress=_tradesim_gzip_enabled(),
+        gzip_compress=_channel_gzip_enabled("trade-sim-json"),
         on_fail=_channel_on_fail(
             "trade-sim-json", "upload-trade-sim-json", "trade_sim_data",
             "(trade_sim/*.json 为首页模拟回测弹窗走势/统计卡数据源)"))
@@ -3703,6 +3723,7 @@ def cmd_upload_kelly_parts():
     _, _, _, uploaded_keys = _incremental_upload(
         parts_dir, ["*.json"], "data/signal_kelly_trades_parts",
         ".r2_kelly_parts_state.json", fingerprint=_kelly_parts_md5, label="kelly-parts",
+        gzip_compress=_channel_gzip_enabled("kelly-parts"),
         on_fail=_channel_on_fail(
             "kelly-parts", "upload-kelly-parts", "data/signal_kelly_trades_parts",
             "(signal_kelly_trades_parts/* 为首页模拟回测弹窗凯利分片数据源)"))
@@ -3724,6 +3745,7 @@ def cmd_upload_kelly_parts_sdc():
     _, _, _, uploaded_keys = _incremental_upload(
         parts_dir, ["*.json"], "data/signal_kelly_trades_sdc_parts",
         ".r2_kelly_sdc_state.json", fingerprint=_kelly_parts_md5, label="kelly-parts-sdc",
+        gzip_compress=_channel_gzip_enabled("kelly-parts-sdc"),
         on_fail=_channel_on_fail(
             "kelly-parts-sdc", "upload-kelly-parts-sdc", "data/signal_kelly_trades_sdc_parts",
             "(signal_kelly_trades_sdc_parts/* 为模拟回测弹窗「当日收盘」口径分片数据源)"))
@@ -6449,12 +6471,14 @@ def _resolve_trade_sim_json_dir():
 #   _incremental_upload 的 r2_prefix)双向对齐 —— 漏配 = 静默缺口(#193 事故形态)。
 #   机检: scripts/check_r2_channel_coverage.py(AST 静态双向断言, 非空转, 可喂历史版本对照)。
 _R2_CHANNELS = [
+    # gzip=True(2026-12-04 R2 gzip 推广批1): lab 9 个 >5MB 回测全量片实测 gzip 后约 13%,
+    # 整通道(65 文件 95MB)一轮省约 87MB。上传与 verify 同走 _channel_gzip_enabled("lab")。
     {"label": "lab", "local_dir": _resolve_lab_dir, "patterns": ["*.json"], "r2_prefix": "lab",
-     "state_name": ".r2_lab_state.json"},
+     "state_name": ".r2_lab_state.json", "gzip": True},
     # gzip=True(2026-12-03 G15): 两通道上传的是预压缩 gzip(CE:gzip), 对账口径必须按
     # 「压缩后字节」算 ETag/长度(否则周日全量对账会把每个对象判不一致→反复补传)。
-    # 与 _tradesim_gzip_enabled() 开关联动: 关开关时上传明文, 但这里仍按 gzip 算会误报。
-    # 故对账时读同一开关: gzip 仅当开关开启(见 _check / _light_check_channel 内判定)。
+    # 与 R2_TRADESIM_GZIP 总闸联动: 关开关时上传明文, 但这里仍按 gzip 算会误报。
+    # 故对账时读同一判据: _channel_gzip_enabled(通道表 gzip 标记 × 开关)。
     {"label": "trade-sim", "local_dir": _resolve_trade_sim_html_dir, "patterns": ["trade_sim_*.html"],
      "r2_prefix": "trade_sim", "state_name": ".r2_trade_sim_html_state.json", "gzip": True},
     {"label": "trade-sim-json", "local_dir": _resolve_trade_sim_json_dir, "patterns": ["*.json"],
@@ -6483,10 +6507,13 @@ _R2_CHANNELS = [
      "r2_prefix": "fund_score", "state_name": None},
     {"label": "etf-score", "local_dir": lambda: STATIC_DIR / "data", "patterns": ["etf_score_list_*.json"],
      "r2_prefix": "data", "state_name": ".r2_etf_score_state.json"},
+    # gzip=True(2026-12-04 R2 gzip 推广批1): NDO(次日开盘)通道 17 文件 92MB 实测 gzip 后约 15.7%
+    # (按年分片, 深历史片跨天不变; 首轮迁移一次性重传)。
     {"label": "kelly-parts", "local_dir": lambda: STATIC_DIR / "data/signal_kelly_trades_parts", "patterns": ["*.json"],
-     "r2_prefix": "data/signal_kelly_trades_parts", "state_name": ".r2_kelly_parts_state.json"},
+     "r2_prefix": "data/signal_kelly_trades_parts", "state_name": ".r2_kelly_parts_state.json", "gzip": True},
+    # gzip=True(2026-12-04 R2 gzip 推广批1): sdc 通道同规模同压缩率(97MB → 15.7%)。
     {"label": "kelly-parts-sdc", "local_dir": lambda: STATIC_DIR / "data/signal_kelly_trades_sdc_parts", "patterns": ["*.json"],
-     "r2_prefix": "data/signal_kelly_trades_sdc_parts", "state_name": ".r2_kelly_sdc_state.json"},
+     "r2_prefix": "data/signal_kelly_trades_sdc_parts", "state_name": ".r2_kelly_sdc_state.json", "gzip": True},
     {"label": "kelly-snapshots", "local_dir": lambda: STATIC_DIR / "data/signal_kelly_snapshots", "patterns": ["*.json"],
      "r2_prefix": "data/signal_kelly_snapshots", "state_name": ".r2_kelly_snapshots_state.json"},
     {"label": "data-large", "local_dir": lambda: STATIC_DIR / "data", "patterns": ["*.json"],
@@ -6693,7 +6720,8 @@ def cmd_verify_r2():
             print(f"[verify-r2] {label}: 无需对账 key, 跳过")
             continue
 
-        ch_gzip = bool(ch.get("gzip")) and _tradesim_gzip_enabled()
+        # 按通道判定存储编码(与上传侧同源 = 通道表 gzip 标记 × 总闸); 明文通道恒 False。
+        ch_gzip = _channel_gzip_enabled(ch["label"])
 
         def _check(f):
             rel = str(f.relative_to(local_dir))
@@ -6938,7 +6966,7 @@ def _light_check_channel(ch, label):
     # 查不到「状态假成功」存量缺口(状态已记新指纹但 R2 旧/缺, 且该 key 不在 recent changed)。
     # 均匀抽全池样本让旧 key 也被覆盖。
     sample = _uniform_sample(files, _LIGHT_CHECK_SAMPLE)
-    ch_gzip = bool(ch.get("gzip")) and _tradesim_gzip_enabled()
+    ch_gzip = _channel_gzip_enabled(ch["label"])
     bad = []
     for f in sample:
         rel = str(f.relative_to(local_dir))
