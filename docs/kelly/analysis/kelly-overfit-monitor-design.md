@@ -173,7 +173,7 @@ risk_score = 0.40×D1 + 0.25×D2 + 0.20×D3 + 0.15×D4
 | 过拟合高风险 | risk_score ≥60 | SEVERE |
 | 风险分持续攀升 | 连续5日上升 | WARN |
 | 象限退化 | 重点象限连续10日实盘胜率 < 回测预期-15pp | WARN |
-| 调参窗口失效 | 样本外衰减率 >20% | WARN |
+| 调参窗口失效 | 样本外衰减率 >10%（即 d2>=60） | WARN |
 | 参数坐尖峰 | 单键剔除收益翻转符号 | WARN |
 
 **通道**:`scripts/notify.py <subject> <body> --severe`(邮件 config/email.json + Telegram + 飞书,独立失败不互阻塞)。
