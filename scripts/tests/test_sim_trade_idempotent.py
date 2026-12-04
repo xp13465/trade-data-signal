@@ -51,6 +51,8 @@ def _make_env(tmp_path: Path) -> Namespace:
         etf_db=str(etf_db), trade_dates=str(data / "trade_dates.txt"),
         log_dir=str(tmp_path / "logs"), prices_json=None, truncate_to=None,
         dry_run=False, force=True, stage="signal",
+        # 2026-12-05 仿真保真度: 显式回旧口径(open_0930), 保持原语义(新口径另测)
+        exec_mode="open_0930",
     )
 
 

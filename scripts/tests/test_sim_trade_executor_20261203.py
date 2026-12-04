@@ -58,6 +58,9 @@ def _env(tmp_path: Path, *, scenario: str = "low_open", executor: str = "mock") 
         log_dir=str(tmp_path / "logs"), prices_json=None, truncate_to=None,
         dry_run=False, force=True, stage="signal", executor=executor, scenario=scenario,
         mock_state=None, notify_dry_run=False,
+        # 2026-12-05 仿真保真度: 默认模式改 quote_at_action, 旧用例显式回旧口径
+        # (open_0930 开盘价链路), 保持 2026-12-03 原语义; 新口径见 test_sim_exec_fidelity
+        exec_mode="open_0930",
     )
 
 

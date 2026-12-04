@@ -908,6 +908,15 @@
     });
     $('simtrade-positions').replaceChildren(table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日', '触发器'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6]));
 
+    // 成交口径标签(2026-12-05 仿真保真度: 价格列必须说清依据, 历史行明确标「开盘价」)
+    const KIND_LABEL = { intraday: '时点现价', open: '开盘价', close: '收盘价', mark: '标记价' };
+    const priceCell = t => {
+      // execution_mode 6 列 NULL = legacy 历史行(开盘价口径, 保留不重算) → 统一标「开盘价」
+      const kind = t.price_kind || 'open';
+      const label = KIND_LABEL[kind] || text(kind);
+      return append(node('div', 'inline-pair'), node('span', 'mono', money(t.price)),
+        node('span', 'small muted', (t.fill_time ? t.fill_time + ' ' : '') + label));
+    };
     const tradeRows = list(d.trades).map(t => {
       const name = append(node('div', 'inline-pair'), node('span', 'mono', t.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', t.etf_name || ''));
       const statusCell = t.status === 'confirmed' ? badge('ok', '已确认') : badge('warning', '临时待复核');
@@ -916,9 +925,16 @@
         ? button('查看链', () => showTriggerChain(t))
         : append(node('div', 'inline-pair'), badge('unknown', '无日志(历史)'),
           button('历史', () => showTriggerChain(t)));
-      return [t.fill_date || 'unknown', t.side === 'buy' ? '买入' : '卖出', name, money(t.price), money(t.shares), money(t.fee), slip, statusCell, trigCell];
+      return [t.fill_date || 'unknown', t.side === 'buy' ? '买入' : '卖出', name, priceCell(t), money(t.shares), money(t.fee), slip, statusCell, trigCell];
     });
-    $('simtrade-trades').replaceChildren(table(['成交日', '方向', '标的', '价格', '份额', '费用', '滑点估算', '状态', '触发器'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6]));
+    // 按 price_kind 分组统计(回测口径=开盘价 / 模拟成交口径=时点现价, 并列展示)
+    const byKind = object(d.trade_meta?.by_price_kind) ? d.trade_meta.by_price_kind : {};
+    const kindNote = Object.keys(byKind).length
+      ? '成交口径分组：' + Object.keys(byKind).map(k => (KIND_LABEL[k] || k) + ' ' + byKind[k] + ' 笔').join(' · ')
+        + '（开盘价=回测口径沿用/历史行；时点现价=模拟成交口径，按动作时点最后一笔）'
+      : '成交口径：历史行按开盘价（回测口径沿用）；新成交起按时点现价（模拟成交口径，见 docs/auto-trade/execution-semantics-contract.md）';
+    $('simtrade-trades').replaceChildren(node('p', 'count-note', kindNote),
+      table(['成交日', '方向', '标的', '价格(成交口径)', '份额', '费用', '滑点估算', '状态', '触发器'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6]));
 
     renderTriggers(d);
 
@@ -959,7 +975,10 @@
     };
     const runs = list(d.runs);
     const runRows = runs.map(r => [r.date, ...list(r.stages).map(stageCell)]);
-    $('simtrade-runs').replaceChildren(runs.length
+    // 口径并列说明(2026-12-05): 回测口径(开盘价)不动, 模拟成交口径(时点现价)独立标注, 不混算
+    $('simtrade-runs').replaceChildren(
+      node('p', 'count-note', '两套口径并列：回测口径=按开盘价（与回测锚点对齐，历史成交沿用） · 模拟成交口径=动作时点现价（09:50 买入按 09:50 现价、14:55 卖出按 14:55 现价，新成交起生效）'),
+      runs.length
       ? table(['业务日', '信号 22:45', '买入 09:50', '卖出 14:55', '结算 22:50'], runRows, '最近 3 天没有运行记录')
       : empty('账本运行中，暂无记录', '最近 3 天没有四阶段运行记录'));
 

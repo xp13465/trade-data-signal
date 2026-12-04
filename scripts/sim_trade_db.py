@@ -155,6 +155,12 @@ CREATE TABLE IF NOT EXISTS sim_trade_fill (
   fee_preset         TEXT,                      -- etf_main/backtest
   fee_config         TEXT,                      -- 完整费率 JSON
   executor           TEXT,                      -- sim/real(客户端来源;历史行 NULL=legacy)
+  execution_mode     TEXT,                      -- quote_at_action/open_0930/limit_open_fallback_1455(2026-12-05 仿真保真度;历史行 NULL=legacy)
+  price_source       TEXT,                      -- sina_5m_bar/bars_json/spot_open/prices_json_override/etf_daily_open/etf_daily_close(可追溯)
+  price_time         TEXT,                      -- 价格所属时点(与 fill_time 区分: 声称成交时点)
+  bar_time           TEXT,                      -- 成交依据 bar 标签(口径=bar 结束时间; 无 bar=NULL)
+  fill_rule          TEXT,                      -- quote_at_action/open_0930/limit_pullback/limit_fill_on_submit/fallback_market_1455/quote_at_action_override
+  feasibility_status TEXT,                      -- ok/unverified_no_bar/verified/infeasible(2026-12-05;历史行 NULL=legacy)
   source             TEXT NOT NULL,             -- realtime/etf_daily/backfill
   source_ts          TEXT,
   quote_date         TEXT,                      -- expect_date 校验
@@ -440,12 +446,38 @@ def _migrate_trigger_trace_id(cur: sqlite3.Cursor) -> None:
             raise
 
 
+# 2026-12-05 仿真保真度: sim_trade_fill 成交口径 6 列(历史行 NULL=legacy 不重算)
+_FILL_EXEC_FIDELITY_COLUMNS = (
+    ("execution_mode", "TEXT"),       # quote_at_action/open_0930/limit_open_fallback_1455
+    ("price_source", "TEXT"),         # 可追溯价格源(见 exec_semantics.PRICE_SOURCES)
+    ("price_time", "TEXT"),           # 价格所属时点(区别于 fill_time 声称成交时点)
+    ("bar_time", "TEXT"),             # 成交依据 bar 标签(bar 结束时间口径)
+    ("fill_rule", "TEXT"),            # 成交规则标记
+    ("feasibility_status", "TEXT"),   # ok/unverified_no_bar/verified/infeasible
+)
+
+
+def _migrate_fill_exec_fidelity(cur: sqlite3.Cursor) -> None:
+    """存量库一次性加 sim_trade_fill 成交口径 6 列(2026-12-05;历史行 NULL=legacy
+    不重算不伪造)。同一套机检:PRAGMA 预检 + duplicate column 容错。"""
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(sim_trade_fill)").fetchall()}
+    for name, col_type in _FILL_EXEC_FIDELITY_COLUMNS:
+        if name in cols:
+            continue
+        try:
+            cur.execute(f"ALTER TABLE sim_trade_fill ADD COLUMN {name} {col_type}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+
+
 def ensure_schema(con: sqlite3.Connection) -> None:
     cur = con.cursor()
     for sql in TABLE_DDL:
         cur.execute(sql)
     _migrate_fill_trigger_id(cur)
     _migrate_fill_executor(cur)
+    _migrate_fill_exec_fidelity(cur)
     _migrate_trigger_trace_id(cur)
     # trace_id 索引必须等迁移补列之后再建(旧库 CREATE TABLE IF NOT EXISTS 不改列)。
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_trigger_trace ON sim_trade_trigger(trace_id)")

@@ -137,6 +137,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--read-only", action="store_true", help="只读自测(默认)")
     mode.add_argument("--allow-order", action="store_true",
                       help="追加一笔 100 股保护价限价买单并立即撤单(显式风险确认)")
+    mode.add_argument("--self-test", action="store_true",
+                      help="离线自测(零外网, 只写 /tmp): 校验客户端审计日志 schema/脱敏/"
+                           "幂等键(2026-12-05 仿真保真度 STEP 6; 复用 exec_client_audit 自测)")
     ap.add_argument("--symbol", help="--allow-order 必填:ETF/股票代码(如 159023)")
     ap.add_argument("--price", type=float, help="--allow-order 可选:显式保护价(必须低于现价)")
     ap.add_argument("--confirm-unpriced-price", action="store_true",
@@ -566,6 +569,10 @@ def _emit_report(
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.self_test:
+        # 离线自测: 零外网零生产写(只写系统临时目录), 校验客户端审计日志链路。
+        from exec_client_audit import main as audit_self_test
+        return audit_self_test(["--self-test"])
     started = time.monotonic()
     token_env_name = (args.token_env or os.environ.get("EXECUTOR_BROKER_TOKEN_ENV")
                       or "EXECUTOR_BROKER_TOKEN")

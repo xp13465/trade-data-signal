@@ -54,6 +54,10 @@ def _env(tmp_path: Path, plan=None, bars=None) -> Namespace:
         etf_db=str(etf_db), trade_dates=str(data / "trade_dates.txt"),
         log_dir=str(tmp_path / "logs"), prices_json=None, truncate_to=None,
         dry_run=False, force=True, stage="signal",
+        # 2026-12-05 仿真保真度: 默认模式改 quote_at_action, 本文件是旧口径(开盘价链路)
+        # 的状态写入点/幂等/镜像测试, 显式回 open_0930 保持 2026-11-30 原语义;
+        # 新口径(quote/limit)的引擎/账本/复核测试见 test_sim_exec_fidelity_20261205.py
+        exec_mode="open_0930",
     )
 
 

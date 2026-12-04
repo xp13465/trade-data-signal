@@ -17,6 +17,7 @@
 | trace_id 全链贯穿 | 已合 main | `cb34d4c44`(决策→触发→券商 IO→委托→成交→对账) |
 | 批 7b 遗留收口 | 已完成 | `780c0729b`(配置 0600/filing 接启动校验/timeout 三处/本地校验 IO 行)+ `6fae7c10b`(F1 测试隔离) |
 | overfit MA3 过滤 | **待合并**(分支未合 main) | 分支 `feat/overfit-ma3-filter-20261203` @ `35a1a3fea` |
+| 成交语义契约+撮合引擎 | 已实现(三模式: quote_at_action 默认/open_0930 可回切/limit 可选; 账本 6 列+bar 快照独立复核; 可行性机检; 客户端审计日志) | `scripts/exec_semantics.py`(单一事实源)/ `sim_fill_engine.py` / `sim_trade_trigger.py` / `check_sim_fill_feasibility.py` / `exec_client_audit.py`; 契约 `execution-semantics-contract.md`; 分支 `feat/sim-exec-fidelity-20261205` |
 
 ## 文档
 
@@ -33,6 +34,8 @@
 | real-switch-checklist.md | **接真实券商上线 checklist(G20)**: `check_exec_ready.py` 7 项自检(默认 mock 只读、绝不构造真实客户端、零写入)、真切人工动作、回退(总开关 off > 一键全撤 > 合规 reset) | 2026-12-03 建立 |
 | exec-dryrun-report.md | **mock 5 日全链演练报告(G19)**: 5 个真实历史日(涨停/高开回落/高开不回落/低开/部分成交)逐日 place→confirm→tail→sell→summary;成交价与 etf_daily 复核、步骤一致性、summary 对账;零生产写入 | 2026-12-03 已完成(5/5 PASS) |
 | real-client-connect-test.md | **接入当天操作手册(批 7)**: 只填 `base_url` + `token` 环境变量,`check_exec_integration.py` 一条命令只读自测(`--allow-order` 才下 100 股保护价限价单并撤单);IO 日志 `exec_broker_io_YYYYMM.jsonl` 脱敏/trace 串联;失败处置与回滚;能覆盖/不能覆盖边界 | 2026-12-03 建立(未真实外网,本地桩验证) |
+| execution-semantics-contract.md | **成交语义契约(2026-12-05 仿真保真度根治)**: 159103 20261203 案(09:50 记 0.600@09:30 不可成交)→ 三模式契约(quote_at_action 默认/open_0930 可回切/limit_open_fallback_1455 可选);bar 时间口径 B1(bar 标签=结束时间,取该时点最后一笔 close);账本 6 列+bar_snapshot 事件;22:50 settle 快照独立复核(同源不得 confirmed);迁移与回滚;自测命令 | 2026-12-05 已实现(分支 `feat/sim-exec-fidelity-20261205`) |
+| client-integration-log-spec.md | **客户端对接审计日志规范**: append-only JSONL(intent→…→fill/error), fill/partial 必带 bar 快照+price_source+feasibility_status;脱敏(token/资金账号后 4 位)/幂等键/原子写+fsync;`exec_client_audit.py --self-test` 零外网自测 | 2026-12-05 已实现(同分支) |
 
 ## 计划生成器(scripts/ 根, 生产链路)
 

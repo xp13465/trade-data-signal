@@ -74,6 +74,10 @@ def _env(tmp_path: Path) -> Namespace:
         log_dir=str(tmp_path / "logs"), prices_json=None, truncate_to=None,
         dry_run=False, force=True, stage="signal", executor="mock", scenario="low_open",
         mock_state=None, notify_dry_run=True,
+        # 2026-12-05 仿真保真度: 默认模式改 quote_at_action, 本文件测的是 trace 全链贯穿
+        # (非价格口径), 显式回 open_0930 保持 2026-12-03 原语义;
+        # 新口径(quote/limit)测试见 test_sim_exec_fidelity_20261205.py
+        exec_mode="open_0930",
     )
 
 

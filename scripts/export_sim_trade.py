@@ -174,11 +174,17 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
     has_fill_trigger = _has_column(con, "sim_trade_fill", "trigger_id")
     has_trigger = _has_table(con, "sim_trade_trigger")
     trigger_col = "f.trigger_id" if has_fill_trigger else "NULL AS trigger_id"
+    # 成交口径 6 列(2026-12-05 仿真保真度; 旧库无列 → NULL 导出, 不报错)
+    exec_cols = ("execution_mode", "price_source", "price_time", "bar_time",
+                 "fill_rule", "feasibility_status")
+    exec_select = ", ".join(
+        f"f.{c}" if _has_column(con, "sim_trade_fill", c) else f"NULL AS {c}"
+        for c in exec_cols)
     rows = con.execute(
         f"""
-        SELECT f.fill_id, f.side, f.fill_date, f.price_kind, f.price_raw,
+        SELECT f.fill_id, f.side, f.fill_date, f.price_kind, f.price_raw, f.fill_time,
                f.shares_real, f.status, f.fee_config, f.source, f.created_at,
-               {trigger_col},
+               {trigger_col}, {exec_select},
                o.order_id, o.signal_id, s.etf_code, s.etf_name, s.signal_date, s.sell_due_date
         FROM v_sim_fill_effective f
         JOIN sim_trade_order o ON o.order_id = f.order_id
@@ -219,13 +225,20 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
                                "payload": _scrub(_json_loads(ev["payload"])),
                                "note": _scrub(ev["note"])})
     out = []
+    by_price_kind: dict[str, int] = {}
     for r in rows:
         fee, slip, slip_rate = _fee_of(r)
         tid = r["trigger_id"]
+        by_price_kind[str(r["price_kind"])] = by_price_kind.get(str(r["price_kind"]), 0) + 1
         item = {
             "fill_id": r["fill_id"], "order_id": r["order_id"], "signal_id": r["signal_id"],
             "side": r["side"], "fill_date": r["fill_date"],
             "price_kind": r["price_kind"], "price": r["price_raw"],
+            "fill_time": r["fill_time"],
+            # 成交口径 6 列(旧库/历史行 NULL=legacy 开盘价口径, UI 标「开盘价」)
+            "execution_mode": r["execution_mode"], "price_source": r["price_source"],
+            "price_time": r["price_time"], "bar_time": r["bar_time"],
+            "fill_rule": r["fill_rule"], "feasibility_status": r["feasibility_status"],
             "shares": r["shares_real"], "status": r["status"], "source": r["source"],
             "fee": fee, "slippage_est": slip, "slippage_rate": slip_rate,
             "etf_code": r["etf_code"], "etf_name": r["etf_name"],
@@ -247,7 +260,8 @@ def export_trades(con, recent: int = 200) -> tuple[list[dict], dict]:
         " JOIN v_sim_signal_executor e ON e.signal_id = o.signal_id"
         " WHERE f.price_kind <> 'mark' AND COALESCE(f.executor,'sim') = e.executor"
     ).fetchone()[0]
-    return out, {"shown": len(out), "total": total, "limit": recent}
+    return out, {"shown": len(out), "total": total, "limit": recent,
+                "by_price_kind": by_price_kind}
 
 
 def export_triggers(con, recent: int = 200) -> tuple[list[dict], dict, dict]:
@@ -399,7 +413,8 @@ def build_payload(db_path: str, out_path: str, backfill_db=None,
         # 公开 /data/ 链路: 只写库文件名, 不泄服务器绝对路径(审查缺陷 D6)
         "source": {"db": Path(db_path).name, "db_exists": Path(db_path).exists(),
                    "status": "ok", "note": None},
-        "positions": [], "trades": [], "trade_meta": {"shown": 0, "total": 0, "limit": recent},
+        "positions": [], "trades": [],
+        "trade_meta": {"shown": 0, "total": 0, "limit": recent, "by_price_kind": {}},
         "triggers": [], "trigger_meta": {"shown": 0, "total": 0, "limit": trigger_recent},
         "trigger_stats": {"by_status": {}, "by_executor": {}},
         "summary": None, "backfill": {"available": False, "reason": "未配置"},
