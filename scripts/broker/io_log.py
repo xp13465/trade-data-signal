@@ -231,25 +231,64 @@ def _mask_account_collection(value: Any, *, _depth: int = 0) -> Any:
     return mask_account(value)
 
 
-def sanitize_with_secrets(value: Any, secrets: Sequence[str] | None = None) -> Any:
+def _mask_explicit_accounts(value: Any, accounts: Sequence[str] | None) -> Any:
+    """把「明确知道的账号」按词边界打码(含 1-5 位短号,但排除小数)。
+
+    例:``"detail": "12345 busy"`` → ``"***2345 busy"``;
+    ``"price": 0.12345`` / 文本 ``0.12345`` 不被误伤(前后是 `.`/数字则跳过)。
+    """
+    patterns: list[tuple[re.Pattern[str], str]] = []
+    for account in accounts or ():
+        text = str(account or "").strip()
+        if not text:
+            continue
+        escaped = re.escape(text)
+        patterns.append((re.compile(rf"(?<![\d.]){escaped}(?![\d.])"), mask_account(text)))
+    if not patterns:
+        return value
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, str):
+            out = item
+            for pattern, masked in patterns:
+                out = pattern.sub(masked, out)
+            return out
+        if isinstance(item, Mapping):
+            return {key: walk(val) for key, val in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [walk(val) for val in item]
+        return item
+
+    return walk(value)
+
+
+def sanitize_with_secrets(
+    value: Any,
+    secrets: Sequence[str] | None = None,
+    account_values: Sequence[str] | None = None,
+) -> Any:
     """``sanitize`` + 已知账号/token 字面量兜底(响应体等「内容不可控」场景用)。
 
-    先按结构/JSON 键名脱敏,再对已知敏感值做全文替换;保留 dict/list 结构,
-    解析失败时退化为字符串。
+    先按结构/JSON 键名脱敏,再对已知敏感值做全文替换;``account_values`` 是
+    「当前/本次 query 明确知道的账号」(不论长度),用词边界打码——覆盖
+    ``{"detail":"12345 busy"}`` 这类短号裸回显,同时不误伤 ``0.12345``。
+    保留 dict/list 结构,解析失败时退化为字符串。
     """
     cleaned = sanitize(value)
     literals = _literal_secret_values(secrets)
-    if not literals:
-        return cleaned
-    text = cleaned if isinstance(cleaned, str) else json.dumps(cleaned, ensure_ascii=False)
-    for literal in literals:
-        text = text.replace(literal, REDACTED)
-    if isinstance(cleaned, str):
-        return text
-    try:
-        return json.loads(text)
-    except ValueError:  # pragma: no cover - 防御:json.dumps 输出必然可解析
-        return text
+    if literals:
+        text = cleaned if isinstance(cleaned, str) else json.dumps(
+            cleaned, ensure_ascii=False)
+        for literal in literals:
+            text = text.replace(literal, REDACTED)
+        if isinstance(cleaned, str):
+            cleaned = text
+        else:
+            try:
+                cleaned = json.loads(text)
+            except ValueError:  # pragma: no cover - 防御:json.dumps 输出必然可解析
+                cleaned = text
+    return _mask_explicit_accounts(cleaned, account_values)
 
 
 def sanitize(value: Any, *, _depth: int = 0) -> Any:

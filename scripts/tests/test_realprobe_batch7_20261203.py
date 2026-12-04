@@ -742,6 +742,40 @@ def test_easytrader_500_raw_body_masks_account(stub):
     assert io_log.REDACTED + " busy" in dumped
 
 
+def test_easytrader_500_short_account_bare_detail_masks(stub, tmp_path):
+    """500 裸 detail + 5 位短号:显式账号通道按词边界打码,且落 IO 日志同样干净。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 500)
+    state.fail_body["/switch"] = {"detail": "12345 busy"}
+    log_dir = tmp_path / "logs"
+    client = EasyTraderClient(
+        base_url=url, token=SECRET, timeout=2, min_interval=0, max_attempts=1,
+        io_logger=io_log.BrokerIOLogger(log_dir),
+    )
+    with pytest.raises(BrokerError) as caught:
+        client.switch_account("12345")
+    dumped = json.dumps(caught.value.raw, ensure_ascii=False)
+    assert "12345" not in dumped
+    assert "***2345 busy" in dumped
+    log_text = (log_dir / io_log.BrokerIOLogger(log_dir).path_for().name).read_text(
+        encoding="utf-8")
+    assert "12345" not in log_text
+    assert "***2345 busy" in log_text
+
+
+def test_sanitize_with_secrets_short_account_word_boundary():
+    """短号显式打码:裸文本命中,小数 0.12345 与更长数字不误伤;长号不回归。"""
+    out = io_log.sanitize_with_secrets({"detail": "12345 busy"}, [], ["12345"])
+    assert out == {"detail": "***2345 busy"}
+    price = io_log.sanitize_with_secrets({"price": 0.12345}, [], ["12345"])
+    assert price == {"price": 0.12345}
+    text = io_log.sanitize_with_secrets({"note": "px=0.12345; id=12345"}, [], ["12345"])
+    assert text == {"note": "px=0.12345; id=***2345"}
+    long_out = io_log.sanitize_with_secrets(
+        {"detail": "ACC-1234-5678 busy"}, [], ["ACC-1234-5678"])
+    assert long_out == {"detail": "***5678 busy"}
+
+
 def test_easytrader_bad_json_raw_body_masks_account(stub):
     """200 但不是合法 JSON:bad_response 的 raw.body 同样按文本兜底打码。"""
     _, state = stub
@@ -761,6 +795,7 @@ def test_easytrader_404_short_account_masks(stub):
     url, state = stub
     state.fail["/switch"] = ("status", 404)
     state.fail_body["/switch"] = {"error": "account '12345' not found",
+                                  "detail": "12345 busy",
                                   "available": ["12345"]}
     client = EasyTraderClient(
         base_url=url, token=SECRET, timeout=2, min_interval=0, max_attempts=1)
@@ -769,6 +804,7 @@ def test_easytrader_404_short_account_masks(stub):
     dumped = json.dumps(caught.value.raw, ensure_ascii=False)
     assert "12345" not in dumped
     assert "account '***2345' not found" in dumped
+    assert "***2345 busy" in dumped
 
 
 def test_io_log_account_scalars_and_prose_not_over_redacted():

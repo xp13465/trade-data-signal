@@ -270,6 +270,17 @@ class EasyTraderClient(BrokerClient):
                 now = self._clock()
         self._last_request_at = now
 
+    def _account_values(self, query: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+        """当前/本次 query 的账号原文(不论长度),供响应体按词边界精确打码。"""
+        values: list[str] = []
+        if self.account_id:
+            values.append(str(self.account_id))
+        for key, value in (query or {}).items():
+            text = str(value if value is not None else "").strip()
+            if io_log.is_account_key(key) and text:
+                values.append(text)
+        return tuple(dict.fromkeys(values))
+
     def _log_secrets(self, query: Mapping[str, Any] | None = None) -> tuple[str, ...]:
         """IO 日志字面量兜底用的敏感值:token + 配置账号 + 本次 query 里的账号。
 
@@ -294,6 +305,7 @@ class EasyTraderClient(BrokerClient):
         extra_headers: Mapping[str, str] | None = None,
         display_path: str | None = None,
         secret_values: tuple[str, ...] | None = None,
+        account_values: tuple[str, ...] | None = None,
     ) -> Any:
         url = self.base_url + path
         # 错误消息/raw 只放脱敏路径:query 里的资金账号不得进日志/报告。
@@ -306,7 +318,8 @@ class EasyTraderClient(BrokerClient):
             这类「引号+空格、无 =/: 」形态,文本正则已覆盖;字面量兜底再防其他拼法。
             """
             detail = raw_body[:500].decode("utf-8", errors="replace")
-            return io_log.sanitize_with_secrets(detail, secret_values)
+            return io_log.sanitize_with_secrets(
+                detail, secret_values, account_values=account_values)
 
         headers = {"Accept": "application/json"}
         data = None
@@ -409,7 +422,8 @@ class EasyTraderClient(BrokerClient):
             try:
                 parsed = self._http_once(http_method, path, payload, auth, extra_headers,
                                          display_path=display_path,
-                                         secret_values=self._log_secrets(query))
+                                         secret_values=self._log_secrets(query),
+                                         account_values=self._account_values(query))
             except BrokerError as exc:
                 io_log.emit(
                     self,
