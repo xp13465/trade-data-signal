@@ -218,6 +218,30 @@ def test_decide_deploy_when_state_corrupt(tmp_path):
     assert need is True
 
 
+def test_guarded_metric_ids_use_margin_func_prefix():
+    """两融指标按 func 前缀 stock_margin 派生（不做枚举集合），a_fund_margin 必须纳入。
+
+    与 rzhb_backfill.sh 现有语义（stock_margin_sse/szse）一致，且在新增/换源
+    （如 stock_margin_bse）时自动纳入，避免守卫与采集脚本两份集合漂移而漏比对新序列。
+    """
+    cfg = {"metrics": [
+        {"id": "lhb_count", "group": "lhb", "enabled": True},
+        {"id": "a_fund_margin", "func": "stock_margin_sse", "enabled": True},
+        {"id": "a_fund_margin_szse", "func": "stock_margin_szse", "enabled": True},
+        {"id": "a_fund_margin_bse", "func": "stock_margin_bse", "enabled": True},  # 未来新源
+        {"id": "a_amount", "group": "a_fund", "func": "turnover", "enabled": True},
+        {"id": "disabled_margin", "func": "stock_margin_szse", "enabled": False},
+    ]}
+    ids = guard.guarded_metric_ids(cfg)
+    assert set(ids) == {"lhb_count", "a_fund_margin", "a_fund_margin_szse", "a_fund_margin_bse"}
+    assert "a_fund_margin" in ids          # 用户可见两融 KPI / 序列必须被守卫比对
+    assert "a_amount" not in ids           # 非 lhb 组、非两融前缀 → 不纳入
+    assert "disabled_margin" not in ids    # enabled=False 跳过
+    assert guard.MARGIN_FUNC_PREFIX == "stock_margin"
+    assert "stock_margin_sse".startswith(guard.MARGIN_FUNC_PREFIX)
+    assert "stock_margin_szse".startswith(guard.MARGIN_FUNC_PREFIX)
+
+
 # ───────────────────── ② 真实 DB → 载荷 端到端 ─────────────────────
 
 def _build_sandbox_db(repo: Path) -> None:

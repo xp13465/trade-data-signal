@@ -114,6 +114,19 @@ class AssessmentTests(unittest.TestCase):
         self.assertEqual([a['type'] for a in alerts], ['risk_climbing'])
         self.assertIn('当前综合风险分: <b>0</b> / 100', alerts[0]['body'])
 
+    def test_oos_fail_alert_text_matches_trigger_threshold(self):
+        """oos_fail 实际在 d2>=60(衰减率 >10%)触发, 文案必须写 >10% 而非 >20%(2026-12-04 修正)。"""
+        desc = NS['ALERT_RULES']['oos_fail']['desc']
+        self.assertIn('>10%', desc)
+        self.assertNotIn('>20%', desc)
+
+        def types(d2):
+            # 其余维度给 0, 综合分远低于 60, 只留 oos_fail 这一维可判
+            return [a['type'] for a in NS['evaluate_alerts'](0, [], 0, d2, 0, 0, DATE)]
+
+        self.assertIn('oos_fail', types(60))     # 10-20% 关注档即触发
+        self.assertNotIn('oos_fail', types(20))  # <10% 正常档不触发
+
     def test_native_bank_serialization_empty_and_param_spike(self):
         bank = NS['_compute_bank']({}, {}, {}, {}, DATE)
         current = bank['overfit']['current']

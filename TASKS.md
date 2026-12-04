@@ -34,6 +34,17 @@
 - 真实客户端地址待用户提供。
 - C4 capture manifest 配置项。
 
+### 2026-12-04 用户拍板(本批,按建议全部采纳)
+
+| 决策 | 结论 | 证据指针 |
+|---|---|---|
+| d2_oos 符号修正 | 公式改为 `(调参胜率-检验胜率)/调参胜率`(正=检验更差=衰减);检验年**保留 2026 YTD**,不改成「最后完整年」 | 分支 `feat/overfit-d2-signfix-20261204` @ `8c93a88bf`;调研 `/tmp/research-d2-sign-20261204.md`;审查 `/tmp/review-report-d2-signfix.md`;设计 `docs/kelly/analysis/kelly-overfit-monitor-design.md` |
+| C4 证据层 | **先关证据层 + 登记**,本批不配 capture manifest | 待办见本段上文「C4 capture manifest 配置项」;来源 `ops/monitoring/benefit_restore.py`、报告 `/tmp/batch3-e-report-20261130.md` |
+| timer 启用 AUTO_EXEC | confirm 挪 09:27、tail 挪 14:57 后再启用(避开 gap-check / sim sell-order 同点) | `docs/auto-trade/executor-systemd-sample.md` §0.0 注意①;`/tmp/impl-report-timer-install.md` |
+| nextday 验收口径 | 按「变化文件数」计(计划空 → 文件未变 = 设计内 2/2,不是失败) | `docs/auto-trade/exec-reconcile-compliance-ops.md` §四(commit `11694c7d3`) |
+| K>1 | 保持默认关 | `/tmp/main-backlog-20261203.md`(K>1 = decided-off) |
+| 备份时点 | 不挪(维持 21:00;12-04 备份 5/5 通过) | 本段「2026-12-04 00:00 状态」备份 5/5 行;`/tmp/main-backlog-20261203.md` |
+
 ## 📍 当前会话状态（compact 恢复用,每次状态变化后 Edit 更新）
 
 > compact 后第一动作:读本小节恢复 transient 状态(活跃 agent/cron/commit 链/正在等什么)。详见 memory `compact-recovery-checklist`。
