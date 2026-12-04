@@ -150,14 +150,32 @@ def test_p4_report_aggregates_multichannel(tmp_path, capsys):
         {"channel": "index", "cmd": "upload-index", "prefix": "index", "ok": 0, "total": 1,
          "files": ["i.json"]},
     ])
-    rc = ur.cmd_channel_fail_report([str(rec), "--expect", "upload-lab", "upload-index", "upload-feed"])
+    rc = ur.cmd_channel_fail_report([str(rec), "--expect", "upload-lab", "upload-index",
+                                     "upload-feed", "verify-r2"])
     assert rc == 0
     out = capsys.readouterr().out
     assert "通道失败记录: 2 个通道, 3 个文件失败" in out
-    assert "- lab(命令 upload-lab, R2 前缀 lab/): 失败 1/3 个文件" in out
+    # F1 返修: 失败数取 failed/文件清单长度, 成功数单列, 头部与明细同向。
+    assert "- lab(命令 upload-lab, R2 前缀 lab/): 失败 2 个文件(成功 1/3)" in out
     assert "失败文件: a.json, b.json" in out
-    assert "- index(命令 upload-index, R2 前缀 index/): 失败 0/1 个文件" in out
-    assert "无通道失败记录" in out and "upload-feed" in out, "有失败但无记录的通道必须点名(不静默)"
+    assert "- index(命令 upload-index, R2 前缀 index/): 失败 1 个文件(成功 0/1)" in out
+    assert "无本轮通道失败记录" in out and "upload-feed" in out, "有失败但无记录的通道必须点名(不静默)"
+    assert "verify-r2 本轮对账未完成" in out, "verify-r2 的原因单独说明(不是进程被 kill)"
+    general = [ln for ln in out.splitlines() if ln.startswith("无本轮通道失败记录")][0]
+    assert "verify-r2" not in general, "verify-r2 不该被归入『进程被 kill/前置退出』原因"
+
+
+def test_p4c_report_failed_field_wins_over_file_list(tmp_path, capsys):
+    """F1 边界: 记录里 failed 字段存在时优先(即使 files 清单被截断), 头部与明细一致。"""
+    rec = tmp_path / "rec.jsonl"
+    _write_records(rec, [
+        {"channel": "lab", "cmd": "upload-lab", "prefix": "lab", "ok": 1, "total": 6,
+         "failed": 5, "files": ["a.json"]},
+    ])
+    ur.cmd_channel_fail_report([str(rec)])
+    out = capsys.readouterr().out
+    assert "1 个通道, 5 个文件失败" in out
+    assert "失败 5 个文件(成功 1/6)" in out
 
 
 def test_p4b_report_last_attempt_and_html_escape(tmp_path, capsys):
@@ -171,7 +189,7 @@ def test_p4b_report_last_attempt_and_html_escape(tmp_path, capsys):
     ])
     ur.cmd_channel_fail_report([str(rec), "--format", "html"])
     out = capsys.readouterr().out
-    assert "失败 4/5 个文件" in out
+    assert "失败 1 个文件(成功 4/5)" in out
     assert "本轮尝试 2 次(取最后一次)" in out
     assert "<br>" in out
     assert "a&lt;script&gt;.json" in out and "a<script>.json" not in out
@@ -228,9 +246,21 @@ if cmd == "channel-fail-report":
 sys.exit(0)
 """
     (root / "scripts/upload_r2.py").write_text(stub, encoding="utf-8")
+    # EXIT trap 会先调 r2_pending_context.py retire-source(生产行为), 这里给出无副作用桩。
+    retire_stub = """import os, sys
+with open(os.environ["CALLS"], "a") as f:
+    f.write('["retire-source"]\\n')
+sys.exit(0)
+"""
+    (root / "scripts/r2_pending_context.py").write_text(retire_stub, encoding="utf-8")
     notify_stub = """import json, os, sys
 with open(os.environ["NOTIFICATIONS"], "a") as f:
     f.write(json.dumps(sys.argv[1:], ensure_ascii=False) + "\\n")
+argv = sys.argv[1:]
+if "--result-file" in argv:
+    path = argv[argv.index("--result-file") + 1]
+    with open(path, "w") as f:
+        json.dump({"status": os.environ.get("TEST_NOTIFY_STATUS", "sent")}, f)
 sys.exit(0)
 """
     (root / "scripts/notify.py").write_text(notify_stub, encoding="utf-8")
@@ -250,10 +280,14 @@ sys.exit(0)
 
 
 def _run_finalize(tmp_path, vc_rc, r2_fail=' upload-lab upload-index', kill_ctx="",
-                  report_text="", vc_log="", extra_env=None):
+                  report_text="", vc_log="", extra_env=None, record_rows=None):
     env, root, calls, notifications = _make_harness(tmp_path, vc_rc, report_text, vc_log)
     if extra_env:
         env.update(extra_env)
+    if record_rows:
+        rec = tmp_path / "record.jsonl"
+        rec.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in record_rows),
+                       encoding="utf-8")
     sh = tmp_path / "run-finalize.sh"
     sh.write_text(
         "set -u\n"
@@ -279,13 +313,18 @@ def _run_finalize(tmp_path, vc_rc, r2_fail=' upload-lab upload-index', kill_ctx=
 def test_s1_verify_pass_no_critical_with_structured_log(tmp_path):
     """① 对账通过 → 零 notify, 主日志有结构化 notice(任务/通道/结论)。"""
     proc, calls, notifications, delivery = _run_finalize(
-        tmp_path, 0, report_text="通道失败记录: 1 个通道, 2 个文件失败")
+        tmp_path, 0, report_text="通道失败记录: 1 个通道, 2 个文件失败",
+        record_rows=[{"channel": "lab", "cmd": "upload-lab", "prefix": "lab",
+                      "ok": 1, "total": 3, "failed": 2, "files": ["a.json", "b.json"]}])
     assert not notifications.exists(), "对账通过不得发 critical"
     assert delivery == ["DELIVERY=0"]
     log = (tmp_path / "async.log").read_text(encoding="utf-8")
     assert "R2_CHANNEL_FAIL_DEFERRED_RESOLVED: verify=pass" in log
     assert "task=r2_upload_async.sh" in log and "channels= upload-lab upload-index" in log
     assert "conclusion=轻量对账通过" in log
+    # F5: 对账通过后清空本轮记录(下一轮只累计新失败), 且留清理日志。
+    assert "R2_CHANNEL_FAIL_RECORD_CLEARED" in log
+    assert (tmp_path / "record.jsonl").read_text(encoding="utf-8") == ""
     # verify-channels 被调用一次, 摘要报告被调用一次(text 格式)
     rows = [json.loads(x) for x in calls.read_text(encoding="utf-8").splitlines()]
     vc = [r for r in rows if r and r[0] == "verify-channels"]
@@ -316,6 +355,12 @@ def test_s2_verify_fail_one_aggregated_critical(tmp_path):
     assert "--dedup-key" in argv and "deploy_r2_upload_fail" in argv
     assert "--dedup-window" in argv and "21600" in argv
     assert "--severe" in argv
+    # F2 返修: 不再把未验证状态写成结论; verify-r2 同轮会补传。
+    assert "通道级未自动重试" in body and "verify-r2 同轮补传结果见日志" in body
+    assert "本轮未自动补传" not in body
+    # F4: 未抑制时不写 suppress 日志。
+    log = (tmp_path / "async.log").read_text(encoding="utf-8")
+    assert "R2_CHANNEL_FAIL_DEDUP_SUPPRESSED" not in log
 
 
 def test_s2b_report_uses_html_format_and_expect(tmp_path):
@@ -334,6 +379,90 @@ def test_s4_multi_channel_still_single_message(tmp_path):
     msgs = notifications.read_text(encoding="utf-8").splitlines()
     assert len(msgs) == 1
     assert "upload-all-data" in json.loads(msgs[0])[1]
+
+
+def test_s6_dedup_suppressed_leaves_structured_log(tmp_path):
+    """F4: 聚合 critical 被 dedup 抑制时, 结构化日志必须写明本轮通道/失败数(不能完全无痕)。"""
+    vc_log = "LIGHT_CHECK_FAILED: bad=3 lab: 不一致: a.json\n"
+    proc, calls, notifications, delivery = _run_finalize(
+        tmp_path, 1,
+        report_text="通道失败记录: 2 个通道, 5 个文件失败<br>- lab(...): 失败 2 个文件(成功 1/3)",
+        vc_log=vc_log, extra_env={"TEST_NOTIFY_STATUS": "suppressed"})
+    assert delivery == ["DELIVERY=1"]
+    assert len(notifications.read_text(encoding="utf-8").splitlines()) == 1, "抑制仍是一次 send 调用"
+    log = (tmp_path / "async.log").read_text(encoding="utf-8")
+    assert "R2_CHANNEL_FAIL_DEDUP_SUPPRESSED: verify=fail" in log
+    assert "通道= upload-lab upload-index" in log
+    assert "通道失败记录: 2 个通道, 5 个文件失败" in log
+    assert "bad=3" in log
+
+
+def _trap_body():
+    src = R2SH.read_text(encoding="utf-8")
+    a = src.index("_cleanup_export_proof() {")
+    b = src.index("\n}\n", a) + 3
+    return src[a:b]
+
+
+def _run_trap(tmp_path, finalize_done, record_rows, owned="1"):
+    env, root, calls, notifications = _make_harness(
+        tmp_path, 0, report_text="通道失败记录: 1 个通道, 11 个文件失败<br>- all-data(...): 失败 11 个文件(成功 22/33)")
+    rec = tmp_path / "record.jsonl"
+    if record_rows is not None:
+        rec.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in record_rows),
+                       encoding="utf-8")
+    sh = tmp_path / "run-trap.sh"
+    sh.write_text(
+        "set -u\n"
+        "PY=" + shlex.quote(sys.executable) + "\n"
+        "REPO=" + shlex.quote(str(root)) + "\n"
+        "LOG=" + shlex.quote(env["LOG"]) + "\n"
+        'R2_FAIL=" upload-lab"\n'
+        "R2_FINALIZE_DONE=" + shlex.quote(str(finalize_done)) + "\n"
+        "R2_CHANNEL_FAIL_RECORD=" + shlex.quote(str(rec)) + "\n"
+        "R2_CHANNEL_FAIL_RECORD_OWNED=" + shlex.quote(owned) + "\n"
+        + _trap_body() + "\n"
+        "_cleanup_export_proof\n",
+        encoding="utf-8")
+    proc = subprocess.run(["/bin/bash", str(sh)], env=env, capture_output=True,
+                          text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return proc, calls, notifications, rec
+
+
+def test_s7_exit_trap_normal_finalize_no_fallback_alert(tmp_path):
+    """F3: 已走 finalize(R2_FINALIZE_DONE=1) ⇒ EXIT 不补告警, 只清理记录(owned)。"""
+    proc, calls, notifications, rec = _run_trap(
+        tmp_path, 1, [{"channel": "lab", "cmd": "upload-lab", "prefix": "lab",
+                       "ok": 1, "total": 3, "failed": 2, "files": ["a.json", "b.json"]}])
+    assert not notifications.exists(), "正常收尾后 EXIT 不得补告警"
+    assert not rec.exists(), "owned 记录文件应随退出清理"
+    assert json.loads(calls.read_text(encoding="utf-8").splitlines()[0]) == ["retire-source"]
+
+
+def test_s8_exit_trap_abnormal_with_records_sends_one_alert(tmp_path):
+    """F3: 未走 finalize 且记录非空 ⇒ EXIT 补发一条聚合 critical(同 dedup key), 再清理。"""
+    proc, calls, notifications, rec = _run_trap(
+        tmp_path, 0, [{"channel": "all-data", "cmd": "upload-all-data", "prefix": "data",
+                       "ok": 22, "total": 33, "failed": 11, "files": ["a.json", "b.json"]}])
+    msgs = [json.loads(x) for x in notifications.read_text(encoding="utf-8").splitlines()]
+    assert len(msgs) == 1, "异常退出只补一条聚合告警"
+    argv = msgs[0]
+    assert argv[0] == "[告警] R2上传失败"
+    body = argv[1]
+    assert "异常退出" in body and "finalize_verify" in body
+    assert "任务: r2_upload_async.sh(异常退出兜底)" in body
+    assert "all-data" in body
+    assert "--dedup-key" in argv and "deploy_r2_upload_fail" in argv
+    assert "--severe" in argv
+    assert not rec.exists(), "兜底告警发出后仍随退出清理记录"
+
+
+def test_s9_exit_trap_abnormal_empty_record_no_alert(tmp_path):
+    """F3: 未走 finalize 但记录为空/不存在 ⇒ 不补告警(无失败可聚合)。"""
+    proc, calls, notifications, rec = _run_trap(tmp_path, 0, None)
+    assert not notifications.exists()
+    assert not rec.exists()
 
 
 def test_s5_recovery_block_still_fires_once(tmp_path):

@@ -7131,8 +7131,18 @@ def cmd_channel_fail_report(args):
             order.append(label)
         groups[label].append(row)
 
+    def _failed_count(r):
+        """失败文件数单一口径: 优先记录里的 failed 字段, 缺失退文件清单长度。
+
+        (2026-12-04 返修 F1: 旧文案把 ok(成功数)当失败数与明细矛盾; 头部/明细统一走本函数。)
+        """
+        n = r.get("failed")
+        if isinstance(n, int) and n >= 0:
+            return n
+        return len(r.get("files") or [])
+
     lines = []
-    total_failed = sum(len((g[-1].get("files") or [])) for g in groups.values())
+    total_failed = sum(_failed_count(g[-1]) for g in groups.values())
     # 不打印记录文件路径: 该文件是本轮临时文件, 实例退出即删(§25), 指向已删除路径反而误导。
     lines.append(f"通道失败记录: {len(groups)} 个通道, {total_failed} 个文件失败")
     for label in order:
@@ -7143,7 +7153,7 @@ def cmd_channel_fail_report(args):
         if len(files) > 8:
             sample += f" ...(共 {len(files)} 个)"
         line = (f"- {label}(命令 {r.get('cmd', '?')}, R2 前缀 {r.get('prefix', '?')}/): "
-                f"失败 {r.get('ok', '?')}/{r.get('total', '?')} 个文件")
+                f"失败 {_failed_count(r)} 个文件(成功 {r.get('ok', '?')}/{r.get('total', '?')})")
         if files:
             line += f"; 失败文件: {sample}"
         if len(g) > 1:
@@ -7155,9 +7165,14 @@ def cmd_channel_fail_report(args):
         guessed = _R2_DESC_TO_CHANNEL.get(desc, desc[len("upload-"):] if desc.startswith("upload-") else desc)
         if guessed not in groups:
             missing.append(desc)
-    if missing:
-        lines.append("无通道失败记录(进程可能被看门狗 kill / 前置检查退出 / 未走到通道告警点, "
-                     "对象状态以对账为准): " + ", ".join(missing))
+    # verify-r2 是「对账命令本身」, 本来就不写通道失败记录 —— 别把「进程被 kill/前置退出」套到它头上。
+    verify_missing = [d for d in missing if d == "verify-r2"]
+    other_missing = [d for d in missing if d != "verify-r2"]
+    if verify_missing:
+        lines.append("verify-r2 本轮对账未完成(该命令本身不做通道级失败记录): 缺口状态以 verify-channels 输出为准")
+    if other_missing:
+        lines.append("无本轮通道失败记录(可能已在对账通过后清空 / 进程被看门狗 kill / 前置检查退出 / "
+                     "未走到通道告警点, 对象状态以对账为准): " + ", ".join(other_missing))
 
     if fmt == "html":
         print("<br>".join(_html_escape_text(line) for line in lines))

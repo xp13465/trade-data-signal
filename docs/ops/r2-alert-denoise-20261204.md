@@ -16,7 +16,8 @@
 |---|---|
 | 包装层运行(默认) | 通道失败只追加 JSON 记录;**不发**通道级 critical |
 | 对账通过 / 补传后完整 | 主日志写一行 `R2_CHANNEL_FAIL_DEFERRED_RESOLVED: verify=pass ...`(任务/通道/数字/结论全在),**不发** critical |
-| 对账仍失败 | 发**一条**聚合 critical:`[告警] R2上传失败`(正文含任务、逐通道失败数、对账缺口 `bad=N`、补传状态、无记录通道、verify 详情、日志路径),dedup key 沿用 `deploy_r2_upload_fail` |
+| 对账仍失败 | 发**一条**聚合 critical:`[告警] R2上传失败`(正文含任务、逐通道失败数(成功数单列)、对账缺口 `bad=N`、补传状态、无记录通道、verify 详情、日志路径),dedup key 沿用 `deploy_r2_upload_fail`;被 dedup 抑制时留 `R2_CHANNEL_FAIL_DEDUP_SUPPRESSED` 日志 |
+| 异常退出(SIGTERM/脚本错误,未走收尾) | EXIT trap 补发**一条**同样的聚合 critical(正文标「异常退出兜底」);SIGKILL 无法捕获,见残余窗口说明 |
 | 独立运行 `upload_r2.py upload-xxx`(无包装层) | **逐字保持改动前**:通道级 severe 即时告警(防漏报) |
 | 同一轮多通道失败 | 聚合一条,不按通道刷屏;重复轮次沿用现有 6h dedup;恢复走既有 `--recover-key` 发一次 `[恢复]` |
 
@@ -32,12 +33,22 @@
    JSON(ts/channel/cmd/prefix/ok/total/failed/files/impact)并 stderr 打 `R2_CHANNEL_FAIL_DEFERRED`,
    直接 return。**记录写失败 ⇒ 落回即时 critical**(不静默)。
 3. `finalize_verify` 跑完 verify-channels 后:
-   - rc=0 → 调 `channel-fail-report <record>` 生成文本摘要,写结构化日志(不发告警);
+   - rc=0 → 调 `channel-fail-report <record>` 生成文本摘要,写结构化日志(不发告警);随后**清空记录**
+     (`R2_CHANNEL_FAIL_RECORD_CLEARED`),让 catch-up 轮只累计新失败;
    - rc≠0 → 调 `channel-fail-report <record> --format html --expect $R2_FAIL` 生成聚合正文,
-     一条 `notify.py --severe --dedup-key deploy_r2_upload_fail --dedup-window 21600`。
+     一条 `notify.py --severe --dedup-key deploy_r2_upload_fail --dedup-window 21600 --result-file ...`;
+     若 `--result-file` 的 `status=suppressed`(6h 窗内已被上一条同键聚合告警覆盖),补一行
+     `R2_CHANNEL_FAIL_DEDUP_SUPPRESSED: ... 通道/失败数/bad=` 结构化日志(降噪优先但不完全无痕)。
+     **已知限制(本轮接受)**:dedup 窗内新出现的通道失败不会额外通知,只留上面这行日志;状态以窗口内首条告警为准。
 4. `channel-fail-report` 同通道多行(同轮重试)取最后一次并标尝试次数;`--expect` 点名
-   「有失败但无记录」的通道(被看门狗 kill / 前置检查退出 / 未走到通道告警点),防它们在聚合正文里消失。
+   「有失败但无记录」的通道,防它们在聚合正文里消失:`verify-r2` 单独一行说明(该命令本身不做通道级记录,
+   不是进程被 kill);其余(`upload-feed`/被 kill/前置退出)归「无本轮通道失败记录」。
    `upload-feed`(实调 `upload-data-files`)映射到记录里的 `data-files` 通道名。
+   **失败数口径**:优先记录 `failed` 字段、缺失退文件清单长度;成功数单列 `(成功 ok/total)`,头部与明细同向。
+5. **异常退出兜底(F3)**:EXIT trap 检查 `R2_FINALIZE_DONE`——未走 finalize 且记录非空 ⇒ 补发**一条**
+   聚合 critical(同 `deploy_r2_upload_fail` 键/21600),正文标「异常退出兜底」,然后才删记录。
+   **残余窗口**:`SIGKILL` / 整机断电无法执行 trap,该窗口内记录随进程消失、不会补告警(记录在 `/tmp`,
+   不落盘持久化;正常 SIGTERM/脚本错误已覆盖)。
 5. 未改任何上传/补传/数据逻辑;verify-channels 通过判据未改,只在失败行加 `bad=<n>` 计数供正文引用。
 
 改动点(文件:行号,以本次提交为准):
@@ -70,7 +81,7 @@
 
 ## 验收判据(本批)
 
-- `scripts/tests/test_r2_alert_denoise_20261204.py` 13 用例全绿(覆盖 ①~⑤ + 回退路径 + 报告聚合/转义)。
+- `scripts/tests/test_r2_alert_denoise_20261204.py` 18 用例全绿(覆盖 ①~⑤ + 回退路径 + 报告聚合/转义/失败数口径 + 记录清空 + dedup 抑制留痕 + EXIT trap 三态)。
 - 回归:`test_212_upload_onfail_loud_pytest.py`、`test_codex_r2_pending_handoff_20261106.py`、`test_193_r2_channel_coverage_pytest.py` 等既有 R2 测试全绿。
 - 变异验证:把延后开关关掉(`R2_DEFER_CHANNEL_ALERT` 不生效)时,用例 ① 必红(证明测试有判别力)。
 
@@ -83,7 +94,7 @@
 | 时序 | 测(部分) | 通道失败→落记录→收尾对账判定的顺序由 shell 用例按真实 `finalize_verify` 函数体执行验证;「初次 + 并发补跑两次 finalize」只做 dedup 键断言(第二次被 6h 去重,未实跑两轮) |
 | 上下游依赖 | 测 | 依赖 verify-channels 的 rc 与 `bad=` 新计数:Python 用例断言输出、shell 用例桩返回 rc;notify 调用次数/参数逐条断言 |
 | 极端值 | 部分 | 大量失败文件(摘要截断 8 条 + 总数)、多次尝试已覆盖;超长通道列表未单独压测(现有 dedup/body 长度限制沿用 notify) |
-| 回退路径 | 测 | `R2_DEFER_CHANNEL_ALERT=0` 由「独立默认 critical」用例覆盖同一代码路径(子进程无开关);记录不可写退回即时告警由 P2/P2b 覆盖 |
+| 回退路径 | 测 | `R2_DEFER_CHANNEL_ALERT=0` 由「独立默认 critical」用例覆盖同一代码路径(子进程无开关);记录不可写退回即时告警由 P2/P2b 覆盖;EXIT trap 三态(正常/异常有记录/异常空记录)由 S7/S8/S9 覆盖;SIGKILL 残余显式声明不测(无法捕获) |
 | 并发与重入 | 不测 | 两个 `r2_upload_async` 实例并发由既有 `/tmp/trade_r2_upload_async.lock` 串行化(本改动未触碰);同一实例内并发写记录文件:通道串行执行,无并发写 |
 
 ## 复现命令
