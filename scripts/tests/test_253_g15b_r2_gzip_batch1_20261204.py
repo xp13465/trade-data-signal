@@ -134,6 +134,31 @@ def test_upload_command_passes_gzip_flag(tmp_path, monkeypatch, cmd_name, rel_di
     assert seen.get("gzip_compress") is True, f"{label} 上传调用未开 gzip: {seen}"
 
 
+@pytest.mark.parametrize("cmd_name,rel_dir,label", [
+    ("cmd_upload_lab", "data/lab", "lab"),
+    ("cmd_upload_kelly_parts", "data/signal_kelly_trades_parts", "kelly-parts"),
+    ("cmd_upload_kelly_parts_sdc", "data/signal_kelly_trades_sdc_parts", "kelly-parts-sdc"),
+])
+def test_upload_command_respects_master_switch(tmp_path, monkeypatch, cmd_name, rel_dir, label):
+    """命令级总闸 R2_TRADESIM_GZIP=0 ⇒ 三命令都必须传 gzip_compress=False。
+
+    判别力: 若调用点把 True 写死(不读 `_channel_gzip_enabled`) ⇒ 本用例红。
+    """
+    monkeypatch.setenv("R2_TRADESIM_GZIP", "0")
+    _mk_static(tmp_path, monkeypatch, rel_dir)
+    seen = {}
+
+    def _fake_incremental(local_dir, patterns, prefix, state_name, **kw):
+        seen.update(kw)
+        return 0, 0, [], []
+
+    monkeypatch.setattr(ur, "_incremental_upload", _fake_incremental)
+    monkeypatch.setattr(ur, "purge_cache", lambda *a, **k: None)
+    getattr(ur, cmd_name)()
+    assert seen.get("label") == label
+    assert seen.get("gzip_compress") is False, f"{label} 总闸关闭时仍开 gzip: {seen}"
+
+
 # ---------------- C: state encoding 迁移(明文↔gzip, 每通道各一次) ----------------
 def _mk_state_tree(tmp_path, monkeypatch, rel_dir, *, encoding=None, n=3):
     static = _mk_static(tmp_path, monkeypatch, rel_dir, n=n)
@@ -235,6 +260,40 @@ def _mk_verify_tree(tmp_path, monkeypatch):
     (idx / "index_000001.json").write_bytes(b'{"idx":1,"pad":"' + b"I" * 4000 + b'"}')
     monkeypatch.setattr(ur, "STATIC_DIR", static)
     return static, lab, idx
+
+
+def test_verify_r2_repair_upload_uses_per_channel_gzip_flag(tmp_path, monkeypatch, capsys):
+    """自动补传必须按通道传 `gzip_compress=ch_gzip`(committed 行 `gzip_compress=ch_gzip`)。
+
+    构造两侧都不一致: lab(gzip 通道) 存明文、index(明文通道) 存旧字节 ⇒ 两个 repair 都发生;
+    断言 lab 补传带 gzip_compress=True、index 带 False。
+    判别力: 把生产补传行改成 False ⇒ lab 断言红;改成全局总闸 ⇒ index 断言红。
+    """
+    static, lab, idx = _mk_verify_tree(tmp_path, monkeypatch)
+    store = {
+        "lab/lab_sim_x_full.json": (lab / "lab_sim_x_full.json").read_bytes(),   # 错: gzip 通道应为压缩字节
+        "index/index_000001.json": b'{"stale":true}',                            # 错: 内容不一致
+    }
+    calls = []
+
+    def _fake_upload(local_dir, patterns, prefix, only_files=None, on_success=None,
+                     verify_etag=False, gzip_compress=False):
+        files = sorted(Path(f) for f in (only_files or []))
+        calls.append({"prefix": prefix, "gzip": gzip_compress,
+                      "names": [f.name for f in files]})
+        return len(files), len(files), [], [f"{prefix}/{f.name}" for f in files]
+
+    monkeypatch.setattr(ur, "s3_head", _fake_store_head(store))
+    monkeypatch.setattr(ur, "_assert_no_double_upload", lambda d: True)
+    monkeypatch.setattr(ur, "_load_standalone_keys", lambda warn=True: ({}, "ok"))
+    monkeypatch.setattr(ur, "_upload_glob", _fake_upload)
+    ur.cmd_verify_r2()
+    by_prefix = {c["prefix"]: c for c in calls}
+    assert set(by_prefix) == {"lab", "index"}, f"两侧都应补传: {calls}"
+    assert by_prefix["lab"]["gzip"] is True, "gzip 通道补传必须带压缩标志"
+    assert by_prefix["index"]["gzip"] is False, "明文通道补传必须不带压缩标志"
+    assert by_prefix["lab"]["names"] == ["lab_sim_x_full.json"]
+    assert by_prefix["index"]["names"] == ["index_000001.json"]
 
 
 def test_verify_r2_gzip_channel_compressed_md5_plain_channel_plaintext(tmp_path, monkeypatch, capsys):
