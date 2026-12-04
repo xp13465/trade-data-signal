@@ -70,6 +70,13 @@ _SECRET_TEXT_RE = re.compile(
     r"([\w.\-]*(?:access_token|broker_token|api[_-]?key|apikey|authorization|password|passwd|pwd|secret|cookie|session|token)[\w.\-]*)"
     r"(\s*[=:]\s*)([\"']?)(?:Bearer\s+|Basic\s+)?([^\s,;&\"']+)\3"
 )
+# 自由文本/路径里的「资金账号键=值」形态(account=xxx / active_account:xxx /
+# ?account=xxx&...)。字符串层兜底:即使账号被拼进 URL/错误文本,也只留后 4 位。
+_ACCOUNT_TEXT_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_.\-])"
+    r"(broker_account|active_account|account_id|account_no|account|资金账号|资金账户|账号|账户)"
+    r"(\s*[=:]\s*)([\"']?)([^\s,;&\"'}\]]+)\3"
+)
 _ACCOUNT_KEYS = frozenset(
     {
         "account", "account_id", "account_no", "active_account", "broker_account",
@@ -93,11 +100,26 @@ def _is_account_key(key: Any) -> bool:
     return str(key or "").strip().lower() in _ACCOUNT_KEYS
 
 
+def is_account_key(key: Any) -> bool:
+    """公开版资金账号键判定(客户端拼日志/报告时复用,与 sanitize 同一口径)。"""
+    return _is_account_key(key)
+
+
+def mask_account_text(text: str) -> str:
+    """自由文本里的「账号键=值」形态打码(只留后 4 位);已是打码值则原样幂等。"""
+    def _replace(match: re.Match[str]) -> str:
+        quote = match.group(3)
+        return f"{match.group(1)}{match.group(2)}{quote}{mask_account(match.group(4))}{quote}"
+
+    return _ACCOUNT_TEXT_RE.sub(_replace, text)
+
+
 def redact_text(text: Any, secrets: Sequence[str] | None = None) -> str:
-    """自由文本脱敏(报告/错误消息用):敏感键=值 + 已知 token 字面量一律替换。
+    """自由文本脱敏(报告/错误消息用):敏感键=值 + 账号键=值 + 已知 token 字面量一律替换。
 
     与 ``sanitize`` 的区别:``sanitize`` 按结构键名脱敏,本函数处理「服务端把 token
-    回显在一句话里」的场景(如 ``撤单未成功: token=abc server busy``)。
+    回显在一句话里」的场景(如 ``撤单未成功: token=abc server busy``),以及账号被拼进
+    URL/错误文本(如 ``GET /switch?account=1234567 返回 500``)的场景。
     """
     if text is None:
         return ""
@@ -105,6 +127,7 @@ def redact_text(text: Any, secrets: Sequence[str] | None = None) -> str:
     out = _SECRET_TEXT_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}{m.group(3)}", out
     )
+    out = mask_account_text(out)
     for secret in secrets or ():
         value = str(secret or "")
         if len(value) >= 4:
@@ -150,7 +173,9 @@ def sanitize(value: Any, *, _depth: int = 0) -> Any:
             return {"_count": len(value), "_items": items}
         return items
     if isinstance(value, str):
-        return value if len(value) <= _MAX_STR else value[:_MAX_STR] + "…(truncated)"
+        # 字符串层兜底:账号被拼进 URL/错误文本(account=xxx)也要打码,不只按字典键名。
+        text = mask_account_text(value)
+        return text if len(text) <= _MAX_STR else text[:_MAX_STR] + "…(truncated)"
     if isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):

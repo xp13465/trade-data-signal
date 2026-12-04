@@ -505,25 +505,25 @@ def run_order_flow(
 
 
 # ---------------------------------------------------------------- 主流程
-def _redact_value(value: Any, secret: str) -> Any:
-    """递归把字符串值里的敏感形态/token 字面量替换掉(报告 data/notes 用)。"""
+def _redact_value(value: Any, secrets: list[str]) -> Any:
+    """递归把字符串值里的敏感形态/token/账号字面量替换掉(报告 data/notes 用)。"""
     if isinstance(value, dict):
-        return {key: _redact_value(item, secret) for key, item in value.items()}
+        return {key: _redact_value(item, secrets) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_redact_value(item, secret) for item in value]
+        return [_redact_value(item, secrets) for item in value]
     if isinstance(value, str):
-        return io_log.redact_text(value, [secret])
+        return io_log.redact_text(value, secrets)
     return value
 
 
-def _sanitized_steps(steps: list[Step], secret: str) -> list[dict[str, Any]]:
-    """报告输出前的最后一道脱敏:详情/数据里即便夹带服务端回显的 token 也不落报告。"""
+def _sanitized_steps(steps: list[Step], secrets: list[str]) -> list[dict[str, Any]]:
+    """报告输出前的最后一道脱敏:详情/数据里即便夹带服务端回显的 token/账号也不落报告。"""
     out: list[dict[str, Any]] = []
     for step in steps:
         item = step.as_dict()
-        item["detail"] = io_log.redact_text(item["detail"], [secret])
+        item["detail"] = io_log.redact_text(item["detail"], secrets)
         if "data" in item:
-            item["data"] = _redact_value(item["data"], secret)
+            item["data"] = _redact_value(item["data"], secrets)
         out.append(item)
     return out
 
@@ -535,11 +535,15 @@ def _emit_report(
     json_mode: bool,
     log_file: str | None,
     secret: str = "",
+    account: str = "",
 ) -> None:
-    clean_steps = _sanitized_steps(steps, secret)
+    # token + 资金账号都进 redact 的 secrets(账户读回值/错误文本双保险);
+    # 字符串层另有「account=xxx」形态兜底,见 io_log.redact_text。
+    secrets = [value for value in (secret, account) if value]
+    clean_steps = _sanitized_steps(steps, secrets)
     payload = dict(report)
-    payload["notes"] = _redact_value(list(report.get("notes") or []), secret)
-    payload["orders"] = _redact_value(report.get("orders") or {}, secret)
+    payload["notes"] = _redact_value(list(report.get("notes") or []), secrets)
+    payload["orders"] = _redact_value(report.get("orders") or {}, secrets)
     if json_mode:
         payload["steps"] = clean_steps
         print(json.dumps(payload, ensure_ascii=False, indent=1))
@@ -663,7 +667,7 @@ def main(argv: list[str] | None = None) -> int:
         report["log_file"] = str(log_file)
 
     _emit_report(report, steps, json_mode=bool(args.json), log_file=report["log_file"],
-                 secret=resolved.token)
+                 secret=resolved.token, account=resolved.account)
     return 0 if ok else 2
 
 

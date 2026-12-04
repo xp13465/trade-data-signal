@@ -427,6 +427,8 @@ def test_easytrader_io_log_fields_and_permissions(stub, tmp_path, monkeypatch):
     path = log_dir / io_log.BrokerIOLogger(log_dir).path_for().name
     text = path.read_text(encoding="utf-8")
     assert SECRET not in text
+    assert ACCOUNT not in text
+    assert "***5678" in text
     entries = _read_log(path)
     actions = [entry["action"] for entry in entries]
     assert actions[:2] == ["prepare", "switch_account"]
@@ -523,11 +525,15 @@ def test_cei_read_only_pass(stub, tmp_path, monkeypatch, capsys):
     ]
     assert all(step["ok"] for step in report["steps"])
     assert SECRET not in out
+    assert ACCOUNT not in out
     assert report["token_env"] == "STUB_EXEC_TOKEN"
     assert report["account"] == "***5678"
     log_path = Path(report["log_file"])
     assert log_path.exists()
-    assert report["trace_id"] in log_path.read_text(encoding="utf-8")
+    log_text = log_path.read_text(encoding="utf-8")
+    assert report["trace_id"] in log_text
+    assert ACCOUNT not in log_text
+    assert "***5678" in log_text
 
 
 def test_cei_wrong_token_exit2(stub, tmp_path, monkeypatch, capsys):
@@ -541,6 +547,87 @@ def test_cei_wrong_token_exit2(stub, tmp_path, monkeypatch, capsys):
     assert by_name["prepare"]["ok"] is False
     assert by_name["prepare"]["data"]["error_kind"] == "auth_error"
     assert "wrong-token" not in json.dumps(report)
+
+
+def test_cei_switch_401_masks_account_in_report_and_log(stub, tmp_path, monkeypatch, capsys):
+    """401:报告与 IO 日志都不得出现完整资金账号;只能出现 ***后四位。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 401)
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    rc = cei.main(_base_args(url, tmp_path / "logs"))
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert rc == 2
+    assert ACCOUNT not in out
+    assert "***5678" in out
+    by_name = {step["name"]: step for step in report["steps"]}
+    for name in ("prepare", "account"):
+        assert by_name[name]["ok"] is False
+        assert by_name[name]["data"]["error_kind"] == "auth_error"
+        assert ACCOUNT not in by_name[name]["detail"]
+        assert "***5678" in by_name[name]["detail"]
+    log_text = Path(report["log_file"]).read_text(encoding="utf-8")
+    assert ACCOUNT not in log_text
+    assert "***5678" in log_text
+    assert log_text.count("switch_account") >= 1
+
+
+def test_cei_switch_500_masks_account_in_report_and_log(stub, tmp_path, monkeypatch, capsys):
+    """500:prepare/account 两步 detail 与 IO 日志同样不得含完整账号。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 500)
+    monkeypatch.setenv("STUB_EXEC_TOKEN", SECRET)
+    rc = cei.main(_base_args(url, tmp_path / "logs"))
+    out = capsys.readouterr().out
+    report = json.loads(out)
+    assert rc == 2
+    assert ACCOUNT not in out
+    assert "***5678" in out
+    by_name = {step["name"]: step for step in report["steps"]}
+    for name in ("prepare", "account"):
+        assert by_name[name]["ok"] is False
+        assert by_name[name]["data"]["error_kind"] == "http_error"
+        assert ACCOUNT not in by_name[name]["detail"]
+        assert "***5678" in by_name[name]["detail"]
+    log_text = Path(report["log_file"]).read_text(encoding="utf-8")
+    assert ACCOUNT not in log_text
+    assert "***5678" in log_text
+
+
+def test_easytrader_error_message_and_raw_path_hide_query_account(stub):
+    """错误消息与 raw.path 都不能带完整 query(account=真实账号)。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 401)
+    client = EasyTraderClient(
+        base_url=url, token=SECRET, account_id=ACCOUNT,
+        timeout=2, min_interval=0, max_attempts=1,
+    )
+    with pytest.raises(BrokerError) as caught:
+        client.switch_account(ACCOUNT)
+    exc = caught.value
+    assert ACCOUNT not in exc.message
+    assert ACCOUNT not in str(exc.raw)
+    assert exc.raw["path"] == "/switch?account=***5678"
+    assert "***5678" in exc.message
+
+
+def test_io_log_sanitize_masks_account_in_free_text(tmp_path):
+    """字符串层兜底:账号被拼进 URL/错误文本时也打码(不只按字典键名)。"""
+    logger = io_log.BrokerIOLogger(tmp_path / "logs")
+    path = logger.log(
+        action="switch_account",
+        error=f"GET /switch?account={ACCOUNT} 返回 500",
+        response={"message": f"active_account={ACCOUNT}"},
+    )
+    assert path is not None
+    text = path.read_text(encoding="utf-8")
+    assert ACCOUNT not in text
+    assert text.count("***5678") >= 2
+    # 字面量 secrets 兜底(账号不属于 account= 形态时也不落盘)。
+    path2 = logger.log(action="switch_account", response={"echo": f"已切换 {ACCOUNT}"},
+                       secrets=[ACCOUNT])
+    text2 = path2.read_text(encoding="utf-8")
+    assert ACCOUNT not in text2
 
 
 def test_cei_timeout_exit2(stub, tmp_path, monkeypatch, capsys):

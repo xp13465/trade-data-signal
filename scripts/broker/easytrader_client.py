@@ -74,6 +74,27 @@ RETRY_WITH_IDEMPOTENCY_KEY = frozenset({"buy", "sell", "market_buy", "market_sel
 LOG_ACTION_ALIAS = {"switch": "switch_account"}
 
 
+def _display_path(endpoint_path: str, query: Mapping[str, Any] | None) -> str:
+    """生成可安全进错误消息/日志的路径:query 结构化脱敏。
+
+    资金账号只留后 4 位(与 IO 日志同口径),token/密码类键整串 REDACTED;
+    其余参数原样。**任何 message/raw 都不得放带完整 query 的 URL**。
+    """
+    if not query:
+        return endpoint_path
+    parts: list[str] = []
+    for key, value in query.items():
+        key_text = str(key)
+        if io_log.is_account_key(key_text):
+            shown: Any = io_log.mask_account(value)
+        elif io_log.is_sensitive_key(key_text):
+            shown = io_log.REDACTED
+        else:
+            shown = value
+        parts.append(f"{key_text}={urllib.parse.quote(str(shown), safe='*')}")
+    return f"{endpoint_path}?{'&'.join(parts)}"
+
+
 def _log_local_violation(action: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """方法级兜底:本地校验/账户核验在发 HTTP 之前就失败时,也落一条脱敏 IO 行(批 7b 盲区)。
 
@@ -110,7 +131,7 @@ def _log_local_violation(action: str) -> Callable[[Callable[..., Any]], Callable
                         error_kind=exc.code,
                         error=exc.message,
                         correlation_id=correlation,
-                        secrets=(self.token,),
+                        secrets=self._log_secrets(None),
                     )
                 raise
 
@@ -249,6 +270,16 @@ class EasyTraderClient(BrokerClient):
                 now = self._clock()
         self._last_request_at = now
 
+    def _log_secrets(self, query: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+        """IO 日志字面量兜底用的敏感值:token + 配置账号 + 本次 query 里的账号。"""
+        values: list[str] = [str(self.token or "")]
+        if self.account_id:
+            values.append(str(self.account_id))
+        for key, value in (query or {}).items():
+            if io_log.is_account_key(key) and value not in (None, ""):
+                values.append(str(value))
+        return tuple(value for value in values if value)
+
     def _http_once(
         self,
         http_method: str,
@@ -256,8 +287,11 @@ class EasyTraderClient(BrokerClient):
         payload: Mapping[str, Any] | None,
         auth: bool,
         extra_headers: Mapping[str, str] | None = None,
+        display_path: str | None = None,
     ) -> Any:
         url = self.base_url + path
+        # 错误消息/raw 只放脱敏路径:query 里的资金账号不得进日志/报告。
+        safe_path = display_path or path
         headers = {"Accept": "application/json"}
         data = None
         if payload is not None:
@@ -280,29 +314,29 @@ class EasyTraderClient(BrokerClient):
             if status in self.retry_statuses or status >= 500:
                 raise BrokerError(
                     "http_error",
-                    f"{http_method} {path} 返回 {status}",
+                    f"{http_method} {safe_path} 返回 {status}",
                     retryable=True,
-                    raw={"status": status, "path": path, "body": detail},
+                    raw={"status": status, "path": safe_path, "body": detail},
                 ) from exc
             if status in (401, 403):
                 raise BrokerError(
                     "auth_error",
-                    f"{http_method} {path} 鉴权失败({status})",
+                    f"{http_method} {safe_path} 鉴权失败({status})",
                     retryable=False,
-                    raw={"status": status, "path": path, "body": detail},
+                    raw={"status": status, "path": safe_path, "body": detail},
                 ) from exc
             raise BrokerError(
                 "http_error",
-                f"{http_method} {path} 返回 {status}",
+                f"{http_method} {safe_path} 返回 {status}",
                 retryable=False,
-                raw={"status": status, "path": path, "body": detail},
+                raw={"status": status, "path": safe_path, "body": detail},
             ) from exc
         except (urllib.error.URLError, socket.timeout, TimeoutError, OSError) as exc:
             raise BrokerError(
                 "network_error",
-                f"{http_method} {path} 网络异常: {exc!r}",
+                f"{http_method} {safe_path} 网络异常: {exc!r}",
                 retryable=True,
-                raw={"path": path, "error": repr(exc)},
+                raw={"path": safe_path, "error": repr(exc)},
             ) from exc
 
         if not body:
@@ -312,9 +346,9 @@ class EasyTraderClient(BrokerClient):
         except (ValueError, UnicodeDecodeError) as exc:
             raise BrokerError(
                 "bad_response",
-                f"{http_method} {path} 响应不是合法 JSON",
+                f"{http_method} {safe_path} 响应不是合法 JSON",
                 retryable=False,
-                raw={"path": path, "body": body[:500].decode("utf-8", errors="replace")},
+                raw={"path": safe_path, "body": body[:500].decode("utf-8", errors="replace")},
             ) from exc
 
     def _request(
@@ -330,6 +364,7 @@ class EasyTraderClient(BrokerClient):
         except KeyError as exc:  # pragma: no cover - 编程错误
             raise BrokerError("invalid_request", f"未知端点 {name}") from exc
         endpoint_path = path
+        display_path = _display_path(endpoint_path, query)
         if query:
             path = f"{path}?{urllib.parse.urlencode(query)}"
         # 幂等键统一归一:空串/纯空白视同「没带键」,header 与重试判定共用同一个 key,
@@ -356,7 +391,8 @@ class EasyTraderClient(BrokerClient):
                 "attempt": attempt,
             }
             try:
-                parsed = self._http_once(http_method, path, payload, auth, extra_headers)
+                parsed = self._http_once(http_method, path, payload, auth, extra_headers,
+                                         display_path=display_path)
             except BrokerError as exc:
                 io_log.emit(
                     self,
@@ -368,7 +404,7 @@ class EasyTraderClient(BrokerClient):
                     error_kind=exc.code,
                     error=exc.message,
                     correlation_id=correlation,
-                    secrets=(self.token,),
+                    secrets=self._log_secrets(query),
                 )
                 last_error = exc
                 if not exc.retryable or not retry_allowed or attempt >= self.max_attempts:
@@ -383,7 +419,7 @@ class EasyTraderClient(BrokerClient):
                     latency_ms=(time.monotonic() - started) * 1000.0,
                     result="ok",
                     correlation_id=correlation,
-                    secrets=(self.token,),
+                    secrets=self._log_secrets(query),
                 )
                 return parsed
         assert last_error is not None
@@ -436,16 +472,16 @@ class EasyTraderClient(BrokerClient):
         if not active:
             raise BrokerError(
                 "account_unverified",
-                f"切账户 {target} 的响应缺 active_account,无法核验",
+                f"切账户 {io_log.mask_account(target)} 的响应缺 active_account,无法核验",
                 retryable=False,
                 raw=row,
             )
         if active != target:
             raise BrokerError(
                 "account_mismatch",
-                f"切账户目标 {target},读回 {active}",
+                f"切账户目标 {io_log.mask_account(target)},读回 {io_log.mask_account(active)}",
                 retryable=False,
-                raw={"target": target, "active": active},
+                raw={"target": io_log.mask_account(target), "active": io_log.mask_account(active)},
             )
         self._account_verified = self.account_id is not None and target == self.account_id
         return dict(row, active_account=active)
