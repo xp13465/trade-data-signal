@@ -678,6 +678,11 @@ def test_redact_text_account_shape_and_json_stays_valid():
     assert io_log.REDACTED not in out
     masked = io_log.redact_text('{"account":"ACC-1234-5678"}')
     assert json.loads(masked)["account"] == "***5678"
+    # 非整体 JSON 的文本路径(错误消息夹带 JSON 片段)也必须走账号正则。
+    prose = 'switch failed: {"account":"ACC-1234-5678"} raw'
+    out_prose = io_log.redact_text(prose)
+    assert ACCOUNT not in out_prose
+    assert "***5678" in out_prose
 
 
 def _client_for(stub) -> EasyTraderClient:
@@ -765,6 +770,8 @@ def test_log_secrets_includes_long_account_only(stub):
     assert client.token in secrets
     assert ACCOUNT in secrets
     assert "x" not in secrets
+    # query 里的另一个长账号也必须入列(不能只靠 self.account_id 那条)。
+    assert "ACC-7777-6666" in client._log_secrets({"account": "ACC-7777-6666"})
     assert "12345" not in client._log_secrets({"account": "12345"})
 
 
