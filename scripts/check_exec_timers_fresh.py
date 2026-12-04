@@ -22,24 +22,30 @@
   · 判定:
       - timer 不存在/未加载(LoadState != loaded) → 告警「unit 不存在/未加载」;
       - timer 被停(ActiveState 非 active/activating/reloading, 含 failed) → 告警「timer 已停止」;
-      - 到点 + 宽限后 LastTriggerUSec 仍早于应触发时点(或从未触发) → 告警「静默未触发」。
-    三类文案互相区分(key 前缀也不同), 不把「停了」和「跑了但没到点」混成一句。
+      - 到点 + 宽限后 LastTriggerUSec 仍早于应触发时点(或从未触发) → 告警「静默未触发」;
+      - LastTriggerUSec 在未来 > 5 分钟(时钟/数据异常) → 告警「触发时刻异常」。
+    文案互相区分(key 前缀也不同), 不把「停了」「没到点」「时钟坏」混成一句。
+  · 首轮豁免(F1/D5): LastTrigger 为空且 ActiveEnterTimestamp 在 24h 内(新装 timer 还没到首个
+    应触发点) → 判 not_due, 不告警、不判健康、不发假恢复; 装完满 24h 仍从未触发才告警。
 
 【告警(四元组, 登记见 docs/ops/alert-checker-registry-20261015.md)】
   · 默认 tier = critical(`--severe`, 执行链漏跑=真金白银风险, 首报必达);
   · dedup window = 86400s(24h)。**双层**: ①本脚本 state 文件按 key 记 last_fired, 24h 内同 key
     不重复; ②同命令行同时给 notify.py `--dedup-key/--dedup-window`, 防 state 丢失时重复轰炸。
-    key = `exec_timer_{kind}|{unit}|{应触发时点 YYYYMMDDTHHMM}`(含 unit + 应触发时点);
+    key = `exec_timer_{kind}|{unit}|{应触发时点 YYYYMMDDTHHMM}|g{代数}`(含 unit + 应触发时点);
+    **代数(F1)**: state 存 `_generations{unit: n}`, 每发一次恢复 n+1; 恢复后同日再异常会拿到
+    新 key(新 notify dedup 窗), 不会被恢复前的 24h 窗吞掉; 恢复消息键带同代数, 也不被旧窗吞。
   · 聚合域 = `exec`(自动交易执行链, 与 scripts/exec_alerts.py 同域);
-  · 首报策略 = 首报必达(新 key 直发; 同 key 24h 窗抑制; 恢复后再次异常按新 key 重新计窗)。
+  · 首报策略 = 首报必达(新 key 直发; 同 key 24h 窗抑制; 恢复后再次异常按新代数 key 重新计窗)。
 
 【恢复】
   状态文件里键对应的 timer 在本轮判定为健康(已加载 + active + LastTrigger >= 应触发时点)
   → 发一次 `[恢复]` 并删键(模式照 check_data_gap_alerts.run_alerts 的恢复环; 一轮只发一次,
-  不会因同轮多轮询重复)。状态文件 = `data/alerts/exec_timer_watch_state.json`
-  (`alert_state.json` 同模式: key -> 状态 -> 恢复; 但**不写共享 alert_state.json** ——
-  那两个消费者(schedule_monitor._quiet_route_recoveries / alert_stale_sweep)按 event_id
-  协议判活跃, 本检查是独立 checker, 写进去会被误判/误关, 风险大于收益)。
+  不会因同轮多轮询重复); 该 unit 的代数 +1(见上 F1)。状态文件 =
+  `data/alerts/exec_timer_watch_state.json`(`alert_state.json` 同模式: key -> 状态 -> 恢复;
+  但**不写共享 alert_state.json** —— 那两个消费者(schedule_monitor._quiet_route_recoveries /
+  alert_stale_sweep)按 event_id 协议判活跃, 本检查是独立 checker, 写进去会被误判/误关,
+  风险大于收益)。
 
 【安全闸(§18 L48: 真发链路先打桩)】
   默认 **dry-run**: 只打印判定与 WOULD_NOTIFY, 不写状态、不 spawn notify。
@@ -54,8 +60,10 @@
   · 只判「有没有触发」, 不判「跑得对不对」(业务正确性归 nextday_exec 自身告警/对账)。
   · LastTriggerUSec 是「timer 触发」时刻(systemd 墙钟, 云上 TZ=Asia/Shanghai), 不是 service
     完成时刻; 本检查不判耗时, 耗时/超时由 service 的 systemd 失败态与 check_failed_units 兜底。
-  · systemctl 读不到(权限/二进制缺失/全部 7 条都空) → rc=2 无法判定, 不猜、不误报。
-  · 非交易日跳过意味着「周五漏跑」要等下周一 09:55 才被回看告警(见上「跨日回看」)。
+  · systemctl 读不到(权限/二进制缺失/全部 7 条都空 / 单条读不到但有其它 findings) → rc=2,
+    不猜、不误报; 单条读不到的 unit 不当健康(不发假恢复)。
+  · 交易日历最新日期 < 今天(日历陈旧/取不到) → rc=2 无法判定, 不把「无今日日历」当休市。
+  · 非交易日跳过意味着「周五漏跑」要等下周一 09:58 才被回看告警(见上「跨日回看」)。
 
 【用法】
   python3 scripts/check_exec_timers_fresh.py                     # dry(默认), 冻结时钟可选 --now
@@ -63,9 +71,11 @@
   python3 scripts/check_exec_timers_fresh.py --now 2026-12-04T09:55:00+08:00 --trade-dates ... \\
       --systemctl-dump /tmp/units.json --repo /tmp/x --notify --notify-script /tmp/stub.py
   退出码: 0=本轮完成(健康, 或异常已交 notify 发出/被 24h 窗抑制; 非交易日/静音同) /
-          1=仅 dry 模式发现异常(手跑/CI 可见) / 2=无法判定或告警未确认发出。
+          1=仅 dry 模式发现异常(手跑/CI 可见) / 2=无法判定/单条读不到/告警未确认发出。
           ⚠️ **不因「发现故障」而 exit 非 0**: 本脚本作为独立 trade-*.service 跑, exit 1 会被
           check_failed_units 当单元失败再报一次(与自身告警重复); 与 check_monitor_heartbeat 同口径。
+          ⚠️ 因此安装时 `EXEC_ALERTS_ENABLED` 必须随 AUTO_EXEC 一起置 1(D10); 若保持 0, 发现异常
+          会走 dry 分支 exit 1, 仍会被 check_failed_units 二次告警(且拿不到本脚本正文)。
 """
 from __future__ import annotations
 
@@ -96,6 +106,10 @@ DEFAULT_LOOKBACK_TRADING_DAYS = 5
 STATE_REL_PATH = Path("data") / "alerts" / "exec_timer_watch_state.json"
 _STATE_MAX_AGE_DAYS = 30  # 状态文件里长期无恢复的键兜底清理(防无限增长)
 ALERT_DOMAIN = "exec"
+FUTURE_TOLERANCE = timedelta(minutes=5)      # D6: LastTrigger 超前 > 5 分钟 = 时钟/数据异常
+FIRST_RUN_EXEMPT_WINDOW = timedelta(hours=24)  # D5: 新装 timer 24h 内未触发 = 首轮豁免
+_SEND_TIMEOUT = 30          # D12: 单次 notify 超时; 最坏 14 次发送 ×30s + 7×systemctl 10s < 600s 外层
+GENERATIONS_STATE_KEY = "_generations"
 
 
 def _localtz():
@@ -110,8 +124,10 @@ TZ = _localtz()
 
 # ⚠️ 与 docs/auto-trade/executor-systemd-sample.md §0.0 + docs/deploy/systemd-units-20260912.md
 #    §2.45 的云上实际时点逐条对齐(2026-12-04 10:00 调整后的值)。改时点必须两处一起改。
-#    grace 口径: LastTriggerUSec 是「触发时刻」, 正常 1s 内; 宽限是给 systemd 调度/时钟抖动的
-#    余量。summary/reconcile 按历史耗时给 20 分钟(任务书口径), 其余 10 分钟。
+#    grace 口径(2026-12-04 复审 F2 统一 10 分钟): LastTriggerUSec 是「触发时刻」, 正常 1s 内;
+#    宽限只给 systemd 调度/时钟抖动余量, 不是给任务耗时(耗时看 service 终态, 不看 LastTrigger)。
+#    ⚠️ 10 分钟必须能覆盖三个检查点: 15:15 档要看到 summary 15:05(15:05+10=15:15, 含等号)、
+#    23:15 档要看到 reconcile 23:05(23:05+10=23:15, 含等号)——两者都卡在边界, 故判据用 `<= now`。
 @dataclass(frozen=True)
 class TimerSpec:
     unit: str
@@ -126,11 +142,11 @@ DEFAULT_TIMERS: tuple[TimerSpec, ...] = (
     TimerSpec("trade-sell-due-reminder.timer", "14:50", 10, "到期卖出提醒"),
     TimerSpec("trade-nextday-exec@tail.timer", "14:57", 10, "尾盘兜底"),
     TimerSpec("trade-nextday-exec@sell.timer", "14:58", 10, "到期卖出"),
-    TimerSpec("trade-nextday-exec@summary.timer", "15:05", 20, "当日汇总"),
-    TimerSpec("trade-sim-reconcile.timer", "23:05", 20, "模拟账本对账"),
+    TimerSpec("trade-nextday-exec@summary.timer", "15:05", 10, "当日汇总"),
+    TimerSpec("trade-sim-reconcile.timer", "23:05", 10, "模拟账本对账"),
 )
 
-_SHOW_PROPS = ("LoadState", "ActiveState", "SubState", "LastTriggerUSec")
+_SHOW_PROPS = ("LoadState", "ActiveState", "SubState", "LastTriggerUSec", "ActiveEnterTimestamp")
 _TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 _USEC_RE = re.compile(r"^\d{10,}$")
 
@@ -167,8 +183,8 @@ def load_trading_dates(path: Path) -> list[str]:
     return sorted(set(dates))
 
 
-def parse_last_trigger(value) -> datetime | None:
-    """systemd `LastTriggerUSec` → aware datetime(Asia/Shanghai); 读不出/从未触发 → None。
+def parse_systemd_time(value) -> datetime | None:
+    """systemd 墙钟属性(LastTriggerUSec / ActiveEnterTimestamp)→ aware datetime(Asia/Shanghai)。
 
     systemd 云上墙钟格式: `Thu 2026-12-04 09:15:01 CST`(TZ=Asia/Shanghai); 也兼容
     `2026-12-04 09:15:01` 与微秒整数串(此时是绝对 epoch, 直接换算, 不按本地墙钟猜)。
@@ -194,6 +210,11 @@ def parse_last_trigger(value) -> datetime | None:
         return None
 
 
+def parse_last_trigger(value) -> datetime | None:
+    """兼容旧名(语义 = parse_systemd_time);保留给用例/调用方。"""
+    return parse_systemd_time(value)
+
+
 def latest_due_point(spec: TimerSpec, calendar: list[str], now: datetime) -> datetime | None:
     """最近一个「已过计划时点 + 宽限」的应触发时刻(跨交易日回看, 时间窗内取最大)。"""
     today = now.strftime("%Y%m%d")
@@ -208,20 +229,29 @@ def latest_due_point(spec: TimerSpec, calendar: list[str], now: datetime) -> dat
     return best
 
 
-def finding_key(kind: str, unit: str, expected: datetime) -> str:
-    """去重/恢复键: 含 unit + 应触发时点(任务书口径), 跨日自然换新键。"""
-    return f"exec_timer_{kind}|{unit}|{expected.strftime('%Y%m%dT%H%M')}"
+def finding_key(kind: str, unit: str, expected: datetime, generation: int = 0) -> str:
+    """去重/恢复键: 含 unit + 应触发时点 + 恢复代数(F1)。
+
+    代数(同 unit 每次恢复 +1)让「恢复后同日再异常」拿到新的 notify dedup key,
+    不被恢复前 24h 窗吞掉; 恢复消息键同样带代数, 不被旧窗吞。
+    """
+    return f"exec_timer_{kind}|{unit}|{expected.strftime('%Y%m%dT%H%M')}|g{int(generation)}"
 
 
-def _verdict(spec: TimerSpec, props: dict, expected: datetime | None) -> dict:
-    """单条 timer 判定 → {kind, detail, ...}。kind ∈ healthy/stale/inactive/missing/not_due。"""
+def _verdict(spec: TimerSpec, props: dict, expected: datetime | None, now: datetime) -> dict:
+    """单条 timer 判定 → {kind, detail, ...}。
+
+    kind ∈ healthy/stale/inactive/missing/not_due/unreadable/clock_skew。
+    """
     load = str(props.get("LoadState") or "").strip()
     active = str(props.get("ActiveState") or "").strip()
-    last = parse_last_trigger(props.get("LastTriggerUSec"))
+    last = parse_systemd_time(props.get("LastTriggerUSec"))
+    active_enter = parse_systemd_time(props.get("ActiveEnterTimestamp"))
     base = {"unit": spec.unit, "label": spec.label, "planned": spec.planned,
             "grace_minutes": spec.grace_minutes,
             "expected": expected.strftime("%Y-%m-%d %H:%M") if expected else None,
             "last_trigger": last.strftime("%Y-%m-%d %H:%M:%S") if last else None,
+            "active_enter": active_enter.strftime("%Y-%m-%d %H:%M:%S") if active_enter else None,
             "load_state": load or None, "active_state": active or None}
     if not props:
         # 单条读不到 ≠ 被删: 被删会返回 LoadState=not-found(非空)。诚实标「无法判定」,
@@ -239,7 +269,20 @@ def _verdict(spec: TimerSpec, props: dict, expected: datetime | None) -> dict:
     if expected is None:
         base.update(kind="not_due", detail="今天/最近交易日的计划时点尚未到(含宽限)")
         return base
+    if last is not None and last > now + FUTURE_TOLERANCE:
+        # D6: systemd 报的触发时刻在未来 = 时钟回拨/属性被写坏, 不能当健康。
+        base.update(kind="clock_skew",
+                    detail=f"LastTriggerUSec 在未来({last:%Y-%m-%d %H:%M:%S} > now+5min), "
+                           "时钟/数据异常")
+        return base
     if last is None:
+        # D5 首轮豁免: 新装 timer(ActiveEnterTimestamp 在 24h 内)还没赶上首个应触发点时不告警,
+        # 也不判健康(不发假恢复); 装完满 24h 仍从未触发 → stale。
+        if active_enter is not None and timedelta(0) <= (now - active_enter) <= FIRST_RUN_EXEMPT_WINDOW:
+            base.update(kind="not_due",
+                        detail=f"新装 timer 未满 24h 且尚未触发(ActiveEnter={active_enter:%Y-%m-%d %H:%M:%S}), "
+                               "首轮豁免")
+            return base
         base.update(kind="stale", detail="到点+宽限后仍未触发过(LastTriggerUSec 为空/从未触发)")
         return base
     if last < expected:
@@ -251,8 +294,10 @@ def _verdict(spec: TimerSpec, props: dict, expected: datetime | None) -> dict:
     return base
 
 
-def evaluate(timers, props_by_unit: dict, calendar: list[str], now: datetime) -> dict:
-    """纯判定(无 IO): 交易日检查 + 逐条 verdict + findings。"""
+def evaluate(timers, props_by_unit: dict, calendar: list[str], now: datetime,
+             generations: dict | None = None) -> dict:
+    """纯判定(无 IO): 交易日检查 + 逐条 verdict + findings(键带 unit 代数)。"""
+    generations = generations or {}
     today = now.strftime("%Y%m%d")
     if today not in set(calendar):
         return {"trading_day": False, "results": [], "findings": [],
@@ -262,7 +307,7 @@ def evaluate(timers, props_by_unit: dict, calendar: list[str], now: datetime) ->
     for spec in timers:
         props = props_by_unit.get(spec.unit) or {}
         expected = latest_due_point(spec, calendar, now)
-        verdict = _verdict(spec, props, expected)
+        verdict = _verdict(spec, props, expected, now)
         results.append(verdict)
         if verdict["kind"] in ("not_due", "unreadable"):
             # 无法判新鲜度: 不进 evaluated/healthy(不发假恢复), 也不产生 finding。
@@ -277,7 +322,10 @@ def evaluate(timers, props_by_unit: dict, calendar: list[str], now: datetime) ->
         # 稳定(不随 minutes 变)—— 缺 unit/被停是持续状态, 不能因每轮 now 不同而换键轰炸。
         hh, mm = (int(x) for x in spec.planned.split(":"))
         exp = expected or datetime.combine(now.date(), dtime(hh, mm), tzinfo=TZ)
-        findings.append({**verdict, "key": finding_key(verdict["kind"], spec.unit, exp)})
+        gen = int(generations.get(spec.unit, 0) or 0)
+        findings.append({**verdict,
+                         "key": finding_key(verdict["kind"], spec.unit, exp, gen),
+                         "generation": gen})
     return {"trading_day": True, "results": results, "findings": findings,
             "evaluated_units": evaluated, "healthy_units": healthy,
             "unreadable_units": unreadable}
@@ -352,7 +400,7 @@ def save_state_atomic(path: Path, state: dict) -> None:
 
 
 def _send(notify_py: Path, subject: str, body: str, dedup_key: str,
-          *, window: int, recovery: bool = False, timeout: int = 60) -> str:
+          *, window: int, recovery: bool = False, timeout: int = _SEND_TIMEOUT) -> str:
     """调用 notify.py, 返回三态 sent/suppressed/failed(判据=notify_state, 不看 rc)。"""
     cmd = [sys.executable, str(notify_py), subject, body]
     if recovery:
@@ -381,6 +429,7 @@ def _alert_subject_body(finding: dict, now: datetime) -> tuple[str, str]:
         f"计划时点: {finding['planned']} Asia/Shanghai(宽限 {finding['grace_minutes']} 分钟)<br>"
         f"应触发: {finding['expected'] or '(未到点)'}<br>"
         f"实际 LastTriggerUSec: {finding['last_trigger'] or 'n/a(从未触发)'}<br>"
+        f"ActiveEnterTimestamp: {finding.get('active_enter') or 'n/a'}<br>"
         f"LoadState={finding['load_state']} / ActiveState={finding['active_state']}<br>"
         f"判定: {finding['detail']}<br>"
         "影响: 该 timer Persistent=false(漏跑不自动补); AUTO_EXEC 开启后漏跑 = "
@@ -468,8 +517,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.mute or str(os.environ.get("EXEC_TIMER_WATCH_MUTE") or "") == "1":
         print("EXEC_TIMER_OK muted")
         return 0
-    if args.dedup_window < 0:
-        ap.error("--dedup-window 不能为负")
+    if args.dedup_window <= 0:
+        # D9: window=0 在 notify.py 语义里 = 关死抑制(每次必发), 属违规值; 负值无意义。
+        ap.error("--dedup-window 必须 > 0(0=关死抑制, 违规; 默认 86400)")
 
     repo = Path(args.repo) if args.repo else data_root()
     cal_path = (Path(args.trade_dates) if args.trade_dates
@@ -484,6 +534,12 @@ def main(argv: list[str] | None = None) -> int:
         calendar = load_trading_dates(cal_path)
     except (FileNotFoundError, ValueError) as exc:
         print(f"EXEC_TIMER_UNKNOWN 无法判定: {exc}")
+        return 2
+    today = now.strftime("%Y%m%d")
+    if today > max(calendar):
+        # D1: 日历最新日期 < 今天 = 日历陈旧/取不到, 不能当成「非交易日」静默放过。
+        print(f"EXEC_TIMER_UNKNOWN 无法判定: 交易日历最新日期 {max(calendar)} < 今天 {today}"
+              "(日历可能陈旧/未更新)")
         return 2
 
     runner = None
@@ -508,7 +564,13 @@ def main(argv: list[str] | None = None) -> int:
               "(权限/二进制/systemd 异常)")
         return 2
 
-    result = evaluate(DEFAULT_TIMERS, props_by_unit, calendar, now)
+    real_send = (args.notify and not args.dry_run
+                 and str(os.environ.get("EXEC_ALERTS_ENABLED") or "") == "1")
+    # F1: 真实运行先读 state 拿代数; dry 不读不写(零副作用), 代数按 0 展示。
+    state = load_state(state_path) if real_send else {}
+    gens = state.get(GENERATIONS_STATE_KEY) if isinstance(state.get(GENERATIONS_STATE_KEY), dict) else {}
+
+    result = evaluate(DEFAULT_TIMERS, props_by_unit, calendar, now, gens)
     if not result["trading_day"]:
         print(f"EXEC_TIMER_OK non-trading-day {now:%Y%m%d}(非交易日不判定, 不告警)")
         return 0
@@ -516,27 +578,22 @@ def main(argv: list[str] | None = None) -> int:
     for v in result["results"]:
         print(f"{v['kind'].upper():8s} {v['unit']:40s} {v['detail']}")
     findings = result["findings"]
-    if result["unreadable_units"] and not findings:
-        print("EXEC_TIMER_UNKNOWN 无法判定: 以下 timer 读取失败/全空 —— "
-              + ", ".join(sorted(result["unreadable_units"])))
-        return 2
     if result["unreadable_units"]:
-        print(f"[exec-timer-watch] 另有 {len(result['unreadable_units'])} 条 timer 读取失败"
-              "(本轮无法判定, 见上)", file=sys.stderr)
+        print(f"[exec-timer-watch] {len(result['unreadable_units'])} 条 timer 读取失败/全空"
+              "(本轮无法判定): " + ", ".join(sorted(result["unreadable_units"])), file=sys.stderr)
     for f in findings:
         print(f"FINDING kind={f['kind']} unit={f['unit']} key={f['key']}")
 
-    real_send = (args.notify and not args.dry_run
-                 and str(os.environ.get("EXEC_ALERTS_ENABLED") or "") == "1")
     if not real_send:
         # dry = 零副作用: 不 spawn notify、不写状态(连恢复环也不跑, 防 dry 把状态清掉)。
         for f in findings:
             print(f"WOULD_NOTIFY key={f['key']} (dry: 需 --notify + EXEC_ALERTS_ENABLED=1)")
+        if result["unreadable_units"]:
+            return 2  # D3: 有读不到的 unit 就不能假装整轮判定完成
         print(f"EXEC_TIMER_OK all {len(DEFAULT_TIMERS)} timers fresh" if not findings else
               f"EXEC_TIMER_FAIL findings={len(findings)}(dry, 未发送)")
         return 1 if findings else 0
 
-    state = load_state(state_path)
     changed = _expire_stale_state(state, now)
     delivery_failed = False
     for f in findings:
@@ -562,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 恢复环: 本轮判定为健康的 unit 上, 所有仍 open 的键各发一次 [恢复] 后删除。
     finding_keys = {f["key"] for f in findings}
+    recovered_units = set()
     for key in list(state):
         entry = state.get(key)
         if key in finding_keys or not isinstance(entry, dict):
@@ -577,7 +635,16 @@ def main(argv: list[str] | None = None) -> int:
             delivery_failed = True
         if status in ("sent", "suppressed"):
             state.pop(key, None)
+            recovered_units.add(unit)
             changed = True
+
+    if recovered_units:
+        # F1: 恢复代数 +1(每 unit 一次)。此后同 unit 再异常 → 新 key/新 dedup 窗,
+        # 不会被恢复前的 24h 窗吞; 恢复消息键也随代数换新。
+        for unit in recovered_units:
+            gens[unit] = int(gens.get(unit, 0) or 0) + 1
+        state[GENERATIONS_STATE_KEY] = gens
+        changed = True
 
     if changed:
         try:
@@ -586,7 +653,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[exec-timer-watch] 状态写失败(dedup/恢复可能重复, 需人工核实): {exc}",
                   file=sys.stderr)
             return 2
-    return 2 if delivery_failed else 0
+    # D3: 单条读不到也算「本轮没判完」, 不放行 rc=0(即使其它 findings 已发出)。
+    return 2 if (delivery_failed or result["unreadable_units"]) else 0
 
 
 if __name__ == "__main__":

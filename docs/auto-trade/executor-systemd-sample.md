@@ -328,14 +328,24 @@ sudo systemctl daemon-reload
 | `trade-sell-due-reminder.timer` | 14:50 | 10 分钟 | 到期卖出提醒 |
 | `trade-nextday-exec@tail.timer` | 14:57 | 10 分钟 | 尾盘兜底 |
 | `trade-nextday-exec@sell.timer` | 14:58 | 10 分钟 | 到期卖出 |
-| `trade-nextday-exec@summary.timer` | 15:05 | **20 分钟** | 当日汇总(历史耗时较长,口径按任务书) |
-| `trade-sim-reconcile.timer` | 23:05 | **20 分钟** | 模拟账本对账 |
+| `trade-nextday-exec@summary.timer` | 15:05 | 10 分钟 | 当日汇总 |
+| `trade-sim-reconcile.timer` | 23:05 | 10 分钟 | 模拟账本对账 |
 
-判定(只读 `systemctl show <timer> -p LoadState -p ActiveState -p SubState -p LastTriggerUSec`):
+> **宽限统一 10 分钟(2026-12-04 复审 F2)**:原 summary/reconcile 给 20 分钟会让 15:15 / 23:15
+> 两个检查点看到的是「上一交易日」的期望,与本表不符。LastTriggerUSec 是**触发时刻**(正常 1s 内),
+> 不需要为任务耗时留宽限;10 分钟足够覆盖 systemd 调度抖动,且 15:05+10=15:15、23:05+10=23:15
+> 正好卡在检查点(判据用 `<= now`,含等号才算 due)。
+
+判定(只读 `systemctl show <timer> -p LoadState -p ActiveState -p SubState -p LastTriggerUSec
+-p ActiveEnterTimestamp`):
 - **非交易日/周末/节假日**:直接退出 0,不判定、不告警(日历源 `data/trade_dates.txt`);
+- **交易日历最新日期 < 今天**:退出 2(日历陈旧/取不到,不当休市静默放过);
 - **timer 不存在/未加载**(LoadState≠loaded):告警「unit 不存在/未加载」;
 - **timer 被停**(ActiveState∉active/activating/reloading,含 failed):告警「timer 已停止」;
-- **到点+宽限后仍未触发**(LastTriggerUSec 为空或早于应触发点):告警「静默未触发」。
+- **到点+宽限后仍未触发**(LastTriggerUSec 为空或早于应触发点):告警「静默未触发」;
+- **LastTriggerUSec 在未来 > 5 分钟**:告警「触发时刻异常」(时钟/属性被写坏,不当健康);
+- **首轮豁免(D5)**:LastTrigger 为空且 ActiveEnterTimestamp 在 24h 内(新装 timer 还没赶上首个
+  应触发点)→ 判 not_due,不告警、不判健康、不发假恢复;装完满 24h 仍从未触发才告警。
 「最近应触发点」= 过去 5 个交易日内已过 `计划点+宽限` 的最大者(支持跨周末回看,如周一
 09:58 回看上周五 23:05 的 reconcile)。
 
@@ -360,10 +370,13 @@ Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
-# 与执行器同一开关:12-08 启 AUTO_EXEC 时一起置 1;未启用时保持 0 = 只打印不发
-Environment=EXEC_ALERTS_ENABLED=0
+# D10: 必须与 AUTO_EXEC 同批置 1。若装 timer 时这里仍为 0, 脚本走 dry 分支: 发现异常会 exit 1,
+# 被 check_failed_units 当「单元失败」再报一次(且拿不到本脚本正文)——装 timer 与开 AUTO_EXEC 同批。
+Environment=EXEC_ALERTS_ENABLED=1
 ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_exec_timers_fresh.py --notify
-TimeoutStartSec=180
+# D12 最坏路径: 7 条都异常最多 7 次告警 + 同日可能还有 7 次恢复 = 14 次发送; 单次 notify 超时 30s
+# ⇒ 14×30=420s, 加 7×systemctl 10s=70s, 约 490s < 外层 600s(留 110s 梯度)。改内层超时必须同步改外层。
+TimeoutStartSec=600
 ```
 
 `trade-exec-timer-watch.timer`(建议,未安装):
@@ -395,14 +408,21 @@ WantedBy=timers.target
 
 ### 6.3 告警文案 / 静音 / 恢复
 
-- 告警 subject:`[告警][执行器] {阶段} timer 异常(stale|inactive|missing) MM-DD HH:MM`;
-  正文含 timer 名、计划点+宽限、应触发点、实际 LastTriggerUSec、LoadState/ActiveState、
-  处置命令(`systemctl status` / `journalctl -u <service> --since today`)、`dedup_key`。
-- 去重:key = `exec_timer_{kind}|{unit}|{应触发时点}`,24h 内同 key 不重复;跨日换新 key。
-- 恢复:同一 unit 下一轮判定健康 → 发一次 `[恢复][执行器] ...`,并清掉状态键。
+- 告警 subject:`[告警][执行器] {阶段} timer 异常(stale|inactive|missing|clock_skew) MM-DD HH:MM`;
+  正文含 timer 名、计划点+宽限、应触发点、实际 LastTriggerUSec、ActiveEnterTimestamp、
+  LoadState/ActiveState、处置命令(`systemctl status` / `journalctl -u <service> --since today`)、
+  `dedup_key`。
+- 去重:key = `exec_timer_{kind}|{unit}|{应触发时点}|g{代数}`,24h 内同 key 不重复;跨日换新 key。
+  **代数(F1)**:每次恢复后该 unit 代数 +1 ⇒ 恢复后同日再异常用新 key,不被恢复前 24h 窗吞;
+  恢复消息键(`..._recovery`)同样带代数,也不被旧窗吞。
+- 恢复:同一 unit 下一轮判定健康 → 发一次 `[恢复][执行器] ...`,清掉该 unit 的告警键,代数 +1。
 - **临时静音**:timer 环境加 `EXEC_TIMER_WATCH_MUTE=1`(或手动跑加 `--mute`),整轮不判定/不告警/不写状态。
-- 状态文件:`data/alerts/exec_timer_watch_state.json`(运行时数据,不进 git;30 天未恢复的键自动清理)。
+- 状态文件:`data/alerts/exec_timer_watch_state.json`(运行时数据,不进 git;30 天未恢复的键自动清理;
+  `_generations{unit:n}` 保存恢复代数)。
 - 退出码:0=本轮完成(健康,或异常已交 notify 发出/被 24h 窗抑制;非交易日/静音同);
-  1=仅 dry 模式发现异常(手跑/CI 可见);2=无法判定(systemd/日历读不到)或告警未确认发出。
-  **不因「发现故障」而 exit 非 0**——否则本 service 会被 `check_failed_units` 当单元失败再报一次,
-  与自身告警重复;与 `check_monitor_heartbeat.py` 同口径(0=已处置 / 2=未确认)。
+  1=仅 dry 模式发现异常(手跑/CI 可见);2=无法判定(systemd/日历读不到/单条读不到)或告警未确认发出。
+  **真实运行不因「发现故障」而 exit 非 0**——否则本 service 会被 `check_failed_units` 当单元失败
+  再报一次,与自身告警重复;与 `check_monitor_heartbeat.py` 同口径(0=已处置 / 2=未确认)。
+  **D10 连带**:装 timer 时若 `EXEC_ALERTS_ENABLED=0`,脚本走 dry 分支 → 发现异常 exit 1 →
+  仍会被 `check_failed_units` 二次告警(且拿不到本脚本正文);所以装 timer 必须与开 AUTO_EXEC 同批,
+  并把样本里的 `EXEC_ALERTS_ENABLED` 一起置 1。
