@@ -6,8 +6,11 @@
 
 撮合规则(与 PRD §6.6 decision A/B/C 对齐,刻意简化):
 - 限价买 ``price``:O <= price → 按 O 成交(decision A);否则 L <= price → 按 price
-  成交(decision B);否则保持 submitted(等 14:55 market_buy 兜底,decision C)。
+  成交(decision B);否则保持 submitted(等 14:57 market_buy 兜底,decision C)。
 - 市价买/卖:按场景 ``tail_price``(14:55 价)成交。
+  > 两种 14:55 别混:上面「14:57 兜底」是**执行器 tail 档**(2026-12-04 起 tail 14:57 /
+  > sell 14:58);本行及下文 ``tail_price``/「14:55 价」是 **sim-trade 抓价口径**
+  > (`trade-sim-trade-sell-order.timer` 14:55 抓收盘前价),两者时点不同、都按各自定时器为准。
 - 涨停(``limit_up_price``)拒买、资金不足、持仓不足 → **业务拒绝**:落一条
   ``status=rejected`` 的委托并返回 ``OrderResult(status=rejected, reject_reason=<code>)``,
   不抛异常(与 EasyTraderClient 同语义);``fill_cap_shares`` 模拟部分成交。

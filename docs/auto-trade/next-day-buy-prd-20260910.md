@@ -38,6 +38,8 @@
   券商适配层 `scripts/broker/`(接口契约 + EasyTrader 客户端 + MockBroker 场景矩阵)、对账
   `scripts/nextday_reconcile.py`、合规护栏 `scripts/exec_compliance.py` 均已实现;**未接真实券商、
   执行器 timer 未安装、AUTO_EXEC 未启用**。mock 5 日全链演练见 `exec-dryrun-report.md`。
+  > **状态更新(2026-12-04 00:00)**:执行器 5 个 stage timer + 到期提醒 + mock 对账共 7 timer
+  > 已安装(见 `executor-systemd-sample.md` §0.0);**仍不接真实券商、AUTO_EXEC 仍 false**。
 
 **与原有 Phase0/1/2 的关系**(不冲突, 两层正交):
 - **阶段 = 产品形态**: 阶段一「人看表跟单」→ 阶段二「程序代做」

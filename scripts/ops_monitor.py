@@ -199,9 +199,11 @@ REGISTRY_BUILDER = '''def _mk_registry():
 def load_cloud_managed_units(code_root):
     """Read `gen_schedule_stats.CLOUD_MANAGED_UNITS` as pure data (no import/exec).
 
-    2026-12-03 告警降噪批 A: 该常量是「云上专属、故意不入 UNIT_REGISTRY」的 unit 族
-    (sim-trade 模板 + 4 个实例 timer, 见 gen_schedule_stats.py 注释)。monitor:unit-registration
-    原先只拿 UNIT_REGISTRY 比 systemctl, 把这 4 个 timer 永久判成 extra=4 警告。
+    2026-12-03 告警降噪批 A 引入该读取; 2026-12-04 F0 后该常量现有 **15 个**云上专属
+    unit(执行器 6(nextday-exec 模板 + 5 个 stage timer) + 到期提醒 2 + 对账 2 +
+    sim-trade 5; 以 `len(CLOUD_MANAGED_UNITS)` 为准, 不抄死数字)。monitor:unit-registration
+    原先只拿 UNIT_REGISTRY 比 systemctl, 把这些云上专属 unit 永久判成 extra 警告
+    (最初 4 个 sim-trade timer; 12-04 起 15 个)。
     这里与 load_registry 同款「只读源码 + ast.literal_eval」, 不 import 任何业务模块
     (契约: 采集器不导入 gen_schedule_stats/unit_truth, 不执行模块语句)。
     源码缺该常量 = 登记源回退, 直接 ContractError 让检查变 unknown 而不是静默放过。

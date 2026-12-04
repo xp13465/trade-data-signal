@@ -11,8 +11,10 @@
 
 【口径(单事实源复用, 不新造第三份清单)】
   - 登记表侧: `gen_schedule_stats.UNIT_REGISTRY`(47 个 `.service`, 含 3 个自监控)
-    ∪ `gen_schedule_stats.CLOUD_MANAGED_UNITS` 的 `.service`(2026-11-28 起: 云上专属
-    sim-trade 模板 `trade-sim-trade@.service`; 现共 48 个 `.service` 参与对称差);
+    ∪ `gen_schedule_stats.CLOUD_MANAGED_UNITS` 的 `.service`(4 个云上专属, 以常量
+    `len` 为准: sim-trade 模板 `trade-sim-trade@.service` / 执行器模板
+    `trade-nextday-exec@.service` / 到期提醒 `trade-sell-due-reminder.service` /
+    对账 `trade-sim-reconcile.service`; 2026-12-04 起现共 **51 个** `.service` 参与对称差);
   - 真实侧: 仿 `check_failed_units.collect_real_units()` = 静态(`docs/deploy/systemd-units-*.md`
     经 `gen_systemd_units.parse_units` 枚举) ∪ 动态(`systemctl list-unit-files` 现状);
   - 动态取不到(dev/CI 无 systemd)⇒ 回退静态集合 + 打 INFO(不崩、不因此放行);
@@ -32,7 +34,9 @@
 【挂载】
   - main-merge 闸门(本机 merge 前): dev 无 systemd ⇒ 回退静态(docs §2)对比, 拦「登记表 vs 文档」
     漂移; 7.8c 节。
-  - 可选云上巡检(后续): --source dynamic 跑真 systemctl, 拦「登记表 vs 运行时」漂移。
+  - 云上巡检(已常态): `scripts/cloud_unit_patrol.sh` 第③段每日(timer 08:27)直接调用
+    本脚本(无 `--source` 参数;脚本自己优先用 `systemctl list-unit-files` 动态集,取不到
+    才回退静态 docs),拦「登记表 vs 运行时」漂移(rc=2=漂移 / rc=3=装载失败,各自告警)。
 
 【红线】只读静态/子进程只跑 `systemctl list-unit-files`(无副作用, 不 restart/enable 任何 unit)。
 """

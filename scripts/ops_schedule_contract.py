@@ -175,10 +175,12 @@ def inventory(contract, hashes):
         raise ValueError("schedule_source_changed_during_read")
     order, units = units_parser.parse_units(str(ROOT / SOURCE))
     titles = [m[1] for line in raw.decode().splitlines() if (m := units_parser.TITLE_RE.match(line.strip()))]
-    # 云上专属 unit 族(模板 service + 实例 timer)不属于本「日程合同」的 47 个冻结任务:
-    # 模板含 @ 且 4 个 timer 指向同一模板的不同实例, 没有 1:1 task↔timer 关系; 它们由
-    # gen_schedule_stats.CLOUD_MANAGED_UNITS 单独登记并交给漂移闸门核对。此处剔除后
-    # 仍按原合同校验 47 个业务/基础 unit 的集合与 timer 配对完全一致。
+    # 云上专属 unit 族(2026-12-04 起,以 gen_schedule_stats.CLOUD_MANAGED_UNITS 的 len 为准):
+    # 2 个模板 service(sim-trade / nextday-exec)+ 9 个实例 timer(sim-trade 4 / nextday-exec 5)
+    # = 11,再加到期提醒 service+timer 2 + 对账 service+timer 2,合计 15 个。
+    # 它们不属于本「日程合同」的 47 个冻结任务: 模板含 @ 且多个 timer 指向同一模板的不同实例,
+    # 没有 1:1 task↔timer 关系; 由 gen_schedule_stats.CLOUD_MANAGED_UNITS 单独登记并交给
+    # 漂移闸门核对。此处剔除后仍按原合同校验 47 个业务/基础 unit 的集合与 timer 配对完全一致。
     cloud_managed = set(getattr(registry, "CLOUD_MANAGED_UNITS", ()))
     # S3(2026-11-28 审查建议): 云上专属族与 47 个冻结任务必须互斥。若某个 unit 同时被写进
     # UNIT_REGISTRY(应被契约校验)和 CLOUD_MANAGED_UNITS(被剔除),契约会静默缩水仍绿——
