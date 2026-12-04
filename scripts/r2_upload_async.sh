@@ -61,6 +61,10 @@ fi
 # its private temp dir for diagnosis (no public pointer, safe fail-closed; tmp cleanup policy applies).
 _cleanup_export_proof() {
   "$PY" "$REPO/scripts/r2_pending_context.py" retire-source >/dev/null 2>&1 || true
+  # 2026-12-04: 本实例自建的通道失败记录文件随退出删除(外部传入的文件不动)。
+  if [ "${R2_CHANNEL_FAIL_RECORD_OWNED:-}" = "1" ] && [ -n "${R2_CHANNEL_FAIL_RECORD:-}" ]; then
+    rm -f -- "$R2_CHANNEL_FAIL_RECORD" 2>/dev/null || true
+  fi
 }
 trap _cleanup_export_proof EXIT
 
@@ -327,6 +331,27 @@ R2_FAIL=""
 R2_DELIVERY_FAIL=0
 R2_PURGE_FAIL=0
 
+# ---- 通道级告警延后(2026-12-04, R2 告警降噪试点) ----
+# 背景: 此前 upload_r2.py 通道一旦 ok!=total 就**在对账之前**发 critical,而本脚本收尾的
+# verify-channels 轻量对账往往判定「数据完整=看门狗超时噪音」(12-03 all-data 22/33 即此形态)。
+# 现改为: 通道失败只落记录(JSONL),由 finalize_verify 在对账后统一判定 ——
+#   对账通过 → 结构化日志(含任务/通道/数字/结论),不发 critical;
+#   对账失败 → **一条**聚合 critical(含任务/通道/失败文件数/对账缺口数/补传状态)。
+# 旧行为回滚: R2_DEFER_CHANNEL_ALERT=0(通道级即时 critical 恢复;收尾聚合仍在,短时双告警属预期)。
+# 记录文件不可建 ⇒ 不设开关,通道级告警保持即时(绝不静默)。
+R2_CHANNEL_FAIL_RECORD_OWNED=""
+if [ -z "${R2_CHANNEL_FAIL_RECORD:-}" ]; then
+  R2_CHANNEL_FAIL_RECORD="$(mktemp "${TMPDIR:-/tmp}/r2_channel_fail.XXXXXX" 2>/dev/null || true)"
+  [ -n "$R2_CHANNEL_FAIL_RECORD" ] && R2_CHANNEL_FAIL_RECORD_OWNED=1
+fi
+if [ -n "${R2_CHANNEL_FAIL_RECORD:-}" ] && [ "${R2_DEFER_CHANNEL_ALERT:-1}" != "0" ]; then
+  export R2_DEFER_CHANNEL_ALERT=1
+  export R2_CHANNEL_FAIL_RECORD
+  echo "通道级告警延后: 失败先落记录 $R2_CHANNEL_FAIL_RECORD, 收尾对账后统一判定" | tee -a "$LOG"
+else
+  echo "⚠ R2 通道失败记录文件不可用或降噪开关已关(R2_DEFER_CHANNEL_ALERT=0), 通道级告警保持即时 critical" | tee -a "$LOG"
+fi
+
 # Queue-owned immutable proofs survive waiting callers. Existing legacy marker remains a wakeup.
 PENDING_FILE="${R2_UPLOAD_ASYNC_PENDING:-/tmp/trade_r2_upload_async.pending}"
 _pending_prepare() {
@@ -394,22 +419,38 @@ upload_data_channels() {
 
 # 收尾统一告警(与 deploy.sh 段2 R2_FAIL 段同款, 2026-09-11 噪音根治 + 2026-09-21 verify-channels 降噪):
 # 通道失败先做轻量对账(verify-channels 抽查最新关键文件 R2 HEAD vs 本地 md5/size, keep-alive 复用)。
-# 对账全通过 → 普通日志不告警(噪音: 看门狗超时 kill 数据已传完); 真缺口/verify-r2 本身失败 → --severe 告警。
+# 对账全通过 → 结构化日志不告警(噪音: 看门狗超时 kill 数据已传完); 真缺口/verify-r2 本身失败 → --severe 告警。
+# 2026-12-04 降噪: 通道级失败已由 upload_r2.py 延后落记录(R2_CHANNEL_FAIL_RECORD), 本函数在对账后统一
+# 判定 —— 对账通过只留结构化日志; 对账失败发**一条聚合** critical(任务/通道/失败文件数/对账缺口数/
+# 补传状态/无记录通道), 不再按通道刷屏(同一轮多通道失败 = 本条消息一次)。
 finalize_verify() {
   if [ -n "$R2_FAIL" ]; then
     echo "⚠ R2 上传有失败通道:$R2_FAIL (异步跑完, 收尾统一告警)" | tee -a "$LOG"
     # #177: R2_KILLED 传给 verify-channels, 被看门狗超时 kill 的通道不适用轻量对账静音, 保留告警。
     R2_KILLED="$R2_KILLED" "$PY" "$REPO/scripts/upload_r2.py" verify-channels $R2_FAIL > /tmp/r2_verify_channels_async.log 2>&1
     _vc_rc=$?
+    _cfr="${R2_CHANNEL_FAIL_RECORD:-}"
     if [ "$_vc_rc" -eq 0 ]; then
-      echo "✓ R2 失败通道轻量对账通过(数据完整, 疑似看门狗超时噪音, 不告警):$R2_FAIL" | tee -a "$LOG"
+      # 结构化留痕(绝不静默): 任务/通道/计数/结论全落主日志, 但不进 critical 通道。
+      _report=""
+      if [ -n "$_cfr" ]; then
+        _report="$("$PY" "$REPO/scripts/upload_r2.py" channel-fail-report "$_cfr" --expect $R2_FAIL 2>>"$LOG" | tr '\n' ' ' || true)"
+      fi
+      echo "R2_CHANNEL_FAIL_DEFERRED_RESOLVED: verify=pass task=r2_upload_async.sh channels=$R2_FAIL; ${_report:-无通道失败记录}; conclusion=轻量对账通过(R2 数据完整/已补传), 判定为看门狗超时噪音, 不发 critical(本行即结构化留痕)" | tee -a "$LOG"
     else
       R2_DELIVERY_FAIL=1
       echo "✗ R2 失败通道轻量对账未通过(verify-channels rc=$_vc_rc, 待核查并照常告警):$R2_FAIL" | tee -a "$LOG"
       _vc_tail="$(tail -8 /tmp/r2_verify_channels_async.log 2>/dev/null | sed 's/</\&lt;/g; s/>/\&gt;/g' | tr '\n' ' ')"
-      "$PY" "$REPO/scripts/notify.py" "[告警] R2上传失败" "r2_upload_async.sh R2 上传部分通道失败(轻量对账未通过，待核查):$R2_FAIL<br>上传已在异步任务跑完, 请人工确认失败通道文件是否已补传/需手动补刷: bash scripts/upload_r2.py upload-all-data<br>verify-channels 详情: $([ -n "$_vc_tail" ] && echo "$_vc_tail" || echo 无输出)${R2_KILL_CTX}<br>日志: $LOG" --severe --from-prefix "[告警]" --dedup-key deploy_r2_upload_fail --dedup-window 21600 2>&1 | tee -a "$LOG" || true
-      unset _vc_rc _vc_tail
+      # 对账缺口条数(verify-channels 的 LIGHT_CHECK_FAILED: bad=N; 只读数字, 不改对账判据)。
+      _vc_bad="$(grep -Eo 'bad=[0-9]+' /tmp/r2_verify_channels_async.log 2>/dev/null | tail -1 | cut -d= -f2 || true)"
+      _report_html=""
+      if [ -n "$_cfr" ]; then
+        _report_html="$("$PY" "$REPO/scripts/upload_r2.py" channel-fail-report "$_cfr" --format html --expect $R2_FAIL 2>>"$LOG" || true)"
+      fi
+      "$PY" "$REPO/scripts/notify.py" "[告警] R2上传失败" "r2_upload_async.sh R2 上传部分通道失败(轻量对账未通过，待核查):$R2_FAIL<br>任务: r2_upload_async.sh(异步上传批次)<br>${_report_html:-通道失败记录不可用(见日志)}<br>对账缺口: bad=${_vc_bad:-未知}(verify-channels 报的不一致/待验条数, 每通道最多列 5 条)<br>补传结果: 本轮未自动补传, 失败文件状态以上方对账为准<br>需要人工确认失败通道文件是否已补传/需手动补刷: bash scripts/upload_r2.py upload-all-data<br>verify-channels 详情: $([ -n "$_vc_tail" ] && echo "$_vc_tail" || echo 无输出)${R2_KILL_CTX}<br>日志: $LOG" --severe --from-prefix "[告警]" --dedup-key deploy_r2_upload_fail --dedup-window 21600 2>&1 | tee -a "$LOG" || true
+      unset _vc_bad _report_html
     fi
+    unset _vc_rc _vc_tail _report _cfr
   fi
 }
 
