@@ -39,7 +39,7 @@ ${REPO}/static-site/data/overfit_monitor.json(随 export/deploy 三步同步 R2 
 DEFAULT_K=1 / AFG_MODES=["A","F","G"] / OVERFIT_MODE="G"(默认预警/主展示口径)
 WINDOWS=[30,60,90] / D1 权重=0.40 / D2=0.25 / D3=0.20 / D4=0.15
 偏离阈值: >+10% 低 / 0~10% 正常 / -10%~0 关注 / <-10% 高风险
-OOS 阈值: 衰减 >20% 高 / 10-20% 关注 / <10% 正常
+OOS 阈值: 样本外衰减(调参窗口胜率-检验窗口胜率)/调参窗口胜率 >20% 高 / 10-20% 关注 / <10% 正常
 参数敏感: 微扰收益变化 >30% 或符号翻转 -> 尖峰; 10-30% 关注; <10% 稳定
 象限退化: 连续 N 日实盘胜率 < 回测预期-10pp 或跌破 50%
 
@@ -1256,9 +1256,14 @@ def calc_d1_deviation(actual_series, backtest_series, window=60):
     return 90
 
 
-def calc_d2_oos(trades_by_date):
-    """维度2: 滚动样本外检验。按年切分, 用前 5 年选最优组合, 检验下一年。
+def calc_d2_oos(trades_by_date, detail=None):
+    """维度2: 滚动样本外检验。按年切分, 取检验年前 5 个有数据年份为调参窗口, 对比检验年胜率。
     返回最近一次 OOS 风险分(样本不足或不适用时 None)。
+
+    2026-12-04 符号修正(依据复核报告 /tmp/research-d2-sign-20261204.md):
+    旧式 (te_wr - tr_wr) / tr_wr 正值=检验更好却判高风险, 方向反了; 按设计本意改为
+    drop = (tr_wr - te_wr) / tr_wr(正=检验窗口更差=衰减), 阈值映射不变。
+    detail: 可选 dict; 成功评估时填入 train_years/test_year/train_n/test_n/train_win/test_win/train_wr/test_wr/drop(审计用)。
     """
     # 回测口径各年 AFG 总体胜率
     year_win = defaultdict(lambda: {"n": 0, "win": 0})
@@ -1292,11 +1297,18 @@ def calc_d2_oos(trades_by_date):
         te_wr = te["win"] / te["n"] if te["n"] else None
         if te_wr is None or tr_wr == 0:
             return None
-        decay = (te_wr - tr_wr) / tr_wr
-        # 衰减率 >20% 高 / 10-20% 关注 / <10% 正常(负值=检验窗口更好=好)
-        if decay > 0.20:
+        drop = (tr_wr - te_wr) / tr_wr  # 正=检验窗口更差=衰减; 负=检验更好=好
+        if detail is not None:
+            detail.update({
+                "train_years": train_years, "test_year": y_test,
+                "train_n": tn, "test_n": te["n"], "train_win": tw, "test_win": te["win"],
+                "train_wr": round(tr_wr, 6), "test_wr": round(te_wr, 6), "drop": round(drop, 6),
+            })
+        # 衰减率(调参窗口胜率 - 检验窗口胜率)/调参窗口胜率:
+        # >20% 高 / 10-20% 关注 / <10% 正常(负值=检验窗口更好=好); 恰 20% 归 60, 恰 10% 归 20。
+        if drop > 0.20:
             return 90
-        if decay > 0.10:
+        if drop > 0.10:
             return 60
         return 20
     # 取最近一个可评估的检验年
@@ -1741,7 +1753,8 @@ def _compute_bank(by_date, close_map, trades_by_date, grade_map, latest_signal, 
     # D2/D3/D4 不随窗口, 仅 D1 窗口相关; 前端切换统计口径时仅曲线(daily_by_win/daily_by_dim)随口径重算,
     # current 综合分保持 60。缺维不可评估, partial_score 单列; 公示见前端帮助及设计 §8)
     d1 = calc_d1_deviation(act_roll.get(60, []), bt_roll.get(60, []), 60)
-    d2 = calc_d2_oos(trades_by_date)
+    d2_detail = {}
+    d2 = calc_d2_oos(trades_by_date, detail=d2_detail)
     d3 = calc_d3_param(trades_by_date)
     quadrant_health = calc_quadrant_health(trades_by_date, 60)
     d4 = calc_d4_quadrant(trades_by_date, 60)
@@ -1772,6 +1785,8 @@ def _compute_bank(by_date, close_map, trades_by_date, grade_map, latest_signal, 
                 "date": latest_signal,
                 "risk_score": risk, "level": risk_level(risk),
                 **risk_detail,
+                # D2 审计明细(train/test 胜率与衰减率); 样本不足无评估时不出现该键
+                **({"d2_detail": d2_detail} if d2_detail else {}),
             },
             "daily": _derive_daily_series(bt_roll, act_roll, risk, latest_signal, win=60)[-SURFACE_DAYS:],
             "daily_by_win": {
@@ -2016,7 +2031,7 @@ def build_output(rebuild=False, dry_run=False):
     # 构造输出
     out = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "version": "v2",
+        "version": "v3",  # v3 (2026-12-04): D2 衰减公式修正为 (调参胜率-检验胜率)/调参胜率 + current.d2_detail 审计字段
         "config": {
             "default_k": DEFAULT_K, "modes": AFG_MODES, "overfit_mode": OVERFIT_MODE,
             "windows": WINDOWS, "weights": {"d1": W_D1, "d2": W_D2, "d3": W_D3, "d4": W_D4},
