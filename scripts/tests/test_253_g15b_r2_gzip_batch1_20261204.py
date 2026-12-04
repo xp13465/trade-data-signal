@@ -29,6 +29,7 @@ import gzip
 import hashlib
 import io
 import json
+import os
 import threading
 from pathlib import Path
 
@@ -250,6 +251,31 @@ def _fake_store_head(store):
     return _head
 
 
+def _assert_channels_confined(root):
+    """结构护栏: 任何存在的 verify-r2 通道目录都必须落在测试临时树内。
+
+    与 test_188 同款(生产曾因此类回退抓到真实目录): 只要某个通道解析到临时树之外,
+    用例就会去读生产数据/真实通道 key, 而 store stub 只覆盖测试构造的 lab/index ⇒ KeyError。
+    """
+    real_root = os.path.realpath(str(root))
+    offenders = []
+    for ch in ur._R2_CHANNELS:
+        d = ch["local_dir"]()
+        if not d.exists():
+            continue
+        rp = os.path.realpath(str(d))
+        try:
+            inside = os.path.commonpath([real_root, rp]) == real_root
+        except ValueError:
+            inside = False
+        if not inside:
+            offenders.append((ch["label"], str(d)))
+    assert not offenders, (
+        "verify-r2 通道解析到了临时树之外的真实目录(测试隔离被破坏), 会读生产数据: "
+        f"{offenders}; 允许根 = {root}"
+    )
+
+
 def _mk_verify_tree(tmp_path, monkeypatch):
     static = tmp_path / "static-site"
     lab = static / "data/lab"
@@ -259,6 +285,13 @@ def _mk_verify_tree(tmp_path, monkeypatch):
     (lab / "lab_sim_x_full.json").write_bytes(b'{"lab":1,"pad":"' + b"L" * 4000 + b'"}')
     (idx / "index_000001.json").write_bytes(b'{"idx":1,"pad":"' + b"I" * 4000 + b'"}')
     monkeypatch.setattr(ur, "STATIC_DIR", static)
+    # ROOT 也必须钉到临时树: lab / trade-sim / trade-sim-json 三个解析器在临时树缺目录时
+    # 会回退 `ROOT/static-site`。主仓工作区(有 production static-site/data/trade_sim/*.json)
+    # 下, 该回退会让 verify-r2 去查真实 trade_sim_data key → stub 之外 KeyError
+    # (2026-12-04 集成分支全量 3 红根因; L49「测试依赖真实环境」同族)。
+    # 钉死 ROOT 后, 「有 production data/」与「无 data/」两种环境都只对账测试构造的通道。
+    monkeypatch.setattr(ur, "ROOT", tmp_path)
+    _assert_channels_confined(tmp_path)
     return static, lab, idx
 
 

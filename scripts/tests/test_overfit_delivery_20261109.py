@@ -51,8 +51,24 @@ def test_timeout_reaps_own_descendant_and_releases_lock(tmp_path):
     assert fn([sys.executable, '-c', program], dict(os.environ), .3) == 124
     assert time.monotonic() - start < 4
     import fcntl
-    with lock.open('w') as f:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    # _run_delivery_process 只 wait 直接子进程；孙进程被 SIGKILL 后由内核异步回收，
+    # 它 fork 继承的同一 open file description 上的 flock 要等孙进程真正 exit 才释放。
+    # 紧邻一次 LOCK_NB 在满载全量套件(2026-12-04 集成分支 964s 全量跑)下会撞到
+    # 这段回收窗口 → BlockingIOError。断言语义是「最终释放/不泄漏」，用有界轮询
+    # 使结论与机器负载解耦：5s 内仍未释放照样失败(不是 flaky 放行)。
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            with lock.open('w') as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                holder = pid.read_text() if pid.exists() else '未知'
+                raise AssertionError(
+                    f'超时回收后 5s 内锁仍未释放(孙进程 {holder} 未退出/锁泄漏): {lock}'
+                ) from None
+            time.sleep(0.01)
 
 
 def worker_fixture(tmp_path, monkeypatch, *, locked=False, fail=False, mismatch=False):
