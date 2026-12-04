@@ -227,7 +227,7 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
 | # | 脚本 | 触发方式 / 时点 | 默认 tier | dedup window | 聚合域 | 首报策略 |
 |---|---|---|---|---|---|---|
 | 48 | `scripts/exec_alerts.py`(被 `nextday_exec.py`/`sim_trade_trigger.py` 调用) | 执行器 place/tail/summary 与账本 buy_fill/sell_order 的 6 类事件:`order_failed` 挂单失败 / `tail_failed` 尾盘兜底失败 / `breaker` 熔断 / `insufficient_funds` 资金不足 / `reconcile_mismatch` 对账不一致 / `price_unavailable` 实时价失败 | critical(`--severe`) | 86400(键 `exec_{kind}_{date}_{etf\|all}`) | `exec`(建议域,264b 对齐时归 `plan` 或独立 `exec`) | 首报必达(每事件+日期+标的一条,24h 内同键抑制) |
-| 49 | `scripts/check_sell_due_reminder.py` | 每日 14:50 到期卖出提醒(G11b;timer 样本见 `docs/auto-trade/executor-systemd-sample.md`,**本批不安装**) | critical(`--severe`) | 86400(键 `sell_due_{date}_{etf}`) | `exec` | 首报必达(每个到期 ETF 一条) |
+| 49 | `scripts/check_sell_due_reminder.py` | 每日 14:50 到期卖出提醒(G11b;timer 样本见 `docs/auto-trade/executor-systemd-sample.md`,**本批不安装**;**状态更新 2026-12-04 00:00:`trade-sell-due-reminder.timer` 每日 14:50 已在云上安装**,service 未启用) | critical(`--severe`) | 86400(键 `sell_due_{date}_{etf}`) | `exec` | 首报必达(每个到期 ETF 一条) |
 
 ---
 (报告完;本文件随 #264 包3 落档。生成:2026-10-15;§2.3 于 2026-10-25 #309 审查修复时同步;
