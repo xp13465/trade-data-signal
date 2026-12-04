@@ -25,7 +25,7 @@
 - 备份 **5/5** + manifest 前进(21:00 备份);overfit gzip **PASS**(压缩产物三端一致)。
 - nextday 三跑 **2/2** 按「变化文件数」计属设计(计划空 → `nextday_plan.json` 未变、`auto_trade_steps.json` 未变),日期一致,不是失败。
 - 云上 standby **00:26 恢复**;四支集成分支 **CI 全绿**(`578d7f713`);**MA3 已 force 生成并上线**。
-- timer **12-04 00:00 装好**:7 个 timer active(`place` 09:15 / `confirm` 09:26 / `tail` 14:55 / `sell` 14:56 / `summary` 15:05 / reconcile 23:05 / 提醒 14:50),`AUTO_EXEC=false`、service 未启动;注意 confirm 09:26 与 `trade-nextday-gap-check.timer` 同点、tail 14:55 与 `trade-sim-trade-sell-order.timer` 同点,启用前须重评。
+- timer **12-04 00:00 装好**:7 个 timer active(`place` 09:15 / `confirm` 09:45 / `tail` 14:57 / `sell` 14:58 / `summary` 15:05 / reconcile 23:05 / 提醒 14:50),`AUTO_EXEC=false`、service 未启动;10:00 时点已调整(初装 confirm 09:26 / tail 14:55 / sell 14:56 ⇒ 现 09:45 / 14:57 / 14:58),避开 gap-check / sim sell-order 同点;gap-check 实测 1 秒(09:26:00→09:26:01),与 confirm 不重叠。
 
 **待办**:
 - **12-04 23:10** timer 首日核验(reconcile 23:05 跑完后)。
@@ -41,7 +41,7 @@
 |---|---|---|
 | d2_oos 符号修正 | 公式改为 `(调参胜率-检验胜率)/调参胜率`(正=检验更差=衰减);检验年**保留 2026 YTD**,不改成「最后完整年」 | 分支 `feat/overfit-d2-signfix-20261204` @ `8c93a88bf`;调研 `/tmp/research-d2-sign-20261204.md`;审查 `/tmp/review-report-d2-signfix.md`;设计 `docs/kelly/analysis/kelly-overfit-monitor-design.md` |
 | C4 证据层 | **先关证据层 + 登记**,本批不配 capture manifest | 待办见本段上文「C4 capture manifest 配置项」;来源 `ops/monitoring/benefit_restore.py`、报告 `/tmp/batch3-e-report-20261130.md` |
-| timer 启用 AUTO_EXEC | confirm 挪 **09:45**、tail 挪 **14:58**(10:00 已实施,云上生效)后再启用(避开 gap-check / sim sell-order 同点) | `docs/auto-trade/executor-systemd-sample.md` §0.0 注意①;`/tmp/impl-report-timer-install.md` |
+| timer 启用 AUTO_EXEC | confirm 挪 **09:45**、tail 挪 **14:57**、sell 挪 **14:58**(10:00 已实施,云上生效)后再启用(避开 gap-check / sim sell-order 同点) | `docs/auto-trade/executor-systemd-sample.md` §0.0 注意①;`/tmp/impl-report-timer-install.md` |
 | nextday 验收口径 | 按「变化文件数」计(计划空 → 文件未变 = 设计内 2/2,不是失败) | `docs/auto-trade/exec-reconcile-compliance-ops.md` §四(commit `11694c7d3`) |
 | K>1 | 保持默认关 | `/tmp/main-backlog-20261203.md`(K>1 = decided-off) |
 | 备份时点 | 不挪(维持 21:00;12-03 21:00 备份(12-04 00:00 状态核验)5/5) | 本段「2026-12-04 00:00 状态」备份 5/5 行;`/tmp/main-backlog-20261203.md` |
