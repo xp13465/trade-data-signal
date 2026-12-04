@@ -125,9 +125,13 @@ def check_account(env) -> tuple[bool, str]:
             bad.append(f"min_balance={min_balance}(必须 >= 0)")
     except (TypeError, ValueError):
         bad.append(f"min_balance={config.get('min_balance')!r}(缺失/非数字)")
+    # 输出脱敏:资金账号只留后 4 位(与 IO 日志/自测报告同口径),只 import 脱敏模块,
+    # 不构造客户端(本脚本红线)。
+    from broker import io_log  # noqa: PLC0415
+    shown = io_log.mask_account(account)
     if bad:
-        return False, f"账户 {account} 已配置, 但上限配置不合法: " + "; ".join(bad)
-    return True, (f"账户 {account} 已配置; 单笔上限 {cap:.0f} 元, 每日 {max_orders} 单,"
+        return False, f"账户 {shown} 已配置, 但上限配置不合法: " + "; ".join(bad)
+    return True, (f"账户 {shown} 已配置; 单笔上限 {cap:.0f} 元, 每日 {max_orders} 单,"
                   f" 最低余额 {min_balance:.0f} 元")
 
 
