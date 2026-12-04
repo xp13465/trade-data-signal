@@ -51,6 +51,9 @@ class _Stub:
         self.trades: list[dict] = []
         self.calls: list[dict] = []
         self.fail: dict[str, tuple[str, float | int]] = {}
+        self.fail_body: dict[str, dict] = {}  # 失败状态码的自定义 JSON 响应体
+        self.raw_body: dict[str, bytes] = {}  # 200 但响应体非法 JSON(bad_response 用例)
+        self.switch_active: str | None = None  # 覆盖 /switch 读回账户(核验不一致用例)
         self.cancel_reject_message: str | None = None
         self.positions: list[dict] | None = None  # None=默认有 159023;[]=空仓
         self._seq = 0
@@ -76,7 +79,9 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     def _send(self, code: int, payload: dict) -> None:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_raw(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+    def _send_raw(self, code: int, body: bytes) -> None:
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -108,12 +113,18 @@ class _Handler(BaseHTTPRequestHandler):
         }
         stub.calls.append(record)
 
+        if raw_path in stub.raw_body:
+            self._send_raw(200, stub.raw_body[raw_path])
+            return
+
         if raw_path in stub.fail:
             kind, value = stub.fail[raw_path]
             if kind == "timeout":
                 time.sleep(float(value))
                 return
-            self._send(int(value), {"ok": False, "message": f"stub {int(value)}"})
+            status = int(value)
+            self._send(status, stub.fail_body.get(
+                raw_path, {"ok": False, "message": f"stub {status}"}))
             return
 
         if raw_path != "/health":
@@ -132,7 +143,8 @@ class _Handler(BaseHTTPRequestHandler):
             for part in query.split("&"):
                 if part.startswith("account="):
                     account = part.split("=", 1)[1]
-            self._send(200, {"ok": True, "active_account": account or stub.account})
+            active = stub.switch_active or account or stub.account
+            self._send(200, {"ok": True, "active_account": active})
             return
         if raw_path == "/balance":
             self._send(200, {"available_cash": 50000.0, "total_assets": 61000.0,
@@ -326,6 +338,17 @@ def test_real_settings_from_config_file(tmp_path):
     assert settings.broker_token == "tok-abc"
     assert settings.broker_account == ACCOUNT
     assert settings.broker_timeout == 7
+
+
+def test_real_config_repr_uses_last4_mask(tmp_path):
+    """real_config 的 repr/repr 不再只写 `***`,统一为后四位打码且不含全号。"""
+    config_path = _write_config(tmp_path / "exec_real_config.json")
+    env = {"EXEC_REAL_CONFIG": str(config_path), "MY_EXEC_TOKEN": "tok-abc"}
+    cfg = load_real_config(env)
+    assert cfg is not None
+    assert ACCOUNT not in repr(cfg) and "***5678" in repr(cfg)
+    cred = resolve_real_credentials(env)
+    assert ACCOUNT not in repr(cred) and "***5678" in repr(cred)
 
 
 def test_token_env_missing_variable_names_the_variable(tmp_path):
@@ -560,6 +583,7 @@ def test_cei_switch_401_masks_account_in_report_and_log(stub, tmp_path, monkeypa
     assert rc == 2
     assert ACCOUNT not in out
     assert "***5678" in out
+    assert report["account"] == "***5678"
     by_name = {step["name"]: step for step in report["steps"]}
     for name in ("prepare", "account"):
         assert by_name[name]["ok"] is False
@@ -628,6 +652,120 @@ def test_io_log_sanitize_masks_account_in_free_text(tmp_path):
                        secrets=[ACCOUNT])
     text2 = path2.read_text(encoding="utf-8")
     assert ACCOUNT not in text2
+
+
+def test_io_log_structured_first_quoted_and_available_list():
+    """结构化优先:JSON/单引号/转义嵌套/available 列表都不得留下全号。"""
+    cases = [
+        '{"account":"ACC-1234-5678"}',
+        "{'active_account': 'ACC-1234-5678'}",
+        '{"message":"account=\\"ACC-1234-5678\\""}',
+        '{"available":[{"account":"ACC-1111-2222"},"ACC-3333-4444"]}',
+    ]
+    for text in cases:
+        out = json.dumps(io_log.sanitize(text), ensure_ascii=False)
+        assert "ACC-" not in out, (text, out)
+        assert "***" in out, (text, out)
+
+
+def test_redact_text_account_shape_and_json_stays_valid():
+    """文本脱敏要账号形态:文案「账户: 不存在」不误伤;短号 secrets 不破坏 JSON。"""
+    assert io_log.redact_text("账户: 不存在") == "账户: 不存在"
+    raw = '{"price": 0.1234, "qty": 100}'
+    out = io_log.redact_text(raw, ["1234"])
+    assert json.loads(out)["price"] == 0.1234
+    assert json.loads(out)["qty"] == 100
+    assert io_log.REDACTED not in out
+    masked = io_log.redact_text('{"account":"ACC-1234-5678"}')
+    assert json.loads(masked)["account"] == "***5678"
+
+
+def _client_for(stub) -> EasyTraderClient:
+    url, _ = stub
+    return EasyTraderClient(
+        base_url=url, token=SECRET, account_id=ACCOUNT,
+        timeout=2, min_interval=0, max_attempts=1,
+    )
+
+
+def test_easytrader_404_raw_body_and_io_log_hide_available_accounts(stub, tmp_path):
+    """404 响应体 available 列表的其他账号,raw.body 与 IO 日志都不得留全号。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 404)
+    state.fail_body["/switch"] = {
+        "ok": False,
+        "message": f"account={ACCOUNT} not found",
+        "available": [{"account": "ACC-1111-2222"}, "ACC-3333-4444"],
+    }
+    log_dir = tmp_path / "logs"
+    client = EasyTraderClient(
+        base_url=url, token=SECRET, account_id=ACCOUNT,
+        timeout=2, min_interval=0, max_attempts=1,
+        io_logger=io_log.BrokerIOLogger(log_dir),
+    )
+    with pytest.raises(BrokerError) as caught:
+        client.switch_account(ACCOUNT)
+    exc = caught.value
+    dumped = json.dumps(exc.raw, ensure_ascii=False)
+    assert ACCOUNT not in dumped
+    assert "ACC-1111-2222" not in dumped and "ACC-3333-4444" not in dumped
+    assert "***5678" in dumped and "***2222" in dumped and "***4444" in dumped
+    log_text = (log_dir / io_log.BrokerIOLogger(log_dir).path_for().name).read_text(
+        encoding="utf-8")
+    assert ACCOUNT not in log_text
+    assert "ACC-1111-2222" not in log_text and "ACC-3333-4444" not in log_text
+    assert "***2222" in log_text and "***4444" in log_text
+
+
+def test_easytrader_500_raw_body_masks_account(stub):
+    """500 响应体里的 account= 文本,raw.body 也不得留全号。"""
+    url, state = stub
+    state.fail["/switch"] = ("status", 500)
+    state.fail_body["/switch"] = {"ok": False, "message": f"account={ACCOUNT} busy"}
+    client = _client_for(stub)
+    with pytest.raises(BrokerError) as caught:
+        client.switch_account(ACCOUNT)
+    dumped = json.dumps(caught.value.raw, ensure_ascii=False)
+    assert ACCOUNT not in dumped
+    assert "account=***5678" in dumped
+
+
+def test_easytrader_bad_json_raw_body_masks_account(stub):
+    """200 但不是合法 JSON:bad_response 的 raw.body 同样按文本兜底打码。"""
+    _, state = stub
+    state.raw_body["/balance"] = b'{"account": "ACC-1234-5678", broken'
+    client = _client_for(stub)
+    with pytest.raises(BrokerError) as caught:
+        client.balance()
+    exc = caught.value
+    assert exc.code == "bad_response"
+    assert ACCOUNT not in str(exc.raw["body"])
+    assert "***5678" in str(exc.raw["body"])
+
+
+def test_easytrader_switch_mismatch_message_and_raw_masked(stub):
+    """switch 核验不一致:目标/读回账号在 message 与 raw 里都只留后四位。"""
+    _, state = stub
+    state.switch_active = "ACC-9999-8888"
+    client = _client_for(stub)
+    with pytest.raises(BrokerError) as caught:
+        client.switch_account(ACCOUNT)
+    exc = caught.value
+    assert exc.code == "account_mismatch"
+    assert ACCOUNT not in exc.message and "ACC-9999-8888" not in exc.message
+    assert "***5678" in exc.message and "***8888" in exc.message
+    assert ACCOUNT not in str(exc.raw) and "ACC-9999-8888" not in str(exc.raw)
+    assert exc.raw["target"] == "***5678" and exc.raw["active"] == "***8888"
+
+
+def test_log_secrets_includes_long_account_only(stub):
+    """_log_secrets 直接断言:token + 长账号入列;短数字账号与普通 query 不入列。"""
+    client = _client_for(stub)
+    secrets = client._log_secrets({"account": ACCOUNT, "note": "x"})
+    assert client.token in secrets
+    assert ACCOUNT in secrets
+    assert "x" not in secrets
+    assert "12345" not in client._log_secrets({"account": "12345"})
 
 
 def test_cei_timeout_exit2(stub, tmp_path, monkeypatch, capsys):

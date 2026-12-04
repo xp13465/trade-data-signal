@@ -76,7 +76,7 @@ class RealExecConfig:
     def __repr__(self) -> str:  # 防误把 token_env 的值当 token 打出来(本类不含 token)
         return (
             f"RealExecConfig(path={self.path!s}, base_url={self.base_url!r}, "
-            f"token_env={self.token_env!r}, account_id={'***' if self.account_id else ''}, "
+            f"token_env={self.token_env!r}, account_id={io_log.mask_account(self.account_id) if self.account_id else ''}, "
             f"timeout_sec={self.timeout_sec})"
         )
 
@@ -96,7 +96,7 @@ class RealCredentials:
     def __repr__(self) -> str:
         return (
             f"RealCredentials(base_url={self.base_url!r}, token={REDACTED_TOKEN!r}, "
-            f"account_id={'***' if self.account_id else ''}, timeout_sec={self.timeout_sec})"
+            f"account_id={io_log.mask_account(self.account_id) if self.account_id else ''}, timeout_sec={self.timeout_sec})"
         )
 
 

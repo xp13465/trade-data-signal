@@ -937,6 +937,30 @@ def test_executor_cli_real_fail_closed_and_sim_ok():
     assert "executor=sim ok" in ok.stdout
 
 
+def test_executor_cli_real_masks_broker_account():
+    """自检输出不得回显完整资金账号(只留后四位)。"""
+    account = "ACC-1234-5678"
+    env = {key: value for key, value in os.environ.items() if key not in REAL_REQUIRED_ENV}
+    env.update(_NO_CONFIG)
+    env.update({
+        "EXECUTOR": "real",
+        "EXECUTOR_BROKER_URL": "http://stub.local",
+        "EXECUTOR_BROKER_TOKEN": "TOKEN",
+        "EXECUTOR_BROKER_ACCOUNT": account,
+    })
+    done = subprocess.run(
+        [sys.executable, "-m", "scripts.broker", "--check-executor"],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert account not in done.stdout
+    assert "***5678" in done.stdout
+
+
 def test_mock_cli_demo_low_open(tmp_path):
     state = tmp_path / "cli.json"
     proc = subprocess.run(

@@ -271,13 +271,18 @@ class EasyTraderClient(BrokerClient):
         self._last_request_at = now
 
     def _log_secrets(self, query: Mapping[str, Any] | None = None) -> tuple[str, ...]:
-        """IO 日志字面量兜底用的敏感值:token + 配置账号 + 本次 query 里的账号。"""
+        """IO 日志字面量兜底用的敏感值:token + 配置账号 + 本次 query 里的账号。
+
+        账号仅在 >=6 位时加入全文替换,避免 4-5 位短号误替换价格等数字
+        (短账号已由结构化键掩码 / 账号形态文本兜底覆盖)。
+        """
         values: list[str] = [str(self.token or "")]
-        if self.account_id:
+        if self.account_id and len(str(self.account_id)) >= 6:
             values.append(str(self.account_id))
         for key, value in (query or {}).items():
-            if io_log.is_account_key(key) and value not in (None, ""):
-                values.append(str(value))
+            text = str(value if value is not None else "")
+            if io_log.is_account_key(key) and len(text) >= 6:
+                values.append(text)
         return tuple(value for value in values if value)
 
     def _http_once(
@@ -292,6 +297,11 @@ class EasyTraderClient(BrokerClient):
         url = self.base_url + path
         # 错误消息/raw 只放脱敏路径:query 里的资金账号不得进日志/报告。
         safe_path = display_path or path
+
+        def safe_body(raw_body: bytes) -> Any:
+            """响应体落 raw 前同样脱敏:JSON 走结构化键掩码,非 JSON 走文本兜底。"""
+            return io_log.sanitize(raw_body[:500].decode("utf-8", errors="replace"))
+
         headers = {"Accept": "application/json"}
         data = None
         if payload is not None:
@@ -310,7 +320,7 @@ class EasyTraderClient(BrokerClient):
         except urllib.error.HTTPError as exc:
             body = exc.read() or b""
             status = int(exc.code)
-            detail = body[:500].decode("utf-8", errors="replace")
+            detail = safe_body(body)
             if status in self.retry_statuses or status >= 500:
                 raise BrokerError(
                     "http_error",
@@ -348,7 +358,7 @@ class EasyTraderClient(BrokerClient):
                 "bad_response",
                 f"{http_method} {safe_path} 响应不是合法 JSON",
                 retryable=False,
-                raw={"path": safe_path, "body": body[:500].decode("utf-8", errors="replace")},
+                raw={"path": safe_path, "body": safe_body(body)},
             ) from exc
 
     def _request(

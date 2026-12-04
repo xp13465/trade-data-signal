@@ -59,6 +59,8 @@ _MAX_KEYS = 50
 _MAX_ITEMS = 20
 _MAX_STR = 1000
 
+_NO_JSON = object()  # _maybe_parse_json 的「解析失败」哨兵(区分合法的 JSON null)
+
 _TOKEN_PARTS = (
     "token", "password", "passwd", "pwd", "secret", "authorization", "cookie",
     "session", "api_key", "apikey", "private_key", "access_key",
@@ -70,18 +72,26 @@ _SECRET_TEXT_RE = re.compile(
     r"([\w.\-]*(?:access_token|broker_token|api[_-]?key|apikey|authorization|password|passwd|pwd|secret|cookie|session|token)[\w.\-]*)"
     r"(\s*[=:]\s*)([\"']?)(?:Bearer\s+|Basic\s+)?([^\s,;&\"']+)\3"
 )
-# 自由文本/路径里的「资金账号键=值」形态(account=xxx / active_account:xxx /
-# ?account=xxx&...)。字符串层兜底:即使账号被拼进 URL/错误文本,也只留后 4 位。
+# 自由文本/路径里的「资金账号键=值」形态(account=xxx / "account":"xxx" /
+# \"account\":\"xxx\" / active_account: xxx / ?account=xxx&...)。支持引号与转义,
+# 但值必须「像账号」(>=6 位或纯数字)才打码,避免把「账户: 不存在」这类文案误伤。
 _ACCOUNT_TEXT_RE = re.compile(
     r"(?i)(?<![A-Za-z0-9_.\-])"
-    r"(broker_account|active_account|account_id|account_no|account|资金账号|资金账户|账号|账户)"
-    r"(\s*[=:]\s*)([\"']?)([^\s,;&\"'}\]]+)\3"
+    r"(?P<head>(?:\\?[\"']?)"
+    r"(?:broker_account|active_account|account_id|account_no|account|资金账号|资金账户|账号|账户)"
+    r"(?:\\?[\"']?)\s*[=:]\s*(?:\\?[\"']?))"
+    r"(?P<val>[^\s,;&\"'}\]\\]+)"
+    r"(?P<tail>\\?[\"']?)"
 )
 _ACCOUNT_KEYS = frozenset(
     {
         "account", "account_id", "account_no", "active_account", "broker_account",
         "资金账号", "资金账户", "账号", "账户",
     }
+)
+# 服务端 404 常见「可用账户列表」:值不是单个账号而是账号集合,逐项打码。
+_ACCOUNT_LIST_KEYS = frozenset(
+    {"available", "available_accounts", "accounts", "account_list", "资金账号列表"}
 )
 
 
@@ -105,33 +115,78 @@ def is_account_key(key: Any) -> bool:
     return _is_account_key(key)
 
 
+def _is_account_list_key(key: Any) -> bool:
+    return str(key or "").strip().lower() in _ACCOUNT_LIST_KEYS
+
+
+def _looks_like_account(value: Any) -> bool:
+    """文本里的值是否「像账号」:纯数字或 >=6 位;已打码值幂等通过。
+
+    门槛存在的意义:``账户: 不存在`` / ``price: 0.1234`` 这类非账号文本不能误打码。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return False
+    if text.startswith("***"):
+        return True
+    if text.isdigit():
+        return True
+    return len(text) >= 6
+
+
+def _literal_secret_values(secrets: Sequence[str] | None) -> list[str]:
+    """可做全文替换的敏感值:长值(>=6)或非纯数字短值(token 常见形态)。
+
+    纯数字短值(4-5 位账号)不做全文替换——否则 ``"price": 0.1234`` 会被替换成
+    非法 JSON;短账号走结构化键掩码即可。
+    """
+    out: list[str] = []
+    for secret in secrets or ():
+        value = str(secret or "")
+        if len(value) >= 6 or (len(value) >= 4 and not value.isdigit()):
+            out.append(value)
+    return out
+
+
 def mask_account_text(text: str) -> str:
-    """自由文本里的「账号键=值」形态打码(只留后 4 位);已是打码值则原样幂等。"""
+    """自由文本里的「账号键=值」形态打码(引号/转义兼容);已是打码值则原样幂等。"""
     def _replace(match: re.Match[str]) -> str:
-        quote = match.group(3)
-        return f"{match.group(1)}{match.group(2)}{quote}{mask_account(match.group(4))}{quote}"
+        if not _looks_like_account(match.group("val")):
+            return match.group(0)
+        return f"{match.group('head')}{mask_account(match.group('val'))}{match.group('tail')}"
 
     return _ACCOUNT_TEXT_RE.sub(_replace, text)
 
 
-def redact_text(text: Any, secrets: Sequence[str] | None = None) -> str:
-    """自由文本脱敏(报告/错误消息用):敏感键=值 + 账号键=值 + 已知 token 字面量一律替换。
+def _maybe_parse_json(text: str) -> Any:
+    """只对看起来像对象/数组的串尝试 JSON 解析;失败返回哨兵。"""
+    stripped = text.strip()
+    if not stripped or stripped[0] not in "{[":
+        return _NO_JSON
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        return _NO_JSON
 
-    与 ``sanitize`` 的区别:``sanitize`` 按结构键名脱敏,本函数处理「服务端把 token
-    回显在一句话里」的场景(如 ``撤单未成功: token=abc server busy``),以及账号被拼进
-    URL/错误文本(如 ``GET /switch?account=1234567 返回 500``)的场景。
+
+def redact_text(text: Any, secrets: Sequence[str] | None = None) -> str:
+    """自由文本脱敏(报告/错误消息用):结构化优先,文本兜底。
+
+    能整体 JSON 解析就递归按敏感键 mask(``{"account":"..."}`` / ``available`` 列表);
+    否则按「token/账号键=值」正则(支持引号与转义),最后对已知 token 字面量兜底。
     """
     if text is None:
         return ""
     out = str(text)
+    parsed = _maybe_parse_json(out)
+    if parsed is not _NO_JSON:
+        out = json.dumps(sanitize(parsed), ensure_ascii=False)
     out = _SECRET_TEXT_RE.sub(
         lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}{REDACTED}{m.group(3)}", out
     )
     out = mask_account_text(out)
-    for secret in secrets or ():
-        value = str(secret or "")
-        if len(value) >= 4:
-            out = out.replace(value, REDACTED)
+    for value in _literal_secret_values(secrets):
+        out = out.replace(value, REDACTED)
     return out
 
 
@@ -149,6 +204,25 @@ def mask_account(value: Any) -> Any:
     return "***" + text[-4:]
 
 
+def _mask_account_collection(value: Any, *, _depth: int = 0) -> Any:
+    """``available`` 类账号集合逐项打码(字符串列表/字典列表/嵌套列表都覆盖)。"""
+    if isinstance(value, Mapping):
+        return sanitize(value, _depth=_depth + 1)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items: list[Any] = []
+        for item in list(value)[:_MAX_ITEMS]:
+            if isinstance(item, Mapping):
+                items.append(sanitize(item, _depth=_depth + 1))
+            elif isinstance(item, (list, tuple, set, frozenset)):
+                items.append(_mask_account_collection(item, _depth=_depth + 1))
+            else:
+                items.append(mask_account(item))
+        if len(value) > _MAX_ITEMS:
+            return {"_count": len(value), "_items": items}
+        return items
+    return mask_account(value)
+
+
 def sanitize(value: Any, *, _depth: int = 0) -> Any:
     """递归脱敏 + 截断,输出可直接 json.dumps 的结构。"""
     if _depth > _MAX_DEPTH:
@@ -164,6 +238,8 @@ def sanitize(value: Any, *, _depth: int = 0) -> Any:
                 out[name] = REDACTED
             elif _is_account_key(name):
                 out[name] = mask_account(item)
+            elif _is_account_list_key(name):
+                out[name] = _mask_account_collection(item, _depth=_depth + 1)
             else:
                 out[name] = sanitize(item, _depth=_depth + 1)
         return out
@@ -173,7 +249,12 @@ def sanitize(value: Any, *, _depth: int = 0) -> Any:
             return {"_count": len(value), "_items": items}
         return items
     if isinstance(value, str):
-        # 字符串层兜底:账号被拼进 URL/错误文本(account=xxx)也要打码,不只按字典键名。
+        # 结构化优先:字符串里是 JSON 对象/数组时先解析,再按敏感键递归 mask
+        # (覆盖服务端把 `{"account":"..."}` / `available` 列表塞进 body 字符串的情形)。
+        parsed = _maybe_parse_json(value)
+        if parsed is not _NO_JSON:
+            return sanitize(parsed, _depth=_depth + 1)
+        # 文本兜底:账号被拼进 URL/错误文本(account=xxx / 引号 / 转义)也要打码。
         text = mask_account_text(value)
         return text if len(text) <= _MAX_STR else text[:_MAX_STR] + "…(truncated)"
     if isinstance(value, (bool, int)):
@@ -322,10 +403,10 @@ class BrokerIOLogger:
                 record.setdefault(str(key), sanitize(value))
         line = json.dumps(record, ensure_ascii=False) + "\n"
         # 字面量兜底:即使 token 被服务端原样回显在自由文本里,也不落盘。
-        for secret in secrets or ():
-            text = str(secret or "")
-            if len(text) >= 4:
-                line = line.replace(text, REDACTED)
+        # 纯数字短值(4-5 位账号)不做全文替换,防止把价格等数字改成非法 JSON;
+        # 这类短账号已由结构化键掩码/文本账号形态兜底。
+        for text in _literal_secret_values(secrets):
+            line = line.replace(text, REDACTED)
         path = self.path_for(now)
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
