@@ -5,7 +5,7 @@
 职责(PRD §6.6 判断条件链 A/B/C/C2/D 机械实现):
     --stage place    09:15  读 nextday_plan → 风控 → broker.buy(限价=昨收,整手) → submitted/filled
     --stage confirm  09:26  查 today_entrusts/today_trades → decision A/B → filled 或保持 submitted
-    --stage tail     14:55  decision C/C2:未成交→撤单→market_buy 兜底 → tailback/failed;
+    --stage tail     14:57  decision C/C2:未成交→撤单→market_buy 兜底 → tailback/failed;
                             风控拒单先撤原委托,撤单失败 → cancel_failed(待对账)
     --stage summary  15:05  汇总 done/failed + 熔断记账
     --stage sell     D+10   到期市价卖出骨架(本批仅 mock);到期未成交次日继续卖
@@ -822,7 +822,7 @@ def stage_confirm(args, config, today, doc, plan, broker, prices, *, write: bool
             if planned and amount < planned:
                 log(f"[decision A] {etf} 部分成交 amount={amount}/{planned} avg_price={avg} → 等尾盘兜底")
                 if write:
-                    _mark_step(doc, step2, "partial_filled", note="confirm: 部分成交,待 14:55 兜底",
+                    _mark_step(doc, step2, "partial_filled", note="confirm: 部分成交,待 14:57 兜底",
                                price=avg, shares=amount, stage="confirm")
                     updated += 1
                 continue
@@ -997,9 +997,9 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
                 log(f"[decision C2] **撤单失败** {cancel_detail} → cancel_failed(待 3b 对账);"
                     f"不继续市价兜底")
                 _mark_step(doc, active, "cancel_failed",
-                           note=f"14:55 撤单失败: {cancel_detail}(待对账)", stage="tail")
+                           note=f"14:57 撤单失败: {cancel_detail}(待对账)", stage="tail")
                 _alert(args, "tail_failed", etf=etf,
-                       detail=f"tail 14:55 撤单失败: {cancel_detail}(待对账); 未继续市价兜底")
+                       detail=f"tail 14:57 撤单失败: {cancel_detail}(待对账); 未继续市价兜底")
                 if step3 is not None and step3 is not active and step3.get("status") == "pending":
                     _mark_step(doc, step3, "skipped",
                                note=f"尾盘兜底撤单失败: {cancel_detail}(待对账)", stage="tail")
@@ -1038,18 +1038,18 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             if last_order is not None and remaining <= 0:
                 target = "tailback"
                 avg = round(total_value / total_shares, 4) if total_shares else last_order.filled_price
-                _mark_step(doc, active, "cancelled", note="14:55 撤单成功", stage="tail")
+                _mark_step(doc, active, "cancelled", note="14:57 撤单成功", stage="tail")
                 _mark_step(doc, active, target, note="尾盘市价兜底成交",
                            price=avg, shares=total_shares, stage="tail")
                 if step3 is not None and step3 is not active:
-                    _mark_step(doc, step3, "submitted", note="14:55 尾盘兜底", stage="tail")
+                    _mark_step(doc, step3, "submitted", note="14:57 尾盘兜底", stage="tail")
                     _mark_step(doc, step3, "cancelled", note="撤单成功", stage="tail")
                     _mark_step(doc, step3, target, note="尾盘市价兜底成交",
                                price=avg, shares=total_shares, stage="tail")
             else:
                 reason = failed_reason or f"市价兜底未完成: 剩余 {remaining} 份"
                 log(f"[decision C2] {reason} → failed")
-                _mark_step(doc, active, "cancelled", note="14:55 撤单成功", stage="tail")
+                _mark_step(doc, active, "cancelled", note="14:57 撤单成功", stage="tail")
                 _mark_step(doc, active, "failed", note=reason, stage="tail")
                 _alert(args, "tail_failed", etf=etf, detail=f"tail 市价兜底失败: {reason}")
             updated += 1

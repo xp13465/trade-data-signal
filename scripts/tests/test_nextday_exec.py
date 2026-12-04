@@ -806,7 +806,7 @@ def test_tail_normal_cancel_failure_marks_cancel_failed_no_fallback(tmp_path, ca
     assert "撤单失败" in out and "cancel_failed" in out and "不继续市价兜底" in out
     st = env.step(1)
     assert st["status"] == "cancel_failed"
-    assert "14:55 撤单失败" in st["remark"] and "撤单通道异常" in st["remark"]
+    assert "14:57 撤单失败" in st["remark"] and "撤单通道异常" in st["remark"]
     assert env.step(3)["status"] == "skipped"
     # 没有市价兜底单;券商侧原委托仍 submitted(孤儿单如实保留,待 3b 对账)
     assert _order_count(env) == 1
