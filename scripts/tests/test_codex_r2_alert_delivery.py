@@ -189,7 +189,10 @@ class Upload:
         constants(tree, {"_A_CLASS", "_TRADE_FALLBACK_OK", "_PRIVATE_ONLY_CMDS", "_READ_ONLY_CMDS"}, ns)
         load(tree, path, {"_is_production_writer", "_is_public_bucket_write", "guard_repo_default",
                           "_verify_r2_notification_handled", "cmd_verify_r2", "_upload_glob",
-                          "_file_md5", "_channel_files", "_uniform_sample", "_fmt_name_list"}, ns)
+                          "_file_md5", "_channel_files", "_uniform_sample", "_fmt_name_list",
+                          # 2026-12-04 gzip 推广批1: cmd_verify_r2 经此 helper 判定通道存储编码
+                          # (生产同源调用), 沙箱必须一并载入真实实现, 否则 NameError。
+                          "_tradesim_gzip_enabled", "_channel_gzip_enabled"}, ns)
         sb.mp.setitem(sys.modules, "notify", self.notify)
 
     def head(self, key, **kwargs):
