@@ -14581,7 +14581,7 @@ function _atPickTodayStep(todaySteps) {
   const sorted = (todaySteps || []).filter(function (s) { return (s.action || "buy") !== "sell"; })
     .slice().sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); });
   if (!sorted.length) return null;
-  const expectSeq = hm >= 1455 ? 3 : (hm >= 925 ? 2 : 1); // <09:15→seq1; 09:15-09:25→seq1; 09:25-14:55→seq2; ≥14:55→seq3
+  const expectSeq = hm >= 1457 ? 3 : (hm >= 925 ? 2 : 1); // <09:15→seq1; 09:15-09:25→seq1; 09:25-14:57→seq2; ≥14:57→seq3
   for (let i = 0; i < sorted.length; i++) {
     const s = sorted[i];
     if ((s.seq || 0) < expectSeq) continue;
@@ -14636,8 +14636,8 @@ function _atTimeHint(stepsByDate, cur) {
   const hm = _atHM();
   if (hm < 915) return "等待 09:15 挂单";
   if (hm < 925) return "09:15-09:25 挂单可操作";
-  if (hm < 1455) return "09:25 竞价判定";
-  return "14:55 尾盘兜底";
+  if (hm < 1457) return "09:25 竞价判定";
+  return "14:57 尾盘兜底";
 }
 // 当日买行为是否全部已操作/已落定(主表摘要同步「已操作(手动)」)
 function _atDayAllMarked(steps) {

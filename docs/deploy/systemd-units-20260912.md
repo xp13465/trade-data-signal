@@ -18,6 +18,7 @@
 > - **历史链(逐项,含 commit 可反查)**:`2026-09-12` 首版 = **35 周期 + 1 backup_db = 36 timer**(`6f7e5b13a`);`2026-09-14` 新增 `trade-lof-track-index`(§2.6-1)→ **36 周期**(`9993cfba5`);`2026-09-17` #45 补 `trade-nextday-gap-check`(§2.14-1)→ **37 周期**(`fd6d5c78d`);`2026-10-03` P0-1 新增 `trade-check-monitor-heartbeat`(§2.36)→ **38 周期**;`2026-10-05` #160 新增 `trade-r2-consistency`(§2.37,§22 一致性巡检)→ **39 周期 = 40 timer**;`2026-10-05` #191 新增 `trade-cloud-unit-patrol`(§2.38,云上 unit 直连巡检)→ **40 周期 = 41 timer**;`2026-10-16` #264 新增 `trade-alert-weekly-review`(§2.39,告警周度 review 挂载)→ **41 周期 = 42 timer** ✓。
 > - **云上 mtime 交叉验证(独立第二源)**:42 个 `trade-*.timer` 中 34 个 mtime 停在 `2026-09-14`(= 迁移批 36 减去之后被改过的 `trade-update-all`(10-04 周日错峰)与 `trade-nextday-plan`(09-17));其余 8 个 = 6 新增(lof-track-index 09-15 / nextday-gap-check 09-17 / check-monitor-heartbeat 10-03 / r2-consistency 10-05 / cloud-unit-patrol 10-05 / alert-weekly-review 10-16)+ 2 修改。34 + 8 = 42,与**全文 42 对**(§2 区内物理 38 对,`### 2.37`/`### 2.38`/`### 2.39` 三对物理落在 §6、`trade-backup-db` 对落在 §4;= 41 周期 + 1 backup_db)、`gen_systemd_units.py --check` 的 84 单元(42 timer + 42 service)三源一致。
 > - **旧数字差异(§0「37」/§1.4「32」/§1.7「36」)**:三者均按当时点数、未随后续新增重算——「37」= 迁移批基线经 #45 后的中途值;「32」= 37 − 5(当时 append 例外 shell 型数);「36」= 阶段4b 统一环境变量时的 service 数。本次统一重算:**§0 = 41 周期**(= 42 − 1 backup_db)、**§1.4(其余不 append)= 33**(全 42 service 分区:7 个 shell 型 + 2 个 python heredoc 型 + 其余 **33** = 42 ✓;注意分区对象是**全部 42 个 service**而非 41 周期,故不能拿「41 − 7」推)、**§1.7 = 42**(全 service 均注入三 env,实测)。
+> - **2026-12-04 更新(F0,补登记执行器/对账/到期提醒 10 unit)**:§2.45 新增模板 service `trade-nextday-exec@.service` + 5 个 stage timer(place 09:15 / confirm 09:45 / tail 14:57 / sell 14:58 / summary 15:05)+ `trade-sell-due-reminder.service/.timer`(14:50)+ `trade-sim-reconcile.service/.timer`(23:05);`gen_systemd_units.py --check` 现 **109 unit = 51 service + 58 timer**。全属云上专属、故意不入 UNIT_REGISTRY,同样**不在** `schedule_monitor`/`ops_monitor` 的 47 个任务覆盖内;勿把「109 unit 已登记」误读为「109 个都在任务级巡检覆盖 100%」。
 > - **2026-11-28 更新(P1,补登记云上专属 sim-trade 模板族)**:§2.44 新增 1 个模板 service(`trade-sim-trade@.service`)+ 4 个实例 timer(buy-fill 09:50 / sell-order 14:55 / signal 22:45 / settle 22:50),`gen_systemd_units.py --check` 现 **99 unit = 48 service + 51 timer**;此前「84 单元 / 42 timer」为 2026-10-16 时点锚,按历史保留可反查(本段不追改,新增只追加)。
 > - **覆盖边界声明(S5)**:上述 5 个云上专属 sim-trade unit **不在** `schedule_monitor` / `ops_monitor` 的 47 个任务覆盖内(`ops_monitor.UNIT_RE` 只认不带 `@` 的 `trade-*.service`,模板实例名不匹配);它们只由 systemd 层(失败态/journal)与云上 `trade-cloud-unit-patrol` 兜底,勿把「99 unit 已登记」误读为「99 个都在任务级巡检覆盖 100%」。
 
@@ -1847,8 +1848,8 @@ TimeoutStartSec=900
 > 采集/推送契约见 `ops/monitoring/contract.md`。此节 ini 是 canonical 唯一源;
 > `gen_systemd_units.py` 从本文件生成,`ops/monitoring/install/` 两份安装副本由
 > `scripts/tests/test_ops_monitor_registry.py` 逐字节校验,修改任一侧必须同步另一侧。
-> 当前源码共 **99 unit = 48 service + 51 timer**(含 §2.44 云上专属 sim-trade 模板族
-> 1 service + 4 timer;其中 47 对为业务/基础 unit);登记表保留原 44 条并新增 `ops_monitor`,
+> 当前源码共 **109 unit = 51 service + 58 timer**(含 §2.44 云上专属 sim-trade 模板族
+> 1 service + 4 timer、§2.45 执行器/对账/到期提醒 3 service + 7 timer;其中 47 对为业务/基础 unit);登记表保留原 44 条并新增 `ops_monitor`,
 > include=True,共 44 条业务+基础统计行(2026-11-17 相位拆分再增 `fof_nav_backfill`,
 > 2026-11-21 再增 `simtrade_export`,见 §2.43),原 3 条自监控不变。
 > 旧章节的迁移数量为历史记录。
@@ -2077,6 +2078,165 @@ Unit=trade-sim-trade@signal.service
 [Install]
 WantedBy=timers.target
 ```
+### 2.45 执行器/对账/到期提醒(2026-12-04 00:00 安装,3 service + 7 timer)
+
+> 2026-12-04 补登记(F0:云上 12-04 00:00 新装 10 个 unit,但文档生成源/快照/登记模块都没收录,
+> ops_monitor `monitor:unit-registration` 与 cloud-unit-patrol 持续报 extra 漂移)。执行器模板由 `%i`
+> 实例化为 place/confirm/tail/sell/summary 五个 stage;`AUTO_EXEC=false`(data/auto_exec.json),
+> 7 个 service 均未启用,只 enable timer。全部只读登记云上实测内容(2026-12-04 `systemctl cat`)。
+
+`trade-nextday-exec@.service`:
+```ini
+[Unit]
+Description=Nextday auto-trade executor (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+Environment=SIM_TRADE_ENABLED=1
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
+TimeoutStartSec=600
+```
+
+`trade-nextday-exec@place.timer`:
+```ini
+[Unit]
+Description=09:15 挂单(限价=昨收)
+[Timer]
+Unit=trade-nextday-exec@place.service
+OnCalendar=Mon-Fri 09:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
+`trade-nextday-exec@confirm.timer`:
+```ini
+[Unit]
+Description=09:45 成交确认 + 昨日 submitted 持仓对账
+[Timer]
+Unit=trade-nextday-exec@confirm.service
+OnCalendar=Mon-Fri 09:45 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
+`trade-nextday-exec@tail.timer`:
+```ini
+[Unit]
+Description=14:57 尾盘兜底(撤单+市价)
+[Timer]
+Unit=trade-nextday-exec@tail.service
+OnCalendar=Mon-Fri 14:57 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
+`trade-nextday-exec@sell.timer`:
+```ini
+[Unit]
+Description=14:58 D+10 到期市价卖出(tail 之后 1 分钟,避让同一 steps 写锁)
+[Timer]
+Unit=trade-nextday-exec@sell.service
+OnCalendar=Mon-Fri 14:58 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
+`trade-nextday-exec@summary.timer`:
+```ini
+[Unit]
+Description=15:05 当日汇总 + 熔断记账
+[Timer]
+Unit=trade-nextday-exec@summary.service
+OnCalendar=Mon-Fri 15:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
+`trade-sell-due-reminder.service`:
+```ini
+[Unit]
+Description=D+10 到期卖出提醒
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sell_due_reminder.py
+TimeoutStartSec=120
+```
+
+`trade-sell-due-reminder.timer`:
+```ini
+[Unit]
+Description=14:50 到期卖出提醒
+[Timer]
+Unit=trade-sell-due-reminder.service
+OnCalendar=Mon-Fri 14:50 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
+`trade-sim-reconcile.service`:
+```ini
+[Unit]
+Description=Sim trade ledger reconciliation (mock, daily)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_reconcile.py --date $(date +%%Y%%m%%d) --force'
+TimeoutStartSec=600
+```
+
+`trade-sim-reconcile.timer`:
+```ini
+[Unit]
+Description=23:05 模拟交易账本与券商回报对账(mock)
+[Timer]
+Unit=trade-sim-reconcile.service
+OnCalendar=Mon-Fri 23:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+```
+
 ## 7. 落地注意事项(stage4 用)
 
 1. **只生成配置,不 enable/start**:本文件是配置落档;`systemctl daemon-reload && systemctl enable --now trade-<name>.timer` 由阶段4 执行。

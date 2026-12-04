@@ -147,7 +147,7 @@ cancel_rejected / entrust_not_found / broker_rejected`(券商原始错误码若�
 
 撮合规则(简化但确定):
 1. 限价买:`O <= 限价` → 按 O 成交(decision A);否则 `L <= 限价` → 按限价成交(decision B);
-   否则 `submitted`,等 `market_buy` 按 14:55 价兜底(decision C)。
+   否则 `submitted`,等 `market_buy` 按 14:57 价兜底(decision C)。
 2. 市价买卖:按 `tail_price` 成交。
 3. 涨停(`limit_up_price`/`buy_rejected`)拒买;委托金额 > 可用资金拒单;持仓不足拒卖 ——
    三者都是**业务拒绝**:落一条 `status=rejected` 的委托并返回 `OrderResult(rejected, reject_reason=...)`,
@@ -233,7 +233,7 @@ EXECUTOR=real   python3 -m scripts.broker --check-executor   # 缺配置 exit 2,
 9. **灰度与回滚**:先 100 股最小单;`AUTO_EXEC_ON=false` 可一键退回「只生成计划不执行」;
    `--cancel-all`(GET)可用;回滚步骤写进值班手册。
 10. **风控前置**:执行器必须先过 `scripts/exec_risk.py`(批 3),本层不代替风控。
-11. **时点**:真实下单只在约定时点(09:15-09:25 / 14:55 / 到期卖出)执行,守 §14 生产时点。
+11. **时点**:真实下单只在约定时点(09:15-09:25 / 14:57 / 到期卖出)执行,守 §14 生产时点。
 
 ## 8. 测试与证据
 

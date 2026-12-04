@@ -1425,3 +1425,125 @@ Unit=trade-ops-monitor.service
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-nextday-exec@.service
+[Unit]
+Description=Nextday auto-trade executor (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+Environment=SIM_TRADE_ENABLED=1
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
+TimeoutStartSec=600
+@@@FILE:trade-nextday-exec@place.timer
+[Unit]
+Description=09:15 挂单(限价=昨收)
+[Timer]
+Unit=trade-nextday-exec@place.service
+OnCalendar=Mon-Fri 09:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@confirm.timer
+[Unit]
+Description=09:45 成交确认 + 昨日 submitted 持仓对账
+[Timer]
+Unit=trade-nextday-exec@confirm.service
+OnCalendar=Mon-Fri 09:45 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@tail.timer
+[Unit]
+Description=14:57 尾盘兜底(撤单+市价)
+[Timer]
+Unit=trade-nextday-exec@tail.service
+OnCalendar=Mon-Fri 14:57 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@sell.timer
+[Unit]
+Description=14:58 D+10 到期市价卖出(tail 之后 1 分钟,避让同一 steps 写锁)
+[Timer]
+Unit=trade-nextday-exec@sell.service
+OnCalendar=Mon-Fri 14:58 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@summary.timer
+[Unit]
+Description=15:05 当日汇总 + 熔断记账
+[Timer]
+Unit=trade-nextday-exec@summary.service
+OnCalendar=Mon-Fri 15:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sell-due-reminder.service
+[Unit]
+Description=D+10 到期卖出提醒
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sell_due_reminder.py
+TimeoutStartSec=120
+@@@FILE:trade-sell-due-reminder.timer
+[Unit]
+Description=14:50 到期卖出提醒
+[Timer]
+Unit=trade-sell-due-reminder.service
+OnCalendar=Mon-Fri 14:50 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sim-reconcile.service
+[Unit]
+Description=Sim trade ledger reconciliation (mock, daily)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_reconcile.py --date $(date +%%Y%%m%%d) --force'
+TimeoutStartSec=600
+@@@FILE:trade-sim-reconcile.timer
+[Unit]
+Description=23:05 模拟交易账本与券商回报对账(mock)
+[Timer]
+Unit=trade-sim-reconcile.service
+OnCalendar=Mon-Fri 23:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target

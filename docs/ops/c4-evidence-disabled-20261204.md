@@ -29,7 +29,9 @@
   `OPS_DELIVERY_EVIDENCE_ENABLED=1` 未动。
 - 注意:仓内快照 `docs/deploy/systemd-units-cloud-snapshot.txt:52` 的 `trade-backup-db.service` 段
   没有该 `Environment=` 行(它走 `EnvironmentFile=/home/ubuntu/code/trade-data/.env`),
-  因此实际生效来源可能是 `.env` 或云上 drop-in;回滚前先按 §4 第 1 步核实,别按快照反推。
+  实际生效来源是云上 drop-in `/etc/systemd/system/trade-backup-db.service.d/ops-evidence.conf`;
+  审查已核实当前 `.env` 中**无** `OPS_DELIVERY_EVIDENCE_ENABLED` 键。回滚必须对准 drop-in,
+  不要覆盖主 unit 文件。
 
 ## 4. 回滚
 
@@ -41,16 +43,18 @@ sudo systemctl show trade-backup-db.service -p Environment
 #    并确认备份目录内容
 ls -l /home/ubuntu/ops-rollback-20261204/
 
-# 2) 用备份副本恢复(具体文件名以第 1 步 ls 结果为准)
-sudo cp /home/ubuntu/ops-rollback-20261204/<原文件名> /etc/systemd/system/trade-backup-db.service
+# 2) 用备份副本恢复 drop-in(不要覆盖主 unit 文件 trade-backup-db.service)
+sudo cp /home/ubuntu/ops-rollback-20261204/backup-db-ops-evidence.conf.orig \
+  /etc/systemd/system/trade-backup-db.service.d/ops-evidence.conf
 sudo systemctl daemon-reload
 
 # 3) 复核生效值已回到 1
 sudo systemctl show trade-backup-db.service -p Environment
 ```
 
-> 若第 1 步显示该值来自 `.env` 而非 unit 文件,则改 `.env` 对应行后再 `daemon-reload`,
-> 不要覆盖 unit 文件造成两份来源并存。
+> 审查已核实当前 `.env` **无** `OPS_DELIVERY_EVIDENCE_ENABLED` 键,实际来源就是上述 drop-in。
+> 若日后 `.env` 新增该键,则改 `.env` 对应行后再 `daemon-reload`,不要覆盖 unit/drop-in
+> 造成两份来源并存。
 
 ## 5. 验证
 

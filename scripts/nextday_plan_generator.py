@@ -318,7 +318,7 @@ def _shares_planned(amount: float, price: float) -> int:
     return int(amount / price / 100) * 100
 
 
-# 标准行为序号集(PRD §6.2 时间线): 1=09:15挂单 2=09:25竞价判定 3=14:55尾盘兜底 5=D+10卖出
+# 标准行为序号集(PRD §6.2 时间线): 1=09:15挂单 2=09:25竞价判定 3=14:57尾盘兜底 5=D+10卖出
 STANDARD_SEQS = (1, 2, 3, 5)
 
 
@@ -326,7 +326,7 @@ def _build_steps_for_plan(p, now: str, sell_date: str) -> list[dict]:
     """某计划条目的完整行为链(PRD §6.2 时间线, 用户「兜底买入步骤什么时候显示」诉求的产物)。
 
     seq1 09:15 挂单(昨收限价单) / seq2 09:25 竞价判定(低开按开盘价成交, 高开等回落) /
-    seq3 14:55 尾盘兜底(未成交撤单改市价) / seq5 D+10 卖出(A 模式持有 10 个交易日到期, 独立行)。
+    seq3 14:57 尾盘兜底(未成交撤单改市价) / seq5 D+10 卖出(A 模式持有 10 个交易日到期, 独立行)。
     全部 status=pending 待执行, 由前端按时钟推进展示(干跑阶段不写回执行状态)。
     seq1 trigger_note 附带「竞价档」可选操作提示(2026-09-22 用户拍板: 加提示, 默认档不变):
     默认档 = 9:15 按昨收价挂限价买单(金额/份数以 trigger_note 拼出的真实数字为准);
@@ -357,23 +357,23 @@ def _build_steps_for_plan(p, now: str, sell_date: str) -> list[dict]:
     seq1 = dict(base, **{
         "seq": 1, "time_slot": "09:15", "action": "buy", "order_price": price,
         "expected_range": f"低开按开盘价成交; 高开等回落至 {price} 或尾盘兜底",
-        "decision": f"9:25 集合竞价: O ≤ {price}? 是→按O成交; 否→高开等回落触及 {price}; 14:55 仍未触及→撤单市价兜底",
+        "decision": f"9:25 集合竞价: O ≤ {price}? 是→按O成交; 否→高开等回落触及 {price}; 14:57 仍未触及→撤单市价兜底",
         "trigger_note": f"默认档: 9:15 按昨收价 {price} 元挂限价买单 {shares} 份(金额 {amount} 元), 9:25 集合竞价撮合(干跑阶段只生成计划, 不真实下单)。竞价档(可选): 9:15-9:25 改挂 {bid_price} 元高价限价单(仍买 {shares} 份 / {amount} 元), 集合竞价统一按开盘价成交, 历史比默认档多赚 +2,254 元(+1.44%)。两档只在「高开」时有区别(低开都按开盘价成交), 默认档不用改。",
     })
     seq2 = dict(base, **{
         "seq": 2, "time_slot": "09:25", "action": "buy", "order_price": price,
         "expected_range": f"开盘 O ≤ 昨收 {price} → 按 O 成交; 高开 → 等回落触及 {price} 或尾盘兜底",
-        "decision": f"decision A: 开盘 O ≤ 昨收 {price}? 是→按 O 成交(更低更优); 否→高开等回落触及 {price}, 14:55 未触及→撤单市价兜底",
+        "decision": f"decision A: 开盘 O ≤ 昨收 {price}? 是→按 O 成交(更低更优); 否→高开等回落触及 {price}, 14:57 未触及→撤单市价兜底",
         "trigger_note": "9:25 集合竞价撮合判定: 开盘价 ≤ 昨收即按开盘价成交; 高开则限价单挂盘面等回落触价自动成交",
     })
     seq3 = dict(base, **{
-        "seq": 3, "time_slot": "14:55", "action": "buy", "order_price": price,
-        "expected_range": f"14:55 仍未触及 {price} → 撤单改市价兜底买入(保证今日资金投出)",
-        "decision": f"decision C: 已成交? 是→无事; 否→14:55 撤未成交单改市价买入(挂昨收+尾盘兜底为默认档, PRD §4.4)",
+        "seq": 3, "time_slot": "14:57", "action": "buy", "order_price": price,
+        "expected_range": f"14:57 仍未触及 {price} → 撤单改市价兜底买入(保证今日资金投出)",
+        "decision": f"decision C: 已成交? 是→无事; 否→14:57 撤未成交单改市价买入(挂昨收+尾盘兜底为默认档, PRD §4.4)",
         "trigger_note": "尾盘兜底: 日内未回落触及挂单价, 撤未成交限价单, 改按当时市价买入保证今日投出资金",
     })
     seq5 = dict(base, **{
-        "seq": 5, "time_slot": f"D+10 14:55", "action": "sell", "order_price": None,
+        "seq": 5, "time_slot": f"D+10 14:58", "action": "sell", "order_price": None,
         "sell_date": sell_date,  # 结构化键(YYYYMMDD): 前端 _atFindSellDue 按 today>=sell_date 判卖出到期, 防 D+1 提前叫卖
         "expected_range": f"第 10 个交易日({sell_date})收盘市价卖出 {share_str} 份",
         "decision": f"decision D: 到 A 模式到期日(D+10, {sell_date})? 是→市价卖出全部份额; Phase1 提醒手动 / Phase2 自动",

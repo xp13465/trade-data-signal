@@ -7,12 +7,12 @@
 | 组件 | 状态 | 入口 / 证据 |
 |---|---|---|
 | 次日计划生成器 | 已实现(生产 22:30 timer) | `scripts/nextday_plan_generator.py`;`--k` 默认 1(K>1 实验档) |
-| 自动执行器(place/confirm/tail/summary/sell) | 已实现,**timer 未安装** | `scripts/nextday_exec.py`;单元样本 `executor-systemd-sample.md` |
+| 自动执行器(place/confirm/tail/summary/sell) | 已实现,**已安装(5 stage timer + 到期提醒 + mock 对账 = 7 timer,2026-12-04 00:00;AUTO_EXEC=false,service 未启用)**;12-03 前为未安装 | `scripts/nextday_exec.py`;单元实况 `executor-systemd-sample.md` §0.0 |
 | 券商适配层 | 已实现契约 + 真实客户端代码,**未接真实券商** | `scripts/broker/base.py` / `easytrader_client.py`;`broker-adapter-contract.md` |
 | Mock 券商 | 已实现(确定性场景矩阵) | `scripts/broker/mock_client.py`;`scripts/broker/scenarios.json` |
-| 对账(reconcile) | 已实现,**未接真实券商/timer** | `scripts/nextday_reconcile.py`;`exec-reconcile-compliance-ops.md` |
+| 对账(reconcile) | 已实现,**mock timer 已安装(23:05),未接真实券商** | `scripts/nextday_reconcile.py`;`exec-reconcile-compliance-ops.md` |
 | 执行合规(compliance) | 已实现(代码侧护栏),**未接真实券商** | `scripts/exec_compliance.py`;`exec-reconcile-compliance-ops.md` |
-| 执行器 timer | **仅样本,未安装** | `executor-systemd-sample.md` |
+| 执行器/提醒/对账 timer | **已安装 7 个(2026-12-04 00:00;service 未启用)** | `executor-systemd-sample.md` §0.0 |
 | mock 5 日全链演练 | 已完成(真实历史日回放) | `exec-dryrun-report.md`;`docs/auto-trade/scripts/exec_dryrun_5d.py` |
 | trace_id 全链贯穿 | 已合 main | `cb34d4c44`(决策→触发→券商 IO→委托→成交→对账) |
 | 批 7b 遗留收口 | 已完成 | `780c0729b`(配置 0600/filing 接启动校验/timeout 三处/本地校验 IO 行)+ `6fae7c10b`(F1 测试隔离) |
@@ -28,8 +28,8 @@
 | sim-trade-trigger-design-20261120.md | 模拟交易账本第一阶段设计(四表/三视图/append-only/四阶段 timer/页面五区块) | 2026-11-20 已实施 |
 | sim-trade-trigger-log-design-20261130.md | **触发器日志设计与实施**: 新增 `sim_trade_trigger`(5 表/10 触发器)+ `sim_trade_fill.trigger_id` 迁移(历史 NULL=legacy 不伪造)+ 四阶段 22 个状态写入点 + DB 权威/按日 JSONL 镜像 + `simtrade.json` triggers/双向关联 + admin 成交↔触发器详情 + 未来真实客户端字段占位 + 一致性闸门挂 22:55 发布脚本 | 2026-11-30 已实施(见同文件末「实施状态」) |
 | broker-adapter-contract.md | **券商适配层契约(批 2 G5-G7)**: 统一 `BrokerClient` 接口(下单/撤单/查询/持仓/资金)、错误码与 `retryable` 语义、幂等键 `client_order_id`、`EXECUTOR=sim\|real\|dryrun` 开关(real 缺配置 fail-closed)、MockBroker 10 场景矩阵 | 2026-12-03 已实施(mock 干跑);批 3b 起模拟账本 buy_fill/sell_order 也走同一适配层(见下) |
-| executor-systemd-sample.md | **执行器 / 到期提醒 systemd 单元样本(批 3b,不安装)**: 按云上真实路径(`/home/ubuntu/code/trade-data` + `trade-data-signal`)、`%i` 模板映射、5 个 stage timer(place/confirm/tail/sell/summary)+ 到期提醒;tail 14:57 / sell 14:58 避让同一 steps 写锁;`sell_cutoff` 为持久配置 | 2026-12-03 样本(未装 timer) |
-| exec-reconcile-compliance-ops.md | **次日对账 + 执行合规:设计/运维/回退(批 4 G13/G14)**: `nextday_reconcile.py` 账本↔券商回报配对(12 类 block + warn/info,公开面过滤 reconcile 行);`exec_compliance.py` 限速/撤单率防自锁/两阶段审计/报备占位;接线 `ComplianceBroker`、real prepare+报备核验;归档留存纳入 `exec_audit_*.jsonl` | 2026-12-03 已实施(未接真券商/未装 timer) |
+| executor-systemd-sample.md | **执行器 / 到期提醒 systemd 单元(批 3b 样本 + 2026-12-04 实际安装)**: 按云上真实路径(`/home/ubuntu/code/trade-data` + `trade-data-signal`)、`%i` 模板映射、5 个 stage timer(place/confirm/tail/sell/summary)+ 到期提醒;tail 14:57 / sell 14:58 避让同一 steps 写锁;`sell_cutoff` 为持久配置 | 2026-12-04 00:00 已安装 7 timer(service 未启用;12-03 为安装前样本) |
+| exec-reconcile-compliance-ops.md | **次日对账 + 执行合规:设计/运维/回退(批 4 G13/G14)**: `nextday_reconcile.py` 账本↔券商回报配对(12 类 block + warn/info,公开面过滤 reconcile 行);`exec_compliance.py` 限速/撤单率防自锁/两阶段审计/报备占位;接线 `ComplianceBroker`、real prepare+报备核验;归档留存纳入 `exec_audit_*.jsonl` | 2026-12-03 已实施(未接真券商);mock 对账 timer 2026-12-04 00:00 已装(23:05) |
 | real-switch-checklist.md | **接真实券商上线 checklist(G20)**: `check_exec_ready.py` 7 项自检(默认 mock 只读、绝不构造真实客户端、零写入)、真切人工动作、回退(总开关 off > 一键全撤 > 合规 reset) | 2026-12-03 建立 |
 | exec-dryrun-report.md | **mock 5 日全链演练报告(G19)**: 5 个真实历史日(涨停/高开回落/高开不回落/低开/部分成交)逐日 place→confirm→tail→sell→summary;成交价与 etf_daily 复核、步骤一致性、summary 对账;零生产写入 | 2026-12-03 已完成(5/5 PASS) |
 | real-client-connect-test.md | **接入当天操作手册(批 7)**: 只填 `base_url` + `token` 环境变量,`check_exec_integration.py` 一条命令只读自测(`--allow-order` 才下 100 股保护价限价单并撤单);IO 日志 `exec_broker_io_YYYYMM.jsonl` 脱敏/trace 串联;失败处置与回滚;能覆盖/不能覆盖边界 | 2026-12-03 建立(未真实外网,本地桩验证) |

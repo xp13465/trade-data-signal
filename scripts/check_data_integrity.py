@@ -2538,7 +2538,7 @@ def check_nextday_plan(data_dir: Path) -> CheckResult:
                 if f not in st:
                     return _fail(name, f"auto_trade_steps.json steps[{i}] 缺字段: {f}")
         # reviewer P2 ⑥(2026-09-12): seq 链完整性 — 每个有买入计划的执行日须覆盖
-        # 标准行为链 seq1(09:15挂单)/seq2(09:25竞价)/seq3(14:55兜底)/seq5(D+10卖出)。
+        # 标准行为链 seq1(09:15挂单)/seq2(09:25竞价)/seq3(14:57兜底)/seq5(D+10卖出)。
         # 缺任一环 = 前端时间线推进断链(如只有 seq1 无 seq2/3 = 只有挂单提示没有后续判定),
         # 生成器回填历史持仓时"只有 seq1 老行"是预期中间态(迁移补行会补全), 但当前产物不完整仍 FAIL。
         by_day = {}

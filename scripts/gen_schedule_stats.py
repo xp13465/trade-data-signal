@@ -362,19 +362,31 @@ def _mk_registry():
 
 UNIT_REGISTRY = _mk_registry()
 
-# 云上专属 unit 族(2026-11-28 告警风暴 RCA P1): 模板 service + 4 个实例 timer。
-# 这 5 个 unit 只在云上 systemd 存在, 由 sim_trade_trigger.py 的 %i 实例化驱动;
-# 它们没有「固定时点 → 单行任务」的一一映射(模板含 @, 4 个 timer 都指向同一模板的不同实例),
-# 不能塞进 UNIT_REGISTRY(ops_monitor.UNIT_RE 只认 trade-*.service 且每个 row 要独立 task/时点),
+# 云上专属 unit 族: 2026-11-28 告警风暴 RCA P1(模板 service + 4 个实例 timer) +
+# 2026-12-04 F0(执行器/对账/到期提醒 10 个 unit, 云上 12-04 00:00 安装)。
+# 这些 unit 只在云上 systemd 存在, 模板由 %i 实例化驱动, 没有「固定时点 → 单行任务」
+# 的一一映射(模板含 @, 多个 timer 指向同一模板的不同实例),不能塞进 UNIT_REGISTRY
+# (ops_monitor.UNIT_RE 只认 trade-*.service 且每个 row 要独立 task/时点),
 # 否则执行统计/覆盖数/自监控口径全被污染。但它们必须与「文档生成源 + 云上快照」同批登记,
 # 否则会发生 #309/#310 同类静默漂移(巡检看不见云上多出来的 unit)。
-# 消费方: check_unit_registry_drift(并入 .service 集做对称差) / ops_schedule_contract(从日程合同剔除)。
+# 消费方: check_unit_registry_drift(并入 .service 集做对称差) / ops_schedule_contract(从日程合同剔除) /
+#         ops_monitor.load_cloud_managed_units(并入 allowed, 消 extra 误报)。
 CLOUD_MANAGED_UNITS = [
     "trade-sim-trade@.service",
     "trade-sim-trade-buy-fill.timer",
     "trade-sim-trade-sell-order.timer",
     "trade-sim-trade-settle.timer",
     "trade-sim-trade-signal.timer",
+    "trade-nextday-exec@.service",
+    "trade-nextday-exec@place.timer",
+    "trade-nextday-exec@confirm.timer",
+    "trade-nextday-exec@tail.timer",
+    "trade-nextday-exec@sell.timer",
+    "trade-nextday-exec@summary.timer",
+    "trade-sell-due-reminder.service",
+    "trade-sell-due-reminder.timer",
+    "trade-sim-reconcile.service",
+    "trade-sim-reconcile.timer",
 ]
 
 # 日志侧可解析的任务(=旧 19 行: 17 TASKS + 2 EXTRA), 用于 log 口径回滚与覆盖数。

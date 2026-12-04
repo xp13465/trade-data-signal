@@ -87,7 +87,7 @@
 6. 装 timer 前核对与盘后任务时点不撞(§14:15:35/16:00/17:50/20:35/22:00 等),并跑
    `systemd-analyze verify` 逐单元校验。
 
-### 0.1 安装前检查清单(逐项打勾;本次**未安装**,仅清单)
+### 0.1 安装前检查清单(逐项打勾;2026-12-03 安装前历史,已于 2026-12-04 00:00 安装 7 timer;状态列保留当时真值,现况见 §0.0)
 
 | # | 检查项 | 命令 / 证据 | 期望 | 本次状态 |
 |---|---|---|---|---|
@@ -244,7 +244,7 @@ Persistent=false
 WantedBy=timers.target
 ```
 
-## 3. 手工安装步骤(本批不执行;ops 步骤,需主控验收后单独走)
+## 3. 手工安装步骤(2026-12-03 安装前历史,已于 2026-12-04 00:00 执行;保留供换机/重装复跑)
 
 ```bash
 # 1) 路径存在性(云上只读核对,凡不存在即停)
@@ -283,9 +283,9 @@ sudo journalctl -u trade-nextday-exec@place.service -n 50 --no-pager
 | 时点互斥 | tail 14:57 / sell 14:58(见 §1.1 时点调整说明);锁非阻塞 exit 3 已在 §1.1 说明处置 | PASS |
 | 时区 | 每个 timer `OnCalendar=... Asia/Shanghai` + `TZ=Asia/Shanghai` | PASS |
 | `sell_cutoff` | 持久配置(§0.2),不出现在 ExecStart,避免漏传 | PASS |
-| 安装 | 本批未写云上 `/etc/systemd/system`、未 daemon-reload、未 enable/start | 未执行(红线) |
+| 安装 | 2026-12-04 00:00 已写云上 `/etc/systemd/system`、daemon-reload、enable 7 timer;service 未启用 | 已执行 |
 
-## 5. 回退(安装后按此执行;本次未安装)
+## 5. 回退(安装后按此执行;2026-12-04 00:00 已安装,以下为当前有效回退步骤)
 
 ```bash
 # 1) 先关总开关(最快止血,只干跑不下单)

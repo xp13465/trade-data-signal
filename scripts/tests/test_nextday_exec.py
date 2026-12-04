@@ -33,8 +33,8 @@ def _steps(date=DATE, etf=ETF, prev_close=1.123, amount=10000, shares=8900,
     return [
         dict(base, seq=1, time_slot="09:15", action="buy", order_price=prev_close),
         dict(base, seq=2, time_slot="09:25", action="buy", order_price=prev_close),
-        dict(base, seq=3, time_slot="14:55", action="buy", order_price=prev_close),
-        dict(base, seq=5, time_slot="D+10 14:55", action="sell", order_price=None,
+        dict(base, seq=3, time_slot="14:57", action="buy", order_price=prev_close),
+        dict(base, seq=5, time_slot="D+10 14:58", action="sell", order_price=None,
              sell_date=sell_date),
     ]
 

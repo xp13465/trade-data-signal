@@ -4,7 +4,7 @@
 
 职责(PRD §6.6 判断条件链 A/B/C/C2/D 机械实现):
     --stage place    09:15  读 nextday_plan → 风控 → broker.buy(限价=昨收,整手) → submitted/filled
-    --stage confirm  09:26  查 today_entrusts/today_trades → decision A/B → filled 或保持 submitted
+    --stage confirm  09:45  查 today_entrusts/today_trades → decision A/B → filled 或保持 submitted
     --stage tail     14:57  decision C/C2:未成交→撤单→market_buy 兜底 → tailback/failed;
                             风控拒单先撤原委托,撤单失败 → cancel_failed(待对账)
     --stage summary  15:05  汇总 done/failed + 熔断记账
