@@ -13,15 +13,17 @@
 R1  执行 `.sh` 的 unit:要么 `REPO`+`GIT_REPO` 齐;要么该脚本自身 source
     `lib/repo_paths.sh` 且调用 `resolve_repo`(推导证明,FOF 两单元即此形态)。
 R2  直调 python 的 unit(ExecStart 含 `.py`):必须 `REPO`+`GIT_REPO`;否则登记例外。
-    `ExecStart=/bin/sh -c 'exec <venv-python> <脚本> ...'` 包装形态(2026-12-04 补,云上
-    `trade-sim-reconcile` 即此形),按以下严格口径剥壳(2026-12-04 返修,复审 P0):
-    - **任何** `sh|bash|dash` 带 `-c`(含 `-ec`/`-xc` 等短选项簇、`/usr/bin/env KEY=V 前缀`)都剥壳;
-      前缀只允许绝对路径 `env` + KEY=VALUE,其他包装器/额外 argv(`sh -c '...' argv0`)一律 FAIL;
-    - 内层必须是**恰好一条简单命令** `exec <绝对路径解释器> <单个脚本> [参数]`;
-      含 `; & && || | > <` 控制符/重定向、反引号、不闭合替换 ⇒ FAIL(参数内 `$(...)`/`${...}`
-      先掩掉再扫,真实 reconcile 依赖);
-    - 多个脚本参数、`exec .sh`、解释器非项目 `.venv/bin/python*`、仓内脚本不存在 ⇒ FAIL;
-    - 剥壳任何不确定形态一律 FAIL,不回落宽松 classify、不静默 PASS。
+    **shell 包装默认拒绝 + 显式例外**(2026-12-04 二轮复审后换方案;通用 shell 解析连续
+    两轮被证明可绕过,不再做通用解析):
+    - 任何 `sh|bash|dash` 带 `-c`(含 `-ec` 短选项簇)、任何 `env`/`nice` 前缀的 ExecStart
+      ⇒ 默认 FAIL,文案「shell -c 包装未登记例外」;
+    - 仅 `SHELL_C_EXCEPTIONS` 内登记的 unit 放行,且必须**整串逐字符**等于登记值
+      (允许形态:可选 `/usr/bin/env KEY=V` 前缀 + `/bin/sh -c 'exec <绝对 venv python>
+      <绝对/仓内 .py> --date $(date +%%Y%%m%%d) --force'`);改动任一字符、控制符、
+      额外命令/argv/`-c`/`-m` 一律 FAIL,并提示更新例外登记;
+    - 登记项自带理由与复审期限(当前 `trade-sim-reconcile.service`,复审 2027-06-30);
+    - 非 shell 形态照常校验:只认「绝对路径 python + .py」或「shell/.sh + .sh」,
+      其他形态(含 `/usr/bin/echo x.py`、`python -c`)一律 FAIL。
 R3  别名 env(`OPS_CODE_ROOT`/`CODE`/`TRADE_DIR`)已登记映射到「代码根=GIT_REPO」;
     用了别名却没给 canonical `GIT_REPO` ⇒ FAIL(先登记、后改名,不一把梭)。
 R4  恒在自检(防 §18 L49 空转):每次运行都喂一个内嵌标准坏样本,必须判 FAIL;
@@ -77,54 +79,84 @@ Type=oneshot
 ExecStart=/usr/bin/python3 /home/ubuntu/code/trade-data-signal/scripts/ops_monitor.py --once
 """
 
-# R4 正向样本:sh -c 'exec <venv-python> <仓内脚本>' 包装 + repo env 齐 —— 必须 PASS。
-# 若剥壳逻辑被改坏(退回「无法识别」),R4 会判审计器失效而不是静默全绿。
-SELFTEST_SHELL_C_GOOD_UNIT = """\
-[Unit]
-Description=R4 embedded sh -c wrapper good sample (must PASS)
+# ── shell 包装:默认拒绝 + 显式例外登记(2026-12-04 二轮复审后换方案)─────────────
+# 通用 shell 解析连续两轮被证明可绕过($() 内控制符、sh script.sh -c、wrapper -c/-m、
+# /tmp/env 等),因此不再做通用解析:**任何 sh|bash|dash 带 -c、或 env/nice 前缀的
+# ExecStart 一律 FAIL**,只对下表登记的 unit 做「整串精确匹配」。
+# 登记要求:unit 名 / 完整 ExecStart 原文(逐字符)/ 理由 / 复审期限;不匹配即 FAIL
+# 并提示更新本表。登记项本身在启动自检里被正则校验,写错即 exit 3。
+SHELL_C_EXCEPTIONS = {
+    "trade-sim-reconcile.service": {
+        "exec_start": (
+            "/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python "
+            "/home/ubuntu/code/trade-data/scripts/nextday_reconcile.py "
+            "--date $(date +%%Y%%m%%d) --force'"
+        ),
+        "reason": (
+            "云上 2026-12-04 00:00 安装的 mock 对账单元;--date 必须由 shell 展开"
+            "$(date +%Y%m%d),systemd ExecStart 不做命令替换"
+        ),
+        "review_until": "2027-06-30",
+    },
+}
 
-[Service]
-Type=oneshot
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python scripts/ops_monitor.py --once'
-"""
+# 登记项允许形态(只针对登记的整串,不用于通用解析):
+#   [ /usr/bin/env KEY=V ... ] /bin/sh -c 'exec <绝对 venv python> <绝对/仓内 .py>
+#   --date $(date +%%Y%%m%%d) --force'
+SHELL_C_REGISTERED_RE = re.compile(
+    r"^(?:/usr/bin/env(?:\s+[A-Za-z_][A-Za-z0-9_]*=\S+)*\s+)?"
+    r"/bin/(?:sh|bash) -c 'exec "
+    r"(?P<interp>/[A-Za-z0-9_./-]*\.venv/bin/python(?:3(?:\.\d+)?)?) "
+    r"(?P<script>(?:/|\./)?[A-Za-z0-9_./-]+\.py) "
+    r"--date \$\(date \+%%Y%%m%%d\) --force'$"
+)
 
-# R4 坏样本:sh -c 内层不是 exec(纯 shell 形态)—— 必须判 FAIL(拒绝放行)。
-SELFTEST_SHELL_C_NO_EXEC_UNIT = """\
-[Unit]
-Description=R4 embedded sh -c without exec sample (must FAIL)
+REGISTERED_EXEC_START = SHELL_C_EXCEPTIONS["trade-sim-reconcile.service"]["exec_start"]
 
-[Service]
-Type=oneshot
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-ExecStart=/bin/sh -c 'python scripts/ops_monitor.py --once'
-"""
+# R4 正向样本:登记 unit 的整串精确形态 —— 必须 PASS。
+SELFTEST_SHELL_C_GOOD_UNIT = (
+    "[Unit]\nDescription=R4 embedded registered shell -c sample (must PASS)\n\n"
+    "[Service]\nType=oneshot\n"
+    "Environment=REPO=/home/ubuntu/code/trade-data\n"
+    "Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal\n"
+    f"ExecStart={REGISTERED_EXEC_START}\n"
+)
 
-# R4 坏样本:sh -c 内层带 `&&` 第二条命令 —— 必须判 FAIL(控制符)。
-SELFTEST_SHELL_C_CHAINED_UNIT = """\
-[Unit]
-Description=R4 embedded sh -c chained command sample (must FAIL)
+# R4 坏样本:未登记 unit 的合法 sh -c —— 必须 FAIL(默认拒绝)。
+SELFTEST_SHELL_C_UNREGISTERED_UNIT = (
+    "[Unit]\nDescription=R4 embedded unregistered shell -c sample (must FAIL)\n\n"
+    "[Service]\nType=oneshot\n"
+    "Environment=REPO=/home/ubuntu/code/trade-data\n"
+    "Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal\n"
+    f"ExecStart={REGISTERED_EXEC_START}\n"
+)
 
-[Service]
-Type=oneshot
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python scripts/ops_monitor.py && rm -rf /tmp/x'
-"""
+# R4 坏样本:登记 unit 但 ExecStart 改一个字符 —— 必须 FAIL(整串精确匹配)。
+SELFTEST_SHELL_C_MUTATED_UNIT = (
+    "[Unit]\nDescription=R4 embedded mutated registered sample (must FAIL)\n\n"
+    "[Service]\nType=oneshot\n"
+    "Environment=REPO=/home/ubuntu/code/trade-data\n"
+    "Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal\n"
+    f"ExecStart={REGISTERED_EXEC_START.replace('--force', '--forc')}\n"
+)
 
-# R4 坏样本:sh -c 后挂额外 argv(`... ' sh` 或 `... ' /path/x.py`)—— 必须判 FAIL。
-SELFTEST_SHELL_C_EXTRA_ARGV_UNIT = """\
-[Unit]
-Description=R4 embedded sh -c extra argv sample (must FAIL)
+# R4 坏样本:登记 unit 但 $() 内夹控制符 —— 必须 FAIL(整串不符)。
+SELFTEST_SHELL_C_SUBST_CTRL_UNIT = (
+    "[Unit]\nDescription=R4 embedded control-op-in-substitution sample (must FAIL)\n\n"
+    "[Service]\nType=oneshot\n"
+    "Environment=REPO=/home/ubuntu/code/trade-data\n"
+    "Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal\n"
+    f"ExecStart={REGISTERED_EXEC_START.replace('$(date +%%Y%%m%%d)', '$(date +%%Y%%m%%d; rm -rf /tmp/x)')}\n"
+)
 
-[Service]
-Type=oneshot
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python scripts/ops_monitor.py' /tmp/evil.py
-"""
+# R4 坏样本:登记 unit 但换成 `sh /tmp/evil.sh -c ...` —— 必须 FAIL。
+SELFTEST_SHELL_C_SCRIPT_C_UNIT = (
+    "[Unit]\nDescription=R4 embedded shell-script-with-c sample (must FAIL)\n\n"
+    "[Service]\nType=oneshot\n"
+    "Environment=REPO=/home/ubuntu/code/trade-data\n"
+    "Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal\n"
+    "ExecStart=/bin/sh /tmp/evil.sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /tmp/x.py'\n"
+)
 
 VENV_PYTHON_RE = re.compile(r"python(3(\.\d+)?)?$")
 PY_INTERP_RE = VENV_PYTHON_RE
@@ -183,7 +215,7 @@ def classify_exec(exec_start: str) -> tuple[list[str], list[str], list[str]]:
 
     返回 (shell 脚本, python 脚本, 问题列表)。不再「扫到某个 token 以 .py/.sh 结尾就算数」
     ——旧口径下 `/usr/bin/echo x.py` 或 `sh -c '...' x.py` 都能混过(2026-12-04 返修,复审 P0)。
-    sh -c 包装必须先经 `_split_shell_c` 剥壳,不在这里处理。
+    shell 包装在 `audit_unit` 里按「默认拒绝 + 显式例外整串匹配」处理,不走到这里。
     """
     tokens = _split_exec_tokens(exec_start)
     if not tokens:
@@ -217,30 +249,7 @@ def classify_exec(exec_start: str) -> tuple[list[str], list[str], list[str]]:
 
 SHELL_NAMES = frozenset({"sh", "bash", "dash"})
 C_FLAG_RE = re.compile(r"^-[A-Za-z]*c[A-Za-z]*$")   # -c / -ec / -xc …
-ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-# shell 控制符/重定向:内层只允许一条简单命令(命令替换 $(...) / ${...} 先掩掉再扫)。
-CTRL_CHARS = ";&|<>`\n"
-
-
-def _split_shell_c(exec_start: str) -> tuple[str | None, list[str], list[str]] | None:
-    """识别「任何 shell 带 -c」形态 ⇒ (内层命令, 前缀 token, 额外 argv);非 -c 形态返回 None。
-
-    覆盖:直接 `sh|bash|dash -c`、`/usr/bin/env ... sh -c`、`-ec`/`-xc` 等短选项簇、
-    `sh -c '...' argv0`(额外 argv 由调用方判 FAIL)。不再要求恰好 3 token,也不给
-    「顶层某个 token 恰好以 .py 结尾」的旁路留口子(2026-12-04 返修,复审 P0)。
-    """
-    tokens = _split_exec_tokens(exec_start)
-    for i, tok in enumerate(tokens):
-        if Path(tok).name not in SHELL_NAMES:
-            continue
-        for j in range(i + 1, len(tokens)):
-            if C_FLAG_RE.match(tokens[j]):
-                has_inner = j + 1 < len(tokens)
-                inner = tokens[j + 1] if has_inner else None
-                extra = tokens[j + 2:] if has_inner else []
-                return inner, tokens[:i], extra
-        return None  # shell 无 -c(如 `bash script.sh`)⇒ 走原 R1 判定
-    return None
+WRAPPER_PREFIXES = frozenset({"env", "nice"})
 
 
 def _is_venv_python(tok: str) -> bool:
@@ -254,117 +263,38 @@ def _is_venv_python(tok: str) -> bool:
     )
 
 
-def _mask_substitutions(text: str) -> str | None:
-    """把 `$(...)` / `${...}` 整体替换成占位符后再扫控制符;不闭合/反引号返回 None(拒绝)。"""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "`":
-            return None
-        if ch == "$" and i + 1 < n and text[i + 1] in "({":
-            opener = text[i + 1]
-            closer = ")" if opener == "(" else "}"
-            depth = 0
-            j = i + 1
-            while j < n:
-                if text[j] == opener:
-                    depth += 1
-                elif text[j] == closer:
-                    depth -= 1
-                    if depth == 0:
-                        break
-                j += 1
-            if j >= n:
-                return None
-            out.append("_SUB_")
-            i = j + 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+def _looks_like_shell_wrapper(exec_start: str) -> str | None:
+    """返回包装类型标签(如 "shell -c" / "env 前缀"),不是包装返回 None。
 
-
-def _validate_wrapper_prefix(prefix: list[str]) -> list[str]:
-    """前缀只允许 `/usr/bin/env` + KEY=VALUE 赋值;其他包装器(nice/timeout/…)一律拒绝。"""
-    if not prefix:
-        return []
-    if Path(prefix[0]).name != "env" or not Path(prefix[0]).is_absolute():
-        return [
-            f"R3 sh -c 包装前缀不是 /usr/bin/env: {prefix[0]!r}"
-            "(其他包装器无法静态校验 ⇒ 拒绝放行)"
-        ]
-    bad = [tok for tok in prefix[1:] if not ENV_ASSIGN_RE.match(tok)]
-    if bad:
-        return ["R3 /usr/bin/env 前缀只允许 KEY=VALUE 赋值: " + ", ".join(repr(t) for t in bad)]
-    return []
-
-
-def _classify_shell_c(inner: str | None) -> tuple[list[str], list[str], list[str]]:
-    """剥 sh -c 壳后按内层命令归类,返回 (shell 脚本, python 脚本, 问题列表)。
-
-    拒绝而不静默:内层必须是「`exec` + 绝对路径解释器 + 恰好一个脚本 + 参数」这一条简单命令;
-    出现 shell 控制符/重定向、命令替换不闭合、反引号、多个脚本、`.sh` 直调或多条命令 ⇒ 判 FAIL。
+    默认拒绝面(2026-12-04 二轮复审):任何 `sh|bash|dash` 带 `-c` 类短选项簇、
+    任何 `env`/`nice` 前缀。不做通用解析 —— 只回答「是不是包装」,放过与否由
+    `SHELL_C_EXCEPTIONS` 的整串精确匹配决定。
     """
-    if inner is None:
-        return [], [], ["R3 sh -c 缺少内层命令(拒绝放行)"]
-    if not inner.strip():
-        return [], [], ["R3 sh -c 内层命令为空(拒绝放行)"]
-    masked = _mask_substitutions(inner)
-    if masked is None:
-        return [], [], [
-            f"R3 sh -c 内层命令替换形态不支持(反引号/括号不闭合,拒绝放行): {inner!r}"
-        ]
-    for ch in masked:
-        if ch in CTRL_CHARS:
-            return [], [], [
-                f"R3 sh -c 内层含 shell 控制符/重定向 {ch!r}(只允许一条简单命令,拒绝放行)"
-            ]
-    try:
-        tokens = shlex.split(inner)
-    except ValueError:
-        return [], [], [f"R3 sh -c 内层命令无法解析: {inner!r}"]
-    if not tokens or tokens[0] != "exec":
-        return [], [], [
-            "R3 sh -c 内层不是简单 `exec <命令>` 形态(嵌套 shell/控制流无法静态校验 "
-            "⇒ 拒绝放行;请改成直调或 `exec <绝对路径 venv-python> <脚本>` 包装)"
-        ]
-    cmd = tokens[1:]
-    if not cmd:
-        return [], [], ["R3 sh -c 内层 `exec` 后没有命令"]
-
-    problems: list[str] = []
-    interpreter = cmd[0]
-    scripts = [tok for tok in cmd[1:] if tok.endswith((".py", ".sh"))]
-    shells = [s for s in scripts if s.endswith(".sh")]
-    pys = [s for s in scripts if s.endswith(".py")]
-
-    if not Path(interpreter).is_absolute():
-        problems.append(f"R3 sh -c 内层解释器不是绝对路径: {interpreter!r}")
-    if interpreter.endswith((".py", ".sh")) or len(scripts) != 1:
-        problems.append(
-            f"R3 sh -c 内层不是「解释器 + 单个脚本」形态(脚本={scripts!r},拒绝放行): {inner!r}"
-        )
-    if shells:
-        problems.append(
-            f"R3 sh -c 内层不允许 exec .sh 脚本({shells!r});请直调走 R1 或改 python 入口"
-        )
-    if pys and not _is_venv_python(interpreter):
-        problems.append(
-            f"R2 sh -c 内层解释器非项目 venv python: {interpreter!r}"
-            "(期望 .../.venv/bin/python*;非 venv 解释器不保证读到 trade-data 主库/依赖)"
-        )
-    # 内层脚本存在性:只判「能解析到本仓」的路径(相对路径按仓库根);仓外云上绝对路径本地
-    # 无法验证,不误判(与 R2 只看 env 的口径一致)。
-    for script in scripts:
-        p = Path(script)
-        if p.is_absolute() and REPO_ROOT not in p.parents:
+    tokens = _split_exec_tokens(exec_start)
+    if not tokens:
+        return None
+    if Path(tokens[0]).name in WRAPPER_PREFIXES:
+        return f"{Path(tokens[0]).name} 前缀包装"
+    for i, tok in enumerate(tokens):
+        if Path(tok).name not in SHELL_NAMES:
             continue
-        if _resolve_script(script) is None:
-            problems.append(f"R3 sh -c 内层脚本不存在: {script!r}")
+        for later in tokens[i + 1:]:
+            if C_FLAG_RE.match(later):
+                return "shell -c 包装"
+    return None
 
-    return shells, pys, problems
+
+def _registered_shell_c_ok(exec_start: str) -> bool:
+    """登记项自身形态校验:必须命中窄正则,且解释器是项目 venv python。"""
+    m = SHELL_C_REGISTERED_RE.match(exec_start)
+    return bool(m) and _is_venv_python(m.group("interp"))
+
+
+def _unregistered_shell_c_problem(kind: str) -> str:
+    return (
+        f"R3 {kind}未登记例外(默认拒绝 sh|bash|dash -c 与 env/nice 前缀;"
+        "确需支持请先在 SHELL_C_EXCEPTIONS 登记 unit 名 + 完整 ExecStart 原文 + 理由 + 复审期限)"
+    )
 
 
 def _resolve_script(path: str) -> Path | None:
@@ -396,21 +326,39 @@ def audit_unit(name: str, text: str) -> UnitReport:
 
     env = parse_env(text)
     exec_start = parse_exec_start(text)
-    wrapper = _split_shell_c(exec_start)
+    registered = False
     exec_problems: list[str] = []
-    if wrapper is not None:
-        inner, prefix, extra = wrapper
-        shells, pys, wrapper_problems = _classify_shell_c(inner)
-        wrapper_problems = _validate_wrapper_prefix(prefix) + wrapper_problems
-        if extra:
-            wrapper_problems.append(
-                f"R3 sh -c 内层命令后有不属于它的额外参数(拒绝放行): {extra}"
+    if name in SHELL_C_EXCEPTIONS:
+        entry = SHELL_C_EXCEPTIONS[name]
+        if not _registered_shell_c_ok(entry["exec_start"]):
+            return UnitReport(
+                name,
+                [
+                    "R3 shell -c 例外登记自身不合规(允许形态校验失败),拒绝放行: "
+                    f"{entry['exec_start']!r}"
+                ],
+                notes,
             )
-        if wrapper_problems:
-            # 剥壳任何不确定/不安全形态一律 FAIL:不回落宽松 classify,不静默放过。
-            return UnitReport(name, wrapper_problems, notes)
-        notes.append("R3 sh -c 包装:已剥壳,按内层命令做 R1/R2 校验")
+        if exec_start != entry["exec_start"]:
+            return UnitReport(
+                name,
+                [
+                    "R3 shell -c 登记的 ExecStart 与实现不一致(整串逐字符匹配失败,拒绝放行): "
+                    f"实际={exec_start!r};请更新 SHELL_C_EXCEPTIONS"
+                    f"(复审期限 {entry['review_until']})"
+                ],
+                notes,
+            )
+        registered = True
+        match = SHELL_C_REGISTERED_RE.match(exec_start)
+        shells, pys = [], [match.group("script")]
+        notes.append(
+            f"shell -c 登记例外:{entry['reason']}(复审 {entry['review_until']})"
+        )
     else:
+        wrapper_kind = _looks_like_shell_wrapper(exec_start)
+        if wrapper_kind:
+            return UnitReport(name, [_unregistered_shell_c_problem(wrapper_kind)], notes)
         shells, pys, exec_problems = classify_exec(exec_start)
     has_repo = bool(env.get("REPO", "").strip())
     has_git = bool(env.get("GIT_REPO", "").strip())
@@ -424,7 +372,7 @@ def audit_unit(name: str, text: str) -> UnitReport:
                 f"Environment={canonical}=(先登记、后改名;或按冻结面登记例外)"
             )
 
-    if wrapper is None and exec_problems:
+    if not registered and exec_problems:
         problems.extend(exec_problems)
         return UnitReport(name, problems, notes)
 
@@ -574,43 +522,40 @@ def run_selftest(fixture_dir: Path) -> int:
                     f"ok={report.ok}, problems={report.problems})"
                 )
 
-        # 4) 变异 C:sh -c 内层不是 exec(纯 shell) ⇒ 必须 FAIL(拒绝放行,不许静默通过)
-        report = audit_unit("trade-selftest-shellc-noexec.service", SELFTEST_SHELL_C_NO_EXEC_UNIT)
-        hit_exec = any("exec" in p for p in report.problems)
-        print(f"selftest ④ 变异(sh -c 内层无 exec):{'OK' if (not report.ok and hit_exec) else 'FAIL'}")
-        if report.ok or not hit_exec:
+        # 4) 变异 C:未登记 unit 的合法 sh -c ⇒ 必须 FAIL(默认拒绝,提示登记)
+        report = audit_unit("trade-selftest-unregistered.service", SELFTEST_SHELL_C_UNREGISTERED_UNIT)
+        hit_unreg = any("未登记例外" in p for p in report.problems)
+        print(f"selftest ④ 变异(未登记 sh -c):{'OK' if (not report.ok and hit_unreg) else 'FAIL'}")
+        if report.ok or not hit_unreg:
             failures.append(
-                f"变异 C 未判红(sh -c 内层无 exec 后 ok={report.ok}, problems={report.problems})"
+                f"变异 C 未判红(未登记 sh -c 后 ok={report.ok}, problems={report.problems})"
             )
 
-        # 5) 变异 D:sh -c 内层解释器非 venv ⇒ 必须 FAIL 且点名 venv
-        mutated = SELFTEST_SHELL_C_GOOD_UNIT.replace(
-            "/home/ubuntu/code/trade-data/.venv/bin/python", "/usr/bin/python3"
-        )
-        report = audit_unit("trade-selftest-shellc-nonvenv.service", mutated)
-        hit_venv = any("venv" in p for p in report.problems)
-        print(f"selftest ⑤ 变异(sh -c 内层解释器非 venv):{'OK' if (not report.ok and hit_venv) else 'FAIL'}")
-        if report.ok or not hit_venv:
+        # 5) 变异 D:登记 unit 但 ExecStart 改一个字符 ⇒ 必须 FAIL(整串精确匹配)
+        report = audit_unit("trade-sim-reconcile.service", SELFTEST_SHELL_C_MUTATED_UNIT)
+        hit_mismatch = any("不一致" in p for p in report.problems)
+        print(f"selftest ⑤ 变异(登记串改一字符):{'OK' if (not report.ok and hit_mismatch) else 'FAIL'}")
+        if report.ok or not hit_mismatch:
             failures.append(
-                f"变异 D 未判红(sh -c 内层解释器非 venv 后 ok={report.ok}, problems={report.problems})"
+                f"变异 D 未判红(登记串改字符后 ok={report.ok}, problems={report.problems})"
             )
 
-        # 6) 变异 E:sh -c 内层 `&&` 串第二条命令 ⇒ 必须 FAIL 并点名控制符
-        report = audit_unit("trade-selftest-shellc-chained.service", SELFTEST_SHELL_C_CHAINED_UNIT)
-        hit_ctrl = any("控制符" in p for p in report.problems)
-        print(f"selftest ⑥ 变异(sh -c 内层 && 链路):{'OK' if (not report.ok and hit_ctrl) else 'FAIL'}")
-        if report.ok or not hit_ctrl:
+        # 6) 变异 E:登记 unit 但 $() 内夹控制符 ⇒ 必须 FAIL(整串不符)
+        report = audit_unit("trade-sim-reconcile.service", SELFTEST_SHELL_C_SUBST_CTRL_UNIT)
+        hit_subst = any("不一致" in p for p in report.problems)
+        print(f"selftest ⑥ 变异($() 内夹控制符):{'OK' if (not report.ok and hit_subst) else 'FAIL'}")
+        if report.ok or not hit_subst:
             failures.append(
-                f"变异 E 未判红(sh -c 内层 && 后 ok={report.ok}, problems={report.problems})"
+                f"变异 E 未判红($() 内控制符后 ok={report.ok}, problems={report.problems})"
             )
 
-        # 7) 变异 F:sh -c 后挂额外 argv(复审实测的旁路形态)⇒ 必须 FAIL
-        report = audit_unit("trade-selftest-shellc-extraargv.service", SELFTEST_SHELL_C_EXTRA_ARGV_UNIT)
-        hit_extra = any("额外参数" in p for p in report.problems)
-        print(f"selftest ⑦ 变异(sh -c 后额外 argv):{'OK' if (not report.ok and hit_extra) else 'FAIL'}")
-        if report.ok or not hit_extra:
+        # 7) 变异 F:登记 unit 但换成 `sh /tmp/evil.sh -c` ⇒ 必须 FAIL
+        report = audit_unit("trade-sim-reconcile.service", SELFTEST_SHELL_C_SCRIPT_C_UNIT)
+        hit_scriptc = any("不一致" in p for p in report.problems)
+        print(f"selftest ⑦ 变异(sh evil.sh -c):{'OK' if (not report.ok and hit_scriptc) else 'FAIL'}")
+        if report.ok or not hit_scriptc:
             failures.append(
-                f"变异 F 未判红(sh -c 额外 argv 后 ok={report.ok}, problems={report.problems})"
+                f"变异 F 未判红(sh evil.sh -c 后 ok={report.ok}, problems={report.problems})"
             )
 
     if failures:
@@ -625,14 +570,28 @@ def run_selftest(fixture_dir: Path) -> int:
 def _embedded_selfcheck() -> int:
     """R4 恒在自检:内嵌坏样本必须被判 FAIL,否则审计器空转(§18 L49)。
 
-    另加正向样本:sh -c 'exec <venv-python> <仓内脚本>' 包装必须 PASS —— 剥壳逻辑被改坏
-    (退回「无法识别」)时当场判审计器失效,而不是把 51 个云上 unit 判成 50 PASS。
+    另加两项:①每个 SHELL_C_EXCEPTIONS 条目自身必须过窄正则 + venv 解释器;
+    ②登记 unit 的整串精确样本必须 PASS —— 登记机制被改坏时当场判审计器失效。
     """
-    good_wrapper = audit_unit("trade-selftest-shellc-good.service", SELFTEST_SHELL_C_GOOD_UNIT)
-    if not good_wrapper.ok:
+    for unit_name, entry in SHELL_C_EXCEPTIONS.items():
+        if not {"exec_start", "reason", "review_until"} <= set(entry):
+            print(
+                f"✗ R4 恒在自检失效:SHELL_C_EXCEPTIONS[{unit_name!r}] 缺字段(需 exec_start/reason/review_until)",
+                file=sys.stderr,
+            )
+            return 3
+        if not _registered_shell_c_ok(entry["exec_start"]):
+            print(
+                f"✗ R4 恒在自检失效:SHELL_C_EXCEPTIONS[{unit_name!r}] 形态不合规"
+                f"(允许形态见 SHELL_C_REGISTERED_RE): {entry['exec_start']!r}",
+                file=sys.stderr,
+            )
+            return 3
+    good = audit_unit("trade-sim-reconcile.service", SELFTEST_SHELL_C_GOOD_UNIT)
+    if not good.ok:
         print(
-            "✗ R4 恒在自检失效:内嵌 sh -c 包装好样本被判 FAIL —— 剥壳支持退化,"
-            f"problems={good_wrapper.problems}",
+            "✗ R4 恒在自检失效:登记 unit 的整串精确样本被判 FAIL —— 登记匹配退化,"
+            f"problems={good.problems}",
             file=sys.stderr,
         )
         return 3
