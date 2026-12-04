@@ -1,0 +1,20 @@
+[Unit]
+Description=Executor 7 timer silent-stop watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+# D10: 必须与 AUTO_EXEC 同批置 1。若装 timer 时这里仍为 0, 脚本走 dry 分支: 发现异常会 exit 1,
+# 被 check_failed_units 当「单元失败」再报一次(且拿不到本脚本正文)——装 timer 与开 AUTO_EXEC 同批。
+Environment=EXEC_ALERTS_ENABLED=1
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_exec_timers_fresh.py --notify
+# D12 最坏路径: 7 条都异常最多 7 次告警 + 同日可能还有 7 次恢复 = 14 次发送; 单次 notify 超时 30s
+# ⇒ 14×30=420s, 加 7×systemctl 10s=70s, 约 490s < 外层 600s(留 110s 梯度)。改内层超时必须同步改外层。
+TimeoutStartSec=600

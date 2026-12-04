@@ -311,7 +311,7 @@ sudo systemctl daemon-reload
 - 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),告警退化为 `[alert][off]` 日志。
 - 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。
 
-## 6. 静默停止看门狗(2026-12-04,建议 timer **未安装**,启 AUTO_EXEC 前装)
+## 6. 静默停止看门狗(2026-12-04,仓库安装包已就位(**尚未装云上**),启 AUTO_EXEC 前安装)
 
 > 病灶:上面 7 个 timer 全部 `Persistent=false`,漏跑不自动补;而 ops_monitor 只比「unit 集合
 > + 调度态」、schedule_monitor 的 47 个任务清单不含它们 ⇒ **timer 被停/计划点没触发**只有人
@@ -349,13 +349,22 @@ sudo systemctl daemon-reload
 「最近应触发点」= 过去 5 个交易日内已过 `计划点+宽限` 的最大者(支持跨周末回看,如周一
 09:58 回看上周五 23:05 的 reconcile)。
 
-### 6.2 建议 timer 样本(非交易关键点 09:58 / 15:15 / 23:15;**未安装**)
+### 6.2 timer 样本(非交易关键点 09:58 / 15:15 / 23:15;**仓库安装包已就位,尚未装云上**)
+
+> **状态更新(2026-12-05)**:安装包已入库 `ops/auto-trade/install/`
+> (`trade-exec-timer-watch.service/.timer` + README,从生成源
+> `docs/deploy/systemd-units-20260912.md` §2.46 逐字节生成,byte-parity 由
+> `scripts/tests/test_exec_timer_watch_install_20261204.py` 机检);`CLOUD_MANAGED_UNITS`
+> 已同批登记(15→17)。**尚未安装云上**——云上安装批须在 12-08 开 AUTO_EXEC 前同批落地
+> (`systemctl enable --now trade-exec-timer-watch.timer`,且 `EXEC_ALERTS_ENABLED=1`
+> 与 AUTO_EXEC 同批,见 D10);登记先行到安装落地之间,云上 `trade-cloud-unit-patrol`
+> 会报「仅快照 2 unit / 登记表多 2」已知时间窗漂移告警,安装即自愈。
 
 时点理由:09:58 避开 `trade-intraday-snapshot` 的 09:55 档(原任务书建议 09:55,与它同点,故后移 3 分钟);
 15:15 无既有任务;23:15 与 reconcile 23:05 可能同窗,但本检查只读 systemd、不写任何业务数据,
 且 reconcile 是否触发在 23:05 当下就写入 LastTriggerUSec,不需要等它跑完。
 
-`trade-exec-timer-watch.service`(建议,未安装):
+`trade-exec-timer-watch.service`(仓库安装包已就位 `ops/auto-trade/install/`,尚未装云上):
 ```ini
 [Unit]
 Description=Executor 7 timer silent-stop watchdog
@@ -379,7 +388,7 @@ ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-
 TimeoutStartSec=600
 ```
 
-`trade-exec-timer-watch.timer`(建议,未安装):
+`trade-exec-timer-watch.timer`(仓库安装包已就位 `ops/auto-trade/install/`,尚未装云上):
 ```ini
 [Unit]
 Description=09:58/15:15/23:15 executor timer freshness watchdog
@@ -397,7 +406,8 @@ WantedBy=timers.target
 ```
 
 > 注意:这 3 个时点写成一行一个 `OnCalendar=`(systemd 允许多行,等价于三次)。
-> 安装属于启 AUTO_EXEC 的前置批次,由主控统一走 main-merge + 云上 ops,本轮不做。
+> 安装属于启 AUTO_EXEC 的前置批次:仓库侧安装包+登记已完成(本节头部状态更新),
+> 云上安装(12-08 开 AUTO_EXEC 前同批 `EXEC_ALERTS_ENABLED=1`)由主控另批执行。
 
 **接线备选与取舍**:
 - ①**独立 timer(默认采用)**:09:58/15:15/23:15 三次/天,覆盖盘中与夜间关键点;只读 systemctl,零业务写。

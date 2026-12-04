@@ -1,0 +1,13 @@
+[Unit]
+Description=09:58/15:15/23:15 executor timer freshness watchdog
+
+[Timer]
+Unit=trade-exec-timer-watch.service
+OnCalendar=Mon..Fri 09:58 Asia/Shanghai
+OnCalendar=Mon..Fri 15:15 Asia/Shanghai
+OnCalendar=Mon..Fri 23:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
