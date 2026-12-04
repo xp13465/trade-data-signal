@@ -14,7 +14,7 @@
 | 今晚 21:00 备份 / 21:40 overfit gzip / 22:30 nextday 三跑观察 | done | tester 只读核验 22:55 | 备份 5/5 + manifest 前进;overfit gzip PASS;nextday 2/2 按变化文件数计属设计(计划空、steps 未变)。台账 `/tmp/main-backlog-20261203.md` |
 | timer 安装(AUTO_EXEC=false) | done | ops implementer 23:50 | 12-04 00:00 已安装 7 个 timer(active),AUTO_EXEC=false、service 未启动;重叠与 dry-run 文件级副作用见 `docs/auto-trade/executor-systemd-sample.md` §0.0。台账 `/tmp/main-backlog-20261203.md` |
 | 3 个交易日观察后启 sim AUTO_EXEC,sell_cutoff=20261209 | scheduled | 12-08 23:10 设 enabled=true | 任一失败不启用;台账 `/tmp/main-backlog-20261203.md` |
-| K>1 保持默认关;备份时点 21:00→00:30 | observing | 今晚不达标则 12-04 再挪 | K>1 已拍板保持默认关;备份时点未实测;台账 `/tmp/main-backlog-20261203.md` |
+| K>1 保持默认关;备份时点 21:00→00:30 | resolved(12-03 21:00 已 5/5,不挪) | 12-04 00:00 状态核验 | K>1 已拍板保持默认关;备份时点不挪(12-03 21:00 备份 5/5);台账 `/tmp/main-backlog-20261203.md` |
 | lhb/rzhb 守卫推广 | done | 已合 main(集成分支 `feat/deploy-guard-lhb-rzhb-20261203`) | 守卫报告 `docs/ops/lhb-rzhb-guard-20261203.md`;机检登记见 `docs/ops/machine-check-registry.md` |
 | 真实客户端地址自测 | needs-decision | 等用户提供地址 + token | 台账 `/tmp/main-backlog-20261203.md` |
 | 收尾文档 / CI 核对 | done | `feat/docs-closeout-20261203` @ `9fb872e5c` | CI 12/12 success;报告 `/tmp/impl-report-docs-closeout.md`、`/tmp/check-ci-20261203.md`;台账 `/tmp/main-backlog-20261203.md` |
@@ -32,7 +32,8 @@
 - **12-08 23:10** 启 sim AUTO_EXEC(`sell_cutoff=20261209`)。
 - MA3 风险分核查。
 - 真实客户端地址待用户提供。
-- C4 capture manifest 配置项。
+- C4 capture manifest 配置项(本批已先关证据层并登记,见 `docs/ops/c4-evidence-disabled-20261204.md`)。
+- d2/followups 集成分支已合 main `e2330c5c9`,CI 待核。
 
 ### 2026-12-04 用户拍板(本批,按建议全部采纳)
 
@@ -40,10 +41,10 @@
 |---|---|---|
 | d2_oos 符号修正 | 公式改为 `(调参胜率-检验胜率)/调参胜率`(正=检验更差=衰减);检验年**保留 2026 YTD**,不改成「最后完整年」 | 分支 `feat/overfit-d2-signfix-20261204` @ `8c93a88bf`;调研 `/tmp/research-d2-sign-20261204.md`;审查 `/tmp/review-report-d2-signfix.md`;设计 `docs/kelly/analysis/kelly-overfit-monitor-design.md` |
 | C4 证据层 | **先关证据层 + 登记**,本批不配 capture manifest | 待办见本段上文「C4 capture manifest 配置项」;来源 `ops/monitoring/benefit_restore.py`、报告 `/tmp/batch3-e-report-20261130.md` |
-| timer 启用 AUTO_EXEC | confirm 挪 09:27、tail 挪 14:57 后再启用(避开 gap-check / sim sell-order 同点) | `docs/auto-trade/executor-systemd-sample.md` §0.0 注意①;`/tmp/impl-report-timer-install.md` |
+| timer 启用 AUTO_EXEC | confirm 挪 **09:45**、tail 挪 **14:58**(10:00 已实施,云上生效)后再启用(避开 gap-check / sim sell-order 同点) | `docs/auto-trade/executor-systemd-sample.md` §0.0 注意①;`/tmp/impl-report-timer-install.md` |
 | nextday 验收口径 | 按「变化文件数」计(计划空 → 文件未变 = 设计内 2/2,不是失败) | `docs/auto-trade/exec-reconcile-compliance-ops.md` §四(commit `11694c7d3`) |
 | K>1 | 保持默认关 | `/tmp/main-backlog-20261203.md`(K>1 = decided-off) |
-| 备份时点 | 不挪(维持 21:00;12-04 备份 5/5 通过) | 本段「2026-12-04 00:00 状态」备份 5/5 行;`/tmp/main-backlog-20261203.md` |
+| 备份时点 | 不挪(维持 21:00;12-03 21:00 备份(12-04 00:00 状态核验)5/5) | 本段「2026-12-04 00:00 状态」备份 5/5 行;`/tmp/main-backlog-20261203.md` |
 
 ## 📍 当前会话状态（compact 恢复用,每次状态变化后 Edit 更新）
 
