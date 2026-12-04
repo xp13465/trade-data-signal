@@ -234,7 +234,7 @@ def test_real_send_once_then_dedup(tmp_path, monkeypatch):
     env = _env(tmp_path, dump)
     extra = ("--notify", "--notify-script", str(env["stub"]))
     with ZeroOutboundTrap() as trap:
-        assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1
+        assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 0  # 已处置 ⇒ 0(防二次告警)
         calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
         assert len(calls) == 1
         assert "--severe" in calls[0] and "--dedup-key" in calls[0]
@@ -242,7 +242,7 @@ def test_real_send_once_then_dedup(tmp_path, monkeypatch):
         assert f"exec_timer_stale|{PLACE}|20261204T0915" in calls[0]
         assert env["state"].exists()
         # 同日再跑(12:00): 同 key 24h 内不重复
-        assert _run(env, "2026-12-04T12:00:00+08:00", *extra) == 1
+        assert _run(env, "2026-12-04T12:00:00+08:00", *extra) == 0
         assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 1
         assert trap.hits == [], f"零外发被破坏: {trap.hits}"
 
@@ -254,7 +254,7 @@ def test_recovery_sent_once_then_cleared(tmp_path, monkeypatch):
     env = _env(tmp_path, stale)
     extra = ("--notify", "--notify-script", str(env["stub"]))
     with ZeroOutboundTrap() as trap:
-        assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1
+        assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 0
         # 15:15 恢复: place 当日已触发 + 全链健康
         fresh = _all_fresh()
         fresh[TAIL] = _props("2026-12-04 14:57:00")
@@ -281,7 +281,7 @@ def test_no_false_recovery_when_unit_not_due(tmp_path, monkeypatch):
     stale[RECON] = _props("2026-12-03 22:00:00")  # 12-03 23:05 未触发
     env = _env(tmp_path, stale)
     extra = ("--notify", "--notify-script", str(env["stub"]))
-    assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1  # 回看 12-03 reconcile → stale
+    assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 0  # 回看 12-03 reconcile → stale
     assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 1
     # 只保留今天一天日历, 08:00 时 place 等均未到点 → 全部 not_due/unreadable 不判
     _env_write_cal(env, (D4,))
@@ -306,9 +306,9 @@ def test_failed_notify_does_not_land_state_and_retries(tmp_path, monkeypatch):
         "sys.stderr.write('[notify] 汇总：全部渠道未发出（email/feishu）\\n')\n",
         encoding="utf-8")
     extra = ("--notify", "--notify-script", str(fail_stub))
-    assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 1
+    assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 2  # 未确认发出 ⇒ fail-visible
     assert not env["state"].exists(), "未确认发出不得落签"
-    assert _run(env, "2026-12-04T10:30:00+08:00", *extra) == 1  # 同 key 无落签 ⇒ 重试
+    assert _run(env, "2026-12-04T10:30:00+08:00", *extra) == 2  # 同 key 无落签 ⇒ 重试
     assert len(fail_log.read_text(encoding="utf-8").strip().splitlines()) == 2
 
 
@@ -319,7 +319,7 @@ def test_cross_day_new_expected_new_key_alerts_again(tmp_path, monkeypatch):
     dump[PLACE] = _props("2026-12-03 09:15:01")
     env = _env(tmp_path, dump)
     extra = ("--notify", "--notify-script", str(env["stub"]))
-    assert _run(env, "2026-12-04T09:58:00+08:00", *extra) == 1
+    assert _run(env, "2026-12-04T09:58:00+08:00", *extra) == 0
     # 周一: 其余 unit 用 12-04/12-07 的触发值保持健康, 只有 place 仍旧(12-03)
     monday = {
         PLACE: _props("2026-12-04 09:15:01"),
@@ -331,7 +331,7 @@ def test_cross_day_new_expected_new_key_alerts_again(tmp_path, monkeypatch):
         RECON: _props("2026-12-04 23:05:00"),
     }
     _env_write_dump(env, monday)
-    assert _run(env, "2026-12-07T09:58:00+08:00", *extra) == 1
+    assert _run(env, "2026-12-07T09:58:00+08:00", *extra) == 0
     calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
     assert len(calls) == 2
     assert "20261204T0915" in calls[0] and "20261207T0915" in calls[1]
@@ -348,8 +348,8 @@ def test_missing_timer_key_stable_before_due(tmp_path, monkeypatch):
     dump[PLACE] = {"LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead"}
     env = _env(tmp_path, dump, dates=(D4,))
     extra = ("--notify", "--notify-script", str(env["stub"]))
-    assert _run(env, "2026-12-04T08:00:00+08:00", *extra) == 1
-    assert _run(env, "2026-12-04T08:07:00+08:00", *extra) == 1  # 同 key → 24h 去重
+    assert _run(env, "2026-12-04T08:00:00+08:00", *extra) == 0
+    assert _run(env, "2026-12-04T08:07:00+08:00", *extra) == 0  # 同 key → 24h 去重
     calls = env["log"].read_text(encoding="utf-8").strip().splitlines()
     assert len(calls) == 1
     assert f"exec_timer_missing|{PLACE}|20261204T0915" in calls[0]

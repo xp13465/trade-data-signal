@@ -402,5 +402,7 @@ WantedBy=timers.target
 - 恢复:同一 unit 下一轮判定健康 → 发一次 `[恢复][执行器] ...`,并清掉状态键。
 - **临时静音**:timer 环境加 `EXEC_TIMER_WATCH_MUTE=1`(或手动跑加 `--mute`),整轮不判定/不告警/不写状态。
 - 状态文件:`data/alerts/exec_timer_watch_state.json`(运行时数据,不进 git;30 天未恢复的键自动清理)。
-- 退出码:0=全部健康/非交易日/静音;1=有异常(含被 24h 窗抑制的持续异常);2=无法判定
-  (无 systemd / systemctl 读不到 / 交易日历缺失)——2 只是本检查自身可见,不发明告警。
+- 退出码:0=本轮完成(健康,或异常已交 notify 发出/被 24h 窗抑制;非交易日/静音同);
+  1=仅 dry 模式发现异常(手跑/CI 可见);2=无法判定(systemd/日历读不到)或告警未确认发出。
+  **不因「发现故障」而 exit 非 0**——否则本 service 会被 `check_failed_units` 当单元失败再报一次,
+  与自身告警重复;与 `check_monitor_heartbeat.py` 同口径(0=已处置 / 2=未确认)。

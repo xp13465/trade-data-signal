@@ -62,7 +62,10 @@
   python3 scripts/check_exec_timers_fresh.py --notify            # 真发(需 EXEC_ALERTS_ENABLED=1)
   python3 scripts/check_exec_timers_fresh.py --now 2026-12-04T09:55:00+08:00 --trade-dates ... \\
       --systemctl-dump /tmp/units.json --repo /tmp/x --notify --notify-script /tmp/stub.py
-  退出码: 0=全部健康(或非交易日/静音) / 1=有异常(含被 24h 窗去重抑制的持续异常) / 2=无法判定。
+  退出码: 0=本轮完成(健康, 或异常已交 notify 发出/被 24h 窗抑制; 非交易日/静音同) /
+          1=仅 dry 模式发现异常(手跑/CI 可见) / 2=无法判定或告警未确认发出。
+          ⚠️ **不因「发现故障」而 exit 非 0**: 本脚本作为独立 trade-*.service 跑, exit 1 会被
+          check_failed_units 当单元失败再报一次(与自身告警重复); 与 check_monitor_heartbeat 同口径。
 """
 from __future__ import annotations
 
@@ -438,6 +441,14 @@ def _expire_stale_state(state: dict, now: datetime) -> bool:
 # main
 # ────────────────────────────────────────────────────────────────
 def main(argv: list[str] | None = None) -> int:
+    """退出码契约(与 check_monitor_heartbeat 同口径, 防 systemd failed 二次告警):
+
+    - 0 = 本轮完成且所有异常都已交给 notify(发出/已被 24h 窗抑制);故障本身由告警通道表达。
+      **不因「发现故障」而 exit 非 0** —— 本脚本是独立 trade-*.service 跑, 若因业务故障 exit 1
+      会被 check_failed_units 当「单元失败」再报一次(与自身告警重复, 违反降噪);
+    - 1 = 仅 dry 模式且发现异常(人工/CI 手跑要看得到);
+    - 2 = 无法判定(systemctl/日历读不到)或告警未确认发出(需人工介入, 下轮重试)。
+    """
     ap = argparse.ArgumentParser(description="执行器 7 个 timer 静默停止看门狗(默认 dry)")
     ap.add_argument("--repo", default=None, help="数据根(默认 pick_repo.data_root())")
     ap.add_argument("--trade-dates", default=None, help="交易日历(默认 <repo>/data/trade_dates.txt)")
@@ -527,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
 
     state = load_state(state_path)
     changed = _expire_stale_state(state, now)
+    delivery_failed = False
     for f in findings:
         entry = state.get(f["key"])
         if isinstance(entry, dict) and _within_dedup_window(entry, now, args.dedup_window):
@@ -536,6 +548,8 @@ def main(argv: list[str] | None = None) -> int:
         status = _send(notify_py, subject, body, f["key"],
                        window=args.dedup_window, recovery=False)
         print(f"[exec-timer-watch] alert {f['key']} status={status}")
+        if status == "failed":
+            delivery_failed = True
         if status in ("sent", "suppressed"):
             prev = entry if isinstance(entry, dict) else {}
             state[f["key"]] = {
@@ -559,6 +573,8 @@ def main(argv: list[str] | None = None) -> int:
         status = _send(notify_py, subject, body, key + "_recovery",
                        window=args.dedup_window, recovery=True)
         print(f"[exec-timer-watch] recovery {key} status={status}")
+        if status == "failed":
+            delivery_failed = True
         if status in ("sent", "suppressed"):
             state.pop(key, None)
             changed = True
@@ -570,7 +586,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[exec-timer-watch] 状态写失败(dedup/恢复可能重复, 需人工核实): {exc}",
                   file=sys.stderr)
             return 2
-    return 1 if findings else 0
+    return 2 if delivery_failed else 0
 
 
 if __name__ == "__main__":
