@@ -234,6 +234,51 @@ def test_engine_limit_mode_pullback_and_fallback_and_onsubmit():
         and out3.fill_rule == "limit_fill_on_submit" and out3.price_kind == "open", out3
 
 
+def test_engine_limit_pullback_gapdown_fills_within_bar():
+    """F2 返修: 回落成交价=bar 内实际可成交价 min(limit, bar.open), 不是 bar 区间外的挂单价。
+
+    reviewer 复现场景: bar [0.608,0.612] + limit=0.615 → 旧实现记 0.615(区间外)→
+    settle 复核 unfillable、机检 R2 FAIL、该单永不 confirmed; 新实现记 0.612(bar.open,
+    低开跳空更优价)→ 同一单 check_price_against_bar 判 verified(confirmed 通道闭合)。
+    盘中回落触及(limit ∈ [low, open])仍按 limit 成交(区间内)。"""
+    bars = [engine.Bar(time="09:40", open=0.612, high=0.613, low=0.608, close=0.611,
+                       volume=100000, interval="5min")]
+    out = engine.simulate_limit_open_fallback_1455(
+        engine.FillIntent(order_id="t14", side="buy", etf_code=CODE, qty=100,
+                          action_time="14:55", mode=sem.MODE_LIMIT_OPEN_FALLBACK_1455),
+        bars, day_open=0.615, bar_source="bars_json")
+    assert out.filled and out.fill_rule == "limit_pullback" and out.fill_time == "09:40", out
+    assert abs(out.price - 0.612) < 1e-9 and abs(out.price - 0.615) > 1e-9, out
+    v = engine.check_price_against_bar(out.price, bars, out.fill_time)
+    assert v["verdict"] == "verified", v   # settle 复核同一判定入口 → 可 confirmed
+    # 盘中回落触及(limit ∈ [low, open])→ 按 limit 成交, 仍在 bar 区间内
+    bars2 = [engine.Bar(time="09:40", open=0.617, high=0.618, low=0.610, close=0.615,
+                         volume=100000, interval="5min")]
+    out2 = engine.simulate_limit_open_fallback_1455(
+        engine.FillIntent(order_id="t14b", side="buy", etf_code=CODE, qty=100,
+                          action_time="14:55", mode=sem.MODE_LIMIT_OPEN_FALLBACK_1455),
+        bars2, day_open=0.615, bar_source="bars_json")
+    assert out2.filled and abs(out2.price - 0.615) < 1e-9, out2
+    assert engine.check_price_against_bar(out2.price, bars2, out2.fill_time)["verdict"] \
+        == "verified", out2
+
+
+def test_engine_sell_limit_board_needs_prev_close():
+    """F3 返修: 卖出一字跌停判定注入 prev_close —— 有前收 → limit_board 不成交;
+    prev_close=None(修复前形态)恒不判跌停会误成交(判别力对照)。"""
+    board = round(0.624 * 0.9, 3)   # 0.562
+    bars = [engine.Bar(time="14:55", open=board, high=board, low=board, close=board,
+                       volume=100000, interval="5min")]
+    out = engine.simulate_quote_at_action(
+        engine.FillIntent(order_id="t15", side="sell", etf_code=CODE, qty=100,
+                          action_time="14:55", prev_close=0.624), bars)
+    assert out.status == "limit_board" and not out.filled, out
+    out2 = engine.simulate_quote_at_action(
+        engine.FillIntent(order_id="t16", side="sell", etf_code=CODE, qty=100,
+                          action_time="14:55", prev_close=None), bars)
+    assert out2.filled, out2   # 修复前形态对照: 无前收不判跌停 → 一字跌停误成交
+
+
 def test_engine_partial_fill_participation_cap():
     """参与率上限开启 → 部分成交(qty 截到 bar 成交量×ratio); 默认关闭不动。"""
     bars = _bars()
@@ -297,6 +342,50 @@ def test_chain_limit_mode_pullback_fill(tmp_path):
     assert row and abs(row["price_raw"] - 0.600) < 1e-9 \
         and row["fill_rule"] == "limit_pullback" and row["price_kind"] == "intraday" \
         and row["fill_time"] == "09:35" and row["bar_time"] == "09:35", row
+
+
+def test_chain_limit_gapdown_pullback_settle_confirms(tmp_path):
+    """F2 链路: limit=0.615(注入开盘价), 首 bar [0.600,0.613] 低开 → 成交 0.600(bar 内
+    实际可成交价), settle bar 快照复核 verified → confirmed。旧实现记 0.615(区间外)→
+    settle 复核 unfillable → 永不 confirmed(结构性永红洞, 返修后闭合)。"""
+    prices = Path(tmp_path) / "prices_open.json"
+    prices.write_text(json.dumps({CODE: 0.615}), encoding="utf-8")
+    a, root = _run_case(tmp_path, sem.MODE_LIMIT_OPEN_FALLBACK_1455, prices=str(prices))
+    b = trig.run_buy_fill(a)
+    assert b["fills"] == 1, b
+    row, _ = _fill_row(a.db, "buy")
+    assert row and abs(row["price_raw"] - 0.600) < 1e-9 \
+        and row["fill_rule"] == "limit_pullback" and row["price_kind"] == "intraday" \
+        and row["fill_time"] == "09:35" and row["bar_time"] == "09:35", row
+    a.prices_json = None
+    t = trig.run_settle(a)
+    assert t["buy_confirmed"] == 1, t
+    c, _ = _fill_row(a.db, "buy", "confirmed")
+    assert c and abs(c["price_raw"] - 0.600) < 1e-9 \
+        and c["fill_rule"] == "recheck_bar_verified", c
+
+
+def test_chain_sell_one_word_limit_down_no_fill(tmp_path):
+    """F3 链路: 卖出日 14:55 一字跌停(前收 0.624 → 板价 0.562)→ 引擎 limit_board 不成交,
+    走 no_price 分支等 22:50 收盘结算兜底; 前收来自 etf_daily(卖出日前最后一笔 close)。
+    修复前(卖出侧 prev_close=None)会误按跌停价成交。"""
+    rows = list(BARS_RAW)
+    board = round(0.624 * 0.9, 3)   # 0.562(etf_daily 20261203 close=0.624 的跌停价)
+    rows[46] = (board, board, board, board, 50000)   # 14:55 bar 一字跌停
+    root = Path(tmp_path)
+    bars_path = _write_bars(root / "bars.json", rows)
+    a = _make_env(root, sem.MODE_QUOTE_AT_ACTION, bars_path)
+    assert trig.run_signal(a)["inserted"] == 1
+    a.date = "20261203"
+    assert trig.run_buy_fill(a)["fills"] == 1   # 09:50 bar 未动, 买入不受影响
+    a.date = "20261212"   # 卖出日(前收=etf_daily 20261203 close 0.624)
+    s = trig.run_sell_order(a)
+    assert (s["fills"], s["no_price"]) == (0, 1), s
+    con = sqlite3.connect(a.db)
+    reason = con.execute("SELECT reason FROM sim_trade_trigger WHERE action='sell'"
+                         " ORDER BY created_at DESC LIMIT 1").fetchone()
+    con.close()
+    assert reason and reason[0] == "engine_limit_board", reason
 
 
 def test_chain_quote_no_bar_no_fill_no_open_fallback(tmp_path, monkeypatch):
@@ -477,6 +566,92 @@ def test_check_sim_fill_feasibility_clean_and_out_of_range(tmp_path):
     rules = [i["rule"] for i in out["issues"] if i["fill_id"] == "f-bad"]
     assert "price_outside_bar" in rules, rules  # R2: 0.600 不在 [0.613, 0.617]
     assert out["fail"] >= 1
+
+
+def test_feasibility_r3_legacy_warn_and_unverified_exempt(tmp_path):
+    """F1 返修: R3 对两类合法行不再 FAIL——
+    ① legacy 卖出形态(origin/main 旧代码产出: execution_mode/6 列全 NULL,
+    kind=intraday/fill_time=14:55)降 WARN 不阻断(挂上即红=狼来了);
+    ② 新代码合法 unverified_no_bar 行(quote override 无 bar, R1 同款豁免);
+    判别力不受损: 0.600 越界(新口径行)仍由 R2 FAIL(上一用例实测)。"""
+    import check_sim_fill_feasibility as feas
+    bad = tmp_path / "r3.db"
+    con = db.init_db(str(bad))
+    now = db.now_iso()
+    con.execute(
+        "INSERT INTO sim_trade_signal (signal_id, signal_date, exec_date, sell_due_date, index_id,"
+        " etf_code, source, frozen_at, trigger_source, created_at)"
+        " VALUES ('s-r3', '20261127', '20261128', '20261211', 'IDX', ?, 'log', ?, 'test', ?)",
+        (CODE, now, now))
+    con.execute(
+        "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, qty_plan,"
+        " intended_at, triggered_at, trigger_source, initial_status, created_at)"
+        " VALUES ('o-r3a', 's-r3', 'sell', 'close', ?, 100, '14:55', ?, 'test', 'submitted', ?)",
+        (CODE, now, now))
+    con.execute(
+        "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, qty_plan,"
+        " intended_at, triggered_at, trigger_source, initial_status, created_at)"
+        " VALUES ('o-r3b', 's-r3', 'buy', 'open', ?, 100, '09:30', ?, 'test', 'submitted', ?)",
+        (CODE, now, now))
+    # ① legacy 卖出形态: 6 列全 NULL(旧代码真实产出形态, 契约=历史保留不重算)
+    con.execute(
+        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time, price_kind,"
+        " price_raw, shares_real, status, source, created_at)"
+        " VALUES ('f-r3a', 'o-r3a', 'sell', '20261128', '14:55', 'intraday', 0.600, 16000,"
+        " 'confirmed', 'legacy', ?)", (now,))
+    # ② 新代码合法行: quote override 无 bar → unverified_no_bar(bar_time NULL 是契约态)
+    con.execute(
+        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time, price_kind,"
+        " price_raw, shares_real, status, source, execution_mode, price_source, bar_time,"
+        " fill_rule, feasibility_status, created_at)"
+        " VALUES ('f-r3b', 'o-r3b', 'buy', '20261203', '09:50', 'intraday', 0.617, 16000,"
+        " 'provisional', 'test', 'quote_at_action', 'prices_json_override', NULL,"
+        " 'quote_at_action_override', 'unverified_no_bar', ?)", (now,))
+    con.commit()
+    con.close()
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = feas.main(["--db", str(bad), "--json"])
+    out = json.loads(buf.getvalue())
+    assert rc == 0, out
+    assert not [i for i in out["issues"] if i["level"] == "FAIL"], out
+    a_issues = [i for i in out["issues"] if i["fill_id"] == "f-r3a"]
+    assert any(i["rule"] == "time_kind_mismatch" and i["level"] == "WARN"
+              and i.get("legacy") is True for i in a_issues), a_issues
+    b_issues = [i for i in out["issues"] if i["fill_id"] == "f-r3b"]
+    assert not any(i["rule"] == "time_kind_mismatch" for i in b_issues), b_issues
+
+
+# ---------------------------------------------------------------- ⑧ datalen 回看窗口(F4)
+def test_bars_datalen_for_scales_with_lookback(tmp_path):
+    """F4: 拉取窗口按交易日距离自适应——当日(span<=1)保持默认 60;
+    隔 N 个交易日按 48×(N+1) 扩; 未知日期/文件缺失保守 60 不报错。"""
+    dates_path = tmp_path / "trade_dates.txt"
+    dates_path.write_text("\n".join(DATES) + "\n", encoding="utf-8")
+    assert trig.bars_datalen_for(str(dates_path), "20261219") == 60      # 最新已知交易日
+    assert trig.bars_datalen_for(str(dates_path), "20261218") == 48 * 3  # span=2 → 144
+    assert trig.bars_datalen_for(str(dates_path), "20261202") == 48 * 19  # span=18 → 912
+    assert trig.bars_datalen_for(str(dates_path), "20260101") == 60      # 非交易日 → 默认
+    assert trig.bars_datalen_for(str(tmp_path / "nope.txt"), "20261203") == 60  # 缺文件 → 默认
+
+
+def test_assemble_bars_datalen_passed_to_http(tmp_path, monkeypatch):
+    """F4: assemble_bars → bars_for_codes → fetch_5min_bars_http datalen 透传(HTTP 打桩零外网)。"""
+    captured = {}
+
+    def stub(code, datalen=60, date=None):
+        captured[code] = datalen
+        return []
+    monkeypatch.setattr(engine, "fetch_5min_bars_http", stub)
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    (data / "trade_dates.txt").write_text("\n".join(DATES) + "\n", encoding="utf-8")
+    args = Namespace(bars_json=None, trade_dates=str(data / "trade_dates.txt"))
+    bars, errors = trig.assemble_bars(args, [CODE], "20261202")   # 隔 17 个交易日
+    assert captured.get(CODE) == 48 * 19, captured
+    assert bars.get(CODE) == [] and not errors, (bars, errors)
 
 
 # ---------------------------------------------------------------- ⑥ 审计日志

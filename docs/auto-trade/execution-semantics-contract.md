@@ -32,7 +32,7 @@
 |---|---|---|---|
 | `quote_at_action`(默认) | 声称成交时点的现价成交;买入 09:50/卖出 14:55(D+10) | bar 标签 / intraday | 缺 bar = `data_missing` **不成交**,绝不回退开盘价(等 22:50 第二来源) |
 | `open_0930`(可回切) | 旧语义:按当日开盘价 09:30 成交(仍是 09:50 跑定时器) | 09:30 / open | 开盘价取不到 = fill_failed(等 settle etf_daily 补写) |
-| `limit_open_fallback_1455`(可选,不设默认) | 09:30 以开盘价挂限价买单,任一 bar low≤limit 则按 limit 成交;14:55 仍未成交按 14:55 bar 可成交价市价兜底 | 成交 bar 标签或 14:55 / intraday | 缺 bar = data_missing;`fill_on_submit` 参数化(默认 False=仅回落才成交) |
+| `limit_open_fallback_1455`(可选,不设默认) | 09:30 以开盘价挂限价买单,首个 low≤limit 的 bar 成交,**成交价=bar 内实际可成交价 `min(limit, bar.open)`**(≤ limit 且恒在该 bar [low,high] 内;bar 低开跳空按 bar.open 更优价,盘中触及按 limit;2026-12-05 返修 F2——不记 bar 区间外的挂单价,否则 settle 复核判 unfillable、该单永不 confirmed);14:55 仍未成交按 14:55 bar 可成交价市价兜底 | 成交 bar 标签或 14:55 / intraday | 缺 bar = data_missing;`fill_on_submit` 参数化(默认 False=仅回落才成交) |
 
 模式解析优先级: `--exec-mode` CLI > 环境变量 `SIM_EXEC_MODE` > `data/sim_exec_config.json` 的 `execution_mode` 键 > 代码默认 `quote_at_action`。配置损坏/非法值 = **ValueError fail-closed**,不静默回退(§23.11)。**不改生产 `data/auto_exec.json`**——那是 nextday_exec 链的配置,与本契约无关。
 
@@ -58,11 +58,13 @@
   - unfillable(价不在 [low,high])→ 落告警事件,**不篡改 provisional 原行**;
   - **缺快照 → 标 `unverified_no_bar`,保留 provisional,不回退开盘价、不得 confirmed**(159103 历史类同源开盘价自证即此病灶,只 WARN 不阻断)。
 - `open_0930`/legacy(execution_mode NULL)→ 保留旧 etf_daily open 复核链(可回切+旧测试兼容)。
-- settle 漏跑补写(1a): quote/limit 按**当前生效模式** bar 重放优先;bar 缺/不成交 → etf_daily open 兜底(显式标 `backfill_etf_open` + unverified_no_bar,不冒充)。
+- settle 漏跑补写(1a): quote/limit 按**当前生效模式** bar 重放优先;bar 缺/不成交 → etf_daily open 兜底(显式标 `backfill_etf_open` + unverified_no_bar,不冒充;**成交价=开盘价但可行性显式 unverified_no_bar,不是 verified/ok**,R3 机检同款豁免)。bar 重放拉取窗口按交易日距离自适应扩(`bars_datalen_for`:隔 N 个交易日 datalen=48×(N+1),上限 45 个交易日;2026-12-05 返修 F4——旧 datalen=60 只覆盖约 1.25 个交易日,隔≥2 日补写拉不到旧 bar 就退化 open 兜底)。
 
 ## 六、涨跌停近似(诚实标注)
 
 本契约用 5 分钟 bar 的 [low, high] 作可成交区间近似:一字涨停(low=high 且价格触板)= `limit_board` 不成交;**bar 内盘口队列/封单强度不建模**——即 bar 区间内的价格视为可成交,这是近似不是精确撮合。参与率上限字段(`max_volume_ratio`)在引擎已支持,默认关闭(不设默认值,显式传参才生效),待有真实成交量占比数据后再议默认值。
+
+一字板判定需 `prev_close`:买入侧用计划项 prev_close;卖出侧注入卖出日前一交易日 `etf_daily.close`(2026-12-05 返修 F3——旧实现卖出侧 prev_close=None 恒不判一字跌停,与买入侧不对称;etf_daily 取不到前收则该侧不判,honest degrade 不臆造)。
 
 ## 七、迁移与回滚
 

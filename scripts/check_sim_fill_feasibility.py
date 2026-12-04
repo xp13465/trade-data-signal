@@ -14,6 +14,13 @@ docs/auto-trade/execution-semantics-contract.md)。
   R3 time_kind_mismatch  FAIL  声称成交时点与 price_kind 语义矛盾:
                              price_kind=intraday ⇒ bar_time 非空且 fill_time==bar_time;
                              price_kind=open    ⇒ fill_time ∈ {09:30, 22:45}(开盘价口径链)。
+                             豁免/降级(2026-12-05 返修 F1, 防「挂上即红」狼来了):
+                             ① feasibility_status=unverified_no_bar → 豁免(与 R1 同款:
+                               引擎契约合法显式状态「无 bar 不冒充」, 无 bar 可核无从谈
+                               fill_time==bar_time; 机检不得对本方合法产出报 FAIL);
+                             ② legacy 行(execution_mode IS NULL, 旧代码历史产出) → 降 WARN
+                               不阻断 —— 旧卖出代码形态(kind=intraday/fill_time=14:55/
+                               无 bar_time)是历史真实行, 历史遗留本脚本方针=WARN 不重算。
   R4 bad_price_source    FAIL  execution_mode 非空但 price_source 不在契约 PRICE_SOURCES。
   R5 qty_price_amount    WARN  shares_real×price_raw 与 gross 明显失衡(>5%)或缺量。
   R6 same_source_recheck WARN  旧链路同源自证(成交价=开盘价口径, 复核源也是 etf_daily_open):
@@ -103,21 +110,36 @@ def check_fill(con: sqlite3.Connection, f: sqlite3.Row) -> list[dict]:
                     low=verdict.get("low"), high=verdict.get("high"),
                     bar_time=bars[0].time)
 
-    # R3 时点-口径一致性(全行适用, 含 legacy)
+    # R3 时点-口径一致性(新口径行 FAIL; 2026-12-05 返修 F1 两类不再 FAIL):
+    #   ① feasibility_status=unverified_no_bar → 豁免(与 R1 同款: 引擎契约合法显式
+    #      「无 bar 不冒充」状态, 无 bar 可核, fill_time==bar_time 无从谈起);
+    #   ② legacy 行(execution_mode IS NULL, 旧代码历史产出) → 降 WARN 不阻断
+    #      (旧卖出形态 kind=intraday/fill_time=14:55/无 bar_time 是历史真实行,
+    #       挂上即红=狼来了; 本脚本历史遗留方针=WARN 保留不重算)。
+    #      判别力不受损: 越界价仍由 R2 抓(mode ∈ {quote,limit} 的行, 实测)。
+    r3 = None
     if kind == "intraday":
         if not f["bar_time"] or fill_time != (f["bar_time"] or ""):
-            add("time_kind_mismatch", "FAIL", price_kind=kind, fill_time=fill_time,
-                bar_time=f["bar_time"],
-                detail="intraday 成交必须 bar_time 非空且 fill_time==bar_time(时点现价口径)")
+            r3 = dict(price_kind=kind, fill_time=fill_time,
+                      bar_time=f["bar_time"],
+                      detail="intraday 成交必须 bar_time 非空且 fill_time==bar_time(时点现价口径)")
     elif kind == "open":
         if fill_time not in OPEN_FILL_TIMES:
-            add("time_kind_mismatch", "FAIL", price_kind=kind, fill_time=fill_time,
-                legal=list(OPEN_FILL_TIMES),
-                detail="open 口径成交 fill_time 必须 09:30(买入)/22:45(复核)")
+            r3 = dict(price_kind=kind, fill_time=fill_time,
+                      legal=list(OPEN_FILL_TIMES),
+                      detail="open 口径成交 fill_time 必须 09:30(买入)/22:45(复核)")
     elif kind and kind != "close":
         # close(收盘结算卖出)外不允许未知 price_kind
-        add("time_kind_mismatch", "FAIL", price_kind=kind,
-            detail="未知 price_kind")
+        r3 = dict(price_kind=kind, detail="未知 price_kind")
+    if r3 is not None:
+        if f["feasibility_status"] == sem.FEASIBILITY_UNVERIFIED_NO_BAR:
+            pass   # 豁免①: 无 bar 显式不冒充(R1 同款), 契约合法状态
+        elif mode is None:
+            warn = dict(r3)
+            warn["detail"] = r3["detail"] + "(legacy 历史行, 保留不重算)"
+            add("time_kind_mismatch", "WARN", legacy=True, **warn)
+        else:
+            add("time_kind_mismatch", "FAIL", **r3)
 
     # R5 数量×价格 vs 金额 自洽(宽松, gross 可缺)
     shares = f["shares_real"] or 0

@@ -363,7 +363,10 @@ def simulate_limit_open_fallback_1455(intent: FillIntent, bars: Sequence[Bar],
 
     子假设(fill_on_submit, 参数不硬编码):
       True  → 挂单即成交: 开盘价限价单在 09:30 即成交 @open(fill_time=09:30, price_kind=open)
-      False → 仅回落后成交: 扫 09:30 之后 bar, 首个 low<=limit 的 bar 按 limit 成交
+      False → 仅回落后成交: 扫 09:30 之后 bar, 首个 low<=limit 的 bar 成交, 成交价=
+              bar 内实际可成交价 min(limit, bar.open)(≤ limit 且恒在 bar [low, high] 内;
+              bar 低开跳空按 bar.open 更优价, 盘中触及按 limit; 2026-12-05 返修 F2,
+              不记 bar 区间外的挂单价 → settle 复核可 verified, 同一单可 confirmed)
               (fill_time=该 bar 标签); 到 14:55 仍未触发 → 「标签==14:55」bar 市价兜底。
     09:50 跑 buy_fill 时只扫**当时可得**的 bar; 未触发回落则返回 submitted(挂单在途,
     全天兜底判定在 22:50 settle 用全天 bar 重放, 见 sim_trade_trigger.run_settle)。
@@ -389,9 +392,15 @@ def simulate_limit_open_fallback_1455(intent: FillIntent, bars: Sequence[Bar],
             bar=(covering.as_dict() if covering else None),
             feasibility_status=feasibility, qty_filled=intent.qty, events=events)
     # 仅回落后成交: 扫 09:30 挂单之后全部 bar(含覆盖 09:30 的首 bar——
-    # 首 bar 覆盖 09:30-09:35, 挂单后回落到限价同样按限价成交)
+    # 首 bar 覆盖 09:30-09:35, 挂单后回落到限价同样按限价成交)。
+    # 成交价 = bar 内实际可成交价(2026-12-05 返修 F2): 限价买成交价 ≤ limit 且必须落在
+    # 该 bar [low, high] 内 —— bar 低开跳空(open<=limit)按 bar.open 更优价成交,
+    # 盘中回落触及(limit ∈ [low, open])按 limit 成交。真实世界限价单以触及时刻市价
+    # 成交, 不是记 bar 区间外的挂单价(settle 复核 check_price_against_bar 据此可 verified,
+    # 同一单可 confirmed, 不留「引擎判成交+复核判不可成交」的结构性永红洞)。
     for bar in bars:
         if bar.low <= limit + 1e-9:
+            fill_price = min(limit, float(bar.open))   # 恒 ∈ [low, high]: 见上行推导
             events.append(_event("accepted", bar=bar.as_dict()))
             qty = _cap_qty(intent, bar, events)
             if qty <= 0:
@@ -399,10 +408,10 @@ def simulate_limit_open_fallback_1455(intent: FillIntent, bars: Sequence[Bar],
                 return FillOutcome(status="unfilled", bar_time=bar.time,
                                    fill_rule="limit_pullback", events=events)
             events.append(_event("fill" if qty >= intent.qty else "partial",
-                                 price=limit, qty=qty, bar=bar.as_dict(),
+                                 price=fill_price, qty=qty, bar=bar.as_dict(),
                                  rule="limit_pullback"))
             return FillOutcome(
-                status="filled" if qty >= intent.qty else "partial", price=limit,
+                status="filled" if qty >= intent.qty else "partial", price=fill_price,
                 price_kind="intraday", price_time=bar.time, fill_time=bar.time,
                 bar_time=bar.time, price_source=bar_source,
                 fill_rule="limit_pullback", bar=bar.as_dict(),
@@ -481,8 +490,14 @@ def same_source_recheck(price_kind: str | None, price_source: str | None,
 
 def bars_for_codes(codes: Iterable[str], bars_json_path: str | None = None,
                    fetch_http: bool = True, date: str | None = None,
-                   fetch_errors: dict[str, str] | None = None) -> dict[str, list[Bar]]:
-    """bar 装配: ①--bars-json 注入优先 ②HTTP 新浪 5 分钟线(生产)。失败显式记 fetch_errors。"""
+                   fetch_errors: dict[str, str] | None = None,
+                   datalen: int = 60) -> dict[str, list[Bar]]:
+    """bar 装配: ①--bars-json 注入优先 ②HTTP 新浪 5 分钟线(生产)。失败显式记 fetch_errors。
+
+    datalen(2026-12-05 返修 F4): 默认 60 只覆盖约 1.25 个交易日, 当日 buy_fill/sell_order
+    足够; settle 漏跑补写(bar 重放)在隔 >=2 个交易日时要回看更远 —— 由调用方
+    (sim_trade_trigger.assemble_bars)按交易日距离扩窗传入, 本函数只透传给 HTTP 源。
+    """
     out: dict[str, list[Bar]] = {}
     injected: dict[str, list[Bar]] = load_bars_json(bars_json_path) if bars_json_path else {}
     errors: dict[str, str] = fetch_errors if fetch_errors is not None else {}
@@ -494,7 +509,7 @@ def bars_for_codes(codes: Iterable[str], bars_json_path: str | None = None,
         if not fetch_http:
             continue
         try:
-            out[code] = fetch_5min_bars_http(code, date=date)
+            out[code] = fetch_5min_bars_http(code, datalen=int(datalen), date=date)
         except Exception as exc:  # noqa: BLE001 (HTTP 源失败 → 显式 data_missing, 不吞)
             errors[code] = f"{type(exc).__name__}: {exc}"
     return out

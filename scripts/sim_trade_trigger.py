@@ -629,14 +629,43 @@ def resolve_mode(args) -> str:
                                  data_dir=str(args.data_dir))
 
 
+# 单根 5 分钟 bar 数/交易日(A 股全天 48 根); datalen 默认 60 只覆盖约 1.25 个交易日
+BARS_PER_DAY = 48
+# datalen 回看上限(45 个交易日 ≈ 2 个月; 防误传极端值拉爆 HTTP 源)
+BARS_DATALEN_CAP = BARS_PER_DAY * 45
+
+
+def bars_datalen_for(trade_dates_path: str | Path | None, bar_date: str) -> int:
+    """按交易日距离算 HTTP bar 拉取窗口(2026-12-05 返修 F4)。
+
+    默认 60 只够「当日」buy_fill/sell_order; settle 漏跑补写 bar 重放隔 >=2 个交易日时
+    拉不到旧 bar → 退化 etf_daily open 兜底。本函数按 bar_date 距最新已知交易日的
+    天数扩窗: span<=1(当日/次日)保持默认 60, 更远按 48*(span+1) 扩, 上限 45 个交易日。
+    交易日表缺失/bar_date 不在表内 → 保守默认 60(不扩窗不报错, 由 fetch_errors 兜底)。
+    """
+    try:
+        dates = load_trade_dates(trade_dates_path) if trade_dates_path else []
+    except OSError:
+        return 60
+    if not dates or bar_date not in dates:
+        return 60
+    span = len(dates) - dates.index(bar_date)   # bar_date 起(含)到最新已知交易日
+    if span <= 1:
+        return 60
+    return min(BARS_PER_DAY * (span + 1), BARS_DATALEN_CAP)
+
+
 def assemble_bars(args, codes: list[str], bar_date: str) -> tuple[dict, dict]:
     """bar 装配: --bars-json 注入优先, 否则新浪 5 分钟线 HTTP(生产)。
 
     返回 (bars, fetch_errors); fetch_errors 只描述 HTTP 失败(注入/无 codes 不算错)。
+    拉取窗口按 bar_date 的回看距离自适应(见 bars_datalen_for, F4)。
     """
     errors: dict[str, str] = {}
     bars = engine.bars_for_codes(codes, bars_json_path=getattr(args, "bars_json", None),
-                                  fetch_http=True, date=bar_date, fetch_errors=errors)
+                                  fetch_http=True, date=bar_date, fetch_errors=errors,
+                                  datalen=bars_datalen_for(
+                                      getattr(args, "trade_dates", None), bar_date))
     return bars, errors
 
 
@@ -1225,6 +1254,7 @@ def run_sell_order(args) -> dict:
     prices = _price_overrides(args.prices_json)
     sell_bars: dict[str, list] = {}
     bar_fetch_errors: dict[str, str] = {}
+    sell_prev_close: dict[str, float | None] = {}
     etf = open_etf_ro(args.etf_db)
     try:
         # 成交口径分派(exec_semantics 契约): open_0930=旧链路 14:55 实时价(fetch_last_prices);
@@ -1236,6 +1266,14 @@ def run_sell_order(args) -> dict:
         elif rows and not args.dry_run:
             codes = sorted({r["etf_code"] for r in rows})
             sell_bars, bar_fetch_errors = assemble_bars(args, codes, date)
+            # 卖出日前收(etf_daily 卖出日前最后一笔 close, 2026-12-05 返修 F3):
+            # 一字跌停判定的 prev_close 注入 —— 修复卖出侧 FillIntent prev_close=None
+            # 恒不判跌停(与买入侧不对称); 取不到 → None 保持不判(honest degrade, 不臆造)。
+            for code in codes:
+                r = etf.execute(
+                    "SELECT close FROM etf_daily WHERE etf_code=? AND date<? "
+                    "ORDER BY date DESC LIMIT 1", (code, date)).fetchone() if etf else None
+                sell_prev_close[code] = (float(r[0]) if r and r[0] else None)
         _apply_price_overrides(broker, prices)
         for p in rows:
             t0 = db.now_iso()
@@ -1277,7 +1315,8 @@ def run_sell_order(args) -> dict:
             else:
                 intent = engine.FillIntent(
                     order_id=order_id, side="sell", etf_code=code, qty=int(qty),
-                    action_time="14:55", mode=mode, prev_close=None)
+                    action_time="14:55", mode=mode,
+                    prev_close=sell_prev_close.get(code))
                 engine_out = engine.simulate_quote_at_action(
                     intent, sell_bars.get(code) or [], price_override=prices.get(code),
                     bar_source=("bars_json" if getattr(args, "bars_json", None)

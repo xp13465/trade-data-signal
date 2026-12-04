@@ -98,11 +98,15 @@ EXEC_MODES: dict[str, dict[str, Any]] = {
         "price_time": "动态(09:30 开盘价 / 回落 bar 标签 / 14:55)",
         "fill_time": "动态(成交 bar 标签 / 14:55 兜底)",
         "order_type": "limit@open",
-        "limit_rule": "09:30 以开盘价挂限价买单; 之后任一 bar low<=limit 则按 limit 成交",
+        "limit_rule": "09:30 以开盘价挂限价买单; 之后首个 low<=limit 的 bar 成交, "
+                      "成交价=bar 内实际可成交价 min(limit, bar.open)(≤ limit 且恒在该 bar "
+                      "[low, high] 内; bar 低开跳空按 bar.open 更优价, 盘中触及按 limit; "
+                      "2026-12-05 返修 F2 —— 不记 bar 区间外的挂单价, settle 复核可 verified)",
         "fallback_rule": "到 14:55 仍未成交 → 按 14:55 bar 可成交价市价兜底",
         "price_source": "sina_5m_bar / bars_json",
         "price_kind": "intraday",      # 回落成交/兜底都按 bar 可成交价记 intraday
-        "bar_time_semantics": "回落判定扫 09:30 之后全部 bar 的 low; 兜底取「标签==14:55」bar 的 close(B1 同口径: 该时点最后一笔)",
+        "bar_time_semantics": "回落判定扫 09:30 之后全部 bar 的 low; 成交价=min(limit, 成交 bar 的 open); "
+                              "兜底取「标签==14:55」bar 的 close(B1 同口径: 该时点最后一笔)",
         # 子假设参数(不硬编码, 由 CLI/配置传):
         #   fill_on_submit=True  → 挂单即成交(开盘价单在 09:30 即视为成交 @open)
         #   fill_on_submit=False → 仅回落后成交(low<=limit 才成交; 14:55 未触发则市价兜底)
@@ -133,7 +137,8 @@ def describe_mode(name: str) -> str:
     if name == MODE_OPEN_0930:
         return (f"开盘价口径: {spec['fill_time']} 以当日开盘价成交"
                 f"(price_kind=open, 显式标注, 不冒充 {spec['trigger_time']} 成交)")
-    return ("开盘价限价+尾盘兜底: 09:30 以开盘价挂限价买单, 回落到限价则按限价成交, "
+    return ("开盘价限价+尾盘兜底: 09:30 以开盘价挂限价买单, 回落后按 bar 内实际可成交价成交"
+            "(min(limit, bar.open), ≤ 限价且恒在 bar 区间内), "
             "14:55 未成交按可成交价市价兜底")
 
 
