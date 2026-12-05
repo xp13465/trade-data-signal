@@ -398,6 +398,9 @@ def test_signal_rejected_and_truncated(tmp_path):
 
 def test_dry_run_writes_nothing(tmp_path):
     a = _env(tmp_path)
+    # 2026-12-06 dry-run 零写收口后: _open_db 不再自动建 schema(不建库/不建 0 字节空文件),
+    # dry-run 前置条件 = 库已被写模式初始化(必要消费方适配, 同 check_exec_ready :248 先例)。
+    db.init_db(a.db).close()
     a.dry_run = True
     trig.run_signal(a)
     assert _rows(a.db) == []

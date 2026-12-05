@@ -162,6 +162,12 @@
 | `sim_trade_backfill.py` 历史回填 | **不写触发器** | 回填是事后重建,不是实时触发;写触发器=伪造时间与反馈 |
 | 非交易日空跑 | 不写任何行(现状 `trade-sim-trade@.service:15` 注释) | 无动作 |
 
+2026-12-06 dry-run 零写收口(对齐 `nextday_reconcile.reconcile` 同款):`--dry-run`
+打开 DB 走只读 `db.connect`,**不建 schema**——不存在/未初始化(缺表/缺视图)的库 →
+exit 2 干净报错,不静默建库(含不建 0 字节空文件);DB 文件字节级零写
+(`_open_db` 原无条件 `init_db` 每轮 DROP/CREATE 4 视图 + commit 致 md5 抖动链已断)。
+回归钉死:`scripts/tests/test_simtrigger_dryrun_zero_write_20261206.py`。
+
 ---
 
 ## 3. 默认方案总览
