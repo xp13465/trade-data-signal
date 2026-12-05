@@ -131,6 +131,12 @@ def build_broker(args):
     if name != "real":
         from broker.mock_client import MockBroker  # noqa: PLC0415
         state_path = getattr(args, "mock_state", None) or str(Path(str(args.db) + ".mock_broker.json"))
+        # dry-run 零写(2026-12-05): 状态文件不存在时 MockBroker.__init__ 会 _save() 首建
+        # 状态文件 → dry-run 改为干净 FAIL, 不隐式创建(请先跑执行器/写模式生成)。
+        if getattr(args, "dry_run", False) and not Path(state_path).exists():
+            print(f"FAIL: mock 状态文件不存在, dry-run 不隐式创建(请先跑执行器/写模式): "
+                  f"{state_path}", file=sys.stderr)
+            raise SystemExit(2)
         return MockBroker(scenario=getattr(args, "scenario", "low_open") or "low_open",
                           date=args.date, state_path=state_path)
 
@@ -492,7 +498,17 @@ def reconcile(args, broker=None) -> dict:
         "steps_warn": 0, "skipped": {}, "triggers": 0, "alerts": [],
         "dry_run": bool(args.dry_run),
     }
-    con = db.init_db(args.db)
+    # dry-run 字节级零写(2026-12-05): 跳过 init_db——ensure_schema 每轮无条件
+    # DROP/CREATE 4 视图 + commit, 只重写 DB 文件头 3 个计数器字节(md5 必变, 业务数据
+    # dump 全等)。行为变化(拍板): dry-run 打未初始化/不存在的库 → sqlite3.Error →
+    # main 的 except(:768-770) exit 2 干净报错, 不静默建库(含不建 0 字节空文件)。
+    if args.dry_run:
+        if not Path(str(args.db)).exists():
+            raise sqlite3.OperationalError(
+                f"dry-run 不建库: {args.db} 不存在(请先用写模式初始化/先跑执行器)")
+        con = db.connect(args.db)
+    else:
+        con = db.init_db(args.db)
     trigger_buffer: list = []
     try:
         ledger = collect_ledger(con, date, executor,
@@ -752,7 +768,20 @@ def main(argv=None) -> int:
     from broker.base import BrokerError  # noqa: PLC0415
     try:
         if args.dry_run:
-            stats = reconcile(args)
+            # dry-run 零写(2026-12-05): 禁用 broker IO 日志——build_broker 不传 io_logger 时
+            # logger_for 退默认 logger, dry-run 每轮仍 append today_entrusts/today_trades
+            # 2 行。只在 dry-run 分支禁用, 写模式日志行为不变。
+            from broker import io_log  # noqa: PLC0415
+
+            # set_default_logger 是进程级全局: reconcile 后必须还原前值, 否则
+            # dry-run 调用方(如同进程连跑多轮/全量 pytest)会拿到陈旧的禁用 logger,
+            # 连带写模式也被静默禁写——这是本修复自身引入的污染面, finally 兜底。
+            _prev_logger = io_log._default_logger
+            io_log.set_default_logger(io_log.BrokerIOLogger(enabled=False))
+            try:
+                stats = reconcile(args)
+            finally:
+                io_log.set_default_logger(_prev_logger)
         else:
             with sim_file_lock.acquire(args.db) as ok:
                 if not ok:

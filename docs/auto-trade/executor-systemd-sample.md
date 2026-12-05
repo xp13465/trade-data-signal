@@ -47,10 +47,13 @@
   (云上已生效)。gap-check 实测 09:26:00→09:26:01(1 秒),与 confirm 不重叠。
   「启用 AUTO_EXEC 前仍须实测 tail/sell-order 实际耗时,确认不重叠」
   ——避让只解决「同点」,不解决「前一个跑太久压到后一个」;实测通过后再切 `enabled=true`。
-- **注意②(「零写」须按行/按文件区分)**:`nextday_reconcile.py --dry-run` 的**数据行零写成立**
-  (无 reconcile 行入库),但 `db.init_db()` 内部的 DROP/CREATE VIEW + commit 会重写 DB 文件页,
-  实测 `sim_trade.db` sha256 由 `cf10d3a5…` 变 `15647c9a…`(mtime=运行时刻)。
-  故文档里的「--dry-run 零写」按**数据行**口径成立,按**文件字节**不完全成立。
+- **注意②(「零写」须按行/按文件区分;2026-12-05 修复后按文件也成立)**:修复前
+  `nextday_reconcile.py --dry-run` 仅**数据行零写**(无 reconcile 行入库),但 `db.init_db()`
+  内部的 DROP/CREATE VIEW + commit 会重写 DB 文件页,实测 `sim_trade.db` sha256 由
+  `cf10d3a5…` 变 `15647c9a…`(mtime=运行时刻)。**2026-12-05 修复**:dry-run 改为
+  `db.connect`(跳过 ensure_schema)+ 不隐式创建 mock 状态文件(缺失 exit 2)+ 禁用 broker
+  IO 日志——对已初始化库**逐字节零写**(连跑两轮 md5 不变);dry-run 打未初始化/不存在的库
+  → exit 2 干净报错,不再静默建库。
 >
 > 路径按云上真实布局(2026-12-03 审查只读实测):
 > - 数据根 / WorkingDirectory:`/home/ubuntu/code/trade-data`

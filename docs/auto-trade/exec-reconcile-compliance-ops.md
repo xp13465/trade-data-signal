@@ -52,6 +52,10 @@ no_broker_call(无客户端单号)、superseded(F4 旧 provisional)、steps_miss
   不打印 traceback。
 - 写模式抢不到 `<db>.lock` → exit 3;real 只允许对账当日 + `prepare()` 账户读回核验,否则 exit 2。
 - `--dry-run` 零写且**强制告警 dry-run**:即使进程环境 `EXEC_ALERTS_ENABLED=1` 也不会真发。
+  **字节级零写(2026-12-05 修复)**:dry-run 跳过 `init_db` 的 ensure_schema(不再每轮 DROP/CREATE
+  视图重写文件头计数器)、不隐式创建 mock 状态文件(缺失 → exit 2)、不落 broker IO 日志;三处
+  合并后 dry-run 对已初始化库**逐字节零写**(修前仅数据行零写、文件 md5 每轮必变)。代价(拍板):
+  dry-run 打未初始化/不存在的库 → `sqlite3.Error` → exit 2 干净报错,不再静默建库。
 
 **运行**:
 ```bash
@@ -114,7 +118,8 @@ python3 scripts/exec_compliance.py --reset-stop        # 人工恢复买入
   `systemctl list-timers` 实文为准(本文件不另行声明)。
 - 撤单率分母默认 10 单/日,真实账户的合理阈值需按实测成交量级再定(未验证)。
 - `check_exec_ready.py` 的「客户端健康」只核配置,不连接;真实可用性由运行时 prepare 兜底。
-- `check_exec_ready.py` 第 6 项的对账 dry-run 是**内存空账本烟测**(证代码路径 + blocking=0、零写入),
+- `check_exec_ready.py` 第 6 项的对账 dry-run 是**临时空账本烟测**(证代码路径 + blocking=0、零写入;
+  2026-12-05 起 reconcile dry-run 不再自动建 schema, 烟测改为 tmp 下 init 一次性空库、用完即删),
   不含真实账户数据;真实 blocking=0 必须在切换演练当日用 live 账本另跑(见 checklist 第 6 项)。
 - **上传验收口径(2026-12-04 补)**:nextday 相关 R2 上传的验收按「**变化文件数**」计,不按「固定文件
   清单总数」计。本轮 nextday 上传 2/2 是**设计内正常结果**(当日计划为空 → `nextday_plan.json` 未变化、
