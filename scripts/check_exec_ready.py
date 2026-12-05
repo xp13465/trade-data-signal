@@ -20,7 +20,7 @@
   5. log_retention   月度归档 + 留存巡检已纳入 exec_audit_*.jsonl + exec_broker_io_*.jsonl,
                      并实测月度券商 IO 文件名(YYYYMM)能被收集解析(防空转覆盖)。
   6. reconcile       对账脚本存在, 公开导出已过滤 stage='reconcile';
-                     并真实调用一次 reconcile dry-run(内存空账本烟测)确认 blocking=0、零写入。
+                     并真实调用一次 reconcile dry-run(临时空账本烟测)确认 blocking=0、零写入。
                      真实账户数据的 blocking=0 必须在切换演练当日用 live 账本另跑(见 checklist)。
   7. breaker_self_test 风控纯函数库可加载并自测通过(注入 1 正 1 负, 不写任何状态)。
 
@@ -222,12 +222,16 @@ def check_reconcile(_env) -> tuple[bool, str]:
         bad.append("export_sim_trade.py 未过滤 stage='reconcile'")
     if bad:
         return False, "; ".join(bad)
-    # 真实调用一次 dry-run(内存空账本 + 空券商, 零写入): 确认对账代码路径可跑通且 blocking=0。
+    # 真实调用一次 dry-run(临时空账本 + 空券商, 零写入): 确认对账代码路径可跑通且 blocking=0。
+    # 2026-12-05 dry-run 零写改造后, reconcile dry-run 不再自动建 schema(未初始化库 →
+    # sqlite3.Error);烟测改为在 tmp 下 init 一个一次性空库(用完即删, 不碰生产 data/)。
     # ⚠️ 诚实边界: 这里只证明「代码路径 + blocking=0」, 不含真实账户数据;
     #    真实账户的 blocking=0 必须在切换演练当日用 live 账本另跑(checklist 第 6 项)。
     try:
         from types import SimpleNamespace  # noqa: PLC0415
+        import tempfile  # noqa: PLC0415
         import nextday_reconcile as rec  # noqa: PLC0415
+        import sim_trade_db as rec_db  # noqa: PLC0415
 
         class _EmptyBroker:
             def today_entrusts(self):
@@ -239,12 +243,15 @@ def check_reconcile(_env) -> tuple[bool, str]:
             def positions(self):
                 return []
 
-        args = SimpleNamespace(
-            date="19990101", db=":memory:", log_dir=None, executor="mock",
-            scenario="low_open", mock_state=None, dry_run=True, force=True,
-            notify_dry_run=True, price_tolerance=rec.WARN_PRICE_TOL,
-            include_legacy=False, steps_mode="off", steps_file=None)
-        stats = rec.reconcile(args, broker=_EmptyBroker())
+        with tempfile.TemporaryDirectory(prefix="exec-ready-reconcile-smoke-") as _td:
+            smoke_db = str(Path(_td) / "reconcile_smoke.db")
+            rec_db.init_db(smoke_db).close()
+            args = SimpleNamespace(
+                date="19990101", db=smoke_db, log_dir=None, executor="mock",
+                scenario="low_open", mock_state=None, dry_run=True, force=True,
+                notify_dry_run=True, price_tolerance=rec.WARN_PRICE_TOL,
+                include_legacy=False, steps_mode="off", steps_file=None)
+            stats = rec.reconcile(args, broker=_EmptyBroker())
         blocking = int(stats.get("mismatch") or 0)
         if blocking:
             return False, f"对账 dry-run 烟测出现 {blocking} 条 mismatch(应为 0)"

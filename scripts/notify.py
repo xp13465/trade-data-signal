@@ -4804,7 +4804,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
         fail = [ch for ch, v in results.items()
                 if not v and ch != "suppressed" and (ch != "telegram" or telegram_configured())]
         if ok:
-            print(f"[notify][agent-done] 汇总：已发出 {'/'.join(ok)}"
+            # dry-run 模拟成功不当真发(2026-12-05): 标注只加在 dry-run 分支;
+            # 真发路径字符串逐字冻结, 且必须保留连续子串「已发出」(notify_sent.py 判据)。
+            _sim = "(dry-run 模拟,未真发)" if args.dry_run else ""
+            print(f"[notify][agent-done] 汇总：已发出{_sim} {'/'.join(ok)}"
                   + (f"（未发出：{'/'.join(fail)}）" if fail else ""), file=sys.stderr)
         else:
             print(f"[notify][agent-done] 汇总：全部渠道未发出（{'/'.join(fail) or '无渠道'}）", file=sys.stderr)
@@ -5073,7 +5076,10 @@ def _main_impl(argv: list[str] | None = None) -> int:
     # 告警噪音根治 2026-09-11: telegram 未配置不计入"未发出"(未配置=跳过非失败), 与 _mirror_severe 同口径
     fail = [ch for ch, v in results.items() if not v and (ch != "telegram" or telegram_configured())]
     if ok:
-        print(f"[notify] 汇总：已发出 {'/'.join(ok)}"
+        # dry-run 模拟成功不当真发(2026-12-05): 标注只加在 dry-run 分支;
+        # 真发路径字符串逐字冻结, 且必须保留连续子串「已发出」(notify_sent.py 判据)。
+        _sim = "(dry-run 模拟,未真发)" if args.dry_run else ""
+        print(f"[notify] 汇总：已发出{_sim} {'/'.join(ok)}"
               + (f"（未发出：{'/'.join(fail)}）" if fail else ""), file=sys.stderr)
     else:
         print(f"[notify] 汇总：全部渠道未发出（{'/'.join(fail) or '无渠道'}）", file=sys.stderr)

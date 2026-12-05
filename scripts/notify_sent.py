@@ -49,6 +49,8 @@
          dry-run 只把各渠道 send 短路成「模拟成功」, **汇总行照旧按模拟结果打印** ⇒
          `[notify] 汇总：已发出 email/feishu`(notify.py:3269) ⇒ 本判据 **True**(= 会被当成「真发出」落签)。
          实测证据: `/tmp/rev250-dryrun-probe.log`(RC=0, 末行即该汇总行)。
+         (2026-12-05 起 dry-run 汇总行改为 `已发出(dry-run 模拟,未真发) <渠道>`;
+          **标注在「已发出」后追加, 子串判据不变**, 本函数一字未动。)
       ② **tier/warning 形态**(`notify.py --tier warning --dry-run`): 输出 **含有** `路由完成：` 行
          (`[notify][tier=warning] 路由完成：{res}`, notify.py:3097), 但其 res dict
          `{'tier':'warning','email':False,'telegram':False,'feishu':False,'deferred':False,'defer_status':'dry_run'}`
