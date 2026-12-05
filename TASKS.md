@@ -15,7 +15,12 @@
 | staticdata 归档 13G 到期处理 | scheduled | 12-07 08:37 cron | 先验 R2 可恢复 + 确认无恢复需求 |
 | AUTO_EXEC 启用 | scheduled | 12-08 23:10 cron | 先核 12-04/12-07/12-08 三个交易日;`EXEC_ALERTS_ENABLED` 另批 |
 | 真实客户端地址 | blocked(外部) | 用户提供地址+token | 本地桩/一键自测通道已就绪,地址到位即可自测 |
-| 未验证项 | open | 12-07 后 | 云上生产库机检实跑、simtrade.json 新字段、F4 42~45 日窗口;旧问题:reconcile `--dry-run` 非字节级零写、notify dry-run 措辞 |
+| 旧问题:reconcile `--dry-run` 非字节级零写 + notify dry-run 措辞 | done(已合 main) | `fac92dd1e`,集成分支 `bbca0c8f8` | dry-run 改 `db.connect`+不隐式建 mock 状态+禁 IO 日志;措辞加「(dry-run 模拟,未真发)」保留「已发出」子串;reviewer 独立复现 PASS(三段 md5 逐位相同、main 阳性对照确有抖动) |
+| Sunday 时敏测试炸弹(test_253 周日强制全量) | done(已合 main) | `8c4ff0a3a` | 两处注入 `_now`=周四;判别力验证注入周日必红;原断言零改动 |
+| R2 gzip 批 1 上线后首轮观察 | PASS | tester 只读 12-05 | 迁移生效(三通道 encoding=gzip)、verify 无漂移、critical 0、Worker 解压逐位一致;7 项 PASS/0 FAIL/3 未到时点;12-06 21:08 周日全量对账回核已排 |
+| sim_trade_trigger `_open_db` dry-run 同类面 | in-progress | 12-06 派 implementer | reviewer 实测同 md5 链、业务 0 行、生产 0 暴露;`feat/simtrigger-dryrun-zero-write-20261206` |
+| 合并后 CI | done | 12-06 03:08 | `bbca0c8f8`:CI Quality Gate / Ops monitoring / Pages 全 success;CF Workers 按路径过滤未触发(本次仅 scripts/docs/tests) |
+| 未验证项 | open | 12-07 后 | 云上生产库机检实跑、simtrade.json 新字段、F4 42~45 日窗口 |
 
 ## 📌 2026-12-03 会话状态(活台账,主控每批收尾回写)
 
