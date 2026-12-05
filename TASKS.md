@@ -4,6 +4,19 @@
 
 > **历史已完成/关闭/远期项已按 2026-08-20 任务治理归档(4 态/4 文件流转,非删)**:①真完成 → [docs/tasks-done-list.md](docs/tasks-done-list.md)(**完成文件**,53 条标注完成态 = 43 TASKS治理 + 10 费率改造;呆满 7 天自动归档到 docs/archive/TASKS-done.md)②用户关闭 → [docs/archive/TASKS-done.md](docs/archive/TASKS-done.md)「2026-08-20 任务治理归档段」留关闭记录;③早期历史交接/旧需求 → [docs/archive/TASKS-history-archive-20260820.md](docs/archive/TASKS-history-archive-20260820.md);④远期/搁置待办(场外方案C/性能P2/管理端看板/场外阶段) + 8 项被归档的活跃需求(留言箱/ETF485扩采/公募筛选器/板块轮动/真pin/PWA/订阅推送/overlap delta) → [docs/pending-features-index.md](docs/pending-features-index.md) **模块十六 #79-90**,用户要远期明说再捞回。**本文件只留活跃待办 + 大纲 + 工作约定 + 最新交接**。治理报告:docs/tasks-active-only-clean-20260820.md。前序瘦身归档指针见 [docs/archive/TASKS-done.md](docs/archive/TASKS-done.md)。
 
+## 📌 2026-12-05 会话状态(活台账,主控每批收尾回写)
+
+| 项 | 状态 | owner或时点 | 备注 |
+|---|---|---|---|
+| 仿真可成交口径根治(159103) | done(已合 main) | `5418b0edf` 首合 → `fad20e835` P0 date 过滤 → `72bba40e8` reconcile mock B | 两轮复审 PASS;CI #1170~#1172 绿;云上已同步并经只读端到端实拉(20261204→48 根);12-07 09:50 首跑观察 |
+| 夜间 reconcile mock 6/6 position_mismatch | done(已合 main) | `72bba40e8` | 方案 B:mock/sim 跳过持仓全集匹配(显式 `position_check_mock=1`),real 逐行不变;下周一 23:05 起应为 0 |
+| timer 撞车/耗时实测(12-04 历史日志) | done | tester 只读 | 与 intraday 重叠 0.066~0.082s、写目标零交集,无需错开;summary 备选 15:12;confirm 09:45 与 intraday 同秒待 12-07 首日观察 |
+| 磁盘低风险清理(批1) | done | cleanup agent | 释放约 16G(77G→92G);残留:dirty worktree 631M、A2 目录 421M、`.venv` 430M、git gc 131M(待主控);数据类 C1/C3/C5/C6/C8 待拍板 |
+| staticdata 归档 13G 到期处理 | scheduled | 12-07 08:37 cron | 先验 R2 可恢复 + 确认无恢复需求 |
+| AUTO_EXEC 启用 | scheduled | 12-08 23:10 cron | 先核 12-04/12-07/12-08 三个交易日;`EXEC_ALERTS_ENABLED` 另批 |
+| 真实客户端地址 | blocked(外部) | 用户提供地址+token | 本地桩/一键自测通道已就绪,地址到位即可自测 |
+| 未验证项 | open | 12-07 后 | 云上生产库机检实跑、simtrade.json 新字段、F4 42~45 日窗口;旧问题:reconcile `--dry-run` 非字节级零写、notify dry-run 措辞 |
+
 ## 📌 2026-12-03 会话状态(活台账,主控每批收尾回写)
 
 > 本段为 2026-12-03 最新状态,旧会话状态段保留仅作历史。
