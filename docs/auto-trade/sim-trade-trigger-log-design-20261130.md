@@ -157,7 +157,7 @@
 
 | 场景 | 处理 | 理由 |
 |---|---|---|
-| `--dry-run` | **不写 DB、不写 JSONL**(保持现有 dry-run 契约 `sim_trade_trigger.py:425-427,531-533`) | dry-run 是演练,不是真实动作;未来如需 dryrun 日志,用 `executor='dryrun'` 的独立 shadow 模式 |
+| `--dry-run` | **不写 DB、不写任何 JSONL**(含 `sim_trade_run_*` 聚合统计行与 `sim_trade_trigger_*` 镜像, 见下方 2026-12-06 收口段) | dry-run 是演练,不是真实动作;未来如需 dryrun 日志,用 `executor='dryrun'` 的独立 shadow 模式 |
 | 阶段级 fatal(plan 日期不符 `:238-239`、防前视 `:264-265`、日历不足 `:266-268`、etf 库缺失 `:601-603`) | 保持现状:进程非零退出 + systemd journal + stage JSONL | 没有具体标的/动作,不属于「一次交易动作」;放进触发器表会让逐笔统计失真 |
 | `sim_trade_backfill.py` 历史回填 | **不写触发器** | 回填是事后重建,不是实时触发;写触发器=伪造时间与反馈 |
 | 非交易日空跑 | 不写任何行(现状 `trade-sim-trade@.service:15` 注释) | 无动作 |
@@ -167,6 +167,13 @@
 exit 2 干净报错,不静默建库(含不建 0 字节空文件);DB 文件字节级零写
 (`_open_db` 原无条件 `init_db` 每轮 DROP/CREATE 4 视图 + commit 致 md5 抖动链已断)。
 回归钉死:`scripts/tests/test_simtrigger_dryrun_zero_write_20261206.py`。
+
+2026-12-06 补口(同日 reviewer P2):dry-run 零写覆盖**日志面**——四个 stage 末尾的
+`sim_trade_run_YYYYMMDD.jsonl` 聚合统计行(`jsonl_log`)在 dry-run 下**不写不建**
+(原实现 dry-run 仍向 `--log-dir` append 一行,无 dry_run 标记会混进
+`export_sim_trade.export_runs` 的真实运行口径)。dry-run 需要观测时看 stdout
+(`main` 末尾 `print(stats)`,dry-run/写模式同口径)。回归钉死:
+`scripts/tests/test_simtrigger_jsonl_dryrun_20261206.py`。
 
 ---
 

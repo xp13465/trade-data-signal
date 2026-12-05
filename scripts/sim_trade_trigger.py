@@ -589,7 +589,12 @@ def run_signal(args) -> dict:
         if etf_db:
             etf_db.close()
         con.close()
-    jsonl_log(args.log_dir, signal_date, {"plan_file_sha256": plan_file_sha, **stats})
+    # dry-run 零写(2026-12-06, 同 DB 收口同款): 统计行不落任何日志文件(jsonl_log 连
+    # 目录都不建); 需观测走 stdout(main 末尾 print(stats), dry-run/写模式同口径)。
+    # 修前 dry-run 仍向 --log-dir append 一行 stage 统计 → 会混进 export_sim_trade
+    # 的 runs 口径(该行无 dry_run 标记, 下游无法区分真实运行)。
+    if not args.dry_run:
+        jsonl_log(args.log_dir, signal_date, {"plan_file_sha256": plan_file_sha, **stats})
     return stats
 
 
@@ -1264,7 +1269,8 @@ def run_buy_fill(args) -> dict:
                 print(f"trigger JSONL 镜像失败(DB 已提交): {exc}", file=sys.stderr)
     finally:
         con.close()
-    jsonl_log(args.log_dir, date, stats)
+    if not args.dry_run:  # dry-run 零写: 统计行不落日志文件, 观测走 stdout(run_signal 同款)
+        jsonl_log(args.log_dir, date, stats)
     return stats
 
 
@@ -1598,7 +1604,8 @@ def run_sell_order(args) -> dict:
         if etf:
             etf.close()
         con.close()
-    jsonl_log(args.log_dir, date, stats)
+    if not args.dry_run:  # dry-run 零写: 统计行不落日志文件, 观测走 stdout(run_signal 同款)
+        jsonl_log(args.log_dir, date, stats)
     return stats
 
 
@@ -2176,7 +2183,8 @@ def run_settle(args) -> dict:
     finally:
         etf.close()
         con.close()
-    jsonl_log(args.log_dir, date, stats)
+    if not args.dry_run:  # dry-run 零写: 统计行不落日志文件, 观测走 stdout(run_signal 同款)
+        jsonl_log(args.log_dir, date, stats)
     return stats
 
 
