@@ -31,6 +31,7 @@ import io
 import json
 import os
 import threading
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -204,6 +205,9 @@ def _fake_engine_bits(monkeypatch):
     ("data/signal_kelly_trades_sdc_parts", "data/signal_kelly_trades_sdc_parts", "kelly-parts-sdc"),
 ])
 def test_migrate_plaintext_to_gzip_full_once(tmp_path, monkeypatch, capsys, rel_dir, prefix, label):
+    # §18 L51: 被测 `_incremental_upload` 内部取 `_now()` 判「周日强制全量」,
+    # 必须冻结运行时刻(周四), 否则周日跑必红(先例 test_r2_lock_c_b0_20261023.py:66)。
+    monkeypatch.setattr(ur, "_now", lambda: datetime(2026, 10, 22, 22, 30, 0))  # 周四
     static, state = _mk_state_tree(tmp_path, monkeypatch, rel_dir, encoding=None)
     sent, flags = _fake_engine_bits(monkeypatch)
     ok, total, failed, _keys = ur._incremental_upload(
@@ -228,6 +232,8 @@ def test_migrate_plaintext_to_gzip_full_once(tmp_path, monkeypatch, capsys, rel_
     ("data/signal_kelly_trades_sdc_parts", "data/signal_kelly_trades_sdc_parts", "kelly-parts-sdc"),
 ])
 def test_rollback_gzip_to_plaintext_full_once(tmp_path, monkeypatch, capsys, rel_dir, prefix, label):
+    # §18 L51: 同上, 冻结运行时刻(周四), 不依赖真实星期。
+    monkeypatch.setattr(ur, "_now", lambda: datetime(2026, 10, 22, 22, 30, 0))  # 周四
     static, state = _mk_state_tree(tmp_path, monkeypatch, rel_dir, encoding="gzip")
     sent, flags = _fake_engine_bits(monkeypatch)
     ok, total, failed, _keys = ur._incremental_upload(
