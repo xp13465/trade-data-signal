@@ -381,7 +381,41 @@ def _require_enabled(args) -> bool:
     return os.environ.get("SIM_TRADE_ENABLED") == "1"
 
 
+# dry-run 只读依赖的 schema 对象全集(= init_db 建的 5 表 + 4 视图; 4 个 stage 的
+# dry-run 读路径全走它们)。缺任一 → 判「未初始化」。
+DRYRUN_REQUIRED_SCHEMA_OBJECTS = (
+    "sim_trade_signal", "sim_trade_order", "sim_trade_fill",
+    "sim_trade_event", "sim_trade_trigger",
+    "v_sim_fill_effective", "v_sim_signal_effective",
+    "v_sim_signal_executor", "v_sim_trade_position",
+)
+
+
 def _open_db(args) -> sqlite3.Connection:
+    # dry-run 字节级零写(2026-12-06, 同款收口见 nextday_reconcile.reconcile :505): 跳过
+    # init_db——ensure_schema 每轮无条件 DROP/CREATE 4 视图 + ALTER 预检 + commit,
+    # 只重写 DB 文件头字节(md5 必变, 业务数据 dump 全等)。dry-run 打不存在/未初始化
+    # 的库 → exit 2 干净报错, 不静默建库(含不建 0 字节空文件)。写模式逐行不变。
+    if args.dry_run:
+        if not Path(str(args.db)).exists():
+            print(f"FAIL: dry-run 不建库: {args.db} 不存在(请先用写模式初始化/执行)",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        con = db.connect(args.db)
+        try:
+            have = {r[0] for r in con.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+        except sqlite3.Error as exc:
+            con.close()
+            print(f"FAIL: dry-run 打不开库 {args.db}: {exc}", file=sys.stderr)
+            raise SystemExit(2)
+        missing = [n for n in DRYRUN_REQUIRED_SCHEMA_OBJECTS if n not in have]
+        if missing:
+            con.close()
+            print(f"FAIL: dry-run 不建 schema: {args.db} 未初始化(缺 {','.join(missing)}; "
+                  f"请先用写模式初始化)", file=sys.stderr)
+            raise SystemExit(2)
+        return con
     return db.init_db(args.db)
 
 
