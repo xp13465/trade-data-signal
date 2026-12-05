@@ -47,12 +47,16 @@ block(mismatch, status=error):
   10. ledger_duplicate_fill         同一 (signal_id, side) 多条有效 realtime 成交(账本歧义)
   11. broker_pair_ambiguous         账本单号不在回报, 同 (证券, 方向) 多个候选委托无法唯一配对
   12. position_mismatch             策略持仓标的的账本股数 vs 券商持仓不一致
+                                   (仅 real 模式判定;mock/sim 跳过持仓全集比对并
+                                   skipped.position_check_mock 声明——etf_daily 第二来源
+                                   成交不经过 mock 客户端, mock 持仓全比每晚恒假 block)
 info/warn(不 mismatch):
   - matched                  份额一致且价格偏离 ≤ 0.1%
   - price_drift_warn         份额一致, 价格偏离 0.1%~0.5%(matched + note)
   - steps_mismatch           --steps-mode warn 时:auto_trade_steps 与账本成交不一致(warn)
   - broker_pending          券商委托 submitted 无成交、账本也无成交(正常待成交)
   - skipped: second_source / legacy / no_broker_call / superseded / steps_missing(只计数)
+    / position_check_mock(mock/sim 跳过持仓全集匹配, 见判定分类 12)
 
 安全/红线
 ---------
@@ -567,16 +571,26 @@ def reconcile(args, broker=None) -> dict:
                 stats["info_broker_pending"] = stats.get("info_broker_pending", 0) + 1
 
         # ---- 持仓对账(position_mismatch;范围=账本未平仓 ∪ 当日成交标的) ----
-        broker_pos = collect_broker_positions(broker)
-        if broker_pos is not None:
-            ledger_pos = collect_ledger_positions(con, executor)
-            traded_codes = {row["etf_code"] for rows in ledger["groups"].values()
-                            for row in rows}
-            stats["positions_checked"] = len(set(ledger_pos) | traded_codes)
-            for verdict in compare_positions(ledger_pos, broker_pos, traded_codes):
-                decisions.append((None, None, verdict))
+        # 口径(2026-12-05 方案 B):持仓全集比对**仅 real 模式执行**。mock/sim 模式跳过并声明——
+        # 账本 22:50 settle 用 etf_daily 第二来源补写的买入(设计上不经过 mock 客户端)在 mock
+        # 账户永远不存在,持仓全集比对每晚恒 position_mismatch 假 block(实测 2026-12-04 云上
+        # 6 条「账本 X 股, 券商 0 股」)。mock 真实缺口由订单级 1-11 类每晚全量配对兜底
+        # (realtime 成交 ↔ mock 当日委托/成交逐笔比对);real 路径持仓全集比对逐行不变(live
+        # 缺口仍能抓)。
+        if executor != "real":
+            stats["positions_checked"] = None  # mock/sim: 跳过持仓全集匹配(声明, 不静默)
+            stats["skipped"]["position_check_mock"] = 1
         else:
-            stats["positions_checked"] = None  # 客户端无 positions(): 声明跳过
+            broker_pos = collect_broker_positions(broker)
+            if broker_pos is not None:
+                ledger_pos = collect_ledger_positions(con, executor)
+                traded_codes = {row["etf_code"] for rows in ledger["groups"].values()
+                                for row in rows}
+                stats["positions_checked"] = len(set(ledger_pos) | traded_codes)
+                for verdict in compare_positions(ledger_pos, broker_pos, traded_codes):
+                    decisions.append((None, None, verdict))
+            else:
+                stats["positions_checked"] = None  # 客户端无 positions(): 声明跳过
 
         # ---- 步骤表对账(auto_trade_steps.json;--steps-mode warn,只 warn 不 block) ----
         steps_mode = str(getattr(args, "steps_mode", "off") or "off").lower()

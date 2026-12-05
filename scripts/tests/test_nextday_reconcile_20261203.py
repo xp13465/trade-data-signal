@@ -4,7 +4,7 @@
 覆盖(12 类):正常 matched / 部分成交 / 乱序聚合 / 缺回报 block / dry-run 零写 /
 导出过滤 / 触发器一致性闸门 / 幂等 / legacy+second_source+no_broker_call 跳过 /
 real 历史日期拒绝 / supersede 链收敛(F4 异价重跑不误判) / 账本歧义判 mismatch /
-券商异常 exit 2 干净报文 / 持仓对账 / dry-run 强制告警打桩 / 新增 CLI 参数。
+券商异常 exit 2 干净报文 / 持仓对账(mock 跳过声明 + real 保护)/ dry-run 强制告警打桩 / 新增 CLI 参数。
 
 红线:全部 tmp_path + MockBroker;不发外网、不下真实单、不发通知。
 """
@@ -329,11 +329,12 @@ def test_skipped_legacy_second_source_no_broker_call(tmp_path):
     # 空券商账户(新建 state 文件) ⇒ 无委托
     stats = rec.reconcile(_rec_args(a))
     assert stats["ledger_groups"] == 0
-    # 三类 skipped 行不会产生成交侧 mismatch;但种子成交在账本里是未平仓持仓,
-    # 空券商账户没有该持仓 ⇒ 持仓层如实报 position_mismatch(不是 skipped 行的锅)。
-    assert set(stats["mismatch_classes"]) == {"position_mismatch"}, stats
-    assert stats["skipped"] == {"legacy": 1, "second_source": 1,
-                                "no_broker_call": 1, "superseded": 0}, stats
+    # 三类 skipped 行不会产生成交侧 mismatch;种子成交在账本里是未平仓持仓,但 mock 模式
+    # 跳过持仓全集比对(2026-12-05 方案 B)⇒ 不再报 position_mismatch 假 block。
+    assert stats["mismatch_classes"] == {}, stats
+    assert stats["positions_checked"] is None, stats
+    assert stats["skipped"] == {"legacy": 1, "second_source": 1, "no_broker_call": 1,
+                                "superseded": 0, "position_check_mock": 1}, stats
 
 
 # ---------------------------------------------------------------------------
@@ -403,9 +404,14 @@ def test_broker_error_exit_2_clean_message(tmp_path, capsys, corrupt):
 
 
 # ---------------------------------------------------------------------------
-# 11d) 持仓对账:券商持仓与账本不一致 → position_mismatch
+# 11d) 持仓对账:mock/sim 跳过持仓全集比对(2026-12-05 方案 B);real 模式仍 block
 # ---------------------------------------------------------------------------
-def test_position_mismatch_blocks(tmp_path):
+def test_position_mismatch_blocks_mock_skipped(tmp_path):
+    """mock 场景:mock 账户持仓 +100 股 → 不再 position_mismatch(mock 跳过持仓全集匹配)。
+
+    生产根因回归锚:云上 2026-12-04 起 6 笔 etf_daily 第二来源买入(settle 补写,不经过
+    mock 客户端)每晚恒 6 条 position_mismatch 假 block;方案 B 后 mock 持仓比对声明跳过。
+    """
     a = _prep(tmp_path)
 
     def _bump(st):
@@ -413,8 +419,77 @@ def test_position_mismatch_blocks(tmp_path):
 
     _edit_state(a, _bump)
     stats = rec.reconcile(_rec_args(a))
+    assert stats["mismatch"] == 0, stats
+    assert stats["positions_checked"] is None, stats
+    assert stats["skipped"].get("position_check_mock") == 1, stats
+    assert "position_mismatch" not in stats["mismatch_classes"], stats
+    # 订单级成交仍 matched(没把对账一起关掉)
+    assert stats["matched"] == 1, stats
+
+
+def test_mock_second_source_positions_not_blocked(tmp_path):
+    """生产根因 1:1 复现:6 笔 etf_daily 未平仓买入 + 空 mock 账户 → mock 模式 0 mismatch。"""
+    a = _env(tmp_path)
+    db.init_db(a.db).close()
+    for i in range(6):
+        _seed_fill(a.db, tag=f"ss{i}", source="etf_daily", executor="sim",
+                   broker_ref=f"MB-SS{i}", with_trigger=True)
+    stats = rec.reconcile(_rec_args(a))  # 空 mock 账户(状态文件不存在 → 首建空持仓)
+    assert stats["mismatch"] == 0, stats
+    assert stats["mismatch_classes"] == {}, stats
+    assert stats["positions_checked"] is None, stats
+    assert stats["skipped"].get("position_check_mock") == 1, stats
+    # 整体非 block:无 reconcile error 行写库
+    assert _trigger_count(a.db) == 0, "mock 持仓全集比对跳过 ⇒ 不应写 reconcile 触发器行"
+    assert not _q(a.db, "SELECT * FROM sim_trade_trigger WHERE status='error'")
+
+
+def test_mock_order_level_gap_still_blocks(tmp_path):
+    """mock 订单级缺口仍能抓:同一轮里持仓比对跳过 ≠ 订单对账关掉。"""
+    a = _prep(tmp_path)
+    _seed_fill(a.db, tag="ss-order", source="etf_daily", executor="sim",
+               broker_ref="MB-SS-ORDER", with_trigger=True)
+
+    def _shrink(st):
+        st["fills"][0]["amount"] = 1000  # 账本成交 > 券商 1000 → ledger_overfill
+
+    _edit_state(a, _shrink)
+    stats = rec.reconcile(_rec_args(a))
+    assert stats["mismatch_classes"] == {"ledger_overfill": 1}, stats
+    assert stats["skipped"].get("position_check_mock") == 1, stats
+
+
+def test_real_position_mismatch_blocks(tmp_path):
+    """real 保护用例:--executor real + 注入打桩券商持仓少 1 股 → 仍 position_mismatch block。
+
+    证明方案 B 只对 mock/sim 跳过;real 路径持仓全集比对逐行不变(live 持仓缺口不被掩盖)。
+    """
+    from types import SimpleNamespace
+
+    a = _env(tmp_path)
+    db.init_db(a.db).close()
+    # 账本一笔 real-executor 未平仓买入(etf_daily 第二来源, 1000 股)
+    _seed_fill(a.db, tag="realpos", source="etf_daily", executor="real",
+               broker_ref="RB-REAL-1", with_trigger=True)
+
+    class _FakeRealBroker:
+        def today_entrusts(self):
+            return []
+
+        def today_trades(self):
+            return []
+
+        def positions(self):
+            return [SimpleNamespace(security="510300", amount=900)]  # 少 100 股
+
+    stats = rec.reconcile(_rec_args(a, executor="real"), broker=_FakeRealBroker())
     assert stats["positions_checked"] == 1, stats
     assert stats["mismatch_classes"].get("position_mismatch") == 1, stats
+    assert stats["mismatch"] == 1, stats
+    row = _q(a.db, "SELECT * FROM sim_trade_trigger WHERE stage='reconcile'"
+                   " AND reconcile_status='mismatch'")[0]
+    assert row["status"] == "error" and row["reason"] == "reconcile_mismatch"
+    assert "持仓不一致" in row["error_detail"] and "510300" in row["error_detail"]
 
 
 # ---------------------------------------------------------------------------
