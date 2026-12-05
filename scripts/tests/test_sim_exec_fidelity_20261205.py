@@ -654,6 +654,90 @@ def test_assemble_bars_datalen_passed_to_http(tmp_path, monkeypatch):
     assert bars.get(CODE) == [] and not errors, (bars, errors)
 
 
+# ------------------------------------------- P0(2026-12-05) HTTP date 过滤格式兼容
+def _fake_urlopen(payload: str):
+    """传输层打桩: 返回新浪真实 JSONP 形状(零外网); 解析/过滤/归一化全走真实代码路径。"""
+    import io
+
+    class _Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def _open(req, timeout=None):
+        return _Resp(payload.encode("utf-8"))
+    return _open
+
+
+# 云上实测 3b 条: 新浪 day = "2026-12-03 14:05:00"(带连字符+时分秒), open 等为字符串
+SINA_HYPHEN_ROWS = [
+    {"day": "2026-12-02 15:00:00", "open": "0.620", "high": "0.624", "low": "0.619",
+     "close": "0.624", "volume": "100"},                                   # 前一日 → 剔除
+    {"day": "2026-12-03 09:35:00", "open": "0.600", "high": "0.613", "low": "0.600",
+     "close": "0.612", "volume": "2173300"},
+    {"day": "2026-12-03 09:50:00", "open": "0.615", "high": "0.617", "low": "0.613",
+     "close": "0.617", "volume": "384100"},                                # B1 锚点 bar
+    {"day": "2026-12-03 14:05:00", "open": "1.040", "high": "1.041", "low": "1.039",
+     "close": "1.040", "volume": "999"},                                   # 云上样例行
+    {"day": "2026-12-04 09:35:00", "open": "0.630", "high": "0.631", "low": "0.629",
+     "close": "0.630", "volume": "100"},                                   # 次日 → 剔除
+]
+SINA_HYPHEN_JSONP = "/*<script>*/(\n" + json.dumps(SINA_HYPHEN_ROWS) + "\n);"
+
+
+def test_fetch_http_date_filter_sina_real_hyphen_format(monkeypatch):
+    """P0 主回归: --date 20261203 必须能从新浪「2026-12-03 14:05:00」行里筛出 bar。
+
+    旧版 startswith('20261203') 对带连字符格式恒不匹配 → 生产 0 根(云上实测两标的)。
+    """
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen(SINA_HYPHEN_JSONP))
+    bars = engine.fetch_5min_bars_http(CODE, date="20261203")
+    assert [b.time for b in bars] == ["09:35", "09:50", "14:05"], bars  # 跨日剔除+时间归一化
+    b950 = next(b for b in bars if b.time == "09:50")
+    assert (b950.open, b950.high, b950.low, b950.close) == (0.615, 0.617, 0.613, 0.617)
+    # 端到端: quote_at_action 09:50 取该 bar close=0.617(B1 口径经真实 HTTP 解析层)
+    bar, interval = engine.bar_for_action(bars, "09:50")
+    assert bar is not None and interval == "5min" and bar.close == 0.617
+
+
+def test_fetch_http_date_filter_compact_format_no_regression(monkeypatch):
+    """纯数字 day 格式("20261203095000")过滤层不回归: 旧版就能筛, 新版必须仍能。
+
+    如实标注: 纯数字 day 的 bar.time 不经 _norm_time 归一化(该函数依赖空格分割,
+    旧版同样如此); 云上实测新浪仅返回「YYYY-MM-DD HH:MM:SS」一种形态, 时间归一化
+    由该形态覆盖(见上一用例)。本用例只锁定 date 过滤层行为。
+    """
+    rows = [
+        {"day": "20261202150000", "open": "0.620", "high": "0.624", "low": "0.619",
+         "close": "0.624", "volume": "100"},
+        {"day": "20261203095000", "open": "0.615", "high": "0.617", "low": "0.613",
+         "close": "0.617", "volume": "384100"},
+        {"day": "20261204093500", "open": "0.630", "high": "0.631", "low": "0.629",
+         "close": "0.630", "volume": "100"},
+    ]
+    monkeypatch.setattr("urllib.request.urlopen",
+                        _fake_urlopen("/*<script>*/(\n" + json.dumps(rows) + "\n);"))
+    bars = engine.fetch_5min_bars_http(CODE, date="20261203")
+    assert len(bars) == 1 and bars[0].close == 0.617, bars  # 当日筛出, 前后日剔除
+    # date 本身带连字符传入也兼容(函数内归一化为同一日期)
+    assert len(engine.fetch_5min_bars_http(CODE, date="2026-12-03")) == 1
+
+
+def test_fetch_http_datalen_null_payload_raises_runtime_error(monkeypatch):
+    """datalen 大值接口返 null → 旧版 for None 抛 TypeError; 新契约统一 RuntimeError 带上下文。
+
+    (桩恒返 null, 只验证载荷异常分支的异常类型与上下文; datalen >~1960 才触发 null 是
+    云上实测行为, 不在本桩复测范围。)
+    """
+    monkeypatch.setattr("urllib.request.urlopen", _fake_urlopen("/*<script>*/(\nnull\n);"))
+    with pytest.raises(RuntimeError) as ei:
+        engine.fetch_5min_bars_http(CODE, datalen=99000)
+    msg = str(ei.value)
+    assert CODE in msg and "datalen=99000" in msg and "NoneType" in msg, msg
+
+
 # ---------------------------------------------------------------- ⑥ 审计日志
 def test_client_audit_redact_idempotent_and_fail_path(tmp_path):
     """审计日志: 脱敏(token/账号后4位)/幂等键去重/fill 缺 bar 拒绝/非法事件拒绝/append-only。"""

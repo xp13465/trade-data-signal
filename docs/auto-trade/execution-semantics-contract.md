@@ -58,7 +58,7 @@
   - unfillable(价不在 [low,high])→ 落告警事件,**不篡改 provisional 原行**;
   - **缺快照 → 标 `unverified_no_bar`,保留 provisional,不回退开盘价、不得 confirmed**(159103 历史类同源开盘价自证即此病灶,只 WARN 不阻断)。
 - `open_0930`/legacy(execution_mode NULL)→ 保留旧 etf_daily open 复核链(可回切+旧测试兼容)。
-- settle 漏跑补写(1a): quote/limit 按**当前生效模式** bar 重放优先;bar 缺/不成交 → etf_daily open 兜底(显式标 `backfill_etf_open` + unverified_no_bar,不冒充;**成交价=开盘价但可行性显式 unverified_no_bar,不是 verified/ok**,R3 机检同款豁免)。bar 重放拉取窗口按交易日距离自适应扩(`bars_datalen_for`:隔 N 个交易日 datalen=48×(N+1),上限 45 个交易日;2026-12-05 返修 F4——旧 datalen=60 只覆盖约 1.25 个交易日,隔≥2 日补写拉不到旧 bar 就退化 open 兜底)。
+- settle 漏跑补写(1a): quote/limit 按**当前生效模式** bar 重放优先;bar 缺/不成交 → etf_daily open 兜底(显式标 `backfill_etf_open` + unverified_no_bar,不冒充;**成交价=开盘价但可行性显式 unverified_no_bar,不是 verified/ok**,R3 机检同款豁免)。bar 重放拉取窗口按交易日距离自适应扩(`bars_datalen_for`:隔 N 个交易日 datalen=48×(N+1),上限 45 个交易日;2026-12-05 返修 F4——旧 datalen=60 只覆盖约 1.25 个交易日,隔≥2 日补写拉不到旧 bar 就退化 open 兜底)。HTTP bar 源 `--date` 按 YYYYMMDD 过滤,函数内归一化兼容新浪原始 `day` 两种格式(`"2026-12-03 14:05:00"` 带连字符/纯数字;2026-12-05 P0——旧 `startswith(YYYYMMDD)` 对带连字符格式恒不匹配,生产 0 根 bar)。
 
 ## 六、涨跌停近似(诚实标注)
 

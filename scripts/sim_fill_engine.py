@@ -21,7 +21,8 @@
 bar 数据源(优先级):
   ① --bars-json 显式注入(测试/离线 fixture; 格式见 load_bars_json)
   ② 新浪 5 分钟线 HTTP(fetch_5min_bars_http; 2026-12-05 实测: bar 标签=结束时间,
-     159103 2026-12-03 bar「09:50」open=0.615/low=0.613/high=0.617)
+     159103 2026-12-03 bar「09:50」open=0.615/low=0.613/high=0.617; 原始 day 字段
+     "YYYY-MM-DD HH:MM:SS" 带连字符, date 参数 YYYYMMDD 输入在函数内归一化兼容)
 """
 from __future__ import annotations
 
@@ -203,8 +204,11 @@ def fetch_5min_bars_http(code: str, datalen: int = 60,
                          date: str | None = None) -> list[Bar]:
     """新浪 5 分钟线(生产 quote_at_action 默认 bar 源; 2026-12-05 实测可用)。
 
-    date(YYYYMMDD)非空时只返回该日 bar; 返回按标签时间升序。
-    拉取失败抛 RuntimeError(调用方决定 data_missing, 引擎不吞)。
+    date(YYYYMMDD)非空时只返回该日 bar, 兼容新浪 day 两种格式:
+    "2026-12-03 14:05:00"(带连字符, 云上 2026-12-05 实测 P0: 旧版 startswith
+    对它恒不匹配 → 生产 0 根)与 "20261203140500"(纯数字); 返回按标签时间升序。
+    拉取失败/载荷异常(含 datalen 大值接口返 null)抛 RuntimeError(调用方决定
+    data_missing, 引擎不吞)。
     """
     symbol = ("sh" if str(code).startswith("5") else "sz") + str(code)
     url = SINA_KLINE_URL.format(symbol=symbol, scale=5, datalen=datalen)
@@ -215,10 +219,22 @@ def fetch_5min_bars_http(code: str, datalen: int = 60,
     if not m:
         raise RuntimeError(f"新浪 5 分钟线返回不可解析: {code}")
     rows = json.loads(m.group(1))
+    if not isinstance(rows, list):
+        # 云上实测: datalen > ~1960 接口返 null → 旧版 for None 抛 TypeError;
+        # 统一按 docstring 契约抛 RuntimeError 带上下文(bars_for_codes 全兜, 无副作用)。
+        raise RuntimeError(
+            f"新浪 5 分钟线载荷异常(非数组, datalen={datalen}): {code} {type(rows).__name__}")
+    date_prefixes: tuple[str, ...] = ()
+    if date:
+        d8 = re.sub(r"\D", "", str(date))[:8]
+        prefixes = [d8]
+        if len(d8) == 8:
+            prefixes.append(f"{d8[:4]}-{d8[4:6]}-{d8[6:]}")  # "20261203" → "2026-12-03"
+        date_prefixes = tuple(p for p in prefixes if p)
     bars: list[Bar] = []
     for row in rows:
         day = str(row.get("day") or "")
-        if date and not day.startswith(date):
+        if date_prefixes and not day.startswith(date_prefixes):
             continue
         bars.append(Bar(time=_norm_time(day), open=float(row["open"]),
                         high=float(row["high"]), low=float(row["low"]),
