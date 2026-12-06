@@ -22,6 +22,7 @@
 | sim_trade_trigger `jsonl_log` dry-run 写日志(P2) | done(已合 main) | `ca2ce6cd7` | 4 调用点加 dry-run 守卫,不建目录不写文件、观测走 stdout;reviewer 实证原问题(export_runs triggers 0 顶掉真实 1)且修后零写;全量 6728 passed;CI 复查已排 06:47 |
 | 合并后 CI | done | 12-06 03:08 | `bbca0c8f8`:CI Quality Gate / Ops monitoring / Pages 全 success;CF Workers 按路径过滤未触发(本次仅 scripts/docs/tests) |
 | 未验证项 | open | 12-07 后 | 云上生产库机检实跑、simtrade.json 新字段、F4 42~45 日窗口 |
+| 执行器 timer 看门狗云上安装状态核正 | done | 12-06 只读核 | 云上已装 12-05 01:46,sha256 与仓库一致,timer active、周一 09:58 首跑;EXEC_ALERTS_ENABLED=1 已生效;执行器服务侧仍=0 待 12-08 另批 |
 
 ## 📌 2026-12-03 会话状态(活台账,主控每批收尾回写)
 

@@ -1,12 +1,12 @@
 # 执行器 timer 看门狗安装包(trade-exec-timer-watch)
 
-> **状态(2026-12-05):本包只进仓,尚未装云上。**
-> 云上安装批必须在 **12-08 开 AUTO_EXEC 前同批落地**(D10:`EXEC_ALERTS_ENABLED=1` 必须与
-> AUTO_EXEC 同批置 1;详见 `docs/auto-trade/executor-systemd-sample.md` §6.1/§6.2)。
-> 登记已先行(`scripts/gen_schedule_stats.py` 的 `CLOUD_MANAGED_UNITS` 含本对 service+timer,
-> 15→17),故云上安装落地前,云上 `trade-cloud-unit-patrol` 会报「仅快照 2 unit / 登记表多 2」
-> 类漂移告警——属已知时间窗告警,安装即自愈,勿当故障处置(生成源说明见
-> `docs/deploy/systemd-units-20260912.md` §2.46)。
+> **状态(2026-12-06 核正):本包已装云上并启用(2026-12-05 01:46)。**
+> 云上单元与本目录文件逐字节一致(sha256:service `f26ed760…f76f727` / timer
+> `5f6597e9…d9ba4b1`),`trade-exec-timer-watch.timer` active,下次触发 2026-12-07 09:58;
+> 早期「登记先行、安装未落地」期间的已知时间窗漂移告警窗口已随安装结束。
+> 12-08 开 AUTO_EXEC 前仍待办:D10 的 `EXEC_ALERTS_ENABLED=1` 对**执行器服务**
+> `trade-nextday-exec@.service` 生效(该文件现为 0,属 12-08 另批;看门狗侧已是 1,
+> 详见 `docs/auto-trade/executor-systemd-sample.md` §6.1/§6.2)。
 
 ## 本包内容
 
@@ -20,7 +20,7 @@
 `scripts/tests/test_exec_timer_watch_install_20261204.py` 机检;**改字段请改生成源再重渲染**,
 不要直接改本目录文件(否则 parity 测试红)。
 
-## 安装(云上,由安装批执行;本包不自动安装)
+## 安装/重装(云上;2026-12-05 01:46 已按此执行,本包不自动安装)
 
 ```bash
 # 1. 云上代码仓同步到含本包的 main
@@ -46,7 +46,7 @@ sudo systemctl daemon-reload
 卸载必须同批回滚登记:`scripts/gen_schedule_stats.py` `CLOUD_MANAGED_UNITS` 去掉两条 +
 生成源/快照 §2.46 移除 + 计数断言(17→15)同步,否则云上巡检报「登记表多/仅快照」漂移告警。
 
-## 验收(安装批装完跑)
+## 验收(2026-12-06 只读核已过一轮;重装后再跑)
 
 ```bash
 systemctl show trade-exec-timer-watch.timer -p LoadState -p ActiveState -p LastTriggerUSec

@@ -314,13 +314,16 @@ sudo systemctl daemon-reload
 - 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),告警退化为 `[alert][off]` 日志。
 - 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。
 
-## 6. 静默停止看门狗(2026-12-04,仓库安装包已就位(**尚未装云上**),启 AUTO_EXEC 前安装)
+## 6. 静默停止看门狗(2026-12-04 设计;**2026-12-05 01:46 已装云上并启用**,12-07 09:58 首跑)
 
 > 病灶:上面 7 个 timer 全部 `Persistent=false`,漏跑不自动补;而 ops_monitor 只比「unit 集合
 > + 调度态」、schedule_monitor 的 47 个任务清单不含它们 ⇒ **timer 被停/计划点没触发**只有人
 > 肉发现。AUTO_EXEC 打开后漏跑 = 漏挂单/漏撤单/漏卖,必须有独立数据级告警。
 > 脚本:`scripts/check_exec_timers_fresh.py`;用例:`scripts/tests/test_exec_timers_freshness.py`。
-> **本轮只交代码 + 本文样本 + 单元测试,不安装、不改云上、不启 AUTO_EXEC**(任务红线)。
+> **2026-12-04 交付批次红线**:当轮只交代码 + 本文样本 + 单元测试,不安装、不改云上、不启 AUTO_EXEC。
+> **2026-12-06 状态核正**:云上已于 2026-12-05 01:46 安装并启用本对单元(与仓库 `ops/auto-trade/install/`
+> 逐字节 sha256 一致,timer active,下次触发 2026-12-07 09:58);AUTO_EXEC 仍未开,`EXEC_ALERTS_ENABLED`
+> 侧状态见 §6.2 状态更新。
 
 ### 6.1 判据与宽限(与脚本 `DEFAULT_TIMERS` 逐条对齐;改时点必须两处一起改)
 
@@ -352,22 +355,25 @@ sudo systemctl daemon-reload
 「最近应触发点」= 过去 5 个交易日内已过 `计划点+宽限` 的最大者(支持跨周末回看,如周一
 09:58 回看上周五 23:05 的 reconcile)。
 
-### 6.2 timer 样本(非交易关键点 09:58 / 15:15 / 23:15;**仓库安装包已就位,尚未装云上**)
+### 6.2 timer 样本(非交易关键点 09:58 / 15:15 / 23:15;**2026-12-05 01:46 已装云上并启用**)
 
-> **状态更新(2026-12-05)**:安装包已入库 `ops/auto-trade/install/`
+> **状态更新(2026-12-05 入库,2026-12-06 核正安装态)**:安装包已入库 `ops/auto-trade/install/`
 > (`trade-exec-timer-watch.service/.timer` + README,从生成源
 > `docs/deploy/systemd-units-20260912.md` §2.46 逐字节生成,byte-parity 由
 > `scripts/tests/test_exec_timer_watch_install_20261204.py` 机检);`CLOUD_MANAGED_UNITS`
-> 已同批登记(15→17)。**尚未安装云上**——云上安装批须在 12-08 开 AUTO_EXEC 前同批落地
-> (`systemctl enable --now trade-exec-timer-watch.timer`,且 `EXEC_ALERTS_ENABLED=1`
-> 与 AUTO_EXEC 同批,见 D10);登记先行到安装落地之间,云上 `trade-cloud-unit-patrol`
-> 会报「仅快照 2 unit / 登记表多 2」已知时间窗漂移告警,安装即自愈。
+> 已同批登记(15→17)。**云上已于 2026-12-05 01:46 安装并启用**:云上单元与仓库安装包逐字节
+> sha256 一致,`trade-exec-timer-watch.timer` active、下次触发 2026-12-07 09:58(周一);
+> 此前「登记先行到安装落地」的已知时间窗漂移告警窗口已随安装结束。
+> **D10 提示仍有效**:安装与 `EXEC_ALERTS_ENABLED=1` 成对——看门狗侧该键已随安装生效
+> (云上 service Environment 实测含 `EXEC_ALERTS_ENABLED=1`);执行器服务
+> `trade-nextday-exec@.service` 侧仍为 0,「与 AUTO_EXEC 同批置 1」属 12-08 另批决策,
+> 本对看门狗单元不动它。
 
 时点理由:09:58 避开 `trade-intraday-snapshot` 的 09:55 档(原任务书建议 09:55,与它同点,故后移 3 分钟);
 15:15 无既有任务;23:15 与 reconcile 23:05 可能同窗,但本检查只读 systemd、不写任何业务数据,
 且 reconcile 是否触发在 23:05 当下就写入 LastTriggerUSec,不需要等它跑完。
 
-`trade-exec-timer-watch.service`(仓库安装包已就位 `ops/auto-trade/install/`,尚未装云上):
+`trade-exec-timer-watch.service`(仓库安装包 `ops/auto-trade/install/`;云上已装,2026-12-05 01:46):
 ```ini
 [Unit]
 Description=Executor 7 timer silent-stop watchdog
@@ -391,7 +397,7 @@ ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-
 TimeoutStartSec=600
 ```
 
-`trade-exec-timer-watch.timer`(仓库安装包已就位 `ops/auto-trade/install/`,尚未装云上):
+`trade-exec-timer-watch.timer`(仓库安装包 `ops/auto-trade/install/`;云上已装,2026-12-05 01:46):
 ```ini
 [Unit]
 Description=09:58/15:15/23:15 executor timer freshness watchdog
@@ -409,8 +415,9 @@ WantedBy=timers.target
 ```
 
 > 注意:这 3 个时点写成一行一个 `OnCalendar=`(systemd 允许多行,等价于三次)。
-> 安装属于启 AUTO_EXEC 的前置批次:仓库侧安装包+登记已完成(本节头部状态更新),
-> 云上安装(12-08 开 AUTO_EXEC 前同批 `EXEC_ALERTS_ENABLED=1`)由主控另批执行。
+> 安装属于启 AUTO_EXEC 的前置批次:仓库侧安装包+登记已完成,云上安装也已于 2026-12-05 01:46
+> 落地(timer active,2026-12-07 09:58 首跑)。剩余动作:12-08 开 AUTO_EXEC 时把执行器服务
+> `trade-nextday-exec@.service` 侧的 `EXEC_ALERTS_ENABLED` 置 1(D10;看门狗侧已是 1)。
 
 **接线备选与取舍**:
 - ①**独立 timer(默认采用)**:09:58/15:15/23:15 三次/天,覆盖盘中与夜间关键点;只读 systemctl,零业务写。

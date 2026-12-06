@@ -18,7 +18,8 @@
 > - **历史链(逐项,含 commit 可反查)**:`2026-09-12` 首版 = **35 周期 + 1 backup_db = 36 timer**(`6f7e5b13a`);`2026-09-14` 新增 `trade-lof-track-index`(§2.6-1)→ **36 周期**(`9993cfba5`);`2026-09-17` #45 补 `trade-nextday-gap-check`(§2.14-1)→ **37 周期**(`fd6d5c78d`);`2026-10-03` P0-1 新增 `trade-check-monitor-heartbeat`(§2.36)→ **38 周期**;`2026-10-05` #160 新增 `trade-r2-consistency`(§2.37,§22 一致性巡检)→ **39 周期 = 40 timer**;`2026-10-05` #191 新增 `trade-cloud-unit-patrol`(§2.38,云上 unit 直连巡检)→ **40 周期 = 41 timer**;`2026-10-16` #264 新增 `trade-alert-weekly-review`(§2.39,告警周度 review 挂载)→ **41 周期 = 42 timer** ✓。
 > - **云上 mtime 交叉验证(独立第二源)**:42 个 `trade-*.timer` 中 34 个 mtime 停在 `2026-09-14`(= 迁移批 36 减去之后被改过的 `trade-update-all`(10-04 周日错峰)与 `trade-nextday-plan`(09-17));其余 8 个 = 6 新增(lof-track-index 09-15 / nextday-gap-check 09-17 / check-monitor-heartbeat 10-03 / r2-consistency 10-05 / cloud-unit-patrol 10-05 / alert-weekly-review 10-16)+ 2 修改。34 + 8 = 42,与**全文 42 对**(§2 区内物理 38 对,`### 2.37`/`### 2.38`/`### 2.39` 三对物理落在 §6、`trade-backup-db` 对落在 §4;= 41 周期 + 1 backup_db)、`gen_systemd_units.py --check` 的 84 单元(42 timer + 42 service)三源一致。
 > - **旧数字差异(§0「37」/§1.4「32」/§1.7「36」)**:三者均按当时点数、未随后续新增重算——「37」= 迁移批基线经 #45 后的中途值;「32」= 37 − 5(当时 append 例外 shell 型数);「36」= 阶段4b 统一环境变量时的 service 数。本次统一重算:**§0 = 41 周期**(= 42 − 1 backup_db)、**§1.4(其余不 append)= 33**(全 42 service 分区:7 个 shell 型 + 2 个 python heredoc 型 + 其余 **33** = 42 ✓;注意分区对象是**全部 42 个 service**而非 41 周期,故不能拿「41 − 7」推)、**§1.7 = 42**(全 service 均注入三 env,实测)。
-> - **2026-12-05 更新(执行器 timer 看门狗安装包入库)**:§2.46 新增 `trade-exec-timer-watch.service/.timer`(09:58/15:15/23:15 只读 systemd 看门狗),`gen_systemd_units.py --check` 现 **111 unit = 52 service + 59 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(15→17)。**安装包只入库,尚未装云上**——云上安装批(12-08 开 AUTO_EXEC 前同批 `EXEC_ALERTS_ENABLED=1`)落地前,云上巡检会按上文 §2.46 声明报已知时间窗漂移告警,安装即自愈。
+> - **2026-12-06 核正(执行器 timer 看门狗云上安装态)**:下条 12-05 所述「尚未装云上」已过期——云上已于 **2026-12-05 01:46** 安装并启用 `trade-exec-timer-watch.service/.timer`(云上单元与仓库安装包逐字节 sha256 一致,timer active,下次触发 2026-12-07 09:58),「登记先行到安装落地」的已知时间窗漂移告警窗口已结束;§2.46 状态行已同步核正。
+> - **2026-12-05 更新(执行器 timer 看门狗安装包入库)**:§2.46 新增 `trade-exec-timer-watch.service/.timer`(09:58/15:15/23:15 只读 systemd 看门狗),`gen_systemd_units.py --check` 现 **111 unit = 52 service + 59 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(15→17)。安装包入库时点尚未装云上——云上安装批原计划 12-08 开 AUTO_EXEC 前同批落地(已于 12-05 提前完成,见上条 12-06 核正)。
 > - **2026-12-04 更新(F0,补登记执行器/对账/到期提醒 10 unit)**:§2.45 新增模板 service `trade-nextday-exec@.service` + 5 个 stage timer(place 09:15 / confirm 09:45 / tail 14:57 / sell 14:58 / summary 15:05)+ `trade-sell-due-reminder.service/.timer`(14:50)+ `trade-sim-reconcile.service/.timer`(23:05);`gen_systemd_units.py --check` 现 **109 unit = 51 service + 58 timer**。全属云上专属、故意不入 UNIT_REGISTRY,同样**不在** `schedule_monitor`/`ops_monitor` 的 47 个任务覆盖内;勿把「109 unit 已登记」误读为「109 个都在任务级巡检覆盖 100%」。
 > - **2026-11-28 更新(P1,补登记云上专属 sim-trade 模板族)**:§2.44 新增 1 个模板 service(`trade-sim-trade@.service`)+ 4 个实例 timer(buy-fill 09:50 / sell-order 14:55 / signal 22:45 / settle 22:50),`gen_systemd_units.py --check` 现 **99 unit = 48 service + 51 timer**;此前「84 单元 / 42 timer」为 2026-10-16 时点锚,按历史保留可反查(本段不追改,新增只追加)。
 > - **覆盖边界声明(S5)**:上述 5 个云上专属 sim-trade unit **不在** `schedule_monitor` / `ops_monitor` 的 47 个任务覆盖内(`ops_monitor.UNIT_RE` 只认不带 `@` 的 `trade-*.service`,模板实例名不匹配);它们只由 systemd 层(失败态/journal)与云上 `trade-cloud-unit-patrol` 兜底,勿把「99 unit 已登记」误读为「99 个都在任务级巡检覆盖 100%」。
@@ -2239,17 +2240,18 @@ Persistent=false
 WantedBy=timers.target
 ```
 
-### 2.46 执行器 timer 看门狗(2026-12-05 仓库安装包就位,**尚未装云上**;12-08 开 AUTO_EXEC 前安装)
+### 2.46 执行器 timer 看门狗(2026-12-05 仓库安装包就位并同日装上云;12-08 开 AUTO_EXEC 前补执行器侧 `EXEC_ALERTS_ENABLED=1`)
 
 时点理由(与 `docs/auto-trade/executor-systemd-sample.md` §6.2 一致):09:58 避开 `trade-intraday-snapshot`
 的 09:55 档;15:15 无既有任务;23:15 与 reconcile 23:05 同窗但本检查只读 systemd、不写任何业务数据。
 安装包在 `ops/auto-trade/install/`(service/timer 从本节 ini 块逐字节生成,由
-`scripts/tests/test_exec_timer_watch_install_20261204.py` 校验 byte-parity)。**登记已先行**
-(`gen_schedule_stats.CLOUD_MANAGED_UNITS` 现含本对 service+timer),云上安装批
-(12-08 开 AUTO_EXEC 前同批:`systemctl daemon-reload && systemctl enable --now
-trade-exec-timer-watch.timer`)落地前,云上 `trade-cloud-unit-patrol` 的
-`--check-snapshot`(快照多 2 unit)与 `check_unit_registry_drift`(登记表多 2)会各报一条漂移告警——
-属登记先行到安装落地之间的**已知时间窗告警**,勿当故障处置;安装批落地即自愈。
+`scripts/tests/test_exec_timer_watch_install_20261204.py` 校验 byte-parity)。**云上已于
+2026-12-05 01:46 安装并启用**(2026-12-06 只读核:云上单元与仓库安装包逐字节 sha256 一致,
+`trade-exec-timer-watch.timer` active、下次触发 2026-12-07 09:58;service Environment 含
+`EXEC_ALERTS_ENABLED=1`)。此前「登记先行(`gen_schedule_stats.CLOUD_MANAGED_UNITS` 含本对
+service+timer)到安装落地」期间的已知时间窗漂移告警(`--check-snapshot` 快照多 2 /
+`check_unit_registry_drift` 登记表多 2)已随安装结束;执行器服务 `trade-nextday-exec@.service`
+侧的 `EXEC_ALERTS_ENABLED` 仍为 0,按 D10 属 12-08 开 AUTO_EXEC 同批另批。
 
 `trade-exec-timer-watch.service`:
 ```ini
