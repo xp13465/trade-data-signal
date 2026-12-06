@@ -364,9 +364,9 @@ UNIT_REGISTRY = _mk_registry()
 
 # 云上专属 unit 族: 2026-11-28 告警风暴 RCA P1(模板 service + 4 个实例 timer) +
 # 2026-12-04 F0(执行器/对账/到期提醒 10 个 unit, 云上 12-04 00:00 安装) +
-# 2026-12-05 执行器 timer 看门狗 2 个(安装包 ops/auto-trade/install/ 已入库, 尚未装云上;
-#         12-08 开 AUTO_EXEC 前云上安装批落地; 登记先行→安装落地之间云上巡检会报
-#         已知时间窗漂移告警, 见 docs/deploy/systemd-units-20260912.md §2.46)。
+# 2026-12-05 执行器 timer 看门狗 2 个(安装包 ops/auto-trade/install/ 已入库, 已装云上并启用
+#         2026-12-05 01:46, 早于 12-08 开 AUTO_EXEC; 登记先行→安装落地之间云上巡检的已知
+#         时间窗漂移告警窗口已随安装结束, 见 docs/deploy/systemd-units-20260912.md §2.46)。
 # 这些 unit 只在云上 systemd 存在, 模板由 %i 实例化驱动, 没有「固定时点 → 单行任务」
 # 的一一映射(模板含 @, 多个 timer 指向同一模板的不同实例),不能塞进 UNIT_REGISTRY
 # (ops_monitor.UNIT_RE 只认 trade-*.service 且每个 row 要独立 task/时点),

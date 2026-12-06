@@ -35,7 +35,7 @@ def _real_set():
 
     = 47 条 UNIT_REGISTRY 执行单元 ∪ 5 个云上专属 .service(2026-12-05 起:
     sim-trade 模板 + 执行器模板 + sell-due-reminder + sim-reconcile +
-    exec-timer-watch(安装包已入库 ops/auto-trade/install/, 尚未装云上);
+    exec-timer-watch(安装包已入库 ops/auto-trade/install/, 已装云上 2026-12-05 01:46);
     2026-11-28 P1: 云上专属 unit 族由同模块 CLOUD_MANAGED_UNITS 声明)。
     """
     import gen_schedule_stats as gss

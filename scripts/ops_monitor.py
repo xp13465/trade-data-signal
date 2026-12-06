@@ -201,7 +201,7 @@ def load_cloud_managed_units(code_root):
 
     2026-12-03 告警降噪批 A 引入该读取; 2026-12-04 F0 后该常量现有 **17 个**云上专属
     unit(执行器 6(nextday-exec 模板 + 5 个 stage timer) + 到期提醒 2 + 对账 2 +
-    sim-trade 5 + 执行器 timer 看门狗 2(12-05 登记, 安装包已入库尚未装云上);
+    sim-trade 5 + 执行器 timer 看门狗 2(12-05 登记, 已装云上并启用 2026-12-05 01:46);
     以 `len(CLOUD_MANAGED_UNITS)` 为准, 不抄死数字)。monitor:unit-registration
     原先只拿 UNIT_REGISTRY 比 systemctl, 把这些云上专属 unit 永久判成 extra 警告
     (最初 4 个 sim-trade timer; 12-04 起 15 个, 12-05 起 17 个)。

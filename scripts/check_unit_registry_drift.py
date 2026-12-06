@@ -15,7 +15,7 @@
     `len` 为准: sim-trade 模板 `trade-sim-trade@.service` / 执行器模板
     `trade-nextday-exec@.service` / 到期提醒 `trade-sell-due-reminder.service` /
     对账 `trade-sim-reconcile.service` / 执行器 timer 看门狗
-    `trade-exec-timer-watch.service`(2026-12-05 登记, 安装包已入库尚未装云上);
+    `trade-exec-timer-watch.service`(2026-12-05 登记, 已装云上并启用 2026-12-05 01:46);
     2026-12-05 起现共 **52 个** `.service` 参与对称差);
   - 真实侧: 仿 `check_failed_units.collect_real_units()` = 静态(`docs/deploy/systemd-units-*.md`
     经 `gen_systemd_units.parse_units` 枚举) ∪ 动态(`systemctl list-unit-files` 现状);

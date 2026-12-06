@@ -60,9 +60,12 @@ echo "源文件：$SRC ($SRC_INFO)" | tee -a "$LOG"
 # gen_stats 已刷新本地 schedule_stats.json，upload-data-files 上传到 R2 + purge_cache。
 # R2 上传失败发告警邮件（notify.py --severe），让 schedule_monitor 发现。
 # --skip-if-locked(2026-09-24 P2-4, r2-false-success-rootfix): schedule_stats 低频可迟报,
-# 有 deploy.sh 17:50 upload-all-data 兜底(schedule_stats.json 在 data/ 非递归 glob 内), 撞
-# deploy 全量持锁窗口排队会拉爆调用方 DUR 阈值(overfit_monitor.sh:106 → overfit DUR 900s 噪音)。
-# 拿不到锁立即跳过, 下次任务 gen_stats 后再传, 不排队。
+# 兜底口径订正(2026-12-06, 调研 Q1 文档漂移): A 方案 B0-1(2026-10-23, commit 884f1cc4a)后
+# schedule_stats.json 是独立链台账 key(data/.r2_standalone_keys.json), deploy 17:50
+# upload-all-data 会结构性跳过台账内 key, 旧「deploy 兜底」注释已失效; 实际兜底 =
+# async 收尾 verify-r2 对账补传(云上 12-04~12-06 每趟观测均成功补传, 见
+# docs/ops/r2-etf-upload-design-20261206.md Q1)。撞 deploy 全量持锁窗口排队会拉爆调用方 DUR 阈值
+# (overfit_monitor.sh:106 → overfit DUR 900s 噪音)。拿不到锁立即跳过, 下次任务 gen_stats 后再传, 不排队。
 ALERT_TIME=$(date '+%m-%d %H:%M')
 echo "-> 上传 schedule_stats.json 到 R2（upload-data-files + purge, 带 --skip-if-locked）..." | tee -a "$LOG"
 # P2-5(2026-09-24 r2skip-alert-fix): upload_r2 --skip-if-locked 撞锁时打印 SKIPPED_LOCKED + exit 0,

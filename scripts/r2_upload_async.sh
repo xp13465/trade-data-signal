@@ -332,6 +332,15 @@ _run_r2_upload_impl() {
   done
   wait "$pid"; rc=$?
   _mirror_r2_lock_events "$tmp_log"
+  # verify-r2 逐通道明细留存(2026-12-06 调研 Q2 + tester 周日回核异常分支 3): 模式行+通道
+  # 摘要行进主日志可回溯(此前只镜像 awk 尾行, 明细随 tmp_log 删除不可反查); 「对账 N/M」进度
+  # 行剔除(周日全量 ~3万 key 每 100 个一行会刷屏); FAILED_FILES/notify 告警失败行无 [verify-r2]
+  # 前缀, 一并纳入才完整; 尾行由下方 awk 原样保留(与摘要批末尾重复一次, 无害)。其余通道
+  # desc≠verify-r2 不进特判, 行为零变化; 看门狗 kill 分支在 wait 前 return, 不受影响。
+  if [ "$desc" = "verify-r2" ]; then
+    grep -E '\[verify-r2\]|FAILED_FILES|^⚠ notify 告警发送失败' "$tmp_log" 2>/dev/null \
+      | grep -vE '对账 [0-9]+/[0-9]+' | tee -a "$LOG"
+  fi
   awk '!/^R2_LOCK: / {last=$0} END {if (last != "") print last}' "$tmp_log" | tee -a "$LOG"
   rm -f "$tmp_log"
   return "$rc"

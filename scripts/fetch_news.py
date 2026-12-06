@@ -656,9 +656,12 @@ def sync_news_digest_live(day_str: str) -> None:
     部署链 update_all/deploy.sh 从 trade-data rsync 到 trade 上线,若只写 trade/static-site/data,
     下一次 deploy(REPO=trade-data)会把 trade-data/static-site/data 旧版 rsync 覆盖新版(8/18 断点根因)。
     故写 + 上传/staticdata 源目录全部走 pick_repo() 选中的同一树,保证部署链读到新版不 clobber。
-    失败不阻塞主流程(采集已落盘,缺口由下一轮 fetch_news 30min 后自动重试兜底,顶层
-    news_digest.json 另有 17:50 deploy upload-all-data 兜底;非依赖 20:40 gen_daily_brief——
-    它只在 news_meta.available=True 时条件性带 news_digest, 见 sync_news_digest_live 注释)。
+    失败不阻塞主流程(采集已落盘,缺口由下一轮 fetch_news 30min 后自动重试兜底;非依赖
+    20:40 gen_daily_brief——它只在 news_meta.available=True 时条件性带 news_digest, 见
+    sync_news_digest_live 注释。兜底口径订正 2026-12-06: 顶层 news_digest.json 每轮经
+    upload-data-files 登记进独立链台账 ⇒ A 方案 B0-1(2026-10-23)后 deploy 17:50
+    upload-all-data 结构性跳过它, 旧「deploy 兜底」注释已失效; 重试仍失败时实际兜底 =
+    async 收尾 verify-r2 对账补传)。
     """
     try:
         repo = pick_repo()
@@ -739,11 +742,14 @@ def sync_news_digest_live(day_str: str) -> None:
             [str(repo / ".venv/bin/python"), str(repo / "scripts/upload_r2.py"),
              # --skip-if-locked(2026-09-24 硬化 P1-A): 本调用可被 deploy 全量持锁窗口拖住排队,
              # 排队必然触发 subprocess timeout 被 except 吞掉 → exit 0 静默失败(R2 没传但监控显通过)。带该
-             # flag = 拿不到锁立即跳过本轮; 缺口由真实兜底链自愈(2026-09-24 P2-3 修正注释):
-             #   ①下一轮 fetch_news(30min 后)自动重试(本脚本 :01/:31 两档) ②17:50 deploy
-             #   upload-all-data 兜底顶层 news_digest.json(非递归 glob 不覆盖 news_digest/<YYYY>/ 归档,
-             #   归档仅由①补) ③gen_daily_brief 20:40 条件性兜底(news_meta.available=True 才带
-             #   news_digest, 且其 upload 同款 P1-B 病灶已收口打 ✗_TIMEOUT, 不可当作主兜底)。
+             # flag = 拿不到锁立即跳过本轮; 缺口由真实兜底链自愈(2026-09-24 P2-3 修正注释,
+             # ②兜底口径 2026-12-06 订正): ①下一轮 fetch_news(30min 后)自动重试(本脚本
+             # :01/:31 两档) ②async 收尾 verify-r2 对账补传(news_digest.json 及 <YYYY>/ 归档
+             # 每轮经 upload-data-files 登记进独立链台账, A 方案 B0-1(2026-10-23)后 17:50
+             # deploy upload-all-data 结构性跳过台账 key, 旧「deploy 兜底」已失效; 12-06
+             # 05:08 云上实测 verify 补传 news_digest 2 个) ③gen_daily_brief 20:40 条件性兜底
+             # (news_meta.available=True 才带 news_digest, 且其 upload 同款 P1-B 病灶已收口
+             # 打 ✗_TIMEOUT, 不可当作主兜底)。
              "--skip-if-locked", "upload-data-files"] + arch_files,
             cwd=str(repo), env=env, timeout=120 + _r2_skip_retry, capture_output=True, check=False)
         _skip_locked = (r.returncode == 0 and
