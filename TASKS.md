@@ -23,6 +23,7 @@
 | 合并后 CI | done | 12-06 03:08 | `bbca0c8f8`:CI Quality Gate / Ops monitoring / Pages 全 success;CF Workers 按路径过滤未触发(本次仅 scripts/docs/tests) |
 | 未验证项 | open | 12-07 后 | 云上生产库机检实跑、simtrade.json 新字段、F4 42~45 日窗口 |
 | 执行器 timer 看门狗云上安装状态核正 | done | 12-06 只读核 | 云上已装 12-05 01:46,sha256 与仓库一致,timer active、周一 09:58 首跑;EXEC_ALERTS_ENABLED=1 已生效;执行器服务侧仍=0 待 12-08 另批 |
+| R2 上传可观测性 + 陈旧兜底注释订正 | done(已审 PASS,本批合入) | `c86a90f62` | verify-r2 逐通道明细留档(约 27KB/天,判别力反例全红);5 处「尚未装云上」+6 处失效兜底注释归零;全量 6733 passed;reviewer PASS-带建议(必改 0);2 处运行字符串待下批 |
 
 ## 📌 2026-12-03 会话状态(活台账,主控每批收尾回写)
 
