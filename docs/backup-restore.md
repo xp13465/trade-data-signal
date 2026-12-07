@@ -42,9 +42,9 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 
 | 层级 | 路径 | 保留 | 用途 |
 | --- | --- | --- | --- |
-| 日备份 | `backup/<name>_YYYYMMDD.db.gz` | 14 天 | 每日恢复点（首选） |
-| 周备份 | `weekly/<name>_YYYYMMDD.db.gz` | 28 天（4 周） | 本周首次上传，跨周损坏兜底 |
-| 月备份 | `monthly/<name>_YYYYMMDD.db.gz` | 365 天（12 月） | 本月首次上传，长期归档 |
+| 日备份 | `backup/<name>_YYYYMMDD.db.gz` | 4 天（小库）/ 2 天（public_fund） | 每日恢复点（首选） |
+| 周备份 | `weekly/<name>_YYYYMMDD.db.gz` | 7 天 | 本周首次上传，跨周损坏兜底 |
+| 月备份 | `monthly/<name>_YYYYMMDD.db.gz` | 90 天（小库）/ 30 天（public_fund） | 本月首次上传，长期归档 |
 
 查可用备份列表（`list` 的位置参数是 `<前缀> <桶名>`，**不是** `--bucket`；写成 `--bucket` 会被当成桶名，返回 `InvalidBucketName`）：
 ```bash
@@ -62,7 +62,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 
 ### 模拟交易账本与 5 年日志留存（2026-12-03 G4）
 
-- **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 14 天 + `weekly/` 28 天 + `monthly/` 365 天 → 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
+- **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 4 天 + `weekly/` 7 天 + `monthly/` 90 天（public_fund 为 2/7/30）→ 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
 - **留存巡检**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续且**最新日志月 ≥ 上一自然月** / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、**日志停写（最新月过旧）**、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。本批次未装云上 timer，建议批次1验收后并入 `trade-schedule-monitor` 或独立 23:05 timer：
   ```bash
   # 独立 timer 样例(未安装; 安装前先登记 unit 台账/机检)
