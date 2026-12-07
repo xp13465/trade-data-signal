@@ -146,9 +146,11 @@ concurrency:
 jobs:
   local-only:
     runs-on: ubuntu-latest
-    # The measured FX-only workflow already takes ~10 minutes; the integrated
-    # suite adds real deadline/backpressure checks. Keep full coverage bounded.
-    timeout-minutes: 20
+    # Measured (run 47880416291, SHA 38bd27be2): full suite ~18 min + setup
+    # ~2 min; the old 20-minute budget was cancelled mid-run with only ~30s
+    # success margin on run 47769918550. 30 min keeps a >=8-minute gradient
+    # while still bounding full coverage.
+    timeout-minutes: 30
     env:
       WRANGLER_SEND_METRICS: 'false'
       CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: 'false'
