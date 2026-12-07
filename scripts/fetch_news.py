@@ -782,8 +782,8 @@ def sync_news_digest_live(day_str: str) -> None:
     except subprocess.TimeoutExpired:
         # 绝不静默(2026-09-24 硬化 P1-B): 排队→timeout 被吞=监控显通过实未上传。打显式可 grep 标记。
         print(f"✗ [fetch_news] R2/staticdata 同步超时(timeout 触发), news_digest 归档可能未上线, "
-              f"缺口由下一轮 fetch_news 30min 后自动重试兜底(顶层 news_digest.json 另有 17:50 "
-              f"deploy upload-all-data 兜底), 请人工确认 R2 是否缺 news_digest/")
+              f"缺口由下一轮 fetch_news 30min 后自动重试兜底(news_digest 每轮经 upload-data-files "
+              f"登记进独立链台账, 由每趟 verify-r2 台账对账自动补传兜底), 请人工确认 R2 是否缺 news_digest/")
     except Exception as e:  # noqa: BLE001
         print(f"✗ [fetch_news] 同步上线异常(非静默): {e}")
 

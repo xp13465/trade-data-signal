@@ -85,7 +85,9 @@ if [ "$_R2_UPLOAD_RC" -ne 0 ]; then
   exit 1
 fi
 if echo "$R2_UPLOAD_OUT" | grep -q "SKIPPED_LOCKED"; then
-  echo "⚠ schedule_stats R2 上传锁忙, 本轮跳过(SKIPPED_LOCKED, 下轮重试; 缺口由 deploy 17:50 upload-all-data 兜底), 非上传成功" | tee -a "$LOG"
+  # 兜底口径订正(2026-12-07, reviewer §7 建议): 同 L62-68 注释——B0-1 后 upload-all-data
+  # 结构性跳过台账 key, 旧「deploy 17:50 兜底」表述已失效; 实际兜底 = verify-r2 每趟台账对账补传。
+  echo "⚠ schedule_stats R2 上传锁忙, 本轮跳过(SKIPPED_LOCKED, 下轮重试; 缺口由每趟 verify-r2 台账对账自动补传兜底), 非上传成功" | tee -a "$LOG"
 else
   echo "✓ schedule_stats.json R2 上传完成" | tee -a "$LOG"
   # 2026-11-30 体检 P1-3: 真上传成功(非锁跳过) ⇒ 补一条 [恢复] 并入当日摘要。
