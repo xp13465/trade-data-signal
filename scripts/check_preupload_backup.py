@@ -28,9 +28,11 @@
   · ack 台账(默认 <repo>/data/preupload_backup_ack.json，条目
     {day, run_id, label, key, acked_at, reason}): 命中事件列入「历史已核销」，不计 FAIL，
     JSON 审计区仍全量可见(绝不静默丢)。
-  · --history-ttl-days(默认 14 = pre-upload 7 天保留期 + 7 天缓冲; <=0 关闭): 事件日早于
+  · --history-ttl-days(默认 14; <=0 关闭): 事件日早于
     cutoff(day - TTL) 列入「历史已过期(仅审计)」，不计 FAIL；未过期且未核销的仍 FAIL。
-    依据: pre-upload 前缀 7 天 prune(upload_r2.py `_PREUPLOAD_RETENTION_DAYS`)后已无补救动作。
+    依据: pre-upload 前缀已无补救动作——2026-12-07 用户拍板 pre-upload 保留期由 7 天收紧为
+    2 天(upload_r2.py `_PREUPLOAD_RETENTION_DAYS`), 事件超保留期即无对象可补; TTL 保持 14
+    不动(≥ 保留期 + 缓冲, 只影响未核销历史事件的 FAIL 计数时长, 偏保守无行为风险)。
   · dedup key 带未核销事件指纹 preupload_backup_fail:<sha1(sorted(day:run_id:key))[:8]>，
     事件集合变化立即重新计窗(同一集合仍 6h 去重)。
 
@@ -85,7 +87,9 @@ _RE_SAMPLE_KEY = re.compile(r"备份失败样本\s+(\S+)\s+\[([^\]]+)\]")
 # 异常哨兵行: `[label] ⚠ 覆盖前备份异常(不阻断): <detail>`(无 key)
 _RE_SAMPLE_EXC = re.compile(r"覆盖前备份异常[^:]*:\s*(.+)$")
 
-# P3(2026-11-30): 历史事件默认 TTL 14 天 = pre-upload 7 天保留期 + 7 天缓冲。
+# P3(2026-11-30): 历史事件默认 TTL 14 天(原式 = pre-upload 7 天保留期 + 7 天缓冲)。
+# 2026-12-07 pre-upload 保留期 7→2 天后 TTL 保持 14: 只更保守地多保留未核销事件的
+# FAIL 计数时长, 不影响对象补救(pre-upload 对象超 2 天即已 prune, 无补救动作)。
 DEFAULT_HISTORY_TTL_DAYS = 14
 DEFAULT_ACK_NAME = "preupload_backup_ack.json"
 

@@ -120,6 +120,7 @@ Worker `/api/purge-cache` 接口认证密码，需同时在两处配置：
 | `signal-backup` | 私有（不绑域名，老账号 legacy） | 迁移前存量（**不搬**，只读） | — |
 
 > ⚠️ **老桶 signal-backup 存量部分回收**（#179 定案）：新老两桶已配 **5 条 lifecycle 规则**（`pre-upload/` 7 天 / `weekly/` 28 / `monthly/` 365 / `claude-backup/` 30 / `backup/` 14，用户 2026-10-05 配置；老桶 `pre-upload/` 3.13 GiB 存量预计 24h 内开始被清）。**不回收的仅 3 个前缀**：`large-json/`（无规则，CF prefix 无通配符，配 `large-json/` 会误删 flat 31,673 唯一副本）+ `decommissioned/` + `mac-backups/`（刻意不配删除规则）→ **永久滞留 ≈2.81 GiB**（0.68+0.01+2.12）。
+> 注（2026-12-07）：本表记录的是 **CF Dashboard 侧 lifecycle 规则**（用户配置的历史事实，未动）；代码侧 `upload_r2.py` 的保留期已另按 2026-12-07 压容量拍板收紧（pre-upload 2 天 / 小库 4/7/90 / public_fund 2/7/30，见 §4.2），实际生效 = 两者取更短。
 
 ### 2.4.1 换桶后的一次性回填（#178）
 
@@ -256,7 +257,7 @@ upload_r2.py 上传新数据后调 POST /api/purge-cache
 
 | 命令 | 上传内容 | R2 前缀 | 桶 | 用途 |
 |---|---|---|---|---|
-| `upload-db` | sentiment.db + etf_national_team.db + public_fund.db（gz 压缩；public_fund 走快照+流式分片） | `backup/` + `weekly/` + `monthly/` | signal-backup2 | DB 异地备份（日/周/月三层；public_fund 保留期 7/28/180 天） |
+| `upload-db` | sentiment.db + etf_national_team.db + public_fund.db（gz 压缩；public_fund 走快照+流式分片） | `backup/` + `weekly/` + `monthly/` | signal-backup2 | DB 异地备份（日/周/月三层；保留期 2026-12-07 拍板收紧：小库 4/7/90 天、public_fund 2/7/30 天） |
 | `upload-claude-backup [path]` | Claude 自我备份 tar.gz | `claude-backup/` | signal-backup2 | Claude 配置异地备份 |
 | `upload-large-json` | staticdata 排除的大 JSON（gzip） | `large-json/` | signal-backup2 | 大 JSON 私有桶备份（增量，换桶后首轮自动全量回填） |
 
@@ -269,6 +270,7 @@ upload_r2.py 上传新数据后调 POST /api/purge-cache
 | `download-db <name> [dir]` | 下载最新 DB 备份（解压后 .db 路径到 stdout） |
 | `delete <key> [bucket]` | 删除单 key |
 | `clean-data-backup` | 清理 signal-data/backup/ 旧 key |
+| `prune-protected-versions [--yes] [--expect N] [--window-days N]` | 清理 signal-backup2 的 protected-versions nav_bucket 旧版快照（默认 dry-run；保留每原始 key 最新一版/窗口内（默认 1 天）/journal 引用三类，只碰 nav_bucket 前缀，白名单硬校验；2026-12-07 R2 压容量拍板新增，nav 发布收尾自动执行） |
 
 ### 4.4 上传后 purge_cache
 

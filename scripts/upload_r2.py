@@ -2228,11 +2228,12 @@ def _etf_hist_md5(path):
 
 
 # ---- export-guard L5 (2026-10-03): 上传前将被覆盖 key COPY 到备份桶 (§25 备份先于覆盖机制化) ----
-_PREUPLOAD_RETENTION_DAYS = 7  # pre-upload/ 前缀保留天数, 过期按天 prune(防无限增长)
+_PREUPLOAD_RETENTION_DAYS = 2  # pre-upload/ 前缀保留天数, 过期按天 prune(防无限增长);
+# 2026-12-07 用户拍板由 7 天收紧为 2 天(R2 备份桶压到 10G 计划, /tmp/r2-backup-bucket-audit-20261207.md)
 
 
 def _prune_pre_upload(today_str, label=""):
-    """删除 BACKUP_BUCKET/pre-upload/ 下超过保留期(默认 7 天)的旧备份 key。
+    """删除 BACKUP_BUCKET/pre-upload/ 下超过保留期(默认 2 天, _PREUPLOAD_RETENTION_DAYS)的旧备份 key。
 
     按 key 前缀日期 `pre-upload/<YYYYMMDD>/` 解析, 早于 cutoff 直接 DELETE。
     LIST/DELETE 失败不抛(备份顺带 prune, 不因 prune 失败影响上传主流程)。
@@ -3491,6 +3492,20 @@ checkpoint_every=500, label="fund-nav", partial_state_advance=True,
         priority_rels=priority, only_rels=only_rels)
     _clear_fund_nav_failed_list()
     # 不调 purge_cache(F3): 见 docstring。
+    # 2026-12-07 R2 压容量(用户拍板): nav 发布成功收尾后自动清 protected-versions nav_bucket
+    # 旧版快照(apply=True, 窗口 1 天, 见 _prune_protected_nav_versions)。异常只打
+    # R2_PROTECTED_PRUNE 警告到 stderr **不改 nav 发布 rc**(主发布已完成; 清理失败下一轮
+    # nav 发布自动重试); env R2_PROTECTED_PRUNE_DISABLE=1 可关。
+    if (os.environ.get("R2_PROTECTED_PRUNE_DISABLE") or "").strip() == "1":
+        print("[fund-nav] R2_PROTECTED_PRUNE_DISABLE=1, 跳过 protected-versions nav 旧版清理")
+    else:
+        try:
+            _prune_protected_nav_versions(apply=True)
+        except Exception as e:  # noqa: BLE001 — 自动清理绝不能拖垮 nav 发布退出码
+            print("R2_PROTECTED_PRUNE: " + json.dumps({
+                "error": f"{type(e).__name__}: {e}"[:400],
+                "action": "prune-failed-nav-publish-unaffected"}, ensure_ascii=False),
+                file=sys.stderr, flush=True)
 
 
 def cmd_upload_accum_nav():
@@ -4874,7 +4889,8 @@ def _maybe_upload_monthly(name, payload, today_str, bucket=None):
     """若本月尚未上传月备份,则上传一份(payload 复用日备份压缩内容)。
 
     判断:查 monthly/<name>_ 最新 key 日期,若与今天不在同一年+月则上传。
-    月备份 = 当日日备份的副本,保留 365 天(12 月),防长期损坏/误删。"""
+    月备份 = 当日日备份的副本,保留期由 _prune_r2_backup 的 monthly_days 参数管
+    (2026-12-07 起生产口径: 小库 90 天/public_fund 30 天),防长期损坏/误删。"""
     import datetime as _dt
     bkt = bucket or BACKUP_BUCKET
     today = _dt.datetime.strptime(today_str, "%Y%m%d").date()
@@ -5025,30 +5041,325 @@ def _prune_layer(prefix, keep_days, bucket=None, per_name_days=None):
     return deleted
 
 
-def _prune_r2_backup(keep_days=14, bucket=None, per_name_days=None):
-    """分层清理 R2 备份(日/周/月三层独立清理):
-      - backup/  日备份: keep_days (默认 14 天,2026-10-03 由 30 天缩减)
-      - weekly/  周备份: 28 天 (4 周)
-      - monthly/ 月备份: 365 天 (12 月)
+def _prune_r2_backup(keep_days=14, weekly_days=28, monthly_days=365, bucket=None, per_name_days=None):
+    """分层清理 R2 备份(日/周/月三层独立清理, 三层天数均可配置):
+      - backup/  日备份: keep_days
+      - weekly/  周备份: weekly_days
+      - monthly/ 月备份: monthly_days
 
-    三层独立清理,防 7-30 天外及长期的损坏/误删。
+    函数缺省值保持旧口径(14/28/365)兼容既有调用/测试; 生产口径由调用方 cmd_upload_db
+    传入: 小库 4/7/90 + public_fund 按 _PUBLIC_FUND_RETENTION_DAYS 覆盖(2026-12-07 用户
+    拍板收紧, R2 备份桶 51GB 压到稳态 ≈9GB, /tmp/r2-backup-bucket-audit-20261207.md)。
+    三层独立清理,防窗口外及长期的损坏/误删。
     R2 桶 lifecycle 规则曾注释称配了同样天数(双保险:代码清理 + R2 自动过期),
     但 GetBucketLifecycleConfiguration 实测 403(凭证无权限)未验证——实际清理
     以本代码为准,lifecycle 是否在位需 CF 控制台或更高权限 token 确认。
     历史 key 为 backup/<name>_YYYYMMDD.db,2026-07-15 起改压缩上传
     backup/<name>_YYYYMMDD.db.gz;weekly/monthly 自 2026-07 起新增,均为 .db.gz。
     per_name_days: {prefix: {name: days}} 按对象覆盖保留天数(大库 public_fund 专用,
-      不传 = 全部沿用上面三层默认值)。"""
+      不传 = 全部沿用三层参数)。"""
     bkt = bucket or BACKUP_BUCKET
     per = per_name_days or {}
     total = 0
     total += _prune_layer("backup/", keep_days, bucket=bkt, per_name_days=per.get("backup/"))
-    total += _prune_layer("weekly/", 28, bucket=bkt, per_name_days=per.get("weekly/"))
-    total += _prune_layer("monthly/", 365, bucket=bkt, per_name_days=per.get("monthly/"))
+    total += _prune_layer("weekly/", weekly_days, bucket=bkt, per_name_days=per.get("weekly/"))
+    total += _prune_layer("monthly/", monthly_days, bucket=bkt, per_name_days=per.get("monthly/"))
     if total:
         print(f"{bkt} 分层清理共 {total} 个旧备份"
-              f" (backup/ {keep_days}天 + weekly/ 28天 + monthly/ 365天"
+              f" (backup/ {keep_days}天 + weekly/ {weekly_days}天 + monthly/ {monthly_days}天"
               f"{', 大库按 per_name_days 覆盖' if per else ''})")
+
+
+# ---- protected-versions nav_bucket 旧版客户端清理(2026-12-07, R2 备份桶压容量) ----
+# 审计(/tmp/r2-backup-bucket-audit-20261207.md): 新桶 signal-backup2 51.01GB, 主因
+# protected-versions 18.0GiB —— 99.7% 是 nav_bucket 逐日旧版快照(r2_safe_write.py 覆盖前
+# 备份写入 `protected-versions/v1/<BUCKET>/<key>/<sha>`, 无 prune/无 lifecycle)。
+# 用户 2026-12-07 拍板稳态 ≈9GB: nav_bucket 保留 1 天 + 每 key 最新一版。
+# 为什么可删: 恢复主路径 = 本地 journal+payloads(r2_safe_write recover); nav_bucket 又可由
+# public_fund.db + scripts/export_fund_nav.py 全量再生成 ⇒ 旧版快照只留三类(最新一版/窗口内/
+# journal 引用), 其余客户端删除。**只碰 nav_bucket 前缀**, overfit pair/CRITICAL 的
+# protected-versions 同桶共存, 前缀白名单硬校验绝不触碰。
+_PROTECTED_NAV_PREFIX = f"protected-versions/v1/{BUCKET}/nav_bucket/"
+_PROTECTED_NAV_PRUNE_WINDOW_DAYS = 1  # nav_bucket 旧版保留窗口(天, UTC, 用户拍板 1 天)
+# 版本 key 严格形态: protected-versions/v1/<bucket>/nav_bucket/<xx>.json/<sha256 64hex>
+_RE_PROTECTED_NAV_VERSION = re.compile(
+    r"^protected-versions/v1/[a-z0-9-]+/nav_bucket/[^/]+\.json/[a-f0-9]{64}$")
+
+
+def _parse_s3_datetime(text):
+    """解析 S3 ListObjectsV2 的 LastModified(ISO8601 Z 结尾, 秒/毫秒两种形态)为 aware UTC。"""
+    for fmt in ("%Y-%m-%dT%H:%M:%S.%fZ", "%Y-%m-%dT%H:%M:%SZ"):
+        try:
+            return datetime.datetime.strptime(text, fmt).replace(
+                tzinfo=datetime.timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def _list_objects(prefix, bucket=None):
+    """list bucket 下 prefix 的对象(key/size/last_modified, list-type=2), 分页取全量。
+
+    通用带 size/mtime 的枚举器(2026-12-07, prune-protected-versions 用): _list_keys 只回
+    key 列表, 删除判定需要 LastModified(最新一版/窗口判定)与 Size(将删/已删字节可观测)。
+    返回 [{"key": str, "size": int, "last_modified": aware-UTC datetime|None}]; 单条目缺字段/
+    日期解析失败跳过该条(不整页丢弃); 请求失败返回已取部分并打警告(沿用 _list_keys 口径)。
+    与 _list_keys 同走 s3_request(SigV4 复用, 不做第二套签名实现)。
+    """
+    import xml.etree.ElementTree as ET
+    bkt = bucket or BUCKET
+    out = []
+    token = ""
+    while True:
+        q = f"list-type=2&prefix={quote(prefix, safe='')}"
+        if token:
+            q += f"&continuation-token={quote(token, safe='')}"
+        status, data = s3_request("GET", "", query=q, bucket=bkt)
+        if status != 200:
+            print(f"⚠ list objects prefix={prefix} bucket={bkt} 失败 status={status} "
+                  f"{data[:200] if isinstance(data, (bytes, bytearray)) else data}")
+            return out
+        try:
+            root = ET.fromstring(data)
+        except ET.ParseError:
+            print(f"⚠ list objects prefix={prefix} bucket={bkt} XML 解析失败")
+            return out
+        for el in root.iter():
+            tag = el.tag.rsplit("}", 1)[-1]  # 兼容带/不带 namespace
+            if tag != "Contents":
+                continue
+            obj = {}
+            for child in el:
+                name = child.tag.rsplit("}", 1)[-1]
+                if name in ("Key", "Size", "LastModified"):
+                    # 原始键用 XML 标签名小写(key/size/lastmodified), 下统一转 last_modified
+                    obj[name.lower()] = (child.text or "").strip()
+            if not obj.get("key"):
+                continue
+            try:
+                obj["size"] = int(obj.get("size") or 0)
+            except (TypeError, ValueError):
+                obj["size"] = 0
+            obj["last_modified"] = _parse_s3_datetime(obj.pop("lastmodified", "") or "")
+            out.append(obj)
+        if root.tag.rsplit("}", 1)[-1] == "Error" or any(
+                c.tag.rsplit("}", 1)[-1] == "Error" for c in root):
+            print(f"⚠ list objects prefix={prefix} bucket={bkt} 返回 Error 体")
+            return out
+        text = data.decode("utf-8", errors="replace")
+        if "<IsTruncated>true</IsTruncated>" not in text:
+            break
+        import re as _re
+        m = _re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", text)
+        if not m:
+            break
+        token = m.group(1)
+    return out
+
+
+def _protected_journal_backup_keys(root=None):
+    """收集本地 protected journal(SafeWriter root) 里所有 backup_key 引用, 返回 (keys, unreadable)。
+
+    root=None 用 SafeWriter 同款派生: STATIC_DIR.parent/data/.r2-protected
+    (= r2_safe_write.SafeWriter.root, 由 api['STATIC_DIR'] 派生; REPO env 已在模块加载时
+    决定 STATIC_DIR, 与 SafeWriter 实例同源)。
+    只读 root/*.json(排除 gc-manifest.json)与 history/*.json 的 backup_key 字段;
+    单文件读/解析失败跳过并计入 unreadable(不抛)—— prune 侧把「journal 读不了」按
+    「无引用」处理并保留其它两类保留集, unreadable 计数随日志带出供监控。
+    """
+    base = Path(root) if root is not None else (STATIC_DIR.parent / "data" / ".r2-protected")
+    keys = set()
+    unreadable = 0
+    candidates = []
+    if base.is_dir():
+        candidates.extend(sorted(p for p in base.glob("*.json") if p.name != "gc-manifest.json"))
+        hist = base / "history"
+        if hist.is_dir():
+            candidates.extend(sorted(hist.glob("*.json")))
+    for path in candidates:
+        try:
+            row = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            unreadable += 1
+            continue
+        if isinstance(row, dict):
+            bk = row.get("backup_key")
+            if isinstance(bk, str) and bk:
+                keys.add(bk)
+    return keys, unreadable
+
+
+def _delete_objects_batch(keys, bucket=None):
+    """S3 DeleteObjects 批量删除(POST ?delete=, ≤1000/批, Content-MD5 必带)。
+
+    复用 s3_request(SigV4/重试/路由零第二实现)。返回 (requested, deleted, errors):
+    requested=送删 key 数; deleted=响应 <Deleted> 计数; errors=响应 <Error> 列表
+    [{key, code, message}](S3 批删按对象逐条返回结果, 单条失败不炸整个请求)。
+    请求级失败(非 200/异常)直接 raise 给调用方 loud 处理, 不静默吞。
+    """
+    import base64
+    from xml.sax.saxutils import escape
+    bkt = bucket or BUCKET
+    requested = deleted = 0
+    errors = []
+    for i in range(0, len(keys), 1000):
+        chunk = keys[i:i + 1000]
+        body = ("<Delete>" + "".join(
+            f"<Object><Key>{escape(k)}</Key></Object>" for k in chunk) + "</Delete>").encode("utf-8")
+        # S3 DeleteObjects 协议要求 Content-MD5(未带直接 400 InvalidRequest)。
+        md5_b64 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+        status, data = s3_request("POST", "", payload=body, query="delete=", bucket=bkt,
+                                  content_type="application/xml",
+                                  extra_headers={"content-md5": md5_b64})
+        if status != 200:
+            raise RuntimeError(
+                f"DeleteObjects 失败 status={status} batch={i // 1000 + 1} "
+                f"{data[:200] if isinstance(data, (bytes, bytearray)) else data}")
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(data)
+        for el in root.iter():
+            tag = el.tag.rsplit("}", 1)[-1]
+            if tag == "Deleted":
+                deleted += 1
+            elif tag == "Error":
+                entry = {}
+                for child in el:
+                    name = child.tag.rsplit("}", 1)[-1].lower()
+                    if name in ("key", "code", "message"):
+                        entry[name] = (child.text or "").strip()
+                errors.append(entry)
+        requested += len(chunk)
+    return requested, deleted, errors
+
+
+def _prune_protected_nav_versions(apply=False, expect=None, window_days=None, now=None):
+    """清理 BACKUP_BUCKET 的 protected-versions/v1/<BUCKET>/nav_bucket/ 逐日旧版快照(2026-12-07 用户拍板)。
+
+    审计: protected-versions 18.0GiB 里 99.7% 是 nav_bucket 旧版, 无 prune 无 lifecycle;
+    恢复主路径=本地 journal+payloads(r2_safe_write recover), nav_bucket 可由 DB +
+    export_fund_nav.py 再生成 ⇒ 旧版只留三类, 其余删:
+      保留集(满足其一即留, 多条命中按 latest > in_window > journal 记因):
+        ① 每个原始 key(nav_bucket/<xx>.json)按 LastModified 的最新一版(超窗也保留);
+        ② LastModified 在窗口内的版本(默认 1 天, UTC);
+        ③ 本地 journal 引用的 backup_key(root/*.json + history/*.json, 不可读按无引用处理)。
+    安全四闸:
+      - 默认 dry-run(apply=False 只打印将删清单); cmd 侧 --yes 才真删;
+      - --expect N 计数闸门: 待删数量 != N ⇒ 整轮 abort 零删除(Raise, 防列举漂移误删);
+      - 前缀白名单硬校验: 列举结果按 _RE_PROTECTED_NAV_VERSION 分流, 任何不匹配的 key
+        (其它前缀/形态异常)一律保留**绝不进删除集**, 删除集再二次断言全匹配;
+      - 批量 DeleteObjects(≤1000/批, Content-MD5); 删后同一列举器复查, 剩余 != 保留集
+        ⇒ raise(cmd 侧 exit 非 0, loud 不静默)。
+    失败路径全部 loud(异常上抛); nav 发布自动链路调用方须 try/except 包住(见
+    cmd_upload_fund_nav 尾部, 只打 R2_PROTECTED_PRUNE 警告不改 nav rc)。
+    返回 {"listed", "unrecognized_kept", "keep": {...}, "delete_count", "delete_bytes",
+           "deleted", "recheck_ok", ...}(dry-run 时 deleted=None)。
+    """
+    window = _PROTECTED_NAV_PRUNE_WINDOW_DAYS if window_days is None else int(window_days)
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    listed = _list_objects(_PROTECTED_NAV_PREFIX, bucket=BACKUP_BUCKET)
+    by_key = {obj["key"]: obj for obj in listed}
+    recognized, unrecognized = [], []
+    for obj in listed:
+        (recognized if _RE_PROTECTED_NAV_VERSION.match(obj["key"]) else unrecognized).append(obj)
+    # ① 每原始 key 最新一版(同刻并列取字典序最大, 判定确定性可测)
+    latest = {}
+    for obj in recognized:
+        orig = obj["key"].rsplit("/", 1)[0]
+        cur = latest.get(orig)
+        if cur is None or (obj["last_modified"], obj["key"]) > (cur["last_modified"], cur["key"]):
+            latest[orig] = obj
+    # ② 窗口内; ③ journal 引用(不可读按无引用, unreadable 带出观测)
+    journal_keys, journal_unreadable = _protected_journal_backup_keys()
+    keep = {}
+    for orig, obj in latest.items():
+        keep[obj["key"]] = "latest"
+    cutoff = now - datetime.timedelta(days=window)
+    for obj in recognized:
+        if obj["key"] not in keep and obj["last_modified"] is not None \
+                and obj["last_modified"] >= cutoff:
+            keep[obj["key"]] = "in_window"
+    for jk in journal_keys:
+        if jk in by_key and jk not in keep:
+            keep[jk] = "journal"
+    # 白名单硬校验: 删除集只从「严格匹配 nav 形态」的对象里取 —— 形态异常/其它前缀的 key
+    # (与 protected-versions 同桶的 overfit pair/CRITICAL 快照等)一律保留, 绝不进删除集;
+    # 下面二次断言防后续维护把非 nav key 混进删除集。
+    to_delete = [obj for obj in recognized if obj["key"] not in keep]
+    bad = [o["key"] for o in to_delete if not _RE_PROTECTED_NAV_VERSION.match(o["key"])]
+    if bad:
+        raise RuntimeError(
+            f"protected nav prune 白名单校验失败: 删除集出现非 nav_bucket 前缀 key "
+            f"({len(bad)} 个, 如 {bad[0]}), 整轮零删除")
+    delete_bytes = sum(o["size"] for o in to_delete)
+    keep_stat = {reason: sum(1 for r in keep.values() if r == reason)
+                 for reason in ("latest", "in_window", "journal")}
+    result = {
+        "listed": len(listed), "unrecognized_kept": len(unrecognized),
+        "keep": keep_stat, "journal_unreadable": journal_unreadable,
+        "delete_count": len(to_delete), "delete_bytes": delete_bytes,
+        "window_days": window, "apply": bool(apply),
+    }
+    mode = "APPLY" if apply else "DRY-RUN"
+    print(f"[protected-nav-prune] {mode}: 列举 {len(listed)} 个(nav_bucket 旧版快照), "
+          f"将删 {len(to_delete)} 个/{delete_bytes} B; 保留 latest {keep_stat['latest']} + "
+          f"in_window {keep_stat['in_window']} + journal {keep_stat['journal']}"
+          f" + 形态异常保底 {len(unrecognized)}; journal 不可读文件 {journal_unreadable} 个")
+    if expect is not None and len(to_delete) != int(expect):
+        raise RuntimeError(
+            f"protected nav prune 计数闸门不符: 待删 {len(to_delete)} != --expect {expect}, 整轮零删除")
+    if not to_delete:
+        result.update(deleted=0, recheck_ok=True)
+        print("[protected-nav-prune] 无待删对象, 零动作")
+        return result
+    if not apply:
+        for obj in to_delete:
+            print(f"[protected-nav-prune] 将删 {obj['key']} ({obj['size']} B, "
+                  f"last_modified={obj['last_modified']})")
+        result.update(deleted=0, recheck_ok=None)
+        return result
+    requested, deleted, errors = _delete_objects_batch(
+        sorted(o["key"] for o in to_delete), bucket=BACKUP_BUCKET)
+    if errors:
+        raise RuntimeError(
+            f"DeleteObjects 逐对象错误 {len(errors)} 个(不静默): "
+            + "; ".join(f"{e.get('key')}:{e.get('code')}" for e in errors[:5]))
+    # 删后同一列举器复查: 剩余必须 == 保留集(删掉的真没了 + 保留的一个不少)
+    remaining = {o["key"] for o in _list_objects(_PROTECTED_NAV_PREFIX, bucket=BACKUP_BUCKET)}
+    expect_remaining = set(by_key) - {o["key"] for o in to_delete}
+    recheck_ok = remaining == expect_remaining
+    result.update(deleted=deleted, recheck_ok=recheck_ok)
+    print(f"[protected-nav-prune] 已删 {deleted}/{requested} 个/{delete_bytes} B; "
+          f"复查剩余 {len(remaining)}(期望 {len(expect_remaining)}), "
+          f"{'一致' if recheck_ok else '不一致'}")
+    if not recheck_ok:
+        extra = sorted(remaining - expect_remaining)[:5]
+        missing = sorted(expect_remaining - remaining)[:5]
+        raise RuntimeError(
+            f"protected nav prune 删后复查不一致: 剩余 {len(remaining)} != 期望 "
+            f"{len(expect_remaining)}(多出 {extra}, 缺少 {missing})")
+    return result
+
+
+def cmd_prune_protected_versions():
+    """prune-protected-versions [--yes] [--expect N] [--window-days N]
+
+    清理 signal-backup2 的 protected-versions/v1/<BUCKET>/nav_bucket/ 逐日旧版快照
+    (2026-12-07 用户拍板 R2 压容量; 审计 /tmp/r2-backup-bucket-audit-20261207.md)。
+    默认 dry-run 只打印将删清单; --yes 才真删; --expect N 计数闸门(待删 != N 整轮零删除)。
+    保留三类: 每原始 key 最新一版 / LastModified 在窗口内(默认 1 天) / 本地 journal 引用;
+    只碰 nav_bucket 前缀(白名单硬校验, 详见 _prune_protected_nav_versions)。
+    退出码: 0=成功(dry-run/无待删同); 非 0=闸门/白名单/删除/删后复查任一失败(loud)。
+    """
+    import argparse
+    ap = argparse.ArgumentParser(prog="prune-protected-versions")
+    ap.add_argument("--yes", action="store_true", help="真删(默认 dry-run 只打印)")
+    ap.add_argument("--expect", type=int, default=None,
+                    help="计数闸门: 待删数量必须等于 N, 否则整轮零删除并以非 0 退出")
+    ap.add_argument("--window-days", type=int, default=None,
+                    help="nav_bucket 旧版保留窗口天数(默认 1, 用户 2026-12-07 拍板)")
+    args = ap.parse_args(sys.argv[2:])
+    _prune_protected_nav_versions(apply=args.yes, expect=args.expect,
+                                  window_days=args.window_days)
 
 
 # ---- public_fund.db 大库备份(2026-10-25)----
@@ -5059,15 +5370,14 @@ def _prune_r2_backup(keep_days=14, bucket=None, per_name_days=None):
 #       ②4MiB 分块流式 gzip 到临时文件(内存恒定) ③分片流式 multipart 上传(每片现读现传)
 #       ④成功/失败都删临时文件, 不留垃圾占生产盘(该盘只剩 6.6G)。
 _DB_BACKUP_STATE_FILE = ".r2_db_backup_state.json"
-# 保留期: 2.9G 库压缩后约 0.75GB/份(2026-10-25 云上实测 790,650,717 B = 754MiB)。若沿用
-# 14/28/365 最高会到 ~25GB, 远超账号级免费额度 10GB 存储(R2 免费额度按账号合计, 非单桶),
-# 且每日全传无收益; 大库单独缩短为日 7 + 周 28(4 份) + 月 180(半年, 约 6 份)
-# ≈ 12.8GB(稳态, 另加小库约 4GB)。小库(sentiment/etf_national_team/stock_daily)保留期不变
-# (stock_daily 2026-10-28 补入, gz 约 30MB/份 × 14+4+12 ≈ 0.9GB 稳态增量, 见 docs/ops/disk-reclaim-20261028.md)。
+# 保留期: 2.9G 库压缩后约 0.75GB/份(2026-10-25 云上实测 790,650,717 B = 754MiB)。
+# 2026-10-25 首版缩短为 7/28/180; 2026-12-07 用户拍板再收紧为 2/7/30(R2 备份桶 51GB 压到
+# 稳态 ≈9GB, 大库三份 ≈ 0.75GB×(2+1+1) ≈ 3GB; 小库(sentiment/etf_national_team/stock_daily/
+# sim_trade)同步收紧为 4/7/90, 由 cmd_upload_db 传参, 不在本 map 内)。
 _PUBLIC_FUND_RETENTION_DAYS = {
-    "backup/": {"public_fund": 7},
-    "weekly/": {"public_fund": 28},
-    "monthly/": {"public_fund": 180},
+    "backup/": {"public_fund": 2},
+    "weekly/": {"public_fund": 7},
+    "monthly/": {"public_fund": 30},
     # backup_db/ 是 public_fund 大库的**稳定 multipart staging 前缀**(不按日期轮换),
     # 不参与分层清理(每次上传成功后由当日日备份复制覆盖, 失败则留给下一晚续传)。
 }
@@ -5527,16 +5837,18 @@ def _backup_public_fund_db(dbdir, repo, today, receipt=None):
 def cmd_upload_db():
     """每日 DB 备份推 R2（异地防盘毁）+ 分层滚动清理(日/周/月)。
 
-    sentiment.db -> backup/sentiment_YYYYMMDD.db.gz (日备份,14天)
-                -> weekly/sentiment_YYYYMMDD.db.gz  (周备份,本周首次,28天/4周)
-                -> monthly/sentiment_YYYYMMDD.db.gz (月备份,本月首次,365天/12月)
+    sentiment.db -> backup/sentiment_YYYYMMDD.db.gz (日备份,4天)
+                -> weekly/sentiment_YYYYMMDD.db.gz  (周备份,本周首次,7天/1周)
+                -> monthly/sentiment_YYYYMMDD.db.gz (月备份,本月首次,90天/3月)
     etf_national_team.db 同上(<name>=etf_national_team)。
     stock_daily.db 同上(<name>=stock_daily,2026-10-28 补入:本地两份重复副本停档后
     它是唯一没有异地备份的库)。
     sim_trade.db 同上(<name>=sim_trade,2026-12-03 G4 补入:模拟交易账本历史不可重算,
     冻结信号/成交/审计事件丢失即不可恢复; 缺文件=跳过, 不虚构对象)。
-    public_fund.db 同一套三层前缀, 但走大库链路(快照+gzip+流式 multipart, 保留期更短,
-    见 _PUBLIC_FUND_RETENTION_DAYS 与 _backup_public_fund_db)。
+    public_fund.db 同一套三层前缀, 但走大库链路(快照+gzip+流式 multipart, 保留期更短:
+    2/7/30, 见 _PUBLIC_FUND_RETENTION_DAYS 与 _backup_public_fund_db)。
+    保留期 2026-12-07 用户拍板收紧(小库 14/28/365 → 4/7/90, 大库 7/28/180 → 2/7/30,
+    R2 备份桶 51GB 压到稳态 ≈9GB; 依据 /tmp/r2-backup-bucket-audit-20261207.md)。
 
     上传前 gzip 压缩（实测 sentiment.db 82MB->24MB,29%），R2 key 带 .gz 后缀。
     本地 .db 备份不变（backup_db.sh 仍存 .db，方便直接恢复），仅 R2 侧压缩。
@@ -5544,8 +5856,8 @@ def cmd_upload_db():
     public_fund 的周副本(2026-10-27 起)改为同桶服务端复制(源=当日 backup/ key),不再重传 790MB。
 
     上传到 BACKUP_BUCKET(signal-backup2 独立账号私有桶,不绑公开域名,#178);
-    _prune_r2_backup 分层清 signal-backup2(backup/14 + weekly/28 + monthly/365,
-    public_fund 按 per_name_days 覆盖)。
+    _prune_r2_backup 分层清 signal-backup2(小库 backup/4 + weekly/7 + monthly/90,
+    public_fund 按 per_name_days 覆盖为 2/7/30)。
     DB 路径取 $REPO/data（与 backup_db.sh 一致，launchd 下 REPO=trade-data）。"""
     import datetime as _dt, sqlite3, tempfile
     from backup_source_proof import atomic_json, metadata
@@ -5563,10 +5875,10 @@ def cmd_upload_db():
         ("sentiment.db", "sentiment"),
         ("etf_national_team.db", "etf_national_team"),
         # 2026-10-28 补入: 代码仓 data/*.db 与 staticdata/db 两份本地副本停档后, stock_daily.db
-        # 只剩主库一份 ⇒ 必须进 R2 异地备份链(与 etf_national_team 同形态, 走默认 14/28/365 保留)。
+        # 只剩主库一份 ⇒ 必须进 R2 异地备份链(与 etf_national_team 同形态, 走小库默认 4/7/90 保留)。
         ("stock_daily.db", "stock_daily"),
         # 2026-12-03 G4 补入: 模拟交易账本(历史不可重算 —— 冻结信号/成交/审计事件),
-        # 与其它库同走日/周/月三层(backup/ weekly/ monthly/), 保留期同默认 14/28/365。
+        # 与其它库同走日/周/月三层(backup/ weekly/ monthly/), 保留期同小库默认 4/7/90。
         ("sim_trade.db", "sim_trade"),
     ]
     ok = 0
@@ -5628,7 +5940,9 @@ def cmd_upload_db():
     total = len(targets) + (0 if pf_ok is None else 1)
     if pf_ok:
         ok += 1
-    _prune_r2_backup(keep_days=14, per_name_days=_PUBLIC_FUND_RETENTION_DAYS)
+    # 2026-12-07 用户拍板: 小库 4/7/90 + public_fund 按 map(2/7/30)。
+    _prune_r2_backup(keep_days=4, weekly_days=7, monthly_days=90,
+                      per_name_days=_PUBLIC_FUND_RETENTION_DAYS)
     if receipt is not None:
         receipt["complete"] = ok == total
         # 降级明细: 小库空间不足 + public_fund 失败/空间不足; backup_db.sh 用它区分
@@ -7800,6 +8114,10 @@ if __name__ == "__main__":
         cmd_delete(key, bucket)
     elif cmd == "clean-data-backup":
         cmd_clean_data_backup()
+    elif cmd == "prune-protected-versions":
+        # prune-protected-versions [--yes] [--expect N] [--window-days N]
+        # 清理备份桶 protected-versions nav_bucket 旧版快照(默认 dry-run, --yes 才删; 2026-12-07)
+        cmd_prune_protected_versions()
     else:
         sys.exit(
             "用法: upload_r2.py [list [prefix]|upload-lab|upload-trade-sim|"
@@ -7810,5 +8128,6 @@ if __name__ == "__main__":
             "upload-claude-backup [path]|upload-decommissioned <local> <key_name>|"
             "upload-state-capture <set_dir>|standby-manifest <set_dir> <db_proof> <state_proof>|"
             "upload-turnover <small|large>|upload-all-data|upload-intraday|purge-low-freq|verify-r2|"
-            "verify-channels <desc...>|channel-fail-report <record> [--format text|html] [--expect <desc...>]]"
+            "verify-channels <desc...>|channel-fail-report <record> [--format text|html] [--expect <desc...>]|"
+            "prune-protected-versions [--yes] [--expect N] [--window-days N]]"
         )

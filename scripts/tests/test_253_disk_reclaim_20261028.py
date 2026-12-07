@@ -209,7 +209,7 @@ def test_c5_upload_db_includes_stock_daily():
     m = re.search(r"_PUBLIC_FUND_RETENTION_DAYS\s*=\s*\{(.*?)\}", src, re.S)
     assert m, "找不到 _PUBLIC_FUND_RETENTION_DAYS 常量"
     body = m.group(1)
-    assert "stock_daily" not in body, "stock_daily 不应另立保留期(沿用默认 14/28/365, 天数不动)"
+    assert "stock_daily" not in body, "stock_daily 不应另立保留期(沿用默认小库 4/7/90, 天数不动)"
 
 
 if __name__ == "__main__":

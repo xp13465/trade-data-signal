@@ -289,15 +289,17 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
     这条走真实入口 `_prune_r2_backup(per_name_days=常量)`, 不只测 `_prune_layer`,
     防止「常量结构错但单层测试绿」的假绿。
     """
+    # 2026-12-07 拍板新窗口: 小库 4/7/90 + public_fund 按 map 2/7/30(旧 14/28/365+7/28/180 已收紧)
     now = datetime.now()
+    d3 = (now - timedelta(days=3)).strftime("%Y%m%d")
     d10 = (now - timedelta(days=10)).strftime("%Y%m%d")
-    d30 = (now - timedelta(days=30)).strftime("%Y%m%d")
+    d40 = (now - timedelta(days=40)).strftime("%Y%m%d")
     d100 = (now - timedelta(days=100)).strftime("%Y%m%d")
-    d400 = (now - timedelta(days=400)).strftime("%Y%m%d")
     keys_by_prefix = {
-        "backup/": [f"backup/public_fund_{d10}.db.gz", f"backup/sentiment_{d10}.db.gz"],
-        "weekly/": [f"weekly/public_fund_{d30}.db.gz", f"weekly/sentiment_{d30}.db.gz"],
-        "monthly/": [f"monthly/public_fund_{d100}.db.gz", f"monthly/sentiment_{d400}.db.gz"],
+        "backup/": [f"backup/public_fund_{d3}.db.gz", f"backup/sentiment_{d3}.db.gz"],
+        "weekly/": [f"weekly/public_fund_{d10}.db.gz", f"weekly/sentiment_{d10}.db.gz"],
+        "monthly/": [f"monthly/public_fund_{d40}.db.gz", f"monthly/sentiment_{d40}.db.gz",
+                     f"monthly/sentiment_{d100}.db.gz"],
     }
     deleted = []
     monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: keys_by_prefix[prefix])
@@ -308,27 +310,30 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
         return 204, b""
 
     monkeypatch.setattr(ur, "s3_request", fake_s3)
-    ur._prune_r2_backup(keep_days=14, per_name_days=ur._PUBLIC_FUND_RETENTION_DAYS)
+    # 与生产入口 cmd_upload_db 完全同参(小库 4/7/90 + per_name map)
+    ur._prune_r2_backup(keep_days=4, weekly_days=7, monthly_days=90,
+                        per_name_days=ur._PUBLIC_FUND_RETENTION_DAYS)
 
-    assert len(deleted) == 4
-    assert f"backup/public_fund_{d10}.db.gz" in deleted       # 7 天 → 删
-    assert f"backup/sentiment_{d10}.db.gz" not in deleted     # 小库 14 天 → 留
-    assert f"weekly/public_fund_{d30}.db.gz" in deleted       # 28 天 → 删(边界同日)
-    assert f"weekly/sentiment_{d30}.db.gz" in deleted         # 默认 28 天 → 删
-    assert f"monthly/public_fund_{d100}.db.gz" not in deleted  # 180 天 → 留
-    assert f"monthly/sentiment_{d400}.db.gz" in deleted       # 365 天 → 删
+    assert len(deleted) == 5
+    assert f"backup/public_fund_{d3}.db.gz" in deleted         # pf 备份 2 天 → 删(3 > 2)
+    assert f"backup/sentiment_{d3}.db.gz" not in deleted        # 小库备份 4 天 → 留(3 < 4)
+    assert f"weekly/public_fund_{d10}.db.gz" in deleted         # pf 周备 7 天 → 删(10 > 7)
+    assert f"weekly/sentiment_{d10}.db.gz" in deleted           # 小库周备 7 天 → 删(10 > 7)
+    assert f"monthly/public_fund_{d40}.db.gz" in deleted       # pf 月备 30 天 → 删(40 > 30)
+    assert f"monthly/sentiment_{d40}.db.gz" not in deleted      # 小库月备 90 天 → 留(40 < 90)
+    assert f"monthly/sentiment_{d100}.db.gz" in deleted         # 小库月备 90 天 → 删(100 > 90)
 
 
 # ── ⑦ per-name 分层清理 ────────────────────────────────────────────────────
 def test_prune_layer_per_name_days(monkeypatch):
     now = datetime.now()
+    old_3d = (now - timedelta(days=3)).strftime("%Y%m%d")
     old_10d = (now - timedelta(days=10)).strftime("%Y%m%d")
-    old_20d = (now - timedelta(days=20)).strftime("%Y%m%d")
     keys = [
-        f"backup/public_fund_{old_10d}.db.gz",   # 大库保留 7 天 → 删
-        f"backup/sentiment_{old_10d}.db.gz",     # 小库保留 14 天 → 留
-        f"backup/public_fund_{old_20d}.db.gz",   # 双双超过 → 删
-        f"backup/sentiment_{old_20d}.db.gz",
+        f"backup/public_fund_{old_3d}.db.gz",    # 大库保留 2 天 → 删(3 > 2)
+        f"backup/sentiment_{old_3d}.db.gz",      # 小库保留 4 天 → 留(3 < 4)
+        f"backup/public_fund_{old_10d}.db.gz",   # 双双超过 → 删
+        f"backup/sentiment_{old_10d}.db.gz",
     ]
     deleted = []
     monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: keys)
@@ -340,9 +345,9 @@ def test_prune_layer_per_name_days(monkeypatch):
         raise AssertionError(method)
 
     monkeypatch.setattr(ur, "s3_request", fake_s3)
-    ur._prune_layer("backup/", 14, per_name_days={"public_fund": 7})
+    ur._prune_layer("backup/", 4, per_name_days={"public_fund": 2})
 
+    assert f"backup/public_fund_{old_3d}.db.gz" in deleted
     assert f"backup/public_fund_{old_10d}.db.gz" in deleted
-    assert f"backup/public_fund_{old_20d}.db.gz" in deleted
-    assert f"backup/sentiment_{old_10d}.db.gz" not in deleted
-    assert f"backup/sentiment_{old_20d}.db.gz" in deleted
+    assert f"backup/sentiment_{old_3d}.db.gz" not in deleted
+    assert f"backup/sentiment_{old_10d}.db.gz" in deleted
