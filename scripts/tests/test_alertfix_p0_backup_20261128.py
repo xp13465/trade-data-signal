@@ -681,6 +681,10 @@ def test_cmd_upload_db_space_degraded_not_data_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(ur, "_maybe_upload_weekly", lambda *a, **k: None)
     monkeypatch.setattr(ur, "_maybe_upload_monthly", lambda *a, **k: None)
     monkeypatch.setattr(ur, "_prune_r2_backup", lambda *a, **k: None)
+    # 2026-12-07 起 cmd_upload_db 备份收尾自动清 protected-versions overfit 旧版(会发
+    # 列举 GET)。本用例聚焦「空间降级零外发」, 关掉自动清理保持原断言语义(prune 行为
+    # 另有 test_r2_prune_overfit_staging_20261207 专项覆盖)。
+    monkeypatch.setenv("R2_PROTECTED_PRUNE_DISABLE", "1")
     with pytest.raises(SystemExit) as error:
         ur.cmd_upload_db()
     assert error.value.code == 1

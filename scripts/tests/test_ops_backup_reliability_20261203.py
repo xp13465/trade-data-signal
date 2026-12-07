@@ -105,7 +105,12 @@ def test_p0a_second_round_resumes_and_succeeds(tmp_path, monkeypatch, capsys):
     assert server.part_attempts.count(2) == 2, server.part_attempts     # 失败 1 次 + 补齐 1 次
     assert server.part_attempts.count(1) == 1, server.part_attempts     # 其它片不重传
     assert len([c for c in server.calls if c["method"] == "POST" and c["query"] == "uploads="]) == 1
-    assert server.deletes() == []
+    # 2026-12-07 起成功路径收尾对 staging 发对象级 DELETE(恰一次); upload 级(中止未完成
+    # multipart)仍必须为零 —— 成功轮没有可中止的挂起上传。
+    upload_deletes = [c for c in server.deletes() if "uploadId=" in (c["query"] or "")]
+    staging_deletes = [c for c in server.deletes() if c["key"] == ur._PFDB_STAGING_KEY]
+    assert upload_deletes == [], upload_deletes
+    assert len(staging_deletes) == 1, staging_deletes
     assert CHAIN_KEY not in _ledger(tmp_path)                            # 成功后台账清零
 
 

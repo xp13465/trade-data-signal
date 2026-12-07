@@ -455,6 +455,10 @@ def test_small_snapshot_space_low_beyond_memory_cap_prevents_upload(case, monkey
     monkeypatch.setattr(ur, "_SMALL_DB_INMEMORY_MAX", 1)
     calls = []
     monkeypatch.setattr(ur, "s3_request", lambda *a, **kw: calls.append((a, kw)))
+    # 2026-12-07 起 upload(cmd_upload_db) 备份收尾自动清 protected-versions overfit
+    # 旧版(会发列举 GET)。本用例聚焦「空间降级零外发」, 关掉自动清理保持原断言语义
+    # (prune 行为另有 test_r2_prune_overfit_staging_20261207 专项覆盖)。
+    monkeypatch.setenv("R2_PROTECTED_PRUNE_DISABLE", "1")
     with pytest.raises(SystemExit) as error:
         upload(case)
     assert error.value.code == 1
