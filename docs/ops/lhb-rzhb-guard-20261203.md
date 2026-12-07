@@ -99,3 +99,28 @@
 - **未做长期触发概率统计**：审查实测 10-26~11-05 共 7 个交易日两轮采集值 7/7 相同（守卫主目标成立）；
   「inst_net 单独被修正」在该样本未出现，长期概率未验证。
 - 本分支未合 main、未部署（`feat/deploy-guard-lhb-rzhb-20261203`）。
+## 6. 2026-12-08 修复:repo 根定位不折叠 symlink(sys.path 穿透缺陷)
+
+- **现象**:云上 12-04 起 lhb 守卫日志 Traceback,`queries.overview()` 报
+  `no such table: etf_daily/etf_signal`;`schedule_stats.json` `log_anomaly:true`
+  成为面板 `schedule:lhb_backfill` 警告唯一来源。
+- **根因**:`check_lhb_rzhb_deploy_needed.py` 旧版 `Path(__file__).resolve().parent.parent`
+  把 `<REPO>/scripts` symlink(云 `trade-data/scripts -> trade-data-signal/scripts`)折叠成
+  signal 树本体插进 sys.path 最前 → `from app import queries` 命中 signal 树 →
+  `app/collector/etf_national_team.py` 的 `DB_PATH`(`__file__` 派生,不折叠)落
+  `signal/data/` 空壳库(4096B,两表皆无)。同病在体:`check_futures_deploy_needed.py`
+  同款 resolve()(futures 恰好未走到 overview 跨库查询,未先爆)。
+- **修法**(两脚本同批,与 `export.py:38-44` / `export_etf_hist.py:54-64` 同口径):
+  ①`invoked_code_root()`:字面路径(`absolute`,不折叠 symlink)派生 repo 根 + 结构断言
+  (根缺 `app/queries.py` 即 SystemExit);②`assert_app_from_code_root()`:app 包必须
+  真的从调用树加载(sys.modules 残留别树 app = loud 失败);③lhb 侧另断言
+  `etf_national_team.DB_PATH` 落预期树内;④模块级/main() 的
+  `Path(__file__).resolve().parent`(pick_repo 导入用)同批改 `absolute()`。
+- **修复前后实测**(/tmp 双树 symlink 夹具,`main` 树=云上 `trade-data` 数据树形态):
+  旧版 sys.path[:2]=code(折叠树),`DB_PATH=code/data/...`(=云上 signal 空壳库同款);
+  新版 sys.path[:2]=main、`DB_PATH=main/data/...`(主库)。错树 app 残留 → SystemExit
+  rc=1 + 明确错误。
+- **用例**:`scripts/tests/test_guard_invoked_code_root_20261208.py`(8 例:不折叠/无
+  symlink 等价/结构断言 loud 失败/错树 app loud 失败/两守卫端到端 sys.path+DB_PATH/
+  两守卫错树 app 端到端)。
+- 本修复只改代码+测试+本文档;不动云上、不发通知。

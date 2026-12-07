@@ -64,12 +64,18 @@ from pathlib import Path
 # 复用期货守卫已落地的公共部分（canonical/digest/状态时间戳比较），避免第二份实现漂移：
 # - canonical_json / digest：规范化序列化 + SHA-256
 # - deployed_after_write：last_success_at 与产物 mtime 的判定（B 判据）
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# - invoked_code_root / assert_app_from_code_root：repo 根定位 + app 加载树断言
+#   （2026-12-08 修复 sys.path 穿透 symlink 缺陷，共享同一份实现防双副本漂移）
+# absolute 不折叠 symlink：折叠会把 signal 树本体插进 sys.path 最前，app/pick_repo
+# 命中错树 → __file__ 派生的 DB_PATH 落 signal/data 空壳库（见 invoked_code_root docstring）
+sys.path.insert(0, str(Path(__file__).absolute().parent))
 from check_futures_deploy_needed import (  # noqa: E402
     SUCCESS_TS_FMT,  # noqa: F401 - 供自测断言复用
+    assert_app_from_code_root,
     canonical_json,
     deployed_after_write,
     digest,
+    invoked_code_root,
 )
 
 # B 判据要核的已发布产物：overview（KPI/sparkline/情绪分）+ a-stock-all（两条链指标的
@@ -181,13 +187,26 @@ def payloads_from_db() -> dict:
     - a-stock-all.json：受管指标的全历史日序列（queries.metric_series + range_for("all")），
       与 export_a_stock 同源；各短区间是其切片，故只需比对 all。
     """
-    code_root = Path(__file__).resolve().parent.parent
+    # 不用 resolve()（2026-12-08 修复）：云上经 trade-data/scripts symlink 调用时折叠成
+    # signal 树本体插进 sys.path 最前 → app 命中 signal 树 → etf_national_team.DB_PATH
+    # 落 signal/data 空壳库 → queries.overview() no such table（12-04 起 Traceback 根因）
+    code_root = invoked_code_root(__file__)
     for p in (str(code_root), str(code_root / "scripts")):
         if p not in sys.path:
             sys.path.insert(0, p)
     from app import queries  # 延迟导入：纯函数单测不拉 app 依赖
     from app.collector.fetchers import load_config
+    from app.collector import etf_national_team as _ent  # overview 跨库读它；DB_PATH 落树断言用
     from app.db import get_conn
+    # 防御断言①：app 包必须真的从调用树加载（sys.path/sys.modules 残留其他树 = loud 失败）
+    assert_app_from_code_root(queries, code_root)
+    # 防御断言②：etf_national_team.db（overview KPI/盈亏跨库查询）必须落在预期树内；
+    # 该 DB_PATH 由 app 包所在树 __file__ 派生（不折叠），断言它仍与 repo 根同树——
+    # 两者一旦分叉（app 被别树顶替）宁可响亮退出，绝不静默跑空壳库
+    if _ent.DB_PATH.parent.parent != code_root:
+        raise SystemExit(
+            f"[deploy-guard] etf_national_team.db 路径异常: {_ent.DB_PATH} 不在预期树 "
+            f"{code_root} 内（app 包加载树与 repo 根不一致？），拒绝继续（不静默跑空库）")
 
     cfg = load_config()
     conn = get_conn()
@@ -207,7 +226,9 @@ def main(argv: list[str] | None = None) -> int:
     default_data_dir = None
     default_state_file = None
     try:  # 默认随数据根派生（env REPO → 布局），导入失败则要求显式传参
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        # absolute 不折叠 symlink（2026-12-08）：与 payloads_from_db 同款修复，防 pick_repo
+        # 经 signal 树解析（INVOKED_ROOT 失真）
+        sys.path.insert(0, str(Path(__file__).absolute().parent))
         from pick_repo import data_root  # noqa: E402
         root = data_root()
         default_data_dir = root / "static-site" / "data"

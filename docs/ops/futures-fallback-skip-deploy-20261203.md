@@ -77,3 +77,15 @@
 - 不改云上 timer（21:20 兜底时点保留）。
 - 本次**未部署、未合 main**（分支 `feat/futures-fallback-guard-20261203`）。
 - 「21:20 与 21:34 之间到底谁改了 map 或 index」**未验证**（日志未记录写入来源）——本方案不依赖定位该写者：冗余 deploy 本身就是可消除的写入方。
+## 8. 2026-12-08 修复:repo 根定位不折叠 symlink(sys.path 穿透缺陷)
+
+- 本脚本 `payloads_from_db()` 旧版 `Path(__file__).resolve().parent.parent` 与 lhb 守卫
+  同病(详见 `docs/ops/lhb-rzhb-guard-20261203.md` §6):云上经 `trade-data/scripts`
+  symlink 调用时被折叠成 signal 树本体插进 sys.path 最前 → app 命中 signal 树 →
+  `__file__` 派生的 DB_PATH 落 signal/data 空壳库。futures 当前恰好未走到 overview
+  跨库查询故未先爆,同批修复(与 `export.py:38-44` 同口径):
+  ①`invoked_code_root()` 字面路径(absolute,不折叠)派生 repo 根 + 结构断言(缺
+  `app/queries.py` 即 SystemExit);②`assert_app_from_code_root()` app 包必须从调用树
+  加载;③main() 的 pick_repo 导入 `resolve().parent` 同批改 `absolute()`。
+- 用例:`scripts/tests/test_guard_invoked_code_root_20261208.py`(与 lhb 守卫共用,
+  含 futures 端到端 symlink 形态 sys.path/DB_PATH 断言与错树 loud 失败)。

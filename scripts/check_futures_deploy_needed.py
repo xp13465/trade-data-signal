@@ -139,18 +139,62 @@ def _load_export_module(repo_root: Path):
     return mod
 
 
+def invoked_code_root(script_file: str) -> Path:
+    """repo 根定位：**不折叠 symlink**（2026-12-08 修复 sys.path 穿透缺陷）。
+
+    缺陷（云上 12-04 起实测）：旧版 `Path(__file__).resolve().parent.parent` 把
+    `<REPO>/scripts` symlink（云 trade-data/scripts -> trade-data-signal/scripts）折叠成
+    signal 树本体插进 sys.path 最前 → `from app import queries` 命中 signal 树 →
+    `app/collector/etf_national_team.py` 的 DB_PATH（`__file__` 派生，不折叠）落
+    signal/data/ 空壳库（两表皆无）→ queries.overview() no such table。
+    本函数与 export.py:38-44 / export_etf_hist.py:54-64 同口径：用**字面路径**
+    （absolute，不折叠 symlink）派生 repo 根——经 `<REPO>/scripts` symlink 调用时返回
+    `$REPO` 本体，app 包经 `$REPO/app` symlink 加载，`__file__` 派生的 DB_PATH 落
+    `$REPO/data` 主库。（与 pick_repo.invoked_root 同语义；本守卫为读侧，--data-dir
+    默认值另由 pick_repo.data_root() 负责，不在此处混用。）
+
+    结构断言（不得静默跑空库）：定位出的 repo 根必须是有效代码树（app/queries.py 在位），
+    否则 SystemExit 响亮失败——定位异常宁可退出，绝不带错树继续。
+    """
+    root = Path(script_file).absolute().parent.parent
+    if not (root / "app" / "queries.py").is_file():
+        raise SystemExit(
+            f"[deploy-guard] repo 根定位异常: {root} 缺 app/queries.py"
+            f"（调用文件 {script_file}；疑似 symlink 折叠/错树/残缺 checkout），"
+            "拒绝继续（不静默跑空库）")
+    return root
+
+
+def assert_app_from_code_root(app_module, code_root: Path) -> None:
+    """防御断言：`app` 包必须真的从 code_root 加载（而非 sys.path 残留的其他树）。
+
+    传 app 包本身或其直属子模块（app/queries.py 级；`.parent` 即 app 包目录）。
+    场景：同进程此前 import 过另一棵树的 app（sys.modules 缓存），`from app import
+    queries` 会复用缓存 → `__file__` 派生的 DB_PATH 落另一棵树（空壳库）。发现即
+    SystemExit 响亮失败，不静默跑空库。
+    """
+    app_dir = Path(app_module.__file__).absolute().parent
+    if app_dir != code_root / "app":
+        raise SystemExit(
+            f"[deploy-guard] app 包加载树异常: 实际 {app_dir} ≠ 预期 {code_root / 'app'}"
+            "（sys.path/sys.modules 残留其他树的 app？），拒绝继续（不静默跑空库）")
+
+
 def payloads_from_db() -> dict:
     """现算三件期货产物的 DB 载荷（与 deploy 时 export 同一套函数，不含写盘/写库副作用）。
 
     注意：故意不调 export.export_futures（它有 record_ih_detail_acc 写库 hook），
     只调它内部同源的 queries.futures_data —— 产物内容逐字段相同，但不写 DB。
     """
-    code_root = Path(__file__).resolve().parent.parent
+    # 不用 resolve()（2026-12-08 修复）：折叠 symlink 会把 signal 树本体插进 sys.path
+    # 最前，app 命中 signal 树 → __file__ 派生的 DB_PATH 落空壳库（见 invoked_code_root）
+    code_root = invoked_code_root(__file__)
     for p in (str(code_root), str(code_root / "scripts")):
         if p not in sys.path:
             sys.path.insert(0, p)
     from app import queries  # 延迟导入：纯函数单测不拉 app 依赖
     from app.db import get_conn
+    assert_app_from_code_root(queries, code_root)
 
     exporter = _load_export_module(code_root)
     conn = get_conn()
@@ -168,7 +212,9 @@ def main(argv: list[str] | None = None) -> int:
     default_data_dir = None
     default_state_file = None
     try:  # 默认随数据根派生（env REPO → 布局），导入失败则要求显式传参
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        # absolute 不折叠 symlink（2026-12-08）：折叠会把 pick_repo 挂到 symlink 指向的
+        # signal 树解析（INVOKED_ROOT 失真），见 payloads_from_db 同款注释
+        sys.path.insert(0, str(Path(__file__).absolute().parent))
         from pick_repo import data_root  # noqa: E402
         root = data_root()
         default_data_dir = root / "static-site" / "data"
