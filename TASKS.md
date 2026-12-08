@@ -13,7 +13,7 @@
 | timer 撞车/耗时实测(12-04 历史日志) | done | tester 只读 | 与 intraday 重叠 0.066~0.082s、写目标零交集,无需错开;summary 备选 15:12;confirm 09:45 与 intraday 同秒待 12-07 首日观察 |
 | 磁盘低风险清理(批1) | done | cleanup agent | 释放约 16G(77G→92G);残留:dirty worktree 631M、A2 目录 421M、`.venv` 430M、git gc 131M(待主控);数据类 C1/C3/C5/C6/C8 待拍板 |
 | staticdata 归档 13G 到期处理 | scheduled | 12-07 08:37 cron | 先验 R2 可恢复 + 确认无恢复需求 |
-| AUTO_EXEC 启用 | scheduled | 12-08 23:10 cron | 先核 12-04/12-07/12-08 三个交易日;`EXEC_ALERTS_ENABLED` 另批 |
+| AUTO_EXEC 启用 | done | 12-09 01:08 云上配置 | GATE=PASS(`/tmp/research-autoexec-gate-20261208.md`);云上 `enabled=true`、`executor=sim`、`sell_cutoff=20261217`;改前备份 `data/auto_exec.json.bak-20261209-010820`(sha256 逐位一致);dry-run 确认生效、零写入(`/tmp/autoexec-enable-report-20261209.md`) |
 | 真实客户端地址 | blocked(外部) | 用户提供地址+token | 本地桩/一键自测通道已就绪,地址到位即可自测 |
 | 旧问题:reconcile `--dry-run` 非字节级零写 + notify dry-run 措辞 | done(已合 main) | `fac92dd1e`,集成分支 `bbca0c8f8` | dry-run 改 `db.connect`+不隐式建 mock 状态+禁 IO 日志;措辞加「(dry-run 模拟,未真发)」保留「已发出」子串;reviewer 独立复现 PASS(三段 md5 逐位相同、main 阳性对照确有抖动) |
 | Sunday 时敏测试炸弹(test_253 周日强制全量) | done(已合 main) | `8c4ff0a3a` | 两处注入 `_now`=周四;判别力验证注入周日必红;原断言零改动 |
@@ -36,7 +36,7 @@
 | timer 时点收口 + 新装 unit 登记 + 全站文案 | done(线上三查 PASS) | `509dc0cc2`/`2b9db07da`/`5d260fe33`,bump `413022630` | 三站线上实测(2026-12-04):`ss.fx8.store` / `sss.sugas.site` / `s.sugas.site` 的 `/lab.min.js` 均 575006B 且含「14:57 尾盘兜底」与 `t<1457` 判定;三站 index 引 `lab.min.js?v=20261204-a679`;云上快照 51 service / 58 timer 与登记表 51==51 无漂移 |
 | 今晚 21:00 备份 / 21:40 overfit gzip / 22:30 nextday 三跑观察 | done | tester 只读核验 22:55 | 备份 5/5 + manifest 前进;overfit gzip PASS;nextday 2/2 按变化文件数计属设计(计划空、steps 未变)。台账 `/tmp/main-backlog-20261203.md` |
 | timer 安装(AUTO_EXEC=false) | done | ops implementer 23:50 | 12-04 00:00 已安装 7 个 timer(active),AUTO_EXEC=false、service 未启动;重叠与 dry-run 文件级副作用见 `docs/auto-trade/executor-systemd-sample.md` §0.0。台账 `/tmp/main-backlog-20261203.md` |
-| 3 个交易日观察后启 sim AUTO_EXEC,sell_cutoff=20261209 | scheduled | 12-08 23:10 设 enabled=true | 任一失败不启用;台账 `/tmp/main-backlog-20261203.md` |
+| 3 个交易日观察后启 sim AUTO_EXEC | done | 12-09 01:08 设 enabled=true | GATE=PASS;实际 `sell_cutoff=20261217`(用户拍板,非原计划 20261209);备份+dry-run 见上一条;台账 `/tmp/main-backlog-20261203.md` |
 | K>1 保持默认关;备份时点 21:00→00:30 | resolved(12-03 21:00 已 5/5,不挪) | 12-04 00:00 状态核验 | K>1 已拍板保持默认关;备份时点不挪(12-03 21:00 备份 5/5);台账 `/tmp/main-backlog-20261203.md` |
 | lhb/rzhb 守卫推广 | done | 已合 main(集成分支 `feat/deploy-guard-lhb-rzhb-20261203`) | 守卫报告 `docs/ops/lhb-rzhb-guard-20261203.md`;机检登记见 `docs/ops/machine-check-registry.md` |
 | 真实客户端地址自测 | in-progress(本地桩) / needs-decision(真实端点) | 本地桩 E2E 进行中;仅真实端点联调待地址 | 等用户提供地址 + token;不写「本地已 PASS」,待 tester 报告落定 |
