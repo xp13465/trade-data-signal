@@ -289,7 +289,8 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
     这条走真实入口 `_prune_r2_backup(per_name_days=常量)`, 不只测 `_prune_layer`,
     防止「常量结构错但单层测试绿」的假绿。
     """
-    # 2026-12-07 拍板新窗口: 小库 4/7/90 + public_fund 按 map 2/7/30(旧 14/28/365+7/28/180 已收紧)
+    # 2026-12-07 拍板新窗口: 小库 4/7/90 + public_fund 按 map 1/7/30(旧 14/28/365+7/28/180 已收紧;
+    # 2026-12-09 日备再 2→1)
     now = datetime.now()
     d3 = (now - timedelta(days=3)).strftime("%Y%m%d")
     d10 = (now - timedelta(days=10)).strftime("%Y%m%d")
@@ -315,7 +316,7 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
                         per_name_days=ur._PUBLIC_FUND_RETENTION_DAYS)
 
     assert len(deleted) == 5
-    assert f"backup/public_fund_{d3}.db.gz" in deleted         # pf 备份 2 天 → 删(3 > 2)
+    assert f"backup/public_fund_{d3}.db.gz" in deleted         # pf 备份 1 天 → 删(3 > 1)
     assert f"backup/sentiment_{d3}.db.gz" not in deleted        # 小库备份 4 天 → 留(3 < 4)
     assert f"weekly/public_fund_{d10}.db.gz" in deleted         # pf 周备 7 天 → 删(10 > 7)
     assert f"weekly/sentiment_{d10}.db.gz" in deleted           # 小库周备 7 天 → 删(10 > 7)
@@ -330,7 +331,7 @@ def test_prune_layer_per_name_days(monkeypatch):
     old_3d = (now - timedelta(days=3)).strftime("%Y%m%d")
     old_10d = (now - timedelta(days=10)).strftime("%Y%m%d")
     keys = [
-        f"backup/public_fund_{old_3d}.db.gz",    # 大库保留 2 天 → 删(3 > 2)
+        f"backup/public_fund_{old_3d}.db.gz",    # 大库保留 1 天 → 删(3 > 1)
         f"backup/sentiment_{old_3d}.db.gz",      # 小库保留 4 天 → 留(3 < 4)
         f"backup/public_fund_{old_10d}.db.gz",   # 双双超过 → 删
         f"backup/sentiment_{old_10d}.db.gz",
@@ -345,7 +346,7 @@ def test_prune_layer_per_name_days(monkeypatch):
         raise AssertionError(method)
 
     monkeypatch.setattr(ur, "s3_request", fake_s3)
-    ur._prune_layer("backup/", 4, per_name_days={"public_fund": 2})
+    ur._prune_layer("backup/", 4, per_name_days={"public_fund": 1})
 
     assert f"backup/public_fund_{old_3d}.db.gz" in deleted
     assert f"backup/public_fund_{old_10d}.db.gz" in deleted

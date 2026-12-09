@@ -5447,12 +5447,13 @@ def cmd_prune_protected_versions():
 #       ②4MiB 分块流式 gzip 到临时文件(内存恒定) ③分片流式 multipart 上传(每片现读现传)
 #       ④成功/失败都删临时文件, 不留垃圾占生产盘(该盘只剩 6.6G)。
 _DB_BACKUP_STATE_FILE = ".r2_db_backup_state.json"
-# 保留期: 2.9G 库压缩后约 0.75GB/份(2026-10-25 云上实测 790,650,717 B = 754MiB)。
+# 保留期: 单份实测约 0.94GB(2026-12-09; 2026-10-25 首测 790,650,717 B = 0.75GB/份, 库随交易日增长)。
 # 2026-10-25 首版缩短为 7/28/180; 2026-12-07 用户拍板再收紧为 2/7/30(R2 备份桶 51GB 压到
-# 稳态 ≈9GB, 大库三份 ≈ 0.75GB×(2+1+1) ≈ 3GB; 小库(sentiment/etf_national_team/stock_daily/
-# sim_trade)同步收紧为 4/7/90, 由 cmd_upload_db 传参, 不在本 map 内)。
+# 稳态 ≈9GB; 小库(sentiment/etf_national_team/stock_daily/sim_trade)同步收紧为 4/7/90,
+# 由 cmd_upload_db 传参, 不在本 map 内); 2026-12-09 用户拍板日备再 2→1(目标 R2 稳态 ≤10GB
+# 且多留余量, 大库 ≈ 0.94GB×(1+1+1) ≈ 2.8GB; 周备 7/月备 30 不变)。
 _PUBLIC_FUND_RETENTION_DAYS = {
-    "backup/": {"public_fund": 2},
+    "backup/": {"public_fund": 1},
     "weekly/": {"public_fund": 7},
     "monthly/": {"public_fund": 30},
     # backup_db/ 是 public_fund 大库的**multipart staging 前缀**(跨晚同一 key 续传, 不按
@@ -5946,9 +5947,11 @@ def cmd_upload_db():
     sim_trade.db 同上(<name>=sim_trade,2026-12-03 G4 补入:模拟交易账本历史不可重算,
     冻结信号/成交/审计事件丢失即不可恢复; 缺文件=跳过, 不虚构对象)。
     public_fund.db 同一套三层前缀, 但走大库链路(快照+gzip+流式 multipart, 保留期更短:
-    2/7/30, 见 _PUBLIC_FUND_RETENTION_DAYS 与 _backup_public_fund_db)。
+    1/7/30, 见 _PUBLIC_FUND_RETENTION_DAYS 与 _backup_public_fund_db)。
     保留期 2026-12-07 用户拍板收紧(小库 14/28/365 → 4/7/90, 大库 7/28/180 → 2/7/30,
-    R2 备份桶 51GB 压到稳态 ≈9GB; 依据 /tmp/r2-backup-bucket-audit-20261207.md)。
+    R2 备份桶 51GB 压到稳态 ≈9GB; 依据 /tmp/r2-backup-bucket-audit-20261207.md);
+    2026-12-09 用户拍板日备再 2→1(目标 R2 稳态 ≤10GB 且多留余量, 单份实测约 0.94GB;
+    周备 7/月备 30 不变)。
 
     上传前 gzip 压缩（实测 sentiment.db 82MB->24MB,29%），R2 key 带 .gz 后缀。
     本地 .db 备份不变（backup_db.sh 仍存 .db，方便直接恢复），仅 R2 侧压缩。
@@ -5957,7 +5960,7 @@ def cmd_upload_db():
 
     上传到 BACKUP_BUCKET(signal-backup2 独立账号私有桶,不绑公开域名,#178);
     _prune_r2_backup 分层清 signal-backup2(小库 backup/4 + weekly/7 + monthly/90,
-    public_fund 按 per_name_days 覆盖为 2/7/30)。
+    public_fund 按 per_name_days 覆盖为 1/7/30)。
     DB 路径取 $REPO/data（与 backup_db.sh 一致，launchd 下 REPO=trade-data）。"""
     import datetime as _dt, sqlite3, tempfile
     from backup_source_proof import atomic_json, metadata
@@ -6040,7 +6043,7 @@ def cmd_upload_db():
     total = len(targets) + (0 if pf_ok is None else 1)
     if pf_ok:
         ok += 1
-    # 2026-12-07 用户拍板: 小库 4/7/90 + public_fund 按 map(2/7/30)。
+    # 2026-12-07 用户拍板: 小库 4/7/90 + public_fund 按日/周/月 1/7/30(2026-12-09 日备再 2→1)。
     _prune_r2_backup(keep_days=4, weekly_days=7, monthly_days=90,
                       per_name_days=_PUBLIC_FUND_RETENTION_DAYS)
     # 2026-12-07 R2 压容量第二批(用户拍板): 备份收尾后自动清 protected-versions

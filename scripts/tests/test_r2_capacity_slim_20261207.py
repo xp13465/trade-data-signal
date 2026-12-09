@@ -6,8 +6,8 @@ protected-versions 18.0GiB 里 99.7% 是 nav_bucket 逐日旧版快照(无 prune
 用户拍板: 严格压到 10G / nav_bucket 保护窗口 1 天 / DB 激进档 / pre-upload 2 天。
 
 覆盖:
-  ① 常量即拍板: pre-upload 7→2 / 小库 14/28/365→4/7/90 / public_fund 7/28/180→2/7/30 /
-     nav_bucket 窗口 1 天;
+  ① 常量即拍板: pre-upload 7→2 / 小库 14/28/365→4/7/90 / public_fund 7/28/180→2/7/30
+     (2026-12-09 日备再 2→1) / nav_bucket 窗口 1 天;
   ② cmd_upload_db 用新窗口调 _prune_r2_backup(小库 4/7/90 + per_name map);
   ③ _prune_protected_nav_versions 保留集三类(最新一版/窗口内/journal 引用)+ 其余删;
   ④ dry-run 零删除 / --expect 不符整轮零删 / 删后复查不一致 loud raise;
@@ -57,10 +57,10 @@ def _nav_key(fname, sha):
 def test_constants_new_windows():
     assert ur._PREUPLOAD_RETENTION_DAYS == 2, "pre-upload 保留期应为 2 天(2026-12-07 拍板)"
     assert ur._PUBLIC_FUND_RETENTION_DAYS == {
-        "backup/": {"public_fund": 2},
+        "backup/": {"public_fund": 1},
         "weekly/": {"public_fund": 7},
         "monthly/": {"public_fund": 30},
-    }, "public_fund 保留期应为 2/7/30(2026-12-07 拍板)"
+    }, "public_fund 保留期应为 1/7/30(日备 2026-12-09 拍板再 2→1)"
     assert ur._PROTECTED_NAV_PRUNE_WINDOW_DAYS == 1, "nav_bucket 旧版窗口应为 1 天(2026-12-07 拍板)"
     # 前缀常量必须随 BUCKET 走(conftest shim 下 = ci-shim-test)
     assert ur._PROTECTED_NAV_PREFIX == f"protected-versions/v1/{ur.BUCKET}/nav_bucket/"

@@ -47,7 +47,7 @@
 |---|---|---|---|
 | ① trade git | GitHub `xp13465/trade-data-signal` | 代码（app/scripts/static-site源码/worker/wrangler.jsonc），不含 data/ | 代码版本管理 |
 | ② staticdata git | GitHub `xp13465/trade-data-signal-staticdata` | 差异日志：DB 原件（本地 rsync，不进 git）+ 配置（脱敏 .env.example/wrangler.jsonc/systemd 单元配置）+ 小 JSON（git diff 追踪每日变化） | 看变化历史（git diff） |
-| ③ R2 signal-backup2 私有桶 | R2（不绑公开域名，**独立 CF 账号**；老桶 signal-backup 为迁移前 legacy，只读） | 备份快照压缩：DB gz 分层（backup/小库 4 天·public_fund 2 天 + weekly/7 天 + monthly/小库 90 天·public_fund 30 天；历史：2026-10-03 曾由 30 减至 14，2026-12-07 再收紧至现值）+ Claude 自我备份 + large-json | 全量恢复（解压快照） |
+| ③ R2 signal-backup2 私有桶 | R2（不绑公开域名，**独立 CF 账号**；老桶 signal-backup 为迁移前 legacy，只读） | 备份快照压缩：DB gz 分层（backup/小库 4 天·public_fund 1 天 + weekly/7 天 + monthly/小库 90 天·public_fund 30 天；历史：2026-10-03 曾由 30 减至 14，2026-12-07 再收紧、2026-12-09 public_fund 日备再 2→1 至现值）+ Claude 自我备份 + large-json | 全量恢复（解压快照） |
 | ④ R2 signal-data 公开桶 | R2（ssd.fx8.store 直链 + Worker binding） | 线上静态资源分发：所有线上用的静态资源（小 JSON + 大文件 index/industry/lab/trade_sim/public_fund） | 前端 fetch |
 
 **脚本生成文件去向规则**：
@@ -120,7 +120,7 @@ Worker `/api/purge-cache` 接口认证密码，需同时在两处配置：
 | `signal-backup` | 私有（不绑域名，老账号 legacy） | 迁移前存量（**不搬**，只读） | — |
 
 > ⚠️ **老桶 signal-backup 存量部分回收**（#179 定案）：新老两桶已配 **5 条 lifecycle 规则**（`pre-upload/` 7 天 / `weekly/` 28 / `monthly/` 365 / `claude-backup/` 30 / `backup/` 14，用户 2026-10-05 配置；老桶 `pre-upload/` 3.13 GiB 存量预计 24h 内开始被清）。**不回收的仅 3 个前缀**：`large-json/`（无规则，CF prefix 无通配符，配 `large-json/` 会误删 flat 31,673 唯一副本）+ `decommissioned/` + `mac-backups/`（刻意不配删除规则）→ **永久滞留 ≈2.81 GiB**（0.68+0.01+2.12）。
-> 注（2026-12-07）：本表记录的是 **CF Dashboard 侧 lifecycle 规则**（用户配置的历史事实，未动）；代码侧 `upload_r2.py` 的保留期已另按 2026-12-07 压容量拍板收紧（pre-upload 2 天 / 小库 4/7/90 / public_fund 2/7/30，见 §4.2），实际生效 = 两者取更短。
+> 注（2026-12-07）：本表记录的是 **CF Dashboard 侧 lifecycle 规则**（用户配置的历史事实，未动）；代码侧 `upload_r2.py` 的保留期已另按 2026-12-07 压容量拍板收紧（pre-upload 2 天 / 小库 4/7/90 / public_fund 2/7/30，见 §4.2），实际生效 = 两者取更短。public_fund 代码侧 2026-12-09 再收紧为日备 1 天（现 1/7/30）。
 
 ### 2.4.1 换桶后的一次性回填（#178）
 
@@ -257,7 +257,7 @@ upload_r2.py 上传新数据后调 POST /api/purge-cache
 
 | 命令 | 上传内容 | R2 前缀 | 桶 | 用途 |
 |---|---|---|---|---|
-| `upload-db` | sentiment.db + etf_national_team.db + public_fund.db（gz 压缩；public_fund 走快照+流式分片） | `backup/` + `weekly/` + `monthly/` | signal-backup2 | DB 异地备份（日/周/月三层；保留期 2026-12-07 拍板收紧：小库 4/7/90 天、public_fund 2/7/30 天） |
+| `upload-db` | sentiment.db + etf_national_team.db + public_fund.db（gz 压缩；public_fund 走快照+流式分片） | `backup/` + `weekly/` + `monthly/` | signal-backup2 | DB 异地备份（日/周/月三层；保留期 2026-12-07 拍板收紧：小库 4/7/90 天、public_fund 1/7/30 天（日备 2026-12-09 再 2→1）） |
 | `upload-claude-backup [path]` | Claude 自我备份 tar.gz | `claude-backup/` | signal-backup2 | Claude 配置异地备份 |
 | `upload-large-json` | staticdata 排除的大 JSON（gzip） | `large-json/` | signal-backup2 | 大 JSON 私有桶备份（增量，换桶后首轮自动全量回填） |
 

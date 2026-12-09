@@ -295,7 +295,7 @@ curl -s https://ssd.fx8.store/data/xxx.json | python3 -c "import sys,json;print(
 ### DB 备份
 
 - 每天 3:17 `com.trade.self-backup`（launchd）备份 memory + CLAUDE.md + NOTES/TASKS 到 `~/.claude/backups/daily/`（保留 30 天）。
-- R2 `signal-backup2` 私有桶（独立 CF 账号；#178 2026-10-05 起的新写入桶，老桶 `signal-backup` 为迁移前 legacy 存量、只读不搬）：DB gz 分层（2026-12-07 压容量拍板收紧：小库 backup/4 天 + weekly/7 天 + monthly/90 天；大库 public_fund 2.9G 为 2/7/30 天，走快照+流式分片、未变更跳过）。`upload_r2.py upload-db` 推，`download-db <name>` 下载恢复；nav_bucket 的 protected-versions 旧版快照由 nav 发布收尾自动清（`prune-protected-versions`，保留窗口 1 天）。
+- R2 `signal-backup2` 私有桶（独立 CF 账号；#178 2026-10-05 起的新写入桶，老桶 `signal-backup` 为迁移前 legacy 存量、只读不搬）：DB gz 分层（2026-12-07 压容量拍板收紧：小库 backup/4 天 + weekly/7 天 + monthly/90 天；大库 public_fund 2.9G 为 1/7/30 天（日备 2026-12-09 拍板再 2→1），走快照+流式分片、未变更跳过）。`upload_r2.py upload-db` 推，`download-db <name>` 下载恢复；nav_bucket 的 protected-versions 旧版快照由 nav 发布收尾自动清（`prune-protected-versions`，保留窗口 1 天）。
 
 ---
 
