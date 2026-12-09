@@ -292,14 +292,21 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
     # 2026-12-07 拍板新窗口: 小库 4/7/90 + public_fund 按 map 1/7/30(旧 14/28/365+7/28/180 已收紧;
     # 2026-12-09 日备再 2→1)
     now = datetime.now()
+    d0 = now.strftime("%Y%m%d")
+    d1 = (now - timedelta(days=1)).strftime("%Y%m%d")
     d3 = (now - timedelta(days=3)).strftime("%Y%m%d")
     d10 = (now - timedelta(days=10)).strftime("%Y%m%d")
     d40 = (now - timedelta(days=40)).strftime("%Y%m%d")
     d100 = (now - timedelta(days=100)).strftime("%Y%m%d")
+    # 每层每个 name 都补一份窗口内新 key(B2 守卫: 最新一份即使超期也保留,
+    # 没有更新 key 时超期旧 key 会被守卫留住, 守卫专项行为见下方 ⑦c/⑦d 用例)
     keys_by_prefix = {
-        "backup/": [f"backup/public_fund_{d3}.db.gz", f"backup/sentiment_{d3}.db.gz"],
-        "weekly/": [f"weekly/public_fund_{d10}.db.gz", f"weekly/sentiment_{d10}.db.gz"],
-        "monthly/": [f"monthly/public_fund_{d40}.db.gz", f"monthly/sentiment_{d40}.db.gz",
+        "backup/": [f"backup/public_fund_{d0}.db.gz", f"backup/public_fund_{d3}.db.gz",
+                    f"backup/sentiment_{d0}.db.gz", f"backup/sentiment_{d3}.db.gz"],
+        "weekly/": [f"weekly/public_fund_{d1}.db.gz", f"weekly/public_fund_{d10}.db.gz",
+                    f"weekly/sentiment_{d1}.db.gz", f"weekly/sentiment_{d10}.db.gz"],
+        "monthly/": [f"monthly/public_fund_{d1}.db.gz", f"monthly/public_fund_{d40}.db.gz",
+                     f"monthly/sentiment_{d1}.db.gz", f"monthly/sentiment_{d40}.db.gz",
                      f"monthly/sentiment_{d100}.db.gz"],
     }
     deleted = []
@@ -316,22 +323,29 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
                         per_name_days=ur._PUBLIC_FUND_RETENTION_DAYS)
 
     assert len(deleted) == 5
-    assert f"backup/public_fund_{d3}.db.gz" in deleted         # pf 备份 1 天 → 删(3 > 1)
+    assert f"backup/public_fund_{d3}.db.gz" in deleted         # pf 备份 1 天 → 删(3 > 1, 有当日 key)
     assert f"backup/sentiment_{d3}.db.gz" not in deleted        # 小库备份 4 天 → 留(3 < 4)
-    assert f"weekly/public_fund_{d10}.db.gz" in deleted         # pf 周备 7 天 → 删(10 > 7)
+    assert f"weekly/public_fund_{d10}.db.gz" in deleted         # pf 周备 7 天 → 删(10 > 7, 有 d1)
     assert f"weekly/sentiment_{d10}.db.gz" in deleted           # 小库周备 7 天 → 删(10 > 7)
     assert f"monthly/public_fund_{d40}.db.gz" in deleted       # pf 月备 30 天 → 删(40 > 30)
     assert f"monthly/sentiment_{d40}.db.gz" not in deleted      # 小库月备 90 天 → 留(40 < 90)
     assert f"monthly/sentiment_{d100}.db.gz" in deleted         # 小库月备 90 天 → 删(100 > 90)
+    # 窗口内新 key(含守卫视角的"最新一份")必须全保留
+    for kept in (f"backup/public_fund_{d0}.db.gz", f"backup/sentiment_{d0}.db.gz",
+                 f"weekly/public_fund_{d1}.db.gz", f"weekly/sentiment_{d1}.db.gz",
+                 f"monthly/public_fund_{d1}.db.gz", f"monthly/sentiment_{d1}.db.gz"):
+        assert kept not in deleted
 
 
 # ── ⑦ per-name 分层清理 ────────────────────────────────────────────────────
 def test_prune_layer_per_name_days(monkeypatch):
     now = datetime.now()
+    today = now.strftime("%Y%m%d")
     old_3d = (now - timedelta(days=3)).strftime("%Y%m%d")
     old_10d = (now - timedelta(days=10)).strftime("%Y%m%d")
     keys = [
-        f"backup/public_fund_{old_3d}.db.gz",    # 大库保留 1 天 → 删(3 > 1)
+        f"backup/public_fund_{today}.db.gz",     # 当日 key → 留(窗口内, 也是守卫最新一份)
+        f"backup/public_fund_{old_3d}.db.gz",    # 大库保留 1 天 → 删(3 > 1, 有当日更新 key)
         f"backup/sentiment_{old_3d}.db.gz",      # 小库保留 4 天 → 留(3 < 4)
         f"backup/public_fund_{old_10d}.db.gz",   # 双双超过 → 删
         f"backup/sentiment_{old_10d}.db.gz",
@@ -352,3 +366,64 @@ def test_prune_layer_per_name_days(monkeypatch):
     assert f"backup/public_fund_{old_10d}.db.gz" in deleted
     assert f"backup/sentiment_{old_3d}.db.gz" not in deleted
     assert f"backup/sentiment_{old_10d}.db.gz" in deleted
+    assert f"backup/public_fund_{today}.db.gz" not in deleted
+
+
+# ── ⑦c B2 安全守卫(2026-12-09): 每个 name 至少保留最新一份, 即使已超期 ───────
+def test_prune_layer_guard_keeps_sole_expired_key(monkeypatch, capsys):
+    """唯一一份且已超期 → 守卫保留不删。
+
+    真实场景(reviewer B2): ①非交易日/源库 size+mtime 未变时 _backup_public_fund_db
+    跳过上传不产新 key; ②上传失败夜同样——keep=1 若无守卫会把唯一日 key 删成 0 份,
+    备份链断档。
+    """
+    now = datetime.now()
+    d3 = (now - timedelta(days=3)).strftime("%Y%m%d")
+    keys = [
+        f"backup/public_fund_{d3}.db.gz",   # pf 唯一份(3 > 1)→ 守卫保留
+        f"backup/sentiment_{d3}.db.gz",     # 3 < 4 → 窗口内保留
+    ]
+    deleted = []
+    monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: list(keys))
+
+    def fake_s3(method, key, payload=b"", query="", bucket=None, **kw):
+        if method == "DELETE":
+            deleted.append(key)
+            return 204, b""
+        raise AssertionError(method)
+
+    monkeypatch.setattr(ur, "s3_request", fake_s3)
+    ur._prune_layer("backup/", 4, per_name_days={"public_fund": 1})
+
+    assert deleted == [], "唯一最新一份必须被守卫保留(即使已超期)"
+    out = capsys.readouterr().out
+    assert "守卫保留" in out, "守卫命中必须 loud 打印(不静默)"
+
+
+# ── ⑦d 守卫只多保 1 份: 有更新 key 时超期旧 key 照删(跨午夜误删场景) ──────────
+def test_prune_layer_guard_keeps_latest_only_and_deletes_older(monkeypatch):
+    """最新一份即使超期也保(跨午夜: today 开头取、prune 拖过 00:00); 更旧超期 key 照删。
+
+    守卫只多保 1 份, 正常有更新 key 时旧 key 照删, 稳态容量不增加。
+    """
+    now = datetime.now()
+    d2 = (now - timedelta(days=2)).strftime("%Y%m%d")
+    d3 = (now - timedelta(days=3)).strftime("%Y%m%d")
+    keys = [
+        f"backup/public_fund_{d2}.db.gz",   # 最新但 2 > 1 已超期 → 守卫保留
+        f"backup/public_fund_{d3}.db.gz",   # 更旧且超期 → 照删
+    ]
+    deleted = []
+    monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: list(keys))
+
+    def fake_s3(method, key, payload=b"", query="", bucket=None, **kw):
+        if method == "DELETE":
+            deleted.append(key)
+            return 204, b""
+        raise AssertionError(method)
+
+    monkeypatch.setattr(ur, "s3_request", fake_s3)
+    ur._prune_layer("backup/", 4, per_name_days={"public_fund": 1})
+
+    assert deleted == [f"backup/public_fund_{d3}.db.gz"], \
+        "只删更旧的超期 key, 最新一份(即使超期)守卫保留"

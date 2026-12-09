@@ -42,7 +42,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 
 | 层级 | 路径 | 保留 | 用途 |
 | --- | --- | --- | --- |
-| 日备份 | `backup/<name>_YYYYMMDD.db.gz` | 4 天（小库）/ 2 天（public_fund） | 每日恢复点（首选） |
+| 日备份 | `backup/<name>_YYYYMMDD.db.gz` | 4 天（小库）/ 1 天（public_fund） | 每日恢复点（首选）；清理带守卫：每个库至少保留最新一份（非交易日/上传失败夜不删成 0 份） |
 | 周备份 | `weekly/<name>_YYYYMMDD.db.gz` | 7 天 | 本周首次上传，跨周损坏兜底 |
 | 月备份 | `monthly/<name>_YYYYMMDD.db.gz` | 90 天（小库）/ 30 天（public_fund） | 本月首次上传，长期归档 |
 

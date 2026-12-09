@@ -5011,27 +5011,50 @@ def _prune_layer(prefix, keep_days, bucket=None, per_name_days=None):
     泛化版清理:backup/ weekly/ monthly/ 三层共用此函数。
     正则兼容 .db(旧)与 .db.gz(新,压缩上传后),避免旧 .db 残留堆积。
     per_name_days(2026-10-25): {name: days} 按备份对象覆盖保留天数(public_fund 大库单独
-      缩短, 不改变 sentiment/etf_national_team 的既有天数)。"""
+      缩短, 不改变 sentiment/etf_national_team 的既有天数)。
+    安全守卫(2026-12-09, reviewer B2): 每个 <name> 至少保留日期最大的一份, 即使它已超
+    keep_days。三个真实场景会出现「唯一一份超期 key」而 prune 仍无条件跑: ①非交易日/
+    源库 size+mtime 未变时 _backup_public_fund_db 跳过上传不产新 key(keep=1 会把唯一
+    日 key 删成 0 份, 备份链断档); ②上传失败夜同样; ③链路开头取 today、prune 拖过午夜
+    会误删刚传的当日 key。守卫只多保 1 份(正常有更新 key 时超期旧 key 照删), 稳态容量
+    不增加; 不影响 per_name_days 语义(窗口判定不变, 守卫只在其后兜底)。state 类
+    *.tar.gz 等不匹配日期正则的 key 维持既有跳过(不删也不参与守卫)。"""
     import re, datetime as _dt
     bkt = bucket or BACKUP_BUCKET
     keys = _list_keys(prefix, bucket=bkt)
     now = _dt.datetime.now()
+    # <name>_<YYYYMMDD>.db(.gz): name 允许含下划线(etf_national_team), 贪婪回溯到
+    # 末尾「_<8 位日期>.db.gz」; date 段 YYYYMMDD 字典序=时间序, 直接比字符串。
+    _rx = re.compile(r"^(?P<name>.+)_(?P<ds>\d{8})\.db(?:\.gz)?$")
+    latest = {}
+    for key in keys:
+        g = _rx.match(key)
+        if not g:
+            continue
+        nm, ds = g.group("name"), g.group("ds")
+        if nm not in latest or ds > latest[nm]:
+            latest[nm] = ds
     deleted = 0
     for key in keys:
-        m = re.search(r"(\d{8})\.db(?:\.gz)?$", key)
-        if not m:
+        g = _rx.match(key)
+        if not g:
             continue
+        nm, ds = g.group("name"), g.group("ds")
         try:
-            kd = _dt.datetime.strptime(m.group(1), "%Y%m%d")
+            kd = _dt.datetime.strptime(ds, "%Y%m%d")
         except ValueError:
             continue
         keep = keep_days
         if per_name_days:
-            for nm, days in per_name_days.items():
-                if key.startswith(f"{prefix}{nm}_"):
+            for pn, days in per_name_days.items():
+                if key.startswith(f"{prefix}{pn}_"):
                     keep = days
                     break
         if kd < now - _dt.timedelta(days=keep):
+            if latest.get(nm) == ds:
+                print(f"  守卫保留 {bkt}/{key}(超 {keep} 天, 但为 {nm} 最新一份, "
+                      f"防非交易日/上传失败夜删成 0 份)")
+                continue
             st, _ = s3_request("DELETE", key, bucket=bkt, keep_alive=True)
             if st == 204:
                 deleted += 1
