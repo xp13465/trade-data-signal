@@ -3569,8 +3569,11 @@ function _mountSigEmptyDrought(_retry) {
 function _mountHomeS06State(_retry) {
   const left = (typeof _retry === "number") ? _retry : 15;
   const fill = () => {
-    const slot = document.getElementById("home-sig-s06-state-slot");
-    if (!slot) return false;
+    // D4(2026-12-11, 审查实测: 卡片+最大化弹窗双实例, 一处显示一处空): 最大化弹窗复刻的 sig 网格与卡片
+    // 各有一个同 id 槽位, getElementById 只填文档序第一个 → 卡片与弹窗两处状态位不一致(§22)。
+    // 改为 querySelectorAll 全量填充, 卡片/弹窗(及未来任意实例)文案同源一致; 无任何槽位时仍返回 false 走重试。
+    const slots = document.querySelectorAll("#home-sig-s06-state-slot");
+    if (!slots.length) return false;
     let txt = "";
     try {
       const w = window._tdsHomeS06Warn || {};
@@ -3587,7 +3590,7 @@ function _mountHomeS06State(_retry) {
         }
       }
     } catch (e) {}
-    slot.textContent = txt;
+    slots.forEach((s) => { s.textContent = txt; });
     return true;
   };
   if (fill()) return;
@@ -7743,7 +7746,8 @@ function _openIcepointNoteModal() {
     modal.className = "rule-modal hidden";
     document.body.appendChild(modal);
   }
-  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  // D3(2026-12-11): 关闭不再无条件清 body 滚动锁(下层还有可见 .rule-modal 时保持, 最后关闭的那次恢复)
+  const _close = () => { modal.classList.add("hidden"); _restoreBodyScrollAfterRuleModal(); };
   modal.innerHTML =
     '<div class="rule-modal-overlay"></div>' +
     '<div class="rule-modal-body"><div class="rule-modal-header"><h3>💡 上海炒家冰点（四因子共振）· 完整公示</h3><button class="rule-modal-close" aria-label="关闭">&times;</button></div>' +
@@ -7753,9 +7757,13 @@ function _openIcepointNoteModal() {
   modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
   modal.querySelector(".rule-modal-close").addEventListener("click", _close);
   if (isFirst) {
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    // D2(2026-12-11 Esc 双关修复): 只关最上层, 叠在下层(如 cardMax)时 Esc 不连带关
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _close, e); });
   }
   modal.classList.remove("hidden");
+  // D2 配套(2026-12-11, 与二级弹窗统一): 移到 body 末尾置顶(后开者在上, 同 openSignalChartModal C01b 修法)。
+  // 本弹窗为懒创建单例, 二次打开若不重排会被后开的 cardMaxModal 盖住(❓点了"没反应")
+  document.body.appendChild(modal);
   document.body.style.overflow = "hidden";
 }
 // click 委托：[data-ice-note] 弹完整公示（capture 先于 term-pop 移动端 pop click，stopPropagation 防双弹）
@@ -7788,7 +7796,8 @@ function openSentimentDayDetailModal(day) {
     const close = () => closeSentimentDayDetailModal();
     modal.querySelector(".rule-modal-overlay").addEventListener("click", close);
     modal.querySelector(".rule-modal-close").addEventListener("click", close);
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) close(); });
+    // D2(2026-12-11 Esc 双关修复): 只关最上层, 叠在下层(如 cardMax)时 Esc 不连带关
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, close, e); });
   }
   const titleEl = modal.querySelector(".day-detail-title");
   const body = modal.querySelector(".day-detail-content");
@@ -7879,7 +7888,7 @@ function closeSentimentDayDetailModal() {
   const modal = document.getElementById("sentimentDayDetailModal");
   if (!modal) return;
   modal.classList.add("hidden");
-  document.body.style.overflow = "";
+  _restoreBodyScrollAfterRuleModal();  // D3(2026-12-11): 下层还有可见 .rule-modal 时保持滚动锁
 }
 
 // 两段式信号固化三态提示条(2026-08-14, 方案 docs/signal-finalize-time.md §5.3):
@@ -8001,17 +8010,57 @@ function _renderCardMaxBody(id, modal) {
   if (!host || !content) return;
   const headH3 = modal.querySelector(".rule-modal-header h3");
   if (headH3) headH3.textContent = _cardMaxTitleText(id);
+  // D5(2026-12-11, 审查报告原文: 弹窗内筛选/K 档切换重渲后 scrollTop=0 丢失): replaceChildren 清空瞬间
+  // 内容高度塌缩把滚动归零 → 弹窗开着时同步重渲(筛选/盘中更新经 _refreshCardMaxModal)视口跳顶。
+  // 保存-恢复(新内容更矮时浏览器自动 clamp 贴底/归零, 同卡片 .signal-grid 2026-08-27 同修法);
+  // 打开路径(openCardMaxModal)在渲染后显式重置到顶(隐藏态读 scrollTop 恒 0, 不受本恢复影响)
+  const _savedScroll = content.scrollTop;
   content.replaceChildren();  // 清旧 wrap(元素级监听随之销毁, 委托监听挂 wrap 上不累积)
   const wrap = document.createElement("div");
   host.render(wrap);
   content.appendChild(wrap);
+  if (_savedScroll > 0 && content.scrollTop === 0) content.scrollTop = _savedScroll;
+}
+// ── 弹窗叠层通用小修(2026-12-11, 审查登记项: /tmp/card-max-review-20261210.md F1 + /tmp/techref-review-20261210.md D2/D3) ──
+// .rule-modal 家族 z-index 同为 110(style.css), 叠层纯靠 DOM 顺序(body 末尾者在上)。以下共享助手供
+// cardMaxModal / 走势图弹窗 / 二级明细弹窗(日期明细/汪汪队明细/基金仓位明细/冰点公示)的开关键路共用。
+// D2(Esc 双关): 原 document 级 Esc 监听各自只判「自己可见」, 走势图叠在 cardMax 上时一次 Esc 两层全关;
+//   改为只关当前最上层可见弹窗, 叠在下层的等下一次 Esc。同一 keydown 事件对象打标, 与监听注册顺序无关,
+//   一次按键至多关一层(五个家族弹窗共用一个标记, 行为一致)。
+function _topmostRuleModal() {
+  const vis = document.querySelectorAll(".rule-modal:not(.hidden)");
+  return vis.length ? vis[vis.length - 1] : null;
+}
+function _escCloseTopRuleModal(modal, closeFn, e) {
+  if (e._tdsRuleEscClosed) return;            // 本次 Esc 已关过一层, 其余层等下一次按键
+  if (_topmostRuleModal() !== modal) return;  // 自己不是最上层, 不关(下层等下一次 Esc)
+  e._tdsRuleEscClosed = true;
+  closeFn();
+}
+// D3(overflow 恢复): 关弹窗不再无条件清 body 滚动锁——若还有其他可见 .rule-modal(叠层下方弹窗)保持
+// hidden, 由最后关闭的那次恢复; 修「双弹窗同开时关掉上层, 下层还开着但背景已可滚」(快速开关/Esc 中断
+// 场景下任何一条关闭路径都经此判定, 不再泄漏)。
+function _restoreBodyScrollAfterRuleModal() {
+  if (!document.querySelector(".rule-modal:not(.hidden)")) document.body.style.overflow = "";
 }
 function _closeCardMaxModal() {
   const modal = document.getElementById("cardMaxModal");
   if (!modal) return;
   try { _disposeContainerCharts(modal.querySelector(".card-max-content")); } catch (e) {}  // 释放弹窗内 echarts 实例
+  // F1(_lwRenderers 残留, 审查实测每开关一次残留一个 detached entry): 关闭时对弹窗内 lite 图表容器做断连
+  // 清理, 写法参照 ⚡ 皮肤开关 _reRenderHomeCharts 的清理分支(_lwRenderers/_lwCfgMap/_lwZoomMap 三处一并
+  // delete)。命中条件=容器在弹窗 content 内(本次 wrap)或已断连(弹窗切卡时被 replaceChildren 换下的旧 wrap);
+  // 卡片常驻图容器仍连接且不在弹窗内, 不命中不受影响。
+  try {
+    const _mc = modal.querySelector(".card-max-content");
+    if (typeof _lwRenderers !== "undefined" && _mc) {
+      for (const [c] of Array.from(_lwRenderers.entries())) {
+        if (c && (_mc.contains(c) || !c.isConnected)) { _lwRenderers.delete(c); _lwCfgMap.delete(c); _lwZoomMap.delete(c); }
+      }
+    }
+  } catch (e) {}
   modal.classList.add("hidden");
-  document.body.style.overflow = "";
+  _restoreBodyScrollAfterRuleModal();
 }
 function openCardMaxModal(id) {
   if (!_cardMaxHosts[id]) return;
@@ -8030,13 +8079,18 @@ function openCardMaxModal(id) {
     document.body.appendChild(modal);
     modal.querySelector(".rule-modal-overlay").addEventListener("click", _closeCardMaxModal);
     modal.querySelector(".rule-modal-close").addEventListener("click", _closeCardMaxModal);
-    // Esc 关闭: document 级监听(与 _signalHelpModal 等 site 范式一致), 只在弹窗可见时生效
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _closeCardMaxModal(); });
+    // Esc 关闭: document 级监听(与 _signalHelpModal 等 site 范式一致), 只在弹窗可见时生效;
+    // D2(2026-12-11): 经 _escCloseTopRuleModal 只关最上层——叠在本弹窗上的走势图/二级弹窗未关完时, Esc 不连带关本层
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _closeCardMaxModal, e); });
   }
   modal._cardMaxId = id;
   _renderCardMaxBody(id, modal);
   modal.classList.remove("hidden");
   document.body.appendChild(modal);  // 移到 body 末尾置顶(后开者在上, 同 openSignalChartModal C01b 修法)
+  // D5(重开滚动残留, 审查登记: 上次浏览位置不带入新会话): .card-max-content 是常驻滚动容器(只换子树),
+  // 重开时重置到顶; 弹窗打开期间的 _refreshCardMaxBody 同步重渲不走这里, 筛选切换滚动位置不受影响
+  const _cmaxScroll = modal.querySelector(".card-max-content");
+  if (_cmaxScroll) _cmaxScroll.scrollTop = 0;
   document.body.style.overflow = "hidden";
 }
 // 弹窗打开期间卡片重渲(筛选/盘中自动更新等)时按 id 同步重渲弹窗, 两处一致(§22)
@@ -11744,7 +11798,9 @@ function _signalChartModalEl() {
   const close = () => closeSignalChartModal();
   modal.querySelector(".rule-modal-overlay").addEventListener("click", close);
   modal.querySelector(".rule-modal-close").addEventListener("click", close);
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) close(); });
+  // D2(2026-12-11 Esc 双关修复): 经 _escCloseTopRuleModal 只关最上层——叠在 cardMax 等下层弹窗上时,
+  // 一次 Esc 只关本走势图层, 下层等下一次 Esc(原先 document 级监听两层同时关)
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, close, e); });
   return modal;
 }
 
@@ -11752,7 +11808,7 @@ function closeSignalChartModal() {
   const modal = document.getElementById("signalChartModal");
   if (!modal) return;
   modal.classList.add("hidden");
-  document.body.style.overflow = "";
+  _restoreBodyScrollAfterRuleModal();  // D3: 下层还有可见 .rule-modal 时保持滚动锁, 最后关闭的那次恢复
   _signalModalCharts.forEach((c) => c && c.dispose());
   _signalModalCharts = [];
 }
@@ -16750,7 +16806,8 @@ function _ntDayModalEl() {
   const close = () => closeNtDayModal();
   modal.querySelector(".rule-modal-overlay").addEventListener("click", close);
   modal.querySelector(".rule-modal-close").addEventListener("click", close);
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) close(); });
+  // D2(2026-12-11 Esc 双关修复): 只关最上层, 叠在下层(如 cardMax)时 Esc 不连带关
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, close, e); });
   _ntDayModal = modal;
   return modal;
 }
@@ -16759,7 +16816,7 @@ function closeNtDayModal() {
   const modal = document.getElementById("ntDayModal");
   if (!modal) return;
   modal.classList.add("hidden");
-  document.body.style.overflow = "";
+  _restoreBodyScrollAfterRuleModal();  // D3(2026-12-11): 下层还有可见 .rule-modal 时保持滚动锁
 }
 
 // 弹当日 per-ETF 信号明细 modal：从 _ntRecentDaily 取该日 signals[]，分 进/出/量 三组展示。
@@ -24726,11 +24783,13 @@ function _openPfHomeModal(title, contentHtml) {
     document.body.appendChild(modal);
   }
   modal.innerHTML = '<div class="rule-modal-overlay"></div><div class="rule-modal-body"><div class="rule-modal-header"><h3>' + title + '</h3><button class="rule-modal-close" aria-label="关闭">&times;</button></div><div class="rule-modal-content">' + contentHtml + '</div></div>';
-  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  // D3(2026-12-11): 关闭不再无条件清 body 滚动锁(下层还有可见 .rule-modal 时保持, 最后关闭的那次恢复)
+  const _close = () => { modal.classList.add("hidden"); _restoreBodyScrollAfterRuleModal(); };
   modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
   modal.querySelector(".rule-modal-close").addEventListener("click", _close);
   if (isFirst) {
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    // D2(2026-12-11 Esc 双关修复): 只关最上层, 叠在下层(如 cardMax)时 Esc 不连带关
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _close, e); });
   }
   modal.classList.remove("hidden");
   // 2026-12-10 最大化泛化举一反三: 从基金仓位最大化弹窗内点共振/信号灯时, 本弹窗移到 body 末尾置顶
