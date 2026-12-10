@@ -897,7 +897,10 @@ main { padding: 16px 24px; }
 .signal-grid::-webkit-scrollbar-track { background: transparent; }
 /* 近期技术分析参考点卡片「最大化」按钮 + 全屏弹窗(2026-12-10, 用户需求: 小屏看不全 → 弹窗全屏查看完整内容) */
 /* 按钮absolute右上角浮于卡片(不占布局, 与 .card-time-badge 右下角同为absolute贴纸模式); h3 右侧留位防标题文字压按钮 */
-.sig-card h3 { padding-right: 42px; }
+/* padding-right 42px(旧)只给最大化按钮(right10+宽34)留位; 角标让位右锚 50px 后侵入标题行,
+   须扩到「让位右锚+角标最长文案宽」=50+130(⏳待更新态实测)+gap5≈185px, 否则角标压 h3 行内容
+   (标题文字/窗口切换按钮组, 返工 F1)。h3 本身 flex-wrap(1158行), 宽度不够窗口按钮组自动换行=设计内行为。 */
+.sig-card h3 { padding-right: 185px; }
 .sig-card .sig-max-btn {
   position: absolute;
   top: 7px;
@@ -928,6 +931,8 @@ main { padding: 16px 24px; }
 @media (hover: none), (max-width: 640px) {
   .sig-card .sig-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
   .sig-card .card-time-badge { right: 60px; }
+  /* h3 让位副本(返工 F1): 触屏让位右锚60+长文案126+gap6=192, 防角标压标题文字 */
+  .sig-card h3 { padding-right: 192px; }
 }
 .sig-day-row { display: flex; align-items: flex-start; gap: 10px; padding: 7px 6px; border-bottom: 1px solid var(--bg-hover); }
 .sig-day-row:last-child { border-bottom: none; }
@@ -4118,6 +4123,9 @@ main { padding: 16px 24px; }
      .sig-card .card-time-badge{right:50/60px} 的让位规则, 必须在此同步补副本(多副本同步, 教训 L54 同族)。
      right:60 = 按钮(≤640px 宽44/right10) 左缘54 + gap6; 641-768px 档按钮宽34(左缘44), 60 同样安全 */
   .sig-card .card-time-badge { top: 5px; right: 60px; }
+  /* h3 让位副本(返工 F1): 同上, 本块在源文件更靠后须同步副本(多副本同步, 教训 L54 同族);
+     内容区变窄后窗口切换按钮组被 flex-wrap 挤到标题下一行(=设计内换行, 375/1280 档本就第二行形态) */
+  .sig-card h3 { padding-right: 192px; }
   .chart-card.hm-badge-bottom .card-time-badge { top: auto; bottom: 5px; right: 6px; }
   .card.kpi .card-time-badge { font-size: 9px; padding: 1px 4px; bottom: 3px; right: 4px; }
   .spark-cell .card-time-badge { font-size: 9px; padding: 1px 4px; bottom: 3px; right: 4px; }
