@@ -101,7 +101,7 @@
 | 5 | mock 5 日全链演练 PASS | `exec-dryrun-report.md` §2 命令 | `all_ok=True` | 2026-12-03 PASS |
 | 6 | 总开关默认关 | `data/auto_exec.json` `enabled=false` | 干跑零 order/零写入 | 样本期保持 false |
 | 7 | 卖出划断日持久配置 | 基线报告建议值写入 `sell_cutoff` | 写模式 sell 不缺配置 | 装载前写入 |
-| 8 | 告警默认关闭 / 演练打桩 | `EXEC_ALERTS_ENABLED=0` 或 `--notify-dry-run` | 无真实通知 | 样本保持 0 |
+| 8 | 告警默认关闭 / 演练打桩 | `EXEC_ALERTS_ENABLED=0` 或 `--notify-dry-run` | 无真实通知 | 生产 12-09 已置 1,样本同步 |
 | 9 | 时点不撞 + 单元语法 | `systemd-analyze verify`;对照 §14 时点 | 无冲突、verify PASS | 未执行(不装) |
 | 10 | 回滚预案可执行 | 见 §5 | 关开关/停 timer/删单元三步可逆 | 见 §5 |
 
@@ -124,7 +124,7 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
 # AUTO_EXEC 总开关在 data/auto_exec.json 内,enabled=false 时本单元零写入
 Environment=SIM_TRADE_ENABLED=1
-Environment=EXEC_ALERTS_ENABLED=0
+Environment=EXEC_ALERTS_ENABLED=1
 # 日期由脚本内部取当天(--date 缺省 = 今天),不依赖未定义的 ${EXEC_DATE}
 ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
 TimeoutStartSec=600
@@ -322,7 +322,7 @@ sudo systemctl daemon-reload
 > 脚本:`scripts/check_exec_timers_fresh.py`;用例:`scripts/tests/test_exec_timers_freshness.py`。
 > **2026-12-04 交付批次红线**:当轮只交代码 + 本文样本 + 单元测试,不安装、不改云上、不启 AUTO_EXEC。
 > **2026-12-06 状态核正**:云上已于 2026-12-05 01:46 安装并启用本对单元(与仓库 `ops/auto-trade/install/`
-> 逐字节 sha256 一致,timer active,下次触发 2026-12-07 09:58);AUTO_EXEC 仍未开,`EXEC_ALERTS_ENABLED`
+> 逐字节 sha256 一致,timer active,下次触发 2026-12-07 09:58);AUTO_EXEC 已于 2026-12-09 01:08 启用,`EXEC_ALERTS_ENABLED`
 > 侧状态见 §6.2 状态更新。
 
 ### 6.1 判据与宽限(与脚本 `DEFAULT_TIMERS` 逐条对齐;改时点必须两处一起改)
@@ -366,8 +366,8 @@ sudo systemctl daemon-reload
 > 此前「登记先行到安装落地」的已知时间窗漂移告警窗口已随安装结束。
 > **D10 提示仍有效**:安装与 `EXEC_ALERTS_ENABLED=1` 成对——看门狗侧该键已随安装生效
 > (云上 service Environment 实测含 `EXEC_ALERTS_ENABLED=1`);执行器服务
-> `trade-nextday-exec@.service` 侧仍为 0,「与 AUTO_EXEC 同批置 1」属 12-08 另批决策,
-> 本对看门狗单元不动它。
+> `trade-nextday-exec@.service` 侧已按 2026-12-09 用户拍板由 0 置 1(生产与样本同步;
+> `trade-sell-due-reminder.service` 保持 0),本对看门狗单元不动它。
 
 时点理由:09:58 避开 `trade-intraday-snapshot` 的 09:55 档(原任务书建议 09:55,与它同点,故后移 3 分钟);
 15:15 无既有任务;23:15 与 reconcile 23:05 可能同窗,但本检查只读 systemd、不写任何业务数据,
@@ -416,8 +416,9 @@ WantedBy=timers.target
 
 > 注意:这 3 个时点写成一行一个 `OnCalendar=`(systemd 允许多行,等价于三次)。
 > 安装属于启 AUTO_EXEC 的前置批次:仓库侧安装包+登记已完成,云上安装也已于 2026-12-05 01:46
-> 落地(timer active,2026-12-07 09:58 首跑)。剩余动作:12-08 开 AUTO_EXEC 时把执行器服务
-> `trade-nextday-exec@.service` 侧的 `EXEC_ALERTS_ENABLED` 置 1(D10;看门狗侧已是 1)。
+> 落地(timer active,2026-12-07 09:58 首跑)。执行器服务 `trade-nextday-exec@.service`
+> 侧的 `EXEC_ALERTS_ENABLED` 已于 2026-12-09 按用户拍板置 1(D10;看门狗侧已是 1),
+> 无剩余动作。
 
 **接线备选与取舍**:
 - ①**独立 timer(默认采用)**:09:58/15:15/23:15 三次/天,覆盖盘中与夜间关键点;只读 systemctl,零业务写。
@@ -445,4 +446,4 @@ WantedBy=timers.target
   再报一次,与自身告警重复;与 `check_monitor_heartbeat.py` 同口径(0=已处置 / 2=未确认)。
   **D10 连带**:装 timer 时若 `EXEC_ALERTS_ENABLED=0`,脚本走 dry 分支 → 发现异常 exit 1 →
   仍会被 `check_failed_units` 二次告警(且拿不到本脚本正文);所以装 timer 必须与开 AUTO_EXEC 同批,
-  并把样本里的 `EXEC_ALERTS_ENABLED` 一起置 1。
+  并把样本里的 `EXEC_ALERTS_ENABLED` 一起置 1(当前生产与样本均已置 1,2026-12-09 拍板)。

@@ -4,9 +4,9 @@
 > 云上单元与本目录文件逐字节一致(sha256:service `f26ed760…f76f727` / timer
 > `5f6597e9…d9ba4b1`),`trade-exec-timer-watch.timer` active,下次触发 2026-12-07 09:58;
 > 早期「登记先行、安装未落地」期间的已知时间窗漂移告警窗口已随安装结束。
-> 12-08 开 AUTO_EXEC 前仍待办:D10 的 `EXEC_ALERTS_ENABLED=1` 对**执行器服务**
-> `trade-nextday-exec@.service` 生效(该文件现为 0,属 12-08 另批;看门狗侧已是 1,
-> 详见 `docs/auto-trade/executor-systemd-sample.md` §6.1/§6.2)。
+> 12-09 拍板:D10 的 `EXEC_ALERTS_ENABLED=1` 对**执行器服务**
+> `trade-nextday-exec@.service` 已生效置 1(2026-12-09 用户拍板,原「12-08 另批」待办已闭环;
+> 看门狗侧已是 1,详见 `docs/auto-trade/executor-systemd-sample.md` §6.1/§6.2)。
 
 ## 本包内容
 

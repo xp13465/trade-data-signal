@@ -1440,7 +1440,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
 Environment=SIM_TRADE_ENABLED=1
-Environment=EXEC_ALERTS_ENABLED=0
+Environment=EXEC_ALERTS_ENABLED=1
 ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
 TimeoutStartSec=600
 @@@FILE:trade-nextday-exec@place.timer
@@ -1534,7 +1534,7 @@ Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
-Environment=EXEC_ALERTS_ENABLED=0
+Environment=EXEC_ALERTS_ENABLED=1
 ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_reconcile.py --date $(date +%%Y%%m%%d) --force'
 TimeoutStartSec=600
 @@@FILE:trade-sim-reconcile.timer

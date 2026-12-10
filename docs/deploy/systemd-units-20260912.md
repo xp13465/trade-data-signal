@@ -2105,7 +2105,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
 Environment=SIM_TRADE_ENABLED=1
-Environment=EXEC_ALERTS_ENABLED=0
+Environment=EXEC_ALERTS_ENABLED=1
 ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
 TimeoutStartSec=600
 ```
@@ -2223,7 +2223,7 @@ Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
-Environment=EXEC_ALERTS_ENABLED=0
+Environment=EXEC_ALERTS_ENABLED=1
 ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_reconcile.py --date $(date +%%Y%%m%%d) --force'
 TimeoutStartSec=600
 ```
@@ -2252,7 +2252,8 @@ WantedBy=timers.target
 `EXEC_ALERTS_ENABLED=1`)。此前「登记先行(`gen_schedule_stats.CLOUD_MANAGED_UNITS` 含本对
 service+timer)到安装落地」期间的已知时间窗漂移告警(`--check-snapshot` 快照多 2 /
 `check_unit_registry_drift` 登记表多 2)已随安装结束;执行器服务 `trade-nextday-exec@.service`
-侧的 `EXEC_ALERTS_ENABLED` 仍为 0,按 D10 属 12-08 开 AUTO_EXEC 同批另批。
+与对账 `trade-sim-reconcile.service` 侧的 `EXEC_ALERTS_ENABLED` 已按 2026-12-09 用户拍板由 0 置 1
+(执行器/对账告警开启);`trade-sell-due-reminder.service` 保持 0(到期提醒仍打桩不发)。
 
 `trade-exec-timer-watch.service`:
 ```ini
