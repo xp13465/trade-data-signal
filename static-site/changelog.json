@@ -366,5 +366,8 @@
   ],
   "20261210-a682": [
     "fix(home): \u4fe1\u53f7\u683c\u8d70\u52bf\u56fe\u5f39\u7a97\u8865 echarts \u6309\u9700\u52a0\u8f7d(\u4fee\u300cecharts is not defined\u300d)"
+  ],
+  "20261211-a683": [
+    "fix(home): \u5361\u7247\u6700\u5927\u5316\u6cdb\u5316\u81ea\u9a8c\u4fee\u590d\u2014\u2014pfhome \u6309\u94ae\u6302\u8f7d\u65f6\u673a\u540e\u79fb\u907f innerHTML \u8986\u5199 + with-toggle \u5361\u8ba9\u4f4d 48px"
   ]
 }
