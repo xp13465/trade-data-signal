@@ -479,3 +479,34 @@ ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 \
 
 > 依据：2026-11-30 备份护栏销账审查低危③（原操作方案直接覆盖、未 fail-closed、seed 路径只在 `/tmp` 报告里不可发现）。
 > 关联登记：`docs/ops/alert-checker-registry-20261015.md` 第 6 行 `check_preupload_backup.py`。
+
+---
+
+## 九、R2 免费额度护栏（2026-12-10 用户拍板，每日 08:07 自动巡检）
+
+用户原话：「老账号也要计算好总上限10g 2个桶，不要超了免费额度」。R2 免费额度**按账号计**：
+- **老账号** = `signal-backup` + `signal-data` **两个桶合计**共用一个 10GB 免费额度（2026-12-10 实测约 5.51GB：3.90 + 1.61）；
+- **新账号** = `signal-backup2` 单桶一个 10GB（2026-12-10 实测约 8.35GB，仍在涨，见下「误报/处置」）。
+
+### 机制
+
+- 脚本 `scripts/r2_capacity_guard.py`（云上 `trade-r2-capacity-guard.timer` 每日 **08:07** 跑，避开盘/盘后任务时点）：**只读 LIST** 三桶（复用 `scripts/r2_capacity_measure.py`，凭据经 `upload_r2._route_bucket` 路由，护栏零凭据逻辑、零写 R2），按账号汇总，判阈值。
+- **容量口径 = 十进制 GB**（字节/1e9），与 R2 免费额度口径一致；报告同时给 GiB 便于对照。
+- **阈值：警告 8.5GB / 严重 9.0GB**；老账号按 2 桶**合计**判断，新账号按单桶；任一账号超阈值即告警（取最高档位）。
+- **告警与去重**：告警走 notify（warn → `--tier warning` 入当日摘要；crit → `--severe` 直发）。去重键 `r2_capacity_{账号}_{warn|crit}|{自然日}`，同 key **同自然日只发一条**（自管状态文件 `data/alerts/r2_capacity_guard_state.json` + notify CLI `--dedup-window 86400` 双层兜底）；测量失败走稳定键 `r2_capacity_measure_fail|{自然日}`（fail-visible，rc=3）。
+- 退出码：0 正常 / 1 warn / 2 crit / 3 测量失败 / 4 告警未送达（unit `SuccessExitStatus=0 1 2`，数据档位不算单元失败；3/4 会进 08:27 unit 巡检）。
+- 产物：`data/logs/r2_capacity_guard_YYYYMM.json`（月文件，每日一条）+ `data/logs/r2_capacity_guard_YYYYMM.log`；journal/`*.out` 见 systemd。
+
+### 改阈值在哪 / 手动跑
+
+- **改默认阈值**：`scripts/r2_capacity_guard.py` 顶部常量 `WARN_GB`（8.5）/ `CRIT_GB`（9.0）——改后必须**同 commit 同批**改 `scripts/tests/test_r2_capacity_guard.py` 边界用例（§22 常量登记点纪律），并在本节同步数值。
+- **临时覆盖（不改码）**：`--warn-gb` / `--crit-gb` CLI 参数。
+- **手动跑（云上）**：`cd /home/ubuntu/code/trade-data && .venv/bin/python scripts/r2_capacity_guard.py --dry-run`（dry-run 不真发、不写默认去重状态；验证去重可加 `--state-file /tmp/x.json` 自测语义）。
+- **改时点/超时**：改 `docs/deploy/systemd-units-20260912.md` §2.47 ini 块 → 重渲染 `ops/r2-guard/install/` → 同步云上（流程见该 README）→ 快照 txt 同批重生成（L55 四副本纪律）。
+
+### 误报处置
+
+- **误报（实际未超）**：先核 R2 控制台真实用量；脚本只读 LIST 不可能影响数据。误报多因阈值过紧 → 按上面改阈值；或临时压噪 `alert_ack.py` 人工确认该 key（24h 免打扰，`check_data_gap_alerts` 同契约）。
+- **真超了**：按桶清理——老桶 lifecycle 只覆盖 `backup/`14天、`monthly/`365天、`weekly/`28天、`pre-upload/`7天、`claude-backup/`30天 + multipart 7天，**无 `db-archive/` 规则**（需单独处理）；新桶日备保留 2→1 天已定（2026-12-09 拍板，`commit 429e42554`）。清理前守 §25 删除前必备份铁律。
+- **新账号 8.35GB（2026-12-10 实测）已逼近 8.5GB 警告线**：若持续增长，近期会触发 warn——这是护栏正常工作，按上面清理即可。
+- 单测：`pytest -q scripts/tests/test_r2_capacity_guard.py`（假数据注入，不打网络）。

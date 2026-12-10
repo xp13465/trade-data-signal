@@ -1582,3 +1582,38 @@ Persistent=false
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-r2-capacity-guard.service
+[Unit]
+Description=R2 free-tier capacity guard (old 2-bucket sum + new single bucket, LIST only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/r2_capacity_guard.py
+# 内层看门狗: 3 桶 LIST 子进程各 300s = 900s 最坏 + 告警发送 120s; 外层 1200s 留梯度。
+# 改 MEASURE_TIMEOUT_S/NOTIFY_TIMEOUT_S 必须同步改外层(L55 四副本纪律:
+# 代码 .sh / 本节生成源 / 云上快照 / 云上真实 unit)。
+SuccessExitStatus=0 1 2
+TimeoutStartSec=1200
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/r2_capacity_guard_launchd.out
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/r2_capacity_guard_launchd.err
+@@@FILE:trade-r2-capacity-guard.timer
+[Unit]
+Description=R2 free-tier capacity guard daily 08:07
+
+[Timer]
+Unit=trade-r2-capacity-guard.service
+OnCalendar=*-*-* 08:07:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

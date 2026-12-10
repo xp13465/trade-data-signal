@@ -18,14 +18,23 @@
 import os, sys, json, time, re
 from urllib.parse import quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from pick_repo import code_root  # noqa: E402  (#384 批5: 代码根唯一权威入口)
+from pick_repo import code_root, data_root  # noqa: E402  (#384 批5: 代码根唯一权威入口)
 REPO = str(code_root())  # #384 批5: 原写死 mac 代码仓路径
 os.chdir(REPO)
-for line in open(os.path.join(REPO, ".env")):
-    line = line.strip()
-    if line and not line.startswith("#") and "=" in line:
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k, v)
+# .env 候选链(与 upload_r2.py:272-281 同款): 代码根/.env → $REPO/.env → data_root()/.env
+# (云上布局: .env 在数据根 trade-data/ 而非代码根 trade-data-signal/, #384; data_root 候选
+# 覆盖 ssh 手动跑——无 unit EnvironmentFile/REPO env 时凭据也能从数据根 .env 命中);
+# 全缺则不崩——凭据可经进程 env(systemd EnvironmentFile)注入, 只 LIST 无凭据才在请求层报错。
+_env = next((p for p in (os.path.join(REPO, ".env"),
+                         os.path.join(os.environ.get("REPO", "").strip(), ".env"),
+                         os.path.join(str(data_root()), ".env"))
+             if p and os.path.isfile(p)), None)
+if _env:
+    for line in open(_env):
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k, v)
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 import upload_r2 as u
 

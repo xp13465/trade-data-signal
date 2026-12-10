@@ -83,7 +83,8 @@ def test_service_key_fields_match_sample():
 
 
 def test_cloud_managed_units_registry_contains_pair():
-    assert len(gss.CLOUD_MANAGED_UNITS) == 17
+    # 2026-12-10: +R2 免费额度护栏 service+timer(17→19)
+    assert len(gss.CLOUD_MANAGED_UNITS) == 19
     assert WATCH_SERVICE in gss.CLOUD_MANAGED_UNITS
     assert WATCH_TIMER in gss.CLOUD_MANAGED_UNITS
 
@@ -95,7 +96,7 @@ def test_no_overlap_with_unit_registry():
 
 
 def test_doc_services_timers_derivation_consistent():
-    """doc 生成源 .service/.timer 集与登记侧派生一致(52/59)。"""
+    """doc 生成源 .service/.timer 集与登记侧派生一致(2026-12-10 起 53/60)。"""
     order, _ = gsu.parse_units(str(DOC))
     services = {u for u in order if u.endswith(".service")}
     timers = {u for u in order if u.endswith(".timer")}
@@ -104,4 +105,4 @@ def test_doc_services_timers_derivation_consistent():
     reg_units = {r["unit"] for r in gss.UNIT_REGISTRY}
     assert services == reg_units | cloud_services, "doc .service 集 != UNIT_REGISTRY ∪ cloud"
     assert timers == {u.removesuffix(".service") + ".timer" for u in reg_units} | cloud_timers
-    assert len(services) == 52 and len(timers) == 59
+    assert len(services) == 53 and len(timers) == 60

@@ -233,3 +233,9 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
 ---
 (报告完;本文件随 #264 包3 落档。生成:2026-10-15;§2.3 于 2026-10-25 #309 审查修复时同步;
 §2.4 于 2026-11-30 体检第一批增补;§2.5 于 2026-12-03 批 3b 增补。)
+
+### 2.6 2026-12-10 增补批次
+
+| # | 脚本 | 挂载时点 | 默认 tier | dedup 窗口/键 | 聚合域 | 首报策略 |
+|---|---|---|---|---|---|---|
+| 50 | `r2_capacity_guard.py` | 云上 `trade-r2-capacity-guard.timer` 每日 08:07 | warn 档→`--tier warning`；crit 档 / 测量失败→`--severe` | 86400s；键 `r2_capacity_{old|new}_{warn|crit}\|{自然日}`（自管状态文件 `data/alerts/r2_capacity_guard_state.json` 同日去重 + CLI dated-key 双层）；测量失败稳定键 `r2_capacity_measure_fail\|{自然日}`（L60） | R2 免费额度（按账号：老账号 2 桶合计 / 新账号单桶，十进制 GB） | 必达（发送成功才落签，未真发 rc=4 下轮重发；`notify_sent` 判真发） |

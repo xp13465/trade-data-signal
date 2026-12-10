@@ -18,6 +18,7 @@
 > - **历史链(逐项,含 commit 可反查)**:`2026-09-12` 首版 = **35 周期 + 1 backup_db = 36 timer**(`6f7e5b13a`);`2026-09-14` 新增 `trade-lof-track-index`(§2.6-1)→ **36 周期**(`9993cfba5`);`2026-09-17` #45 补 `trade-nextday-gap-check`(§2.14-1)→ **37 周期**(`fd6d5c78d`);`2026-10-03` P0-1 新增 `trade-check-monitor-heartbeat`(§2.36)→ **38 周期**;`2026-10-05` #160 新增 `trade-r2-consistency`(§2.37,§22 一致性巡检)→ **39 周期 = 40 timer**;`2026-10-05` #191 新增 `trade-cloud-unit-patrol`(§2.38,云上 unit 直连巡检)→ **40 周期 = 41 timer**;`2026-10-16` #264 新增 `trade-alert-weekly-review`(§2.39,告警周度 review 挂载)→ **41 周期 = 42 timer** ✓。
 > - **云上 mtime 交叉验证(独立第二源)**:42 个 `trade-*.timer` 中 34 个 mtime 停在 `2026-09-14`(= 迁移批 36 减去之后被改过的 `trade-update-all`(10-04 周日错峰)与 `trade-nextday-plan`(09-17));其余 8 个 = 6 新增(lof-track-index 09-15 / nextday-gap-check 09-17 / check-monitor-heartbeat 10-03 / r2-consistency 10-05 / cloud-unit-patrol 10-05 / alert-weekly-review 10-16)+ 2 修改。34 + 8 = 42,与**全文 42 对**(§2 区内物理 38 对,`### 2.37`/`### 2.38`/`### 2.39` 三对物理落在 §6、`trade-backup-db` 对落在 §4;= 41 周期 + 1 backup_db)、`gen_systemd_units.py --check` 的 84 单元(42 timer + 42 service)三源一致。
 > - **旧数字差异(§0「37」/§1.4「32」/§1.7「36」)**:三者均按当时点数、未随后续新增重算——「37」= 迁移批基线经 #45 后的中途值;「32」= 37 − 5(当时 append 例外 shell 型数);「36」= 阶段4b 统一环境变量时的 service 数。本次统一重算:**§0 = 41 周期**(= 42 − 1 backup_db)、**§1.4(其余不 append)= 33**(全 42 service 分区:7 个 shell 型 + 2 个 python heredoc 型 + 其余 **33** = 42 ✓;注意分区对象是**全部 42 个 service**而非 41 周期,故不能拿「41 − 7」推)、**§1.7 = 42**(全 service 均注入三 env,实测)。
+> - **2026-12-10 更新(R2 免费额度护栏)**:§2.47 新增 `trade-r2-capacity-guard.service/.timer`(每日 08:07 只读 LIST 三桶,老账号 2 桶合计 + 新账号单桶判 R2 免费额度 10GB,2026-12-10 用户拍板),`gen_systemd_units.py --check` 现 **113 unit = 53 service + 60 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(17→19),安装包 `ops/r2-guard/install/`,云上已于 2026-12-10 安装启用(手动 `systemctl start` 验证 PASS,详见 `docs/backup-restore.md` §九)。
 > - **2026-12-06 核正(执行器 timer 看门狗云上安装态)**:下条 12-05 所述「尚未装云上」已过期——云上已于 **2026-12-05 01:46** 安装并启用 `trade-exec-timer-watch.service/.timer`(云上单元与仓库安装包逐字节 sha256 一致,timer active,下次触发 2026-12-07 09:58),「登记先行到安装落地」的已知时间窗漂移告警窗口已结束;§2.46 状态行已同步核正。
 > - **2026-12-05 更新(执行器 timer 看门狗安装包入库)**:§2.46 新增 `trade-exec-timer-watch.service/.timer`(09:58/15:15/23:15 只读 systemd 看门狗),`gen_systemd_units.py --check` 现 **111 unit = 52 service + 59 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(15→17)。安装包入库时点尚未装云上——云上安装批原计划 12-08 开 AUTO_EXEC 前同批落地(已于 12-05 提前完成,见上条 12-06 核正)。
 > - **2026-12-04 更新(F0,补登记执行器/对账/到期提醒 10 unit)**:§2.45 新增模板 service `trade-nextday-exec@.service` + 5 个 stage timer(place 09:15 / confirm 09:45 / tail 14:57 / sell 14:58 / summary 15:05)+ `trade-sell-due-reminder.service/.timer`(14:50)+ `trade-sim-reconcile.service/.timer`(23:05);`gen_systemd_units.py --check` 现 **109 unit = 51 service + 58 timer**。全属云上专属、故意不入 UNIT_REGISTRY,同样**不在** `schedule_monitor`/`ops_monitor` 的 47 个任务覆盖内;勿把「109 unit 已登记」误读为「109 个都在任务级巡检覆盖 100%」。
@@ -2287,6 +2288,65 @@ Unit=trade-exec-timer-watch.service
 OnCalendar=Mon..Fri 09:58 Asia/Shanghai
 OnCalendar=Mon..Fri 15:15 Asia/Shanghai
 OnCalendar=Mon..Fri 23:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+```
+
+### 2.47 R2 免费额度护栏(每日 08:07,只读 LIST 三桶;2026-12-10 用户拍板)
+
+用户原话:「老账号也要计算好总上限10g 2个桶,不要超了免费额度」。R2 免费额度**按账号计**:
+老账号 = `signal-backup` + `signal-data` 合用一个 10GB;新账号 = `signal-backup2` 一个 10GB。
+时点理由:08:07 避开 `trade-cloud-unit-patrol`(08:27)与开盘 09:30,也不与任何盘后任务
+(15:35/16:00/17:50/20:35/22:00)重叠;本护栏**只读 R2 LIST**,不写任何业务数据。
+脚本 `scripts/r2_capacity_guard.py`(测量复用 `scripts/r2_capacity_measure.py` 子进程,
+凭据经 `upload_r2._route_bucket` 路由,guard 自身零凭据逻辑);阈值 警告 8.5GB /
+严重 9.0GB(十进制 GB 口径 = R2 免费额度口径;改默认值改脚本顶部 `WARN_GB`/`CRIT_GB`,
+同步 `docs/backup-restore.md` §九)。退出码 0 正常 / 1 warn / 2 crit / 3 测量失败 /
+4 告警未发出;unit `SuccessExitStatus=0 1 2` —— 数据档位(warn/crit)不算单元失败,
+测量失败(3)/告警未送达(4)才 fail-visible 进 08:27 巡检。告警四元组登记:
+`docs/ops/alert-checker-registry-20261015.md` §2.6 #50(去重键
+`r2_capacity_{account}_{level}|{自然日}`,同 key 同日一条)。
+安装包 `ops/r2-guard/install/`(service/timer 从本节 ini 块逐字节生成,由
+`scripts/tests/test_r2_capacity_guard.py` 校验 doc 生成源 / 云上快照 / 安装包三方
+byte-parity)。**云上已于 2026-12-10 安装启用**(手动 `systemctl start` 验证 PASS)。
+
+`trade-r2-capacity-guard.service`:
+```ini
+[Unit]
+Description=R2 free-tier capacity guard (old 2-bucket sum + new single bucket, LIST only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/r2_capacity_guard.py
+# 内层看门狗: 3 桶 LIST 子进程各 300s = 900s 最坏 + 告警发送 120s; 外层 1200s 留梯度。
+# 改 MEASURE_TIMEOUT_S/NOTIFY_TIMEOUT_S 必须同步改外层(L55 四副本纪律:
+# 代码 .sh / 本节生成源 / 云上快照 / 云上真实 unit)。
+SuccessExitStatus=0 1 2
+TimeoutStartSec=1200
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/r2_capacity_guard_launchd.out
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/r2_capacity_guard_launchd.err
+```
+
+`trade-r2-capacity-guard.timer`:
+```ini
+[Unit]
+Description=R2 free-tier capacity guard daily 08:07
+
+[Timer]
+Unit=trade-r2-capacity-guard.service
+OnCalendar=*-*-* 08:07:00 Asia/Shanghai
 AccuracySec=1s
 Persistent=false
 

@@ -1,0 +1,11 @@
+[Unit]
+Description=R2 free-tier capacity guard daily 08:07
+
+[Timer]
+Unit=trade-r2-capacity-guard.service
+OnCalendar=*-*-* 08:07:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
