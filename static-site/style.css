@@ -895,6 +895,33 @@ main { padding: 16px 24px; }
 .signal-grid::-webkit-scrollbar { width: 6px; }
 .signal-grid::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 3px; }
 .signal-grid::-webkit-scrollbar-track { background: transparent; }
+/* 近期技术分析参考点卡片「最大化」按钮 + 全屏弹窗(2026-12-10, 用户需求: 小屏看不全 → 弹窗全屏查看完整内容) */
+/* 按钮absolute右上角浮于卡片(不占布局, 与 .card-time-badge 右下角同为absolute贴纸模式); h3 右侧留位防标题文字压按钮 */
+.sig-card h3 { padding-right: 42px; }
+.sig-card .sig-max-btn {
+  position: absolute;
+  top: 7px;
+  right: 10px;
+  z-index: 6;
+  min-width: 34px;
+  min-height: 30px;
+  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-3);
+  background: color-mix(in srgb, var(--bg-card) 82%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.sig-card .sig-max-btn:hover { color: var(--text-1); border-color: var(--border-strong); }
+/* 触屏(hover:none)与小屏(≤640px)加大可点区域(移动端可点性, 字号≥11px 保持 14px) */
+@media (hover: none), (max-width: 640px) {
+  .sig-card .sig-max-btn { min-width: 44px; min-height: 40px; font-size: 16px; }
+}
 .sig-day-row { display: flex; align-items: flex-start; gap: 10px; padding: 7px 6px; border-bottom: 1px solid var(--bg-hover); }
 .sig-day-row:last-child { border-bottom: none; }
 .sig-day-date { flex: 0 0 70px; font-size: 12px; color: var(--text-3); padding-top: 3px; white-space: nowrap; }
@@ -2210,6 +2237,20 @@ main { padding: 16px 24px; }
 .collect-health-msg { color: var(--text-2); word-break: break-all; }
 .collect-health-empty { color: var(--text-3); padding: 4px 0; }
 .update-rules-modal .rule-modal-body { width: min(92vw, 720px); }
+/* 近期技术分析参考点卡片「最大化」弹窗(2026-12-10): 桌面近全屏大面板(96vw × 92vh);
+   复用 .rule-modal 遮罩/关闭/Esc 交互, 仅加尺寸与内部滚动——必须放在 .rule-modal-body 基础规则之后
+   (同特异性 0-1-0, 后者覆盖 width/max-height, 与 .update-rules-modal 同款覆盖位)。 */
+.sig-max-modal-body { width: 96vw; max-width: 1440px; height: 92vh; max-height: 92vh; }
+.sig-max-content { overflow: auto; padding: 14px 16px; font-size: 13px; }
+.sig-max-modal .signal-grid { max-height: none; }  /* 弹窗内不设 300px 限高, 整体由 .sig-max-content 滚动 */
+@media (max-width: 640px) {
+  /* 移动端占满视口: fixed inset 0 直接贴满弹窗容器, 不受 vw/vh 滚动条口径影响。
+     ⚠ 必须 ID 选择器 + !important: L4172 全局移动端规则 .rule-modal-body{width:94vw !important} 会抢,
+     同特异性下 !important 普通类选择器压不过, 用 #sigMaxModal ID(1,1,0) 特异性压制。 */
+  #sigMaxModal .sig-max-modal-body { position: fixed; inset: 0; width: auto !important; max-width: none !important; height: auto !important; max-height: none !important; border-radius: 0; }
+  #sigMaxModal .sig-max-content { font-size: 12px; padding: 10px 12px; }
+  #sigMaxModal .rule-modal-close { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; }
+}
 .update-rules-modal .rule-section { margin-bottom: 18px; }
 .update-rules-modal .rule-section:last-child { margin-bottom: 0; }
 .update-rules-modal .rule-section h4 {

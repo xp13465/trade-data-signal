@@ -7900,6 +7900,135 @@ function _signalFinalizeBannerHtml(meta) {
   return '<div class="' + barCls + '" data-tip="' + (_note) + '">' + barTxt + "</div>";
 }
 
+// 近期技术分析参考点卡片标题(2026-12-10 最大化弹窗提取为单一事实源):
+// 卡片初始渲染 / _rerenderSigCardContent 增量重绘 / 最大化弹窗 三处共用同一标题构造, 防文案漂移(§22)。
+function _sigCardTitle() {
+  return "近期技术分析参考点（近 30 交易日 · " + _sigTodayHint() + _sigWindowSuffix() + "）" + signalHelpTip("技术信号+ETF信号灯说明（点击❓查看8类信号与ETF跟踪指标详细解释）");
+}
+
+// 盘中预估提示条(2026-12-10 提取: 卡片与最大化弹窗共用同一构造, 不复制两份文案):
+// 盘中(未收盘)且有信号时显示; 收盘后/无信号不显示。
+function _sigIntradayHintHtml(snap, items) {
+  if (snap && snap.is_closed === false && Array.isArray(items) && items.length) {
+    return '<div class="sig-intraday-hint" style="margin-top:8px;padding:6px 10px;font-size:11px;color:var(--text-3);background:rgba(230,162,60,0.08);border-left:3px solid #e6a23c;border-radius:3px;line-height:1.5;">⚠ 今日带⚠角标的pin为盘中预估信号，收盘后(17:50)重算定版可能消失或变动；9大指数+3港股已实时更新</div>';
+  }
+  return "";
+}
+
+// sigCard 点击交互(2026-12-10 由卡片内联 handler 提取为模块函数, 卡片与最大化弹窗共用同一套委托, 不复制两份逻辑):
+// ① 汇总条/窗口按钮 data-* 筛选 toggle → 写 state + 用最新 overview 重绘(不依赖闭包 r/snap)
+// ② .sig-clickable 格子 → openSignalChartModal 走势图弹窗
+// 只引用模块级实体(state/_rerenderSigCardContent/_getCachedOverview/openSignalChartModal), 绑定容器无关。
+function _onSigCardClick(e) {
+  const filterBtn = e.target.closest("[data-grade-filter], [data-correct-filter], [data-type-filter], [data-grade-filter-reset], [data-window-filter], [data-window-filter-reset], [data-etf-filter], [data-etf-filter-reset], [data-judge-win]");
+  if (filterBtn) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (filterBtn.hasAttribute("data-grade-filter-reset")) {
+      state.sigGradeFilter = null;
+      state.sigCorrectFilter = null;
+      state.sigTypeFilter = null;
+    } else if (filterBtn.hasAttribute("data-window-filter-reset")) {
+      state.sigWindowFilter = "0_15";  // 窗口恢复全部(不影响 grade/correct/type)
+    } else if (filterBtn.hasAttribute("data-etf-filter-reset")) {
+      state.sigEtfFilterSet = [];  // 2026-08-05 ETF 恢复全部(清空=全显)
+    } else if (filterBtn.dataset.gradeFilter != null) {
+      const g = filterBtn.dataset.gradeFilter;
+      state.sigGradeFilter = (state.sigGradeFilter === g) ? null : g;  // toggle: 再点同档恢复
+    } else if (filterBtn.dataset.correctFilter != null) {
+      const k = filterBtn.dataset.correctFilter;
+      state.sigCorrectFilter = (state.sigCorrectFilter === k) ? null : k;  // toggle
+    } else if (filterBtn.dataset.typeFilter != null) {
+      const t = filterBtn.dataset.typeFilter;
+      state.sigTypeFilter = (state.sigTypeFilter === t) ? null : t;  // toggle: 再点同分类恢复
+    } else if (filterBtn.dataset.windowFilter != null) {
+      const w = filterBtn.dataset.windowFilter;
+      state.sigWindowFilter = (state.sigWindowFilter === w) ? "0_15" : w;  // toggle: 再点同窗口恢复
+    } else if (filterBtn.dataset.etfFilter != null) {
+      // 2026-08-05 单选改多选 toggle：点档N 切换数组(在则移除/不在则加入)；点"全部"清空=全显
+      const f = filterBtn.dataset.etfFilter;
+      if (f === "all") {
+        state.sigEtfFilterSet = [];
+      } else {
+        const fs = String(f);
+        const arr = state.sigEtfFilterSet || [];
+        state.sigEtfFilterSet = arr.includes(fs) ? arr.filter((x) => x !== fs) : [...arr, fs];
+      }
+    } else if (filterBtn.dataset.judgeWin != null) {
+      // 2026-08-24 对错判定窗切换(10=默认/15=对照): 写 state + localStorage 记忆, 尾部统一重绘后
+      // total/byType/评级/警示块/对错筛选/角标/hoverpop 全部跟随新档字段。
+      const nw = filterBtn.dataset.judgeWin === "15" ? 15 : 10;
+      if (state.sigJudgeWin !== nw) {
+        state.sigJudgeWin = nw;
+        try { localStorage.setItem("tds_sig_judge_win", String(nw)); } catch (e2) {}
+      }
+    }
+    // 用最新 overview + snap 重绘(不依赖闭包 r/snap, 盘中自动更新后筛选也生效)
+    _rerenderSigCardContent(_getCachedOverview(), state.intradaySnapshot);
+    return;
+  }
+  const item = e.target.closest(".sig-clickable");
+  if (!item) return;
+  e.preventDefault();
+  openSignalChartModal(item.dataset.idx, item.dataset.sig, item.dataset.date, undefined, "3m", item.dataset.idxName, item.dataset.idxCode);
+}
+
+// ── 近期技术分析参考点卡片「最大化」弹窗(2026-12-10, 用户需求: 小屏卡片看不全 → 点击右上角按钮弹全屏窗口查看完整内容) ──
+// 设计: 复用 .rule-modal 弹窗范式(遮罩/居中面板/右上关闭/点遮罩关/Esc 关) + 复用 _renderSignalGrid 同一渲染函数
+// (卡片/弹窗单源, 不复制两份渲染逻辑); 卡内全部交互(筛选按钮/窗口切换/K档开关行/❓帮助/点格子弹走势图/term-tip
+// hoverpop)经同一组绑定函数(_onSigCardClick/_bindSigSwitchRow/_bindAiPoscapRatePop/_bindPoscapTitleSuppress/_bindSigHelpPop)
+// 在弹窗内再生效——弹窗内操作筛选后 _rerenderSigCardContent 末尾的 _refreshSigMaxModal 同步重渲弹窗内容。
+// 纯展示层新增, 不改卡片数据逻辑(§23.7 冻结契约)。
+function _sigMaxModalHeaderTitle() {
+  return "近期技术分析参考点（近 30 交易日 · " + _sigTodayHint() + "）";
+}
+function _sigMaxModalRenderBody(modal) {
+  const r = _getCachedOverview();
+  const content = modal ? modal.querySelector(".sig-max-content") : null;
+  if (!r || !content) return;
+  const headH3 = modal.querySelector(".rule-modal-header h3");
+  if (headH3) headH3.textContent = "⛶ " + _sigMaxModalHeaderTitle();  // 头标题随窗口筛选联动(今日高亮/今日已排除)
+  const snap = state.intradaySnapshot;
+  content.innerHTML = _renderSignalGrid(r.signals_today || [], r.date, _sigCardTitle(), "signal", "近期无技术分析参考点", snap ? snap.is_closed : true, r.signals_meta) + _sigIntradayHintHtml(snap, r.signals_today);
+  // 与卡片同一组交互绑定(_bindSigSwitchRow 的委托绑在容器上且有 _sigSwitchBound 防重绑; 其余三个元素级绑定随每次重渲重新调用)
+  _bindSigSwitchRow(content);
+  _bindAiPoscapRatePop(content);
+  _bindPoscapTitleSuppress(content);
+  _bindSigHelpPop(content);
+}
+function _refreshSigMaxModal() {
+  const modal = document.getElementById("sigMaxModal");
+  if (!modal || modal.classList.contains("hidden")) return;
+  _sigMaxModalRenderBody(modal);
+}
+function _openSigMaxModal() {
+  let modal = document.getElementById("sigMaxModal");
+  const isFirst = !modal;
+  if (isFirst) {
+    modal = document.createElement("div");
+    modal.id = "sigMaxModal";
+    modal.className = "rule-modal hidden";
+    modal.innerHTML =
+      '<div class="rule-modal-overlay"></div>' +
+      '<div class="rule-modal-body sig-max-modal-body">' +
+        '<div class="rule-modal-header"><h3>⛶ ' + _sigMaxModalHeaderTitle() + '</h3>' +
+        '<button class="rule-modal-close" aria-label="关闭最大化窗口">&times;</button></div>' +
+        '<div class="rule-modal-content sig-max-content"></div>' +
+      '</div>';
+    document.body.appendChild(modal);
+    const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+    modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
+    modal.querySelector(".rule-modal-close").addEventListener("click", _close);
+    // Esc 关闭: document 级监听(与 _signalHelpModal 等 site 范式一致), 只在弹窗可见时生效
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    // 弹窗内容与卡片同一套交互委托(_onSigCardClick 筛选+格子; _bindSigSwitchRow 在 renderBody 内绑)
+    modal.querySelector(".sig-max-content").addEventListener("click", _onSigCardClick);
+  }
+  _sigMaxModalRenderBody(modal);
+  modal.classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+}
+
 // D 方案(2026-07-29): sigCard 自动更新 - ts:overview-refreshed hook 增量重绘。
 // 盘中后端 intraday_snapshot 每 30min 重算 overview.json 并 push main, 前端轮询拉到新
 // collected_at 时自动重绘 sigCard, 用户不刷新也能看到最新信号。重绘保留筛选 state(内部读 state)。
@@ -7914,7 +8043,7 @@ function _rerenderSigCardContent(r, snap) {
   const sigCard = document.querySelector(".sig-card");
   if (!sigCard) return;
   const isClosed = snap ? snap.is_closed : true;
-  const title = "近期技术分析参考点（近 30 交易日 · " + _sigTodayHint() + _sigWindowSuffix() + "）" + signalHelpTip("技术信号+ETF信号灯说明（点击❓查看8类信号与ETF跟踪指标详细解释）");
+  const title = _sigCardTitle();  // 2026-12-10 提取为单一事实源(卡片/弹窗共用)
   const newHtml = _renderSignalGrid(r.signals_today || [], r.date, title, "signal", "近期无技术分析参考点", isClosed, r.signals_meta);
   const tmp = document.createElement("div");
   tmp.innerHTML = newHtml;
@@ -7950,12 +8079,14 @@ function _rerenderSigCardContent(r, snap) {
     oldGrid.replaceWith(newGrid);
     if (_savedGridScroll > 0 && newGrid.scrollTop === 0) newGrid.scrollTop = _savedGridScroll;
   } else {
-    // 兜底: 数据从有变空/空变有 - 保留 badge + hint, 替换其余
+    // 兜底: 数据从有变空/空变有 - 保留 badge + hint + 最大化按钮, 替换其余
     const badge = sigCard.querySelector(".card-time-badge");
     const hint = sigCard.querySelector(".sig-intraday-hint");
+    const maxBtn = sigCard.querySelector(".sig-max-btn");
     sigCard.innerHTML = newHtml;
     if (badge) sigCard.appendChild(badge);
     if (hint) sigCard.appendChild(hint);
+    if (maxBtn) sigCard.appendChild(maxBtn);
   }
   // 2026-08-13 hoverpop 升级: 开关行(.sig-switch-row)重绘替换后重新绑定 K 按钮评级 pop(旧 trigger 已销毁, 新 trigger 需重新 bind)
   _bindAiPoscapRatePop(sigCard);
@@ -7965,6 +8096,8 @@ function _rerenderSigCardContent(r, snap) {
   _bindSigHelpPop(sigCard);
   // v1.1.5(2026-08-24): 「仅显示可用信号」空态枯竭统计异步重挂(grid 重绘后旧 slot 已销毁; 无空态时 slot 不存在=no-op)
   try { _mountSigEmptyDrought(); } catch (e) {}
+  // 2026-12-10 最大化弹窗同步: 卡片重绘(筛选/K档/窗口/盘中自动更新等所有入口)时, 若弹窗打开则同步重渲弹窗内容, 两处一致(§22)
+  try { _refreshSigMaxModal(); } catch (e) {}
 }
 
 // ts:overview-refreshed hook: collected_at 变化时增量重绘 sigCard(非概览 tab / 无数据 / 同 collected_at 跳过)
@@ -18170,8 +18303,18 @@ async function renderOverview() {
   // 右列：近期买卖点（近30交易日，今日高亮排首；v1.1.5 2026-08-24 由15扩30）
   const sigCard = document.createElement("div");
   sigCard.className = "chart-card sig-card";
-  sigCard.innerHTML = _renderSignalGrid(r.signals_today, r.date, "近期技术分析参考点（近 30 交易日 · " + _sigTodayHint() + _sigWindowSuffix() + "）" + signalHelpTip("技术信号+ETF信号灯说明（点击❓查看8类信号与ETF跟踪指标详细解释）"), "signal", "近期无技术分析参考点", snap ? snap.is_closed : true, r.signals_meta);
+  sigCard.innerHTML = _renderSignalGrid(r.signals_today, r.date, _sigCardTitle(), "signal", "近期无技术分析参考点", snap ? snap.is_closed : true, r.signals_meta);
   addCardTimeBadge(sigCard, r.date, snap, "t0", "", false, true);  // 任务1: useOverviewDate=true, 轮询后用最新 overview.date 刷新
+  // 2026-12-10 最大化按钮(用户需求: 小屏看不全 → 点击弹全屏弹窗查看完整内容): absolute 右上角浮于卡片,
+  // 只 append 一次, _rerenderSigCardContent 增量重绘不动卡片本身故常驻(兜底分支单独保留)。
+  const _sigMaxBtn = document.createElement("button");
+  _sigMaxBtn.type = "button";
+  _sigMaxBtn.className = "sig-max-btn";
+  _sigMaxBtn.setAttribute("aria-label", "最大化:全屏弹窗查看完整内容");
+  _sigMaxBtn.title = "最大化:全屏弹窗查看完整内容";
+  _sigMaxBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 1h5v2H3v3H1V1zm14 0v5h-2V3h-3V1h5zM1 15v-5h2v3h3v2H1zm14 0h-5v-2h3v-3h2v5z" fill="currentColor"/></svg>';
+  _sigMaxBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); _openSigMaxModal(); });
+  sigCard.appendChild(_sigMaxBtn);
   _sigCardRenderedAt = r.collected_at;  // D: 记录渲染时 collected_at, 供 _maybeRerenderSigCard 判断是否需重绘
   _bindSigSwitchRow(sigCard);  // 2026-08-13 首页 AI 开关行事件绑定(一次性委托, 重绘后仍生效)
   try { _mountHomeDroughtChip(); } catch (e) {} // v1.1.5: AI建议区枯竭提示 chip 异步填充(重绘后重挂, N≥20 才显示)
@@ -18181,69 +18324,14 @@ async function renderOverview() {
   // 点弹窗看不到 T 日 pin(K线末日还是 T-1)。加提示让用户知道收盘后 17:50 全对齐,非 bug。
   // 触发: snap.is_closed===false(盘中) 且 有信号(r.signals_today 非空),收盘后/无信号不显示。
   // 强提醒已挂到具体今日pin上(⚠角标sig-intraday)，底部提示作总览解释⚠含义+兜底。
-  if (snap && snap.is_closed === false && Array.isArray(r.signals_today) && r.signals_today.length) {
-    const _sigIntradayHint = document.createElement("div");
-    _sigIntradayHint.className = "sig-intraday-hint";
-    _sigIntradayHint.setAttribute("style", "margin-top:8px;padding:6px 10px;font-size:11px;color:var(--text-3);background:rgba(230,162,60,0.08);border-left:3px solid #e6a23c;border-radius:3px;line-height:1.5;");
-    _sigIntradayHint.innerHTML = "⚠ 今日带⚠角标的pin为盘中预估信号，收盘后(17:50)重算定版可能消失或变动；9大指数+3港股已实时更新";
-    sigCard.appendChild(_sigIntradayHint);
-  }
+  // 2026-12-10 提取为 _sigIntradayHintHtml(卡片/最大化弹窗共用同一构造)
+  const _hintHtml = _sigIntradayHintHtml(snap, r.signals_today);
+  if (_hintHtml) sigCard.insertAdjacentHTML("beforeend", _hintHtml);
   // 点击买卖点卡片弹窗：展示对应指数/品类走势图+买卖信号标注
   // A/B 方案(2026-07-29): 汇总条 button click 委托 toggle 评级/对错筛选, 优先于 .sig-clickable 弹窗。
   // E 方案(2026-07-31): 加时间窗口筛选 toggle, 与 grade/correct/type 正交(互不影响)。
-  sigCard.addEventListener("click", (e) => {
-    const filterBtn = e.target.closest("[data-grade-filter], [data-correct-filter], [data-type-filter], [data-grade-filter-reset], [data-window-filter], [data-window-filter-reset], [data-etf-filter], [data-etf-filter-reset], [data-judge-win]");
-    if (filterBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      if (filterBtn.hasAttribute("data-grade-filter-reset")) {
-        state.sigGradeFilter = null;
-        state.sigCorrectFilter = null;
-        state.sigTypeFilter = null;
-      } else if (filterBtn.hasAttribute("data-window-filter-reset")) {
-        state.sigWindowFilter = "0_15";  // 窗口恢复全部(不影响 grade/correct/type)
-      } else if (filterBtn.hasAttribute("data-etf-filter-reset")) {
-        state.sigEtfFilterSet = [];  // 2026-08-05 ETF 恢复全部(清空=全显)
-      } else if (filterBtn.dataset.gradeFilter != null) {
-        const g = filterBtn.dataset.gradeFilter;
-        state.sigGradeFilter = (state.sigGradeFilter === g) ? null : g;  // toggle: 再点同档恢复
-      } else if (filterBtn.dataset.correctFilter != null) {
-        const k = filterBtn.dataset.correctFilter;
-        state.sigCorrectFilter = (state.sigCorrectFilter === k) ? null : k;  // toggle
-      } else if (filterBtn.dataset.typeFilter != null) {
-        const t = filterBtn.dataset.typeFilter;
-        state.sigTypeFilter = (state.sigTypeFilter === t) ? null : t;  // toggle: 再点同分类恢复
-      } else if (filterBtn.dataset.windowFilter != null) {
-        const w = filterBtn.dataset.windowFilter;
-        state.sigWindowFilter = (state.sigWindowFilter === w) ? "0_15" : w;  // toggle: 再点同窗口恢复
-      } else if (filterBtn.dataset.etfFilter != null) {
-        // 2026-08-05 单选改多选 toggle：点档N 切换数组(在则移除/不在则加入)；点"全部"清空=全显
-        const f = filterBtn.dataset.etfFilter;
-        if (f === "all") {
-          state.sigEtfFilterSet = [];
-        } else {
-          const fs = String(f);
-          const arr = state.sigEtfFilterSet || [];
-          state.sigEtfFilterSet = arr.includes(fs) ? arr.filter((x) => x !== fs) : [...arr, fs];
-        }
-      } else if (filterBtn.dataset.judgeWin != null) {
-        // 2026-08-24 对错判定窗切换(10=默认/15=对照): 写 state + localStorage 记忆, 尾部统一重绘后
-        // total/byType/评级/警示块/对错筛选/角标/hoverpop 全部跟随新档字段。
-        const nw = filterBtn.dataset.judgeWin === "15" ? 15 : 10;
-        if (state.sigJudgeWin !== nw) {
-          state.sigJudgeWin = nw;
-          try { localStorage.setItem("tds_sig_judge_win", String(nw)); } catch (e2) {}
-        }
-      }
-      // 用最新 overview + snap 重绘(不依赖闭包 r/snap, 盘中自动更新后筛选也生效)
-      _rerenderSigCardContent(_getCachedOverview(), state.intradaySnapshot);
-      return;
-    }
-    const item = e.target.closest(".sig-clickable");
-    if (!item) return;
-    e.preventDefault();
-    openSignalChartModal(item.dataset.idx, item.dataset.sig, item.dataset.date, undefined, "3m", item.dataset.idxName, item.dataset.idxCode);
-  });
+  // 2026-12-10: 内联 handler 提取为模块函数 _onSigCardClick(卡片/最大化弹窗共用同一套委托, 不复制两份逻辑)。
+  sigCard.addEventListener("click", _onSigCardClick);
   colA2.appendChild(sigCard);
 
   // 右列：🎛️ 分析参考点AI监控卡片（过拟合监控走势图，sigCard 下方 / ntCard 前方，B 档 2026-08-15）
