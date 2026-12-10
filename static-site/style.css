@@ -2249,20 +2249,58 @@ main { padding: 16px 24px; }
 .collect-health-msg { color: var(--text-2); word-break: break-all; }
 .collect-health-empty { color: var(--text-3); padding: 4px 0; }
 .update-rules-modal .rule-modal-body { width: min(92vw, 720px); }
-/* 近期技术分析参考点卡片「最大化」弹窗(2026-12-10): 桌面近全屏大面板(96vw × 92vh);
+/* 卡片「最大化」通用全屏弹窗(2026-12-10 泛化自 sig 卡单卡版): 桌面近全屏大面板(96vw × 92vh);
    复用 .rule-modal 遮罩/关闭/Esc 交互, 仅加尺寸与内部滚动——必须放在 .rule-modal-body 基础规则之后
-   (同特异性 0-1-0, 后者覆盖 width/max-height, 与 .update-rules-modal 同款覆盖位)。 */
-.sig-max-modal-body { width: 96vw; max-width: 1440px; height: 92vh; max-height: 92vh; }
-.sig-max-content { overflow: auto; padding: 14px 16px; font-size: 13px; }
-#sigMaxModal .signal-grid { max-height: none; }  /* 弹窗内不设 300px 限高(L894 .signal-grid 300px), 整体由 .sig-max-content 滚动;
-   ⚠ 必须 ID 选择器: 弹窗元素 class 为 rule-modal(id=sigMaxModal), 无 sig-max-modal class, 原类选择器永不匹配(2026-12-10 修阻断②) */
+   (同特异性 0-1-0, 后者覆盖 width/max-height, 与 .update-rules-modal 同款覆盖位)。
+   ⚠ 值与旧 sig 单卡版逐项一致(纯改名迁移, 行为不变 §23.7)。 */
+.card-max-modal-body { width: 96vw; max-width: 1440px; height: 92vh; max-height: 92vh; }
+.card-max-content { overflow: auto; padding: 14px 16px; font-size: 13px; }
+#cardMaxModal .signal-grid { max-height: none; }  /* 弹窗内不设 300px 限高(L894 .signal-grid 300px), 整体由 .card-max-content 滚动;
+   ⚠ 必须 ID 选择器: 弹窗元素 class 为 rule-modal(id=cardMaxModal), 无 card-max-modal class, 类选择器永不匹配 */
 @media (max-width: 640px) {
   /* 移动端占满视口: fixed inset 0 直接贴满弹窗容器, 不受 vw/vh 滚动条口径影响。
      ⚠ 必须 ID 选择器 + !important: L4172 全局移动端规则 .rule-modal-body{width:94vw !important} 会抢,
-     同特异性下 !important 普通类选择器压不过, 用 #sigMaxModal ID(1,1,0) 特异性压制。 */
-  #sigMaxModal .sig-max-modal-body { position: fixed; inset: 0; width: auto !important; max-width: none !important; height: auto !important; max-height: none !important; border-radius: 0; }
-  #sigMaxModal .sig-max-content { font-size: 12px; padding: 10px 12px; }
-  #sigMaxModal .rule-modal-close { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; }
+     同特异性下 !important 普通类选择器压不过, 用 #cardMaxModal ID(1,1,0) 特异性压制。 */
+  #cardMaxModal .card-max-modal-body { position: fixed; inset: 0; width: auto !important; max-width: none !important; height: auto !important; max-height: none !important; border-radius: 0; }
+  #cardMaxModal .card-max-content { font-size: 12px; padding: 10px 12px; }
+  #cardMaxModal .rule-modal-close { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; }
+}
+/* ── 通用卡片最大化按钮(2026-12-10 泛化, 用户"适用到所有卡"): 所有 .chart-card.has-max 的右上角按钮 ──
+   值与上方 L901 .sig-card .sig-max-btn 同源(⚠ 改一处必同步另一处, L54 多副本同步纪律);
+   全部 :not(.sig-card) 排除——sig 卡由上方 sig 专属规则样式(其 h3 让位/按钮尺寸被 badge 分支独立调优
+   至 185/192px 系, 不被通用 42px 覆盖, 两套规则互不串扰)。 */
+.chart-card.has-max:not(.sig-card) h3 { padding-right: 42px; }
+/* 带标题右侧切换按钮的热力图卡(h3 flex space-between, 切换组贴右): 让位需覆盖按钮全宽
+   (right10 + 宽34 = 44px)再留 4px 呼吸位, 42px 会贴上切换组, 单独放宽到 48px */
+.chart-card.has-max:not(.sig-card) h3.with-toggle { padding-right: 48px; }
+.chart-card:not(.sig-card) .card-max-btn {
+  position: absolute;
+  top: 7px;
+  right: 10px;
+  z-index: 6;
+  min-width: 34px;
+  min-height: 30px;
+  padding: 4px 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-3);
+  background: color-mix(in srgb, var(--bg-card) 82%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.chart-card:not(.sig-card) .card-max-btn:hover { color: var(--text-1); border-color: var(--border-strong); }
+/* 角标让位(桌面): 有最大化按钮的卡, 右上角 .card-time-badge 左移避开按钮(⚠ 值与 badge 分支
+   .sig-card .card-time-badge 规则同源 50px 同步改; 热力图角标在底部 hm-badge-bottom 不冲突) */
+.chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 50px; }
+/* 触屏(hover:none)与小屏(≤640px)加大可点区域与字号(移动端可点性≥44px, 字号≥11px 保持 16px) + 角标进一步让位 60px;
+   ⚠ 值与上方 sig 触屏规则(L923)及 badge 分支移动端规则同步改 */
+@media (hover: none), (max-width: 640px) {
+  .chart-card:not(.sig-card) .card-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
+  .chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 60px; }
 }
 .update-rules-modal .rule-section { margin-bottom: 18px; }
 .update-rules-modal .rule-section:last-child { margin-bottom: 0; }

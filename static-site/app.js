@@ -7869,6 +7869,9 @@ function openSentimentDayDetailModal(day) {
     (sigHtml ? `<div class="dd-section-title dd-sig-title">当日情绪分信号</div>` + sigHtml : "") +
     '<div class="dd-foot">📋 蓝值=冰点触发维度；红/紫/绿=买卖点信号。点击上方格子可看单维度走势。</div>';
   modal.classList.remove("hidden");
+  // 2026-12-10 最大化泛化举一反三: 从卡片最大化弹窗(#cardMaxModal)内点日期标签/冰点格时, 本弹窗必须移到
+  // body 末尾置顶(后开者在上, 同 openSignalChartModal C01b 修法), 否则被 cardMaxModal 盖住"点没反应"。
+  document.body.appendChild(modal);
   document.body.style.overflow = "hidden";
 }
 
@@ -7973,60 +7976,121 @@ function _onSigCardClick(e) {
   openSignalChartModal(item.dataset.idx, item.dataset.sig, item.dataset.date, undefined, "3m", item.dataset.idxName, item.dataset.idxCode);
 }
 
-// ── 近期技术分析参考点卡片「最大化」弹窗(2026-12-10, 用户需求: 小屏卡片看不全 → 点击右上角按钮弹全屏窗口查看完整内容) ──
-// 设计: 复用 .rule-modal 弹窗范式(遮罩/居中面板/右上关闭/点遮罩关/Esc 关) + 复用 _renderSignalGrid 同一渲染函数
-// (卡片/弹窗单源, 不复制两份渲染逻辑); 卡内全部交互(筛选按钮/窗口切换/K档开关行/❓帮助/点格子弹走势图/term-tip
-// hoverpop)经同一组绑定函数(_onSigCardClick/_bindSigSwitchRow/_bindAiPoscapRatePop/_bindPoscapTitleSuppress/_bindSigHelpPop)
-// 在弹窗内再生效——弹窗内操作筛选后 _rerenderSigCardContent 末尾的 _refreshSigMaxModal 同步重渲弹窗内容。
-// 纯展示层新增, 不改卡片数据逻辑(§23.7 冻结契约)。
+// ── 首页卡片「最大化」通用引擎(2026-12-10 泛化, 用户需求: "可以放大的首页卡不多, 适用到所有卡") ──
+// 由近期技术分析参考点卡的单卡版(#sigMaxModal)泛化而来, 交互/视觉与单卡版完全一致(§23.7):
+//   · 单例弹窗 #cardMaxModal: 一个 DOM 切换内容(复用 .rule-modal 范式: 遮罩/居中面板/右上关/点遮罩关/Esc 关),
+//     不为每张卡复制一份弹窗代码(防撕裂+防漂移, §22 单源精神);
+//   · 注册表 _cardMaxHosts: id -> {title: ()=>string|str, render: (wrapEl)=>void}, 各卡一处接入(attachMaxBtn);
+//   · render 契约: 每次渲染新建 wrap(元素级监听随旧 wrap 销毁, 委托监听挂 wrap 上), 弹窗内容可完整滚动;
+//   · 关闭/切换时 _disposeContainerCharts 清理弹窗内 echarts 实例(lite SVG 随 DOM 销毁无需处理);
+//   · 打开时 document.body.appendChild(modal) 移到 body 末尾置顶 = 「后开者在上」叠层(与 openSignalChartModal
+//     2026-12-10 C01b 修法同范式), 从弹窗内再开二级弹窗(日期明细/走势图等)时不会被盖住。
+const _cardMaxHosts = {};
 function _sigMaxModalHeaderTitle() {
   return "近期技术分析参考点（近 30 交易日 · " + _sigTodayHint() + "）";
 }
-function _sigMaxModalRenderBody(modal) {
-  const r = _getCachedOverview();
-  const content = modal ? modal.querySelector(".sig-max-content") : null;
-  if (!r || !content) return;
+function _cardMaxTitleText(id) {
+  const h = _cardMaxHosts[id];
+  if (!h) return "";
+  const t = typeof h.title === "function" ? h.title() : h.title;
+  return "⛶ " + (t || "");
+}
+function _renderCardMaxBody(id, modal) {
+  const host = _cardMaxHosts[id];
+  const content = modal ? modal.querySelector(".card-max-content") : null;
+  if (!host || !content) return;
   const headH3 = modal.querySelector(".rule-modal-header h3");
-  if (headH3) headH3.textContent = "⛶ " + _sigMaxModalHeaderTitle();  // 头标题随窗口筛选联动(今日高亮/今日已排除)
-  const snap = state.intradaySnapshot;
-  content.innerHTML = _renderSignalGrid(r.signals_today || [], r.date, _sigCardTitle(), "signal", "近期无技术分析参考点", snap ? snap.is_closed : true, r.signals_meta) + _sigIntradayHintHtml(snap, r.signals_today);
-  // 与卡片同一组交互绑定(_bindSigSwitchRow 的委托绑在容器上且有 _sigSwitchBound 防重绑; 其余三个元素级绑定随每次重渲重新调用)
-  _bindSigSwitchRow(content);
-  _bindAiPoscapRatePop(content);
-  _bindPoscapTitleSuppress(content);
-  _bindSigHelpPop(content);
+  if (headH3) headH3.textContent = _cardMaxTitleText(id);
+  content.replaceChildren();  // 清旧 wrap(元素级监听随之销毁, 委托监听挂 wrap 上不累积)
+  const wrap = document.createElement("div");
+  host.render(wrap);
+  content.appendChild(wrap);
 }
-function _refreshSigMaxModal() {
-  const modal = document.getElementById("sigMaxModal");
-  if (!modal || modal.classList.contains("hidden")) return;
-  _sigMaxModalRenderBody(modal);
+function _closeCardMaxModal() {
+  const modal = document.getElementById("cardMaxModal");
+  if (!modal) return;
+  try { _disposeContainerCharts(modal.querySelector(".card-max-content")); } catch (e) {}  // 释放弹窗内 echarts 实例
+  modal.classList.add("hidden");
+  document.body.style.overflow = "";
 }
-function _openSigMaxModal() {
-  let modal = document.getElementById("sigMaxModal");
-  const isFirst = !modal;
-  if (isFirst) {
+function openCardMaxModal(id) {
+  if (!_cardMaxHosts[id]) return;
+  let modal = document.getElementById("cardMaxModal");
+  if (!modal) {
     modal = document.createElement("div");
-    modal.id = "sigMaxModal";
+    modal.id = "cardMaxModal";
     modal.className = "rule-modal hidden";
     modal.innerHTML =
       '<div class="rule-modal-overlay"></div>' +
-      '<div class="rule-modal-body sig-max-modal-body">' +
-        '<div class="rule-modal-header"><h3>⛶ ' + _sigMaxModalHeaderTitle() + '</h3>' +
+      '<div class="rule-modal-body card-max-modal-body">' +
+        '<div class="rule-modal-header"><h3></h3>' +
         '<button class="rule-modal-close" aria-label="关闭最大化窗口">&times;</button></div>' +
-        '<div class="rule-modal-content sig-max-content"></div>' +
+        '<div class="rule-modal-content card-max-content"></div>' +
       '</div>';
     document.body.appendChild(modal);
-    const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
-    modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
-    modal.querySelector(".rule-modal-close").addEventListener("click", _close);
+    modal.querySelector(".rule-modal-overlay").addEventListener("click", _closeCardMaxModal);
+    modal.querySelector(".rule-modal-close").addEventListener("click", _closeCardMaxModal);
     // Esc 关闭: document 级监听(与 _signalHelpModal 等 site 范式一致), 只在弹窗可见时生效
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
-    // 弹窗内容与卡片同一套交互委托(_onSigCardClick 筛选+格子; _bindSigSwitchRow 在 renderBody 内绑)
-    modal.querySelector(".sig-max-content").addEventListener("click", _onSigCardClick);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _closeCardMaxModal(); });
   }
-  _sigMaxModalRenderBody(modal);
+  modal._cardMaxId = id;
+  _renderCardMaxBody(id, modal);
   modal.classList.remove("hidden");
+  document.body.appendChild(modal);  // 移到 body 末尾置顶(后开者在上, 同 openSignalChartModal C01b 修法)
   document.body.style.overflow = "hidden";
+}
+// 弹窗打开期间卡片重渲(筛选/盘中自动更新等)时按 id 同步重渲弹窗, 两处一致(§22)
+function _refreshCardMaxModal(id) {
+  const modal = document.getElementById("cardMaxModal");
+  if (!modal || modal.classList.contains("hidden") || modal._cardMaxId !== id) return;
+  _renderCardMaxBody(id, modal);
+}
+// 各卡统一接入: 注册 host + 加 .has-max(h3 让位 + 角标让位 CSS 钩子) + 幂等加右上角按钮(与角标避让规则同 sig 卡)。
+// opts.btnClass 可追加兼容类名(sig 卡传 "sig-max-btn" 复用既有 .sig-card .sig-max-btn 样式规则, 同值不漂移)。
+function attachMaxBtn(cardEl, opts) {
+  if (!cardEl || !opts || !opts.id) return;
+  _cardMaxHosts[opts.id] = opts;
+  cardEl.classList.add("has-max");
+  if (cardEl.querySelector(":scope > .card-max-btn")) return;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "card-max-btn" + (opts.btnClass ? " " + opts.btnClass : "");
+  btn.setAttribute("aria-label", "最大化:全屏弹窗查看完整内容");
+  btn.title = "最大化:全屏弹窗查看完整内容";
+  btn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 1h5v2H3v3H1V1zm14 0v5h-2V3h-3V1h5zM1 15v-5h2v3h3v2H1zm14 0h-5v-2h3v-3h2v5z" fill="currentColor"/></svg>';
+  btn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); openCardMaxModal(opts.id); });
+  cardEl.appendChild(btn);
+}
+// 弹窗内图表卡高度: 视口 55%, 夹在 [300, 560](桌面够高、小屏也不至于挤没)
+function _cardMaxChartH() {
+  return Math.max(300, Math.min(560, Math.round(window.innerHeight * 0.55)));
+}
+// 兼容包装(单卡版遗留调用点): sig 卡按钮与 _rerenderSigCardContent 末尾同步刷新
+function _openSigMaxModal() { openCardMaxModal("sig"); }
+function _refreshSigMaxModal() { _refreshCardMaxModal("sig"); }
+
+// 近90日情绪日历卡(原冰点日卡)点击委托——卡片与最大化弹窗共用同一 handler(2026-12-10 提取, 单源防漂移):
+// ①日期标签(.sig-day-date-btn)= 当天全部维度明细; ②上海炒家冰点格(.sig-sh-ice)= 同①(无 data-idx 系);
+// ③其余 .sig-clickable 格子 = 该指数/品类走势图+买卖信号标注(行为与卡片完全一致, §23.7)。
+// _sentCalCache: renderOverview 渲染时写入的 sentiment_calendar 引用, 弹窗打开期间也可按日期取当天明细。
+let _sentCalCache = null;
+function _onSentCalCardClick(e) {
+  const dayBtn = e.target.closest(".sig-day-date-btn");
+  if (dayBtn && dayBtn.dataset.calDate) {
+    const _day = (_sentCalCache || []).find((d) => d.date === dayBtn.dataset.calDate);
+    if (_day) { e.preventDefault(); openSentimentDayDetailModal(_day); }
+    return;
+  }
+  const shBtn = e.target.closest(".sig-sh-ice");
+  if (shBtn && shBtn.dataset.calDate) {
+    const _day = (_sentCalCache || []).find((d) => d.date === shBtn.dataset.calDate);
+    if (_day) { e.preventDefault(); openSentimentDayDetailModal(_day); }
+    return;
+  }
+  const item = e.target.closest(".sig-clickable");
+  if (!item) return;
+  e.preventDefault();
+  openSignalChartModal(item.dataset.idx, item.dataset.sig, item.dataset.date, item.dataset.val, "3m", item.dataset.idxName, item.dataset.idxCode);
 }
 
 // D 方案(2026-07-29): sigCard 自动更新 - ts:overview-refreshed hook 增量重绘。
@@ -16742,6 +16806,9 @@ function openNtDayModal(date) {
     _appendNtLocatePath(body);
   }
   modal.classList.remove("hidden");
+  // 2026-12-10 最大化泛化举一反三: 从卡片最大化弹窗(#cardMaxModal)内点信号 chip 时, 本弹窗必须移到
+  // body 末尾置顶(后开者在上, 同 openSignalChartModal C01b 修法), 否则被 cardMaxModal 盖住"点没反应"。
+  document.body.appendChild(modal);
   document.body.style.overflow = "hidden";
 }
 
@@ -18184,7 +18251,9 @@ async function renderOverview() {
       if (v <= 75) return "#e6a23c";
       return "#e6492e";
     };
-    const fgChart = _lwLineCard("😐 恐贪指数（近 6 月）" + termTip("综合5类市场情绪算的0-100温度计，越低越恐惧越高越贪婪") + latestSuffix(fg6), fg6, {
+    // 2026-12-10 最大化泛化: 标题/opts 提取为局部常量, 卡片与弹窗同源渲染(_lwLineCard 单一渲染入口)
+    const _fgTitle = "😐 恐贪指数（近 6 月）" + termTip("综合5类市场情绪算的0-100温度计，越低越恐惧越高越贪婪") + latestSuffix(fg6);
+    const _fgOpts = {
       _lwColor: "#86909c",
       _lwColorFn: (i, v) => fgColor(v),
       _lwMarkLine: [
@@ -18202,9 +18271,17 @@ async function renderOverview() {
         ],
         dimension: 1,
       },
-    }, null, colA1);
+    };
+    const fgChart = _lwLineCard(_fgTitle, fg6, _fgOpts, null, colA1);
     // 冰点(≤25)/过热(≥75)阈值虚线（与盘面温测 tab 恐贪图一致）
-    if (fgChart) addCardTimeBadge(fgChart.card, fg6.length ? fg6[fg6.length - 1].date : "", snap, "t0");
+    if (fgChart) {
+      addCardTimeBadge(fgChart.card, fg6.length ? fg6[fg6.length - 1].date : "", snap, "t0");
+      attachMaxBtn(fgChart.card, {
+        id: "fg6",
+        title: () => "😐 恐贪指数（近 6 月）",
+        render: (wrap) => { _lwLineCard(_fgTitle, fg6, _fgOpts, null, wrap, _cardMaxChartH()); },
+      });
+    }
   }
 
   // 左列：恐贪分项条（8 项情绪分等权 = 恐贪指数；分项解释总分构成，紧贴恐贪折线）
@@ -18226,19 +18303,25 @@ async function renderOverview() {
       fgDimCard.className = "chart-card fg-dim-card";
       fgDimCard.id = "fg-dim-ov";
       const totalTxt = _fgTotal != null ? ` · 总分 ${_fgTotal.toFixed(1)}` : "";
-      let html = '<h3>🌡️ 恐贪分项' + termTip("恐贪指数由以下8项情绪分等权平均合成(2项综合+6项宽基)。分项条解释总分为何是当前值--哪几项拖累(冰点)/哪几项偏高。❄️=冰点(<20)，🔥=过热(>80)。") + '<span class="fg-dim-total">8 项等权' + totalTxt + '</span></h3>';
-      html += '<div class="fg-dim-rows">';
+      // 2026-12-10 最大化泛化: HTML 拆单一事实源(卡片/弹窗同源渲染)
+      let _fgDimHtml = '<h3>🌡️ 恐贪分项' + termTip("恐贪指数由以下8项情绪分等权平均合成(2项综合+6项宽基)。分项条解释总分为何是当前值--哪几项拖累(冰点)/哪几项偏高。❄️=冰点(<20)，🔥=过热(>80)。") + '<span class="fg-dim-total">8 项等权' + totalTxt + '</span></h3>';
+      _fgDimHtml += '<div class="fg-dim-rows">';
       for (const row of _rows) {
         const col = fearGreedColor(row.value);
         const icon = row.freeze ? ' ❄️' : row.overheat ? ' 🔥' : '';
-        html += '<div class="fg-dim-row">' +
+        _fgDimHtml += '<div class="fg-dim-row">' +
           '<span class="fg-dim-name">' + row.name + icon + '</span>' +
           '<span class="fg-dim-track"><span class="fg-dim-fill" style="width:' + row.value.toFixed(1) + '%;background:' + col + '"></span></span>' +
           '<span class="fg-dim-val" style="color:' + col + '">' + row.value.toFixed(1) + '</span>' +
           '</div>';
       }
-      html += '</div>';
-      fgDimCard.innerHTML = html;
+      _fgDimHtml += '</div>';
+      fgDimCard.innerHTML = _fgDimHtml;
+      attachMaxBtn(fgDimCard, {
+        id: "fgdim",
+        title: () => "🌡️ 恐贪分项（8 项等权" + totalTxt + "）",
+        render: (wrap) => { wrap.innerHTML = _fgDimHtml; },
+      });
       colA1.appendChild(fgDimCard);
     }
   }
@@ -18255,7 +18338,9 @@ async function renderOverview() {
       if (v <= 80) return "#e6a23c";
       return "#e6492e";
     };
-    const asChart = _lwLineCard("A股综合情绪分（近 6 月）" + termTip("综合多项指标算的0-100情绪分，<20冰点>80过热") + latestSuffix(as6), as6, {
+    // 2026-12-10 最大化泛化: 标题/opts 提取为局部常量, 卡片与弹窗同源渲染
+    const _asTitle = "A股综合情绪分（近 6 月）" + termTip("综合多项指标算的0-100情绪分，<20冰点>80过热") + latestSuffix(as6);
+    const _asOpts = {
       _lwColor: "#86909c",
       _lwColorFn: (i, v) => asColor(v),
       _lwMarkLine: [
@@ -18273,7 +18358,8 @@ async function renderOverview() {
         ],
         dimension: 1,
       },
-    }, null, colA1);
+    };
+    const asChart = _lwLineCard(_asTitle, as6, _asOpts, null, colA1);
     if (asChart) {
       // 冰点(<20)/过热(>80)阈值虚线（情绪分口径，与盘面温测 tab 一致）
       addCardTimeBadge(asChart.card, as6.length ? as6[as6.length - 1].date : "", snap, "t0");
@@ -18282,6 +18368,15 @@ async function renderOverview() {
       // 历史位置3行(候选2/3/4)合并进本卡图表下方：overview.json 无1年时序，独立 fetch 近1年+6月
       // _lwLineCard 返回 {card, div}（card=.chart-card, div=.chart 容器），非 echarts 实例无 getDom()
       appendHistoryPos(asChart.card);
+      // 最大化弹窗: 图表更高(_cardMaxChartH) + 历史位置3行同源重现(独立 fetch, 与卡片同一函数)
+      attachMaxBtn(asChart.card, {
+        id: "as6",
+        title: () => "A股综合情绪分（近 6 月）",
+        render: (wrap) => {
+          const _m = _lwLineCard(_asTitle, as6, _asOpts, null, wrap, _cardMaxChartH());
+          if (_m) appendHistoryPos(_m.card);
+        },
+      });
     }
   }
 
@@ -18291,9 +18386,16 @@ async function renderOverview() {
   // #19(2026-08-19): 优先用 overview.json 新旁路字段 sentiment_calendar 渲染"近90日情绪日历"(冰点+情绪分买卖点按日期合并);
   // 无该字段(旧数据/后端未部署)降级回原 recent_freeze 冰点展示(不白屏不消失, §5.3 核心保障)。
   const _sentCal = Array.isArray(r.sentiment_calendar) ? r.sentiment_calendar : null;
-  freezeCard.innerHTML = (_sentCal && _sentCal.length)
-    ? `<h3>近 90 日情绪日历<span class="chart-latest"> · ${_sentCal.length} 天</span>${termTip("近90日情绪分信号+冰点日合并日历：每个有内容的日期一行。冰点日=任一情绪分<20(蓝值的超卖极值)；情绪分买/卖点=情绪分自身曲线技术事件化(与市场温度 tab 同源同口径)。同日两列并存(如7/8、6/23)。点击冰点/信号查看该指数走势+标注；点击日期可查看当天触发维度。")}</h3>` + _renderSentimentCalendar(_sentCal)
+  _sentCalCache = _sentCal;  // 供 _onSentCalCardClick(卡片/最大化弹窗共用)按日期取当天明细
+  // 2026-12-10 最大化泛化: h3/正文拆成单一事实源字符串, 卡片与弹窗同源渲染(不复制两份 HTML)。
+  // 降级分支(recent_freeze)的 h3 由 _renderSignalGrid 内部生成, 弹窗直接复用同一串。
+  const _freezeH3Html = (_sentCal && _sentCal.length)
+    ? `<h3>近 90 日情绪日历<span class="chart-latest"> · ${_sentCal.length} 天</span>${termTip("近90日情绪分信号+冰点日合并日历：每个有内容的日期一行。冰点日=任一情绪分<20(蓝值的超卖极值)；情绪分买/卖点=情绪分自身曲线技术事件化(与市场温度 tab 同源同口径)。同日两列并存(如7/8、6/23)。点击冰点/信号查看该指数走势+标注；点击日期可查看当天触发维度。")}</h3>`
+    : "";
+  const _freezeBodyHtml = (_sentCal && _sentCal.length)
+    ? _renderSentimentCalendar(_sentCal)
     : _renderSignalGrid(r.recent_freeze, r.date, "近期冰点日（近 120 日）" + termTip("近120日情绪冰点日(恐贪指数<20)，常对应阶段性底部"), "freeze", "无近期冰点日");
+  freezeCard.innerHTML = _freezeH3Html + _freezeBodyHtml;
   // 方案A(2026-08-07): 冰点日专用中性角标。recent_freeze[0].date 是"冰点发生日"(历史事件)非数据日期,
   // 复用 addCardTimeBadge 会被 getCardTimeBadge 判"⚠ 滞后·MM-DD"误报异常(8/3<今日8/7 差4天)。
   // 改专用 t1-event 中性角标"📅 最新冰点日·MM-DD"+hover 缘由(冰点值+此后无新冰点+数据更新日期)。
@@ -18301,27 +18403,16 @@ async function renderOverview() {
   // 两源皆空回退 addCardTimeBadge 绿色 r.date 角标(内部处理, 无 bug)。
   addFreezeEventBadge(freezeCard, _sentCal, r.recent_freeze, r.date, snap);
   // 点击冰点日卡片弹窗：①日期标签=当天全部维度明细(2026-09-30新增) ②格子=该维度走势图+冰点(<20)标注。
-  // 日期标签优先判, 格子交互完全不变(§23.7)。
-  freezeCard.addEventListener("click", (e) => {
-    const dayBtn = e.target.closest(".sig-day-date-btn");
-    if (dayBtn && dayBtn.dataset.calDate) {
-      const _day = (_sentCal || []).find((d) => d.date === dayBtn.dataset.calDate);
-      if (_day) { e.preventDefault(); openSentimentDayDetailModal(_day); }
-      return;
-    }
-    // 上海炒家冰点格(2026-10-02, 纯新增): 无 data-idx(格不代表某个指数走势), 与日期标签同行为——
-    // 打开当天下钻弹窗(档位/认可度/四因子明细)。判据=专属 class .sig-sh-ice + data-cal-date,
-    // 与 freeze/sig 格(data-idx 系)零交集, 老格子分支行为完全不变(§23.7 冻结契约)。
-    const shBtn = e.target.closest(".sig-sh-ice");
-    if (shBtn && shBtn.dataset.calDate) {
-      const _day = (_sentCal || []).find((d) => d.date === shBtn.dataset.calDate);
-      if (_day) { e.preventDefault(); openSentimentDayDetailModal(_day); }
-      return;
-    }
-    const item = e.target.closest(".sig-clickable");
-    if (!item) return;
-    e.preventDefault();
-    openSignalChartModal(item.dataset.idx, item.dataset.sig, item.dataset.date, item.dataset.val, "3m", item.dataset.idxName, item.dataset.idxCode);
+  // 2026-12-10 内联 handler 提取为 _onSentCalCardClick(卡片/最大化弹窗共用, 单源)。
+  freezeCard.addEventListener("click", _onSentCalCardClick);
+  // 最大化按钮: 日历网格+内部滚动, 小屏看不全 → 全屏弹窗(2026-12-10 泛化, 用户"适用到所有卡")
+  attachMaxBtn(freezeCard, {
+    id: "sentcal",
+    title: () => (_sentCalCache && _sentCalCache.length) ? "近 90 日情绪日历" : "近期冰点日（近 120 日）",
+    render: (wrap) => {
+      wrap.innerHTML = _freezeH3Html + _freezeBodyHtml;
+      wrap.addEventListener("click", _onSentCalCardClick);
+    },
   });
   colA2.appendChild(freezeCard);
 
@@ -18332,14 +18423,25 @@ async function renderOverview() {
   addCardTimeBadge(sigCard, r.date, snap, "t0", "", false, true);  // 任务1: useOverviewDate=true, 轮询后用最新 overview.date 刷新
   // 2026-12-10 最大化按钮(用户需求: 小屏看不全 → 点击弹全屏弹窗查看完整内容): absolute 右上角浮于卡片,
   // 只 append 一次, _rerenderSigCardContent 增量重绘不动卡片本身故常驻(兜底分支单独保留)。
-  const _sigMaxBtn = document.createElement("button");
-  _sigMaxBtn.type = "button";
-  _sigMaxBtn.className = "sig-max-btn";
-  _sigMaxBtn.setAttribute("aria-label", "最大化:全屏弹窗查看完整内容");
-  _sigMaxBtn.title = "最大化:全屏弹窗查看完整内容";
-  _sigMaxBtn.innerHTML = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M1 1h5v2H3v3H1V1zm14 0v5h-2V3h-3V1h5zM1 15v-5h2v3h3v2H1zm14 0h-5v-2h3v-3h2v5z" fill="currentColor"/></svg>';
-  _sigMaxBtn.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); _openSigMaxModal(); });
-  sigCard.appendChild(_sigMaxBtn);
+  // 2026-12-10 泛化: 接入通用引擎 attachMaxBtn(btnClass 保留 sig-max-btn 复用既有 .sig-card .sig-max-btn 样式);
+  // render 用 _getCachedOverview() 取最新数据(与卡片重渲同源), 弹窗内筛选/盘中自动更新经 _refreshSigMaxModal 同步。
+  attachMaxBtn(sigCard, {
+    id: "sig",
+    btnClass: "sig-max-btn",
+    title: _sigMaxModalHeaderTitle,
+    render: (wrap) => {
+      const r = _getCachedOverview();
+      if (!r) return;
+      const snap = state.intradaySnapshot;
+      wrap.innerHTML = _renderSignalGrid(r.signals_today || [], r.date, _sigCardTitle(), "signal", "近期无技术分析参考点", snap ? snap.is_closed : true, r.signals_meta) + _sigIntradayHintHtml(snap, r.signals_today);
+      // 与卡片同一组交互绑定(_bindSigSwitchRow 委托绑 wrap 且内部有防重绑守卫; 其余三个元素级绑定随 wrap 每次重建)
+      _bindSigSwitchRow(wrap);
+      _bindAiPoscapRatePop(wrap);
+      _bindPoscapTitleSuppress(wrap);
+      _bindSigHelpPop(wrap);
+      wrap.addEventListener("click", _onSigCardClick);
+    },
+  });
   _sigCardRenderedAt = r.collected_at;  // D: 记录渲染时 collected_at, 供 _maybeRerenderSigCard 判断是否需重绘
   _bindSigSwitchRow(sigCard);  // 2026-08-13 首页 AI 开关行事件绑定(一次性委托, 重绘后仍生效)
   try { _mountHomeDroughtChip(); } catch (e) {} // v1.1.5: AI建议区枯竭提示 chip 异步填充(重绘后重挂, N≥20 才显示)
@@ -18419,19 +18521,30 @@ async function renderOverview() {
       ntDateTagHtml = '<span class="nt-date-tag">数据 ' + fmtDate(ntDataDate) + ' · 最近信号 ' + fmtDate(nt.date) + '</span>';
       ntListTodayDate = nt.date;
     }
-    ntCard.innerHTML =
-      '<h3>🐶 汪汪队信号 ' + ntDateTagHtml + resBadge +
+    // 2026-12-10 最大化泛化: h3/正文拆单一事实源(卡片/弹窗同源), chip 点击委托提取共用
+    const _ntH3Html = '<h3>🐶 汪汪队信号 ' + ntDateTagHtml + resBadge +
       termTip("宽基ETF份额变动跟踪;观察份额增减与成交放量。进=份额增+z>2+放量(红)/出=份额减+z<-2+放量(绿)/量=成交额>5日均2倍(橙)。共振=进/出≥2只、量≥3只宽基同日同步异动。ETF份额T+1发布，数据日期可能为T-1。点击下方信号chip查看当日明细。" +
-        (ntStale ? "。当前近" + (staleTxt ? staleTxt : "日") + "无信号触发，信号仅在有异动时产生，数据日期仍每日更新至 " + fmtDate(ntDataDate) + "。" : "")) + "</h3>" +
-      summaryHtml +
+        (ntStale ? "。当前近" + (staleTxt ? staleTxt : "日") + "无信号触发，信号仅在有异动时产生，数据日期仍每日更新至 " + fmtDate(ntDataDate) + "。" : "")) + "</h3>";
+    const _ntBodyHtml = summaryHtml +
       '<div class="signal-grid nt-signal-grid">' + _renderNtSignalList(rc && rc.daily ? rc.daily : [], ntListTodayDate) + '</div>';
+    ntCard.innerHTML = _ntH3Html + _ntBodyHtml;
     addCardTimeBadge(ntCard, r.etf_date, snap, "t1", "etf_date");
     // chip 点击：弹当日明细 modal（事件委托，[data-nt-date] 触发；stopPropagation 防冒泡）
-    ntCard.addEventListener("click", (e) => {
+    const _onNtChipClick = (e) => {
       const chip = e.target.closest("[data-nt-date]");
       if (!chip) return;
       e.stopPropagation();
       openNtDayModal(chip.dataset.ntDate);
+    };
+    ntCard.addEventListener("click", _onNtChipClick);
+    // 最大化按钮: 信号列表 + 内部滚动, 小屏看不全 → 全屏弹窗(2026-12-10 泛化)
+    attachMaxBtn(ntCard, {
+      id: "nt",
+      title: () => "🐶 汪汪队信号（近" + (rc && rc.days ? rc.days : "期") + "天 共" + (rc && rc.total != null ? rc.total : "-") + "信号）",
+      render: (wrap) => {
+        wrap.innerHTML = _ntH3Html + _ntBodyHtml;
+        wrap.addEventListener("click", _onNtChipClick);
+      },
     });
   } else {
     _ntRecentDaily = null;
@@ -18494,41 +18607,54 @@ async function renderOverview() {
     // P1 Step②(2026-08-12): 市场宽度 lite-aware(多系列堆叠面积, 外观对等原 mkCard+setOption stack area)
     const _wUpData = wDates.map((d) => { const p = w.up.find((x) => x.date === d); return p ? p.value : null; });
     const _wDnData = wDates.map((d) => { const p = w.down.find((x) => x.date === d); return p ? p.value : null; });
-    const _wDiv = _lwCardShell("市场宽度（涨跌家数，近 1 月）" + termTip("上涨家数占比反映市场广度，普涨时宽度大") + wSuffix + termTip(_WIDTH_CALIBER_TIP), 182, null, colB1);
+    // P1 Step②(2026-08-12): 市场宽度 lite-aware(多系列堆叠面积, 外观对等原 mkCard+setOption stack area)
+    // 2026-12-10 最大化泛化: 构建提取为 _wBuild(host, h), 卡片与弹窗同源渲染
+    const _wTitle = "市场宽度（涨跌家数，近 1 月）" + termTip("上涨家数占比反映市场广度，普涨时宽度大") + wSuffix + termTip(_WIDTH_CALIBER_TIP);
+    const _wBuild = (host, h) => {
+      const d = _lwCardShell(_wTitle, h, null, host);
+      _lwSetup(d, {
+        h: h, pl: 55, pr: 20, pt: 35, pb: 35,
+        boundaryGap: true,
+        xLabels: wDates, xFmt: (v) => v,
+        ys: [{ splitLine: true, zeroBased: true }],
+        legend: [
+          { name: "上涨家数", color: "#e6492e" },
+          { name: "下跌家数", color: "#2e8b57" },
+        ],
+        series: [
+          { type: "stack", stack: "width", data: _wUpData, color: "#e6492e", width: 1.5, smooth: false, areaOpacity: 0.7 },
+          { type: "stack", stack: "width", data: _wDnData, color: "#2e8b57", width: 1.5, smooth: false, areaOpacity: 0.7 },
+        ],
+        tipFn: (i) => {
+          const up = _wUpData[i], dn = _wDnData[i];
+          return wDates[i] + "<br/>上涨家数：" + (up == null || isNaN(up) ? "-" : up) + "<br/>下跌家数：" + (dn == null || isNaN(dn) ? "-" : dn);
+        },
+      }, (container) => {
+        const inst = echarts.init(container);
+        inst.setOption(withTheme({
+          tooltip: { trigger: "axis" },
+          legend: { top: 0, data: ["上涨家数", "下跌家数"] },
+          grid: { left: 55, right: 20, top: 35, bottom: 35 },
+          xAxis: { type: "category", data: wDates },
+          yAxis: { type: "value" },
+          series: [
+            { name: "上涨家数", type: "line", stack: "width", symbol: "none", areaStyle: {}, color: "#e6492e", data: _wUpData },
+            { name: "下跌家数", type: "line", stack: "width", symbol: "none", areaStyle: {}, color: "#2e8b57", data: _wDnData },
+          ],
+        }));
+        charts.push(inst);
+      });
+      return d;
+    };
+    const _wDiv = _wBuild(colB1, 182);
     _wDiv.parentElement.classList.add("chart-card--no-stretch"); // 图表缩30%后容器配套缩小(ui119)
     appendPlainTip(_wDiv.parentElement, "上涨家数远多于下跌=普涨行情；两者接近=市场分化");
     addCardTimeBadge(_wDiv.parentElement, wLast, snap, "t0");
-    _lwSetup(_wDiv, {
-      h: 182, pl: 55, pr: 20, pt: 35, pb: 35,
-      boundaryGap: true,
-      xLabels: wDates, xFmt: (v) => v,
-      ys: [{ splitLine: true, zeroBased: true }],
-      legend: [
-        { name: "上涨家数", color: "#e6492e" },
-        { name: "下跌家数", color: "#2e8b57" },
-      ],
-      series: [
-        { type: "stack", stack: "width", data: _wUpData, color: "#e6492e", width: 1.5, smooth: false, areaOpacity: 0.7 },
-        { type: "stack", stack: "width", data: _wDnData, color: "#2e8b57", width: 1.5, smooth: false, areaOpacity: 0.7 },
-      ],
-      tipFn: (i) => {
-        const up = _wUpData[i], dn = _wDnData[i];
-        return wDates[i] + "<br/>上涨家数：" + (up == null || isNaN(up) ? "-" : up) + "<br/>下跌家数：" + (dn == null || isNaN(dn) ? "-" : dn);
-      },
-    }, (container) => {
-      const inst = echarts.init(container);
-      inst.setOption(withTheme({
-        tooltip: { trigger: "axis" },
-        legend: { top: 0, data: ["上涨家数", "下跌家数"] },
-        grid: { left: 55, right: 20, top: 35, bottom: 35 },
-        xAxis: { type: "category", data: wDates },
-        yAxis: { type: "value" },
-        series: [
-          { name: "上涨家数", type: "line", stack: "width", symbol: "none", areaStyle: {}, color: "#e6492e", data: _wUpData },
-          { name: "下跌家数", type: "line", stack: "width", symbol: "none", areaStyle: {}, color: "#2e8b57", data: _wDnData },
-        ],
-      }));
-      charts.push(inst);
+    // 最大化按钮: 堆叠面积图, 小屏 182px 压扁 → 全屏弹窗更高更宽(2026-12-10 泛化)
+    attachMaxBtn(_wDiv.parentElement, {
+      id: "width",
+      title: () => "市场宽度（涨跌家数，近 1 月）",
+      render: (wrap) => { _wBuild(wrap, _cardMaxChartH()); },
     });
   }
 
@@ -18544,7 +18670,9 @@ async function renderOverview() {
       if (v <= 80) return "#e6a23c";
       return "#e6492e";
     };
-    const cmChart = _lwLineCard("跨市场综合评分（近 6 月）" + termTip("综合A股/港股/美股等多市场算的0-100分，<20偏冷>80偏热") + latestSuffix(cm6), cm6, {
+    // 2026-12-10 最大化泛化: 标题/opts 提取为局部常量, 卡片与弹窗同源渲染
+    const _cmTitle = "跨市场综合评分（近 6 月）" + termTip("综合A股/港股/美股等多市场算的0-100分，<20偏冷>80偏热") + latestSuffix(cm6);
+    const _cmOpts = {
       _lwColor: "#86909c",
       _lwColorFn: (i, v) => cmColor(v),
       _lwMarkLine: [
@@ -18562,11 +18690,17 @@ async function renderOverview() {
         ],
         dimension: 1,
       },
-    }, null, colB1, 210);
+    };
+    const cmChart = _lwLineCard(_cmTitle, cm6, _cmOpts, null, colB1, 210);
     if (cmChart) {
       cmChart.card.classList.add("chart-card--no-stretch"); // 图表缩30%后容器配套缩小(ui119)
       // 冰点(<20)/过热(>80)阈值虚线（情绪分口径，与盘面温测 tab 一致）
       addCardTimeBadge(cmChart.card, cm6.length ? cm6[cm6.length - 1].date : "", snap, "t0");
+      attachMaxBtn(cmChart.card, {
+        id: "cm6",
+        title: () => "跨市场综合评分（近 6 月）",
+        render: (wrap) => { _lwLineCard(_cmTitle, cm6, _cmOpts, null, wrap, _cardMaxChartH()); },
+      });
     }
   }
 
@@ -18601,6 +18735,12 @@ async function renderOverview() {
       colB2.appendChild(maCard);
       appendPlainTip(maCard, "多头排列=短期均线在长期之上，趋势向上；反之趋势向下");
       addCardTimeBadge(maCard, d.date, snap, "t0");
+      // 最大化按钮: 8 指数明细表, 小屏行多看不全 → 全屏弹窗(2026-12-10 泛化, 卡片/弹窗同源 maHtml)
+      attachMaxBtn(maCard, {
+        id: "ma",
+        title: () => "📈 均线排列",
+        render: (wrap) => { wrap.innerHTML = maHtml; },
+      });
     }
   }).catch((e) => { renderFailCard(colB2, "&#x1F4C8; 均线排列", e); });
 
@@ -18634,6 +18774,12 @@ async function renderOverview() {
       posCard.innerHTML = posHtml;
       colB1.appendChild(posCard);
       addCardTimeBadge(posCard, posDates.length ? posDates[posDates.length - 1] : "", snap, "t0");
+      // 最大化按钮: 多指数位置行+条, 小屏看不全 → 全屏弹窗(2026-12-10 泛化, 卡片/弹窗同源 posHtml)
+      attachMaxBtn(posCard, {
+        id: "pos",
+        title: () => "📍 大盘位置感",
+        render: (wrap) => { wrap.innerHTML = posHtml; },
+      });
     }
   }).catch((e) => { renderFailCard(colB1, "&#x1F4CD; 大盘位置感", e); });
 
@@ -18669,55 +18815,67 @@ async function renderOverview() {
         { name: "腾落线MA20", data: adData.map(d => ({ date: d.date, value: d.ad_line_ma20 })), label: "MA20", unit: "家" },
       ];
       // P1 Step②(2026-08-12): AD Line lite-aware(双 y 轴 bar+2线, 外观对等原 mkCard+setOption)
-      const _adDiv = _lwCardShell("📊 腾落线（AD Line）" + termTip("腾落线=累积每日上涨家数-下跌家数。持续上升=广度健康(多数股票涨),与指数背离常预示拐点。累计值绝对值无意义,看趋势。") + latestSuffixMulti(adSeries), 210, null, colC1);
+      // 2026-12-10 最大化泛化: 构建提取为 _adBuild(host, h), 卡片与弹窗同源渲染
+      const _adTitle = "📊 腾落线（AD Line）" + termTip("腾落线=累积每日上涨家数-下跌家数。持续上升=广度健康(多数股票涨),与指数背离常预示拐点。累计值绝对值无意义,看趋势。") + latestSuffixMulti(adSeries);
+      const _adBuild = (host, h) => {
+        const d = _lwCardShell(_adTitle, h, null, host);
+        _lwSetup(d, {
+          h: h, pl: 55, pr: 55, pt: 35, pb: 44,
+          boundaryGap: true,
+          dataZoom: true,
+          xLabels: adDates, xFmt: (v) => v,
+          gridAxis: 1, // 右轴(腾落线) splitLine, 左轴(涨跌比) splitLine:false
+          ys: [
+            { formatter: (v) => Number(v).toFixed(2), zeroBased: true, splitLine: false, name: "涨跌比" },
+            { name: "腾落线", zeroBased: true },
+          ],
+          legend: [
+            { name: "涨跌家数比", color: "#e6492e" },
+            { name: "腾落线", color: "#5b8ff9" },
+            { name: "腾落线MA20", color: "#f6bd16" },
+          ],
+          series: [
+            { type: "bar", yIndex: 0, data: ratioData, itemColor: (i, v) => ratioColors[i], color: "#e6492e", barWidth: "60%" },
+            { type: "line", yIndex: 1, data: adLineData, color: "#5b8ff9", width: 1.5, smooth: true },
+            { type: "line", yIndex: 1, data: adMA20, color: "#f6bd16", width: 1.5, smooth: true, dash: "5 5" },
+          ],
+          tipFn: (i) => {
+            const r = ratioData[i], al = adLineData[i], ma = adMA20[i];
+            return adDates[i] + "<br/>涨跌家数比：" + (r == null || isNaN(r) ? "-" : Number(r).toFixed(2))
+              + "<br/>腾落线：" + (al == null || isNaN(al) ? "-" : al + "家")
+              + "<br/>腾落线MA20：" + (ma == null || isNaN(ma) ? "-" : ma + "家");
+          },
+        }, (container) => {
+          const inst = echarts.init(container);
+          inst.setOption(withTheme({
+            tooltip: { trigger: "axis" },
+            legend: { top: 0, data: ["涨跌家数比", "腾落线", "腾落线MA20"] },
+            grid: { left: 55, right: 55, top: 35, bottom: 35 },
+            xAxis: { type: "category", data: adDates },
+            yAxis: [
+              { type: "value", name: "涨跌比", axisLabel: { formatter: v => v.toFixed(2) }, splitLine: { show: false } },
+              { type: "value", name: "腾落线" },
+            ],
+            dataZoom: dzOpts(),
+            series: [
+              { name: "涨跌家数比", type: "bar", yAxisIndex: 0, data: ratioData.map((v, i) => ({ value: v, itemStyle: { color: ratioColors[i] } })), barWidth: "60%" },
+              { name: "腾落线", type: "line", yAxisIndex: 1, symbol: "none", smooth: true, data: adLineData, lineStyle: { color: "#5b8ff9", width: 1.5 } },
+              { name: "腾落线MA20", type: "line", yAxisIndex: 1, symbol: "none", smooth: true, data: adMA20, lineStyle: { color: "#f6bd16", width: 1.5, type: "dashed" } },
+            ],
+          }));
+          charts.push(inst);
+        });
+        return d;
+      };
+      const _adDiv = _adBuild(colC1, 210);
       _adDiv.parentElement.classList.add("chart-card--no-stretch"); // 图表缩30%后容器配套缩小(ui119)
       appendPlainTip(_adDiv.parentElement, "AD线持续上行=多数股票在涨，大盘涨势健康");
       addCardTimeBadge(_adDiv.parentElement, adDates.length ? adDates[adDates.length - 1] : "", snap, "t0");
-      _lwSetup(_adDiv, {
-        h: 210, pl: 55, pr: 55, pt: 35, pb: 44,
-        boundaryGap: true,
-        dataZoom: true,
-        xLabels: adDates, xFmt: (v) => v,
-        gridAxis: 1, // 右轴(腾落线) splitLine, 左轴(涨跌比) splitLine:false
-        ys: [
-          { formatter: (v) => Number(v).toFixed(2), zeroBased: true, splitLine: false, name: "涨跌比" },
-          { name: "腾落线", zeroBased: true },
-        ],
-        legend: [
-          { name: "涨跌家数比", color: "#e6492e" },
-          { name: "腾落线", color: "#5b8ff9" },
-          { name: "腾落线MA20", color: "#f6bd16" },
-        ],
-        series: [
-          { type: "bar", yIndex: 0, data: ratioData, itemColor: (i, v) => ratioColors[i], color: "#e6492e", barWidth: "60%" },
-          { type: "line", yIndex: 1, data: adLineData, color: "#5b8ff9", width: 1.5, smooth: true },
-          { type: "line", yIndex: 1, data: adMA20, color: "#f6bd16", width: 1.5, smooth: true, dash: "5 5" },
-        ],
-        tipFn: (i) => {
-          const r = ratioData[i], al = adLineData[i], ma = adMA20[i];
-          return adDates[i] + "<br/>涨跌家数比：" + (r == null || isNaN(r) ? "-" : Number(r).toFixed(2))
-            + "<br/>腾落线：" + (al == null || isNaN(al) ? "-" : al + "家")
-            + "<br/>腾落线MA20：" + (ma == null || isNaN(ma) ? "-" : ma + "家");
-        },
-      }, (container) => {
-        const inst = echarts.init(container);
-        inst.setOption(withTheme({
-          tooltip: { trigger: "axis" },
-          legend: { top: 0, data: ["涨跌家数比", "腾落线", "腾落线MA20"] },
-          grid: { left: 55, right: 55, top: 35, bottom: 35 },
-          xAxis: { type: "category", data: adDates },
-          yAxis: [
-            { type: "value", name: "涨跌比", axisLabel: { formatter: v => v.toFixed(2) }, splitLine: { show: false } },
-            { type: "value", name: "腾落线" },
-          ],
-          dataZoom: dzOpts(),
-          series: [
-            { name: "涨跌家数比", type: "bar", yAxisIndex: 0, data: ratioData.map((v, i) => ({ value: v, itemStyle: { color: ratioColors[i] } })), barWidth: "60%" },
-            { name: "腾落线", type: "line", yAxisIndex: 1, symbol: "none", smooth: true, data: adLineData, lineStyle: { color: "#5b8ff9", width: 1.5 } },
-            { name: "腾落线MA20", type: "line", yAxisIndex: 1, symbol: "none", smooth: true, data: adMA20, lineStyle: { color: "#f6bd16", width: 1.5, type: "dashed" } },
-          ],
-        }));
-        charts.push(inst);
+      // 最大化按钮: 双轴图+dataZoom, 小屏 210px 压扁 → 全屏弹窗(2026-12-10 泛化)
+      attachMaxBtn(_adDiv.parentElement, {
+        id: "adline",
+        title: () => "📊 腾落线（AD Line）",
+        render: (wrap) => { _adBuild(wrap, _cardMaxChartH()); },
       });
     } else {
       renderFailCard(colC1, "📊 腾落线（AD Line）");
@@ -18742,48 +18900,60 @@ async function renderOverview() {
         { name: "MA20", data: vrData.map(d => ({ date: d.date, value: d.ma20 })), label: "MA20", unit: "亿" },
       ];
       // P1 Step②(2026-08-12): 成交额与量比 lite-aware(单 y bar+2线, 外观对等原 mkCard+setOption)
-      const _vrDiv = _lwCardShell("📈 成交额与量比（近 120 日）" + termTip("量比=当日成交额/前5日均量。>1.5=放量(交投活跃),<0.7=缩量(清淡)。放量伴随涨跌更可信。") + latestSuffixMulti(vrSeries), 300, null, colC2);
+      // 2026-12-10 最大化泛化: 构建提取为 _vrBuild(host, h), 卡片与弹窗同源渲染
+      const _vrTitle = "📈 成交额与量比（近 120 日）" + termTip("量比=当日成交额/前5日均量。>1.5=放量(交投活跃),<0.7=缩量(清淡)。放量伴随涨跌更可信。") + latestSuffixMulti(vrSeries);
+      const _vrBuild = (host, h) => {
+        const d = _lwCardShell(_vrTitle, h, null, host);
+        _lwSetup(d, {
+          h: h, pl: 55, pr: 20, pt: 35, pb: 44,
+          boundaryGap: true,
+          dataZoom: true,
+          xLabels: vrDates, xFmt: (v) => v,
+          ys: [{ name: "亿元", zeroBased: true, formatter: (v) => (v / 10000).toFixed(1) + "万" }],
+          legend: [
+            { name: "成交额", color: "#e6492e" },
+            { name: "MA5", color: "#f6bd16" },
+            { name: "MA20", color: "#5b8ff9" },
+          ],
+          series: [
+            { type: "bar", data: vrAmount, itemColor: (i, v) => vrColors[i], color: "#e6492e", barWidth: "60%" },
+            { type: "line", data: vrMA5, color: "#f6bd16", width: 1.5, smooth: true },
+            { type: "line", data: vrMA20, color: "#5b8ff9", width: 1.5, smooth: true, dash: "5 5" },
+          ],
+          tipFn: (i) => {
+            const d = vrData[i] || {};
+            return `<b>${d.date || ""}</b><br/>成交额: ${(d.amount || 0).toFixed(0)} 亿<br/>MA5: ${(d.ma5 || 0).toFixed(0)} 亿<br/>MA20: ${(d.ma20 || 0).toFixed(0)} 亿<br/>量比: ${(d.ratio || 0).toFixed(2)}x<br/>信号: ${d.signal || "正常"}`;
+          },
+        }, (container) => {
+          const inst = echarts.init(container);
+          inst.setOption(withTheme({
+            tooltip: { trigger: "axis", formatter: function(params) {
+              const d = vrData[params[0].dataIndex];
+              return `<b>${d.date}</b><br/>成交额: ${(d.amount || 0).toFixed(0)} 亿<br/>MA5: ${(d.ma5 || 0).toFixed(0)} 亿<br/>MA20: ${(d.ma20 || 0).toFixed(0)} 亿<br/>量比: ${(d.ratio || 0).toFixed(2)}x<br/>信号: ${d.signal || "正常"}`;
+            }},
+            legend: { top: 0, data: ["成交额", "MA5", "MA20"] },
+            grid: { left: 55, right: 20, top: 35, bottom: 35 },
+            xAxis: { type: "category", data: vrDates },
+            yAxis: { type: "value", name: "亿元", axisLabel: { color: cssVar("--text-1"), formatter: v => (v / 10000).toFixed(1) + "万" }, nameTextStyle: { color: cssVar("--text-1") } },
+            dataZoom: dzOpts(),
+            series: [
+              { name: "成交额", type: "bar", data: vrAmount.map((v, i) => ({ value: v, itemStyle: { color: vrColors[i] } })), barWidth: "60%" },
+              { name: "MA5", type: "line", symbol: "none", smooth: true, data: vrMA5, lineStyle: { color: "#f6bd16", width: 1.5 } },
+              { name: "MA20", type: "line", symbol: "none", smooth: true, data: vrMA20, lineStyle: { color: "#5b8ff9", width: 1.5, type: "dashed" } },
+            ],
+          }));
+          charts.push(inst);
+        });
+        return d;
+      };
+      const _vrDiv = _vrBuild(colC2, 300);
       appendPlainTip(_vrDiv.parentElement, "量比>1.5为明显放量，<0.5为明显缩量");
       addCardTimeBadge(_vrDiv.parentElement, vrDates.length ? vrDates[vrDates.length - 1] : "", snap, "t0");
-      _lwSetup(_vrDiv, {
-        h: 300, pl: 55, pr: 20, pt: 35, pb: 44,
-        boundaryGap: true,
-        dataZoom: true,
-        xLabels: vrDates, xFmt: (v) => v,
-        ys: [{ name: "亿元", zeroBased: true, formatter: (v) => (v / 10000).toFixed(1) + "万" }],
-        legend: [
-          { name: "成交额", color: "#e6492e" },
-          { name: "MA5", color: "#f6bd16" },
-          { name: "MA20", color: "#5b8ff9" },
-        ],
-        series: [
-          { type: "bar", data: vrAmount, itemColor: (i, v) => vrColors[i], color: "#e6492e", barWidth: "60%" },
-          { type: "line", data: vrMA5, color: "#f6bd16", width: 1.5, smooth: true },
-          { type: "line", data: vrMA20, color: "#5b8ff9", width: 1.5, smooth: true, dash: "5 5" },
-        ],
-        tipFn: (i) => {
-          const d = vrData[i] || {};
-          return `<b>${d.date || ""}</b><br/>成交额: ${(d.amount || 0).toFixed(0)} 亿<br/>MA5: ${(d.ma5 || 0).toFixed(0)} 亿<br/>MA20: ${(d.ma20 || 0).toFixed(0)} 亿<br/>量比: ${(d.ratio || 0).toFixed(2)}x<br/>信号: ${d.signal || "正常"}`;
-        },
-      }, (container) => {
-        const inst = echarts.init(container);
-        inst.setOption(withTheme({
-          tooltip: { trigger: "axis", formatter: function(params) {
-            const d = vrData[params[0].dataIndex];
-            return `<b>${d.date}</b><br/>成交额: ${(d.amount || 0).toFixed(0)} 亿<br/>MA5: ${(d.ma5 || 0).toFixed(0)} 亿<br/>MA20: ${(d.ma20 || 0).toFixed(0)} 亿<br/>量比: ${(d.ratio || 0).toFixed(2)}x<br/>信号: ${d.signal || "正常"}`;
-          }},
-          legend: { top: 0, data: ["成交额", "MA5", "MA20"] },
-          grid: { left: 55, right: 20, top: 35, bottom: 35 },
-          xAxis: { type: "category", data: vrDates },
-          yAxis: { type: "value", name: "亿元", axisLabel: { color: cssVar("--text-1"), formatter: v => (v / 10000).toFixed(1) + "万" }, nameTextStyle: { color: cssVar("--text-1") } },
-          dataZoom: dzOpts(),
-          series: [
-            { name: "成交额", type: "bar", data: vrAmount.map((v, i) => ({ value: v, itemStyle: { color: vrColors[i] } })), barWidth: "60%" },
-            { name: "MA5", type: "line", symbol: "none", smooth: true, data: vrMA5, lineStyle: { color: "#f6bd16", width: 1.5 } },
-            { name: "MA20", type: "line", symbol: "none", smooth: true, data: vrMA20, lineStyle: { color: "#5b8ff9", width: 1.5, type: "dashed" } },
-          ],
-        }));
-        charts.push(inst);
+      // 最大化按钮: 120 日 bar+2线+dataZoom, 小屏看不全 → 全屏弹窗(2026-12-10 泛化)
+      attachMaxBtn(_vrDiv.parentElement, {
+        id: "vratio",
+        title: () => "📈 成交额与量比（近 120 日）",
+        render: (wrap) => { _vrBuild(wrap, _cardMaxChartH()); },
       });
     } else {
       renderFailCard(colC2, "📈 成交额与量比");
@@ -18803,15 +18973,15 @@ async function renderOverview() {
         { name: "净新高", data: nhlData.map(d => ({ date: d.date, value: d.nhnl_52w })), label: "净新高", unit: "家" },
       ];
       // P1 Step②(2026-08-12): 新高新低 lite-aware(双 y 2bar+线, 外观对等原 mkCard+setOption, barOffset 复刻并排)
-      const _nhlDiv = _lwCardShell("🔬 新高新低家数（52 周）" + termTip("近52周创新高/新低的股票家数，新高多=强势新低多=弱势") + latestSuffixMulti(nhlSeries), 196, null, colC1);
-      _nhlDiv.parentElement.classList.add("chart-card--no-stretch"); // 图表缩30%后容器配套缩小(ui119)
-      appendPlainTip(_nhlDiv.parentElement, "新高多于新低=市场偏强；新低多于新高=市场偏弱");
-      addCardTimeBadge(_nhlDiv.parentElement, nhlDates.length ? nhlDates[nhlDates.length - 1] : "", snap, "t0");
+      // 2026-12-10 最大化泛化: 构建提取为 _nhlBuild(host, h), 卡片与弹窗同源渲染
+      const _nhlTitle = "🔬 新高新低家数（52 周）" + termTip("近52周创新高/新低的股票家数，新高多=强势新低多=弱势") + latestSuffixMulti(nhlSeries);
       const _nhlNh = nhlData.map(d => d.nh_52w);
       const _nhlNl = nhlData.map(d => d.nl_52w);
       const _nhlNet = nhlData.map(d => d.nhnl_52w);
-      _lwSetup(_nhlDiv, {
-        h: 196, pl: 55, pr: 55, pt: 35, pb: 44,
+      const _nhlBuild = (host, h) => {
+        const d = _lwCardShell(_nhlTitle, h, null, host);
+        _lwSetup(d, {
+          h: h, pl: 55, pr: 55, pt: 35, pb: 44,
         boundaryGap: true,
         dataZoom: true,
         xLabels: nhlDates, xFmt: (v) => v,
@@ -18836,25 +19006,37 @@ async function renderOverview() {
             + "<br/>52周新低：" + (nl == null || isNaN(nl) ? "-" : nl + "家")
             + "<br/>净新高：" + (net == null || isNaN(net) ? "-" : net + "家");
         },
-      }, (container) => {
-        const inst = echarts.init(container);
-        inst.setOption(withTheme({
-          tooltip: { trigger: "axis" },
-          legend: { top: 0, data: ["52周新高", "52周新低", "净新高"] },
-          grid: { left: 55, right: 55, top: 35, bottom: 35 },
-          xAxis: { type: "category", data: nhlDates },
-          yAxis: [
-            { type: "value", name: "家数", splitLine: { show: false } },
-            { type: "value", name: "净新高" },
-          ],
-          dataZoom: dzOpts(),
-          series: [
-            { name: "52周新高", type: "bar", yAxisIndex: 0, data: nhlData.map(d => d.nh_52w), itemStyle: { color: "#e6492e" }, barWidth: "40%" },
-            { name: "52周新低", type: "bar", yAxisIndex: 0, data: nhlData.map(d => d.nl_52w), itemStyle: { color: "#2e8b57" }, barWidth: "40%" },
-            { name: "净新高", type: "line", yAxisIndex: 1, symbol: "none", smooth: true, data: nhlData.map(d => d.nhnl_52w), lineStyle: { color: "#5b8ff9", width: 1.5 } },
-          ],
-        }));
-        charts.push(inst);
+        }, (container) => {
+          const inst = echarts.init(container);
+          inst.setOption(withTheme({
+            tooltip: { trigger: "axis" },
+            legend: { top: 0, data: ["52周新高", "52周新低", "净新高"] },
+            grid: { left: 55, right: 55, top: 35, bottom: 35 },
+            xAxis: { type: "category", data: nhlDates },
+            yAxis: [
+              { type: "value", name: "家数", splitLine: { show: false } },
+              { type: "value", name: "净新高" },
+            ],
+            dataZoom: dzOpts(),
+            series: [
+              { name: "52周新高", type: "bar", yAxisIndex: 0, data: nhlData.map(d => d.nh_52w), itemStyle: { color: "#e6492e" }, barWidth: "40%" },
+              { name: "52周新低", type: "bar", yAxisIndex: 0, data: nhlData.map(d => d.nl_52w), itemStyle: { color: "#2e8b57" }, barWidth: "40%" },
+              { name: "净新高", type: "line", yAxisIndex: 1, symbol: "none", smooth: true, data: nhlData.map(d => d.nhnl_52w), lineStyle: { color: "#5b8ff9", width: 1.5 } },
+            ],
+          }));
+          charts.push(inst);
+        });
+        return d;
+      };
+      const _nhlDiv = _nhlBuild(colC1, 196);
+      _nhlDiv.parentElement.classList.add("chart-card--no-stretch"); // 图表缩30%后容器配套缩小(ui119)
+      appendPlainTip(_nhlDiv.parentElement, "新高多于新低=市场偏强；新低多于新高=市场偏弱");
+      addCardTimeBadge(_nhlDiv.parentElement, nhlDates.length ? nhlDates[nhlDates.length - 1] : "", snap, "t0");
+      // 最大化按钮: 双bar+线+dataZoom, 小屏 196px 压扁 → 全屏弹窗(2026-12-10 泛化)
+      attachMaxBtn(_nhlDiv.parentElement, {
+        id: "nhl",
+        title: () => "🔬 新高新低家数（52 周）",
+        render: (wrap) => { _nhlBuild(wrap, _cardMaxChartH()); },
       });
       // 最新日的指数级详情（8 个指数是否创 52周/20日新高新低）
       const latest = nhlData[nhlData.length - 1];
@@ -18872,6 +19054,12 @@ async function renderOverview() {
         detCard.innerHTML = detHtml;
         colC2.appendChild(detCard);
         addCardTimeBadge(detCard, latest.date, snap, "t0");
+        // 最大化按钮: 8 指数明细表, 小屏行多看不全 → 全屏弹窗(2026-12-10 泛化, 卡片/弹窗同源 detHtml)
+        attachMaxBtn(detCard, {
+          id: "nhldet",
+          title: () => "🔍 指数新高新低明细",
+          render: (wrap) => { wrap.innerHTML = detHtml; },
+        });
       }
     }
   } catch (e) { /* new_high_low 失败不影响主流程，静默降级 */ }
@@ -18882,14 +19070,25 @@ async function renderOverview() {
   // 放在 Promise.allSettled(ADLine/新高新低)之后调用, 确保占位卡 append 为 colB1 第5位(市场宽度->跨市场->ADLine->新高新低->基金仓位)
   // ui121(2026-07-20): 与大盘位置感互换, 基金仓位移到右列 colB2(均线排列->基金仓位->成交额->新高新低明细), 大盘位置感移到左列 colB1
   // 移动端单列顺序: 综合情绪分(第1ov-2col) -> 冰点/买卖点/汪汪队 -> 市场宽度/跨市场/均线/基金仓位/ADLine/成交额/新高新低/明细/位置感
+  // 2026-12-10 最大化泛化: 基金仓位信号卡(异步函数内部挂按钮, 见 _renderPublicFundHomeCard 头部注释)
   _renderPublicFundHomeCard(colB2, r, snap);
 
   // ---- 5. 申万行业涨跌幅热力图 ----
   if (r.industry_heatmap && r.industry_heatmap.length) {
     const hmDates = r.industry_heatmap.map(h => h.last_date).filter(Boolean).sort();
     const hmSuffix = hmDates.length ? `<span class="chart-latest"> · ${fmtDate(hmDates[hmDates.length - 1])}</span>` : "";
-    const hmChart = renderIndustryHeatmap(r.industry_heatmap, "申万一级行业涨跌幅热力图（近 1 日 / 近 5 日）" + hmSuffix);
-    if (hmChart) addCardTimeBadge(hmChart.getDom().parentElement, hmDates.length ? hmDates[hmDates.length - 1] : "", snap, "t1", "industry");
+    const _hmTitle = "申万一级行业涨跌幅热力图（近 1 日 / 近 5 日）" + hmSuffix;
+    const hmChart = renderIndustryHeatmap(r.industry_heatmap, _hmTitle);
+    if (hmChart) {
+      addCardTimeBadge(hmChart.getDom().parentElement, hmDates.length ? hmDates[hmDates.length - 1] : "", snap, "t1", "industry");
+      // 最大化按钮: 31 行热力图卡内滚动, 小屏看不全 → 全屏弹窗(2026-12-10 泛化, 卡片/弹窗同源渲染函数)
+      // 注: 热力图卡角标在底部(.hm-badge-bottom), 右上角无角标, 与最大化按钮零避让冲突
+      attachMaxBtn(hmChart.getDom().parentElement, {
+        id: "swheatmap",
+        title: () => "申万一级行业涨跌幅热力图",
+        render: (wrap) => { renderIndustryHeatmap(r.industry_heatmap, _hmTitle, wrap, _cardMaxChartH()); },
+      });
+    }
   } else {
     const ph = document.createElement("div");
     ph.className = "chart-card placeholder";
@@ -24218,7 +24417,9 @@ async function renderPublicFund(container) {
 //   K2 4 维共振: 北向 + 两融 + 主力(产业资本代理) + 基金持仓(第4维), 4 维同向看多/看空才标共振
 // 滞后性: 基金数据季报披露滞后15天, 文案带「数据滞后」提示
 // 点击角标/标题跳转 sentiment/public-fund 二级 tab
-async function _renderPublicFundHomeCard(host, r, snap) {
+// opts.noJump(2026-12-10 最大化泛化): 最大化弹窗内重渲时跳过整卡点击跳转 tab(弹窗场景点击不该切页),
+// 4维共振/信号灯弹窗与角标等内部交互保持不变。返回 card 元素供调用方挂最大化按钮。
+async function _renderPublicFundHomeCard(host, r, snap, opts) {
   const card = document.createElement("div");
   card.className = "chart-card pf-home-card";
   card.innerHTML = '<h3>🏦 基金仓位信号 <span class="pf-home-loading">加载中…</span></h3>';
@@ -24489,18 +24690,29 @@ async function _renderPublicFundHomeCard(host, r, snap) {
   });
 
   // 点击整卡跳转 sentiment/public-fund 二级 tab(4维共振/信号灯已 stopPropagation 不触发此 handler)
-  card.addEventListener("click", (e) => {
-    // 点击 termTip ❓ / 4维共振 / 信号灯 不跳转(已 stopPropagation 兜底)
-    if (e.target.closest(".term-tip")) return;
-    state.tab = "sentiment";
-    state.subtab = "public-fund";
-    document.querySelectorAll("button[data-tab]").forEach((x) => x.classList.remove("active"));
-    const btn = document.querySelector('button[data-tab="sentiment"]');
-    if (btn) btn.classList.add("active");
-    updateH5Topbar();
-    _setTabHash(state.tab);
-    renderTab();
-  });
+  // noJump(最大化弹窗内重渲): 跳过跳转——弹窗内点击不该切页, 内部交互(共振/信号灯弹窗)不受影响
+  if (!opts || !opts.noJump) {
+    card.addEventListener("click", (e) => {
+      // 点击 termTip ❓ / 4维共振 / 信号灯 不跳转(已 stopPropagation 兜底)
+      if (e.target.closest(".term-tip")) return;
+      state.tab = "sentiment";
+      state.subtab = "public-fund";
+      document.querySelectorAll("button[data-tab]").forEach((x) => x.classList.remove("active"));
+      const btn = document.querySelector('button[data-tab="sentiment"]');
+      if (btn) btn.classList.add("active");
+      updateH5Topbar();
+      _setTabHash(state.tab);
+      renderTab();
+    });
+    // 2026-12-10 最大化泛化: 最大化按钮(须在 24640 行 card.innerHTML 覆写之后挂, 否则按钮被抹掉;
+    // 异步函数收尾挂, 数据就绪后才有意义; 弹窗重渲时 noJump 不再嵌套按钮)
+    attachMaxBtn(card, {
+      id: "pfhome",
+      title: () => "🏦 基金仓位信号",
+      render: (wrap) => { _renderPublicFundHomeCard(wrap, r, snap, { noJump: true }); },
+    });
+  }
+  return card;
 }
 
 // 任务10(2026-07-20): 首页基金卡弹窗(4维共振/信号灯详情, 不跳转公募基金页, 复用 rule-modal 框架)
@@ -24521,6 +24733,9 @@ function _openPfHomeModal(title, contentHtml) {
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
   }
   modal.classList.remove("hidden");
+  // 2026-12-10 最大化泛化举一反三: 从基金仓位最大化弹窗内点共振/信号灯时, 本弹窗移到 body 末尾置顶
+  // (后开者在上, 同 openSignalChartModal C01b 修法), 不被 cardMaxModal 盖住。
+  document.body.appendChild(modal);
   document.body.style.overflow = "hidden";
 }
 
@@ -25644,15 +25859,16 @@ function renderFuturesSection(data, snap, container, accTrend, accConclusion) {
 // 申万一级 31 个行业：折线网格（mini 折线 + E1 买卖点 markPoint）+ 涨跌幅热力图（近 1 日/近 5 日）。
 // industry.json 一次性返回 indices（ohlc+signals）+ heatmap（pct_1d/pct_5d）。
 // BUG-E：热力图加近1日/近5日/全部切换按钮（嵌在卡片标题右侧），数据已有 pct_1d/pct_5d 只加 UI 切换。
-function renderIndustryHeatmap(heatmap, title, containerOverride) {
+function renderIndustryHeatmap(heatmap, title, containerOverride, height) {
   if (!heatmap || !heatmap.length) return null;
   // BUG-E：自建卡片（含切换按钮在标题右侧），不复用 mkCard（其标题不支持嵌入控件）
+  // height(2026-12-10 最大化泛化): 可选图表高度, 缺省 280(卡片原值不变, §23.7); 弹窗内传更大高度。
   const ctn = containerOverride || content;
   const div = document.createElement("div");
   div.className = "chart-card hm-badge-bottom";
   const toggleBtns = [["1d", "近1日"], ["5d", "近5日"], ["all", "全部"]]
     .map(([k, label]) => `<button type="button" data-hr="${k}">${label}</button>`).join("");
-  div.innerHTML = `<h3 class="with-toggle"><span>${title || "申万一级行业涨跌幅热力图"}</span><span class="heatmap-toggle">${toggleBtns}</span></h3><div class="chart" style="height:280px"></div>`;
+  div.innerHTML = `<h3 class="with-toggle"><span>${title || "申万一级行业涨跌幅热力图"}</span><span class="heatmap-toggle">${toggleBtns}</span></h3><div class="chart" style="height:${height || 280}px"></div>`;
   ctn.appendChild(div);
   const toggleBtnsEl = div.querySelector(".heatmap-toggle");
   // P1 Step②(2026-08-12): 热力图 lite-aware(_lwHeatmapSetup, 外观对等原 heatmap+visualMap+切换)
