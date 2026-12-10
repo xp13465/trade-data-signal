@@ -363,5 +363,8 @@
   ],
   "20261210-a681": [
     "fix(home): \u8fd4\u5de5 F1\u2014\u2014sig-card h3 padding-right \u6269\u5230\u89d2\u6807\u8ba9\u4f4d\u8fb9\u754c(185/192px), \u89d2\u6807\u4e0d\u518d\u538b\u6807\u9898\u6587\u5b57\u4e0e\u7a97\u53e3\u5207\u6362\u6309\u94ae\u7ec4"
+  ],
+  "20261210-a682": [
+    "fix(home): \u4fe1\u53f7\u683c\u8d70\u52bf\u56fe\u5f39\u7a97\u8865 echarts \u6309\u9700\u52a0\u8f7d(\u4fee\u300cecharts is not defined\u300d)"
   ]
 }

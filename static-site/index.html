@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <!-- #327 BUILD_ID 收敛（2026-10-31）: content 与 ?v= 串 / sw.js CACHE_VERSION / __build.json 同源同值
        （bump_asset_version.py 同步写入; inline-init.js 启动后比对 __build.json, 不一致+空闲+探活就绪 → reload） -->
-  <meta name="build-id" content="20261210-a681">
+  <meta name="build-id" content="20261210-a682">
   <meta name="theme-color" content="#d4af37">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black">
@@ -163,10 +163,10 @@
   })();
   </script>
   <script>__tdsAsset.css('style.min.css');</script>
-  <noscript><link rel="stylesheet" href="./style.min.css?v=20261210-a681"></noscript>
+  <noscript><link rel="stylesheet" href="./style.min.css?v=20261210-a682"></noscript>
   <!-- lab.min.css 懒加载：首屏不用 lab- 类（仅 trade_sim 弹窗动态注入 .lab-win-bar 等 5 个类），改 preload 异步加载省首屏阻塞 -->
   <script>__tdsAsset.css('lab.min.css');</script>
-  <noscript><link rel="stylesheet" href="./lab.min.css?v=20261210-a681"></noscript>
+  <noscript><link rel="stylesheet" href="./lab.min.css?v=20261210-a682"></noscript>
 <!-- 防闪烁：CSS 加载后、body 渲染前读 localStorage 提前设 data-theme -->
 <script>
 (function(){
@@ -421,9 +421,9 @@
   <script>__tdsAsset.js('i18n.js');</script>
   <script>__tdsAsset.js('app.min.js');</script>
   <!-- B5: lab.min.js 不再预加载，切到 lab tab/#lab 直链时由 app.js dynamic 注入 -->
-<meta name="lab-asset-url" content="./lab.min.js?v=20261210-a681">
+<meta name="lab-asset-url" content="./lab.min.js?v=20261210-a682">
   <!-- P2-5/P2-1: echarts.min.js 不再预加载；market/sentiment/fund/lab 各自按需加载，overview 默认轻量 SVG 不加载 -->
-  <meta name="echarts-asset-url" content="./vendor/echarts.min.js?v=20261210-a681">
+  <meta name="echarts-asset-url" content="./vendor/echarts.min.js?v=20261210-a682">
 <!-- zz.bdstatic 百度站长已移到 inline-init.js（defer 统一外部化） -->
 <!-- A6 PWA: 注册 service worker, 移动端可安装+离线缓存关键资源
      策略: App Shell CacheFirst + 数据 JSON SWR(3min) + intraday NetworkFirst + 第三方不缓存
@@ -511,7 +511,7 @@
         return;
       }
       // 已有 SW 接管: 探活 app.min.js 是否当前可达(sw.js cacheFirst 会从新缓存/网络供应)
-      fetch('./app.min.js?v=20261210-a681', { method: 'HEAD', cache: 'no-store' })
+      fetch('./app.min.js?v=20261210-a682', { method: 'HEAD', cache: 'no-store' })
         .then(function (res) {
           if (res && res.ok) {
             // 核心 JS 可达 → SW cacheFirst 能正确供应渲染资源 → 安全 reload
@@ -540,7 +540,7 @@
       var tries = 0;
       _swPrepareRetry = setInterval(function () {
         tries++;
-        fetch('./app.min.js?v=20261210-a681', { method: 'HEAD', cache: 'no-store' })
+        fetch('./app.min.js?v=20261210-a682', { method: 'HEAD', cache: 'no-store' })
           .then(function (res) {
             if (res && res.ok) {
               clearInterval(_swPrepareRetry);
