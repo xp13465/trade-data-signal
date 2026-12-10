@@ -24406,14 +24406,6 @@ async function _renderPublicFundHomeCard(host, r, snap, opts) {
   card.className = "chart-card pf-home-card";
   card.innerHTML = '<h3>🏦 基金仓位信号 <span class="pf-home-loading">加载中…</span></h3>';
   host.appendChild(card);
-  // 2026-12-10 最大化泛化: 最大化按钮(异步函数内挂, 卡片本体同步创建先占位; 弹窗重渲时 noJump 不再嵌套按钮)
-  if (!opts || !opts.noJump) {
-    attachMaxBtn(card, {
-      id: "pfhome",
-      title: () => "🏦 基金仓位信号",
-      render: (wrap) => { _renderPublicFundHomeCard(wrap, r, snap, { noJump: true }); },
-    });
-  }
 
   let summary;
   try {
@@ -24693,6 +24685,13 @@ async function _renderPublicFundHomeCard(host, r, snap, opts) {
       updateH5Topbar();
       _setTabHash(state.tab);
       renderTab();
+    });
+    // 2026-12-10 最大化泛化: 最大化按钮(须在 24640 行 card.innerHTML 覆写之后挂, 否则按钮被抹掉;
+    // 异步函数收尾挂, 数据就绪后才有意义; 弹窗重渲时 noJump 不再嵌套按钮)
+    attachMaxBtn(card, {
+      id: "pfhome",
+      title: () => "🏦 基金仓位信号",
+      render: (wrap) => { _renderPublicFundHomeCard(wrap, r, snap, { noJump: true }); },
     });
   }
   return card;

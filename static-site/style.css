@@ -2270,6 +2270,9 @@ main { padding: 16px 24px; }
    全部 :not(.sig-card) 排除——sig 卡由上方 sig 专属规则样式(其 h3 让位/按钮尺寸被 badge 分支独立调优
    至 185/192px 系, 不被通用 42px 覆盖, 两套规则互不串扰)。 */
 .chart-card.has-max:not(.sig-card) h3 { padding-right: 42px; }
+/* 带标题右侧切换按钮的热力图卡(h3 flex space-between, 切换组贴右): 让位需覆盖按钮全宽
+   (right10 + 宽34 = 44px)再留 4px 呼吸位, 42px 会贴上切换组, 单独放宽到 48px */
+.chart-card.has-max:not(.sig-card) h3.with-toggle { padding-right: 48px; }
 .chart-card:not(.sig-card) .card-max-btn {
   position: absolute;
   top: 7px;
