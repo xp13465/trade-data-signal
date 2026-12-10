@@ -3206,7 +3206,9 @@ function _openMa3FilterNoteModal() {
     modal.className = "rule-modal hidden";
     document.body.appendChild(modal);
   }
-  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  // F-5(2026-12-11 二轮扩改): close 条件化恢复——复刻卡内点 ⓘ 打开本弹窗时, body 的 overflow 锁属
+  // cardMax, 旧版无条件清空会让 cardMax 背景跟着滚动; 经共享助手只在无可见 .rule-modal 时才清。
+  const _close = () => { modal.classList.add("hidden"); _restoreBodyScrollAfterRuleModal(); };
   modal.innerHTML =
     '<div class="rule-modal-overlay"></div>' +
     '<div class="rule-modal-body"><div class="rule-modal-header"><h3>💡 MA3连3日降亏筛选 · 完整公示</h3><button class="rule-modal-close" aria-label="关闭">&times;</button></div>' +
@@ -3216,9 +3218,11 @@ function _openMa3FilterNoteModal() {
   modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
   modal.querySelector(".rule-modal-close").addEventListener("click", _close);
   if (isFirst) {
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    // F-1(2026-12-11 二轮扩改): Esc 经共享助手只关最上层可见弹窗, 消除与 cardMax 的混叠双关
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _close, e); });
   }
   modal.classList.remove("hidden");
+  document.body.appendChild(modal);  // F-2(2026-12-11 二轮扩改): 懒创建单例二次打开移到 body 末尾置顶, 防被后开的 cardMax 盖死(点了没反应)
   document.body.style.overflow = "hidden";
 }
 // click 委托: [data-ma3-note] 弹完整公示(capture 先于 term-pop 移动端 pop click, stopPropagation 防双弹)
@@ -8040,8 +8044,10 @@ function _renderCardMaxBody(id, modal) {
 // .rule-modal 家族 z-index 同为 110(style.css), 叠层纯靠 DOM 顺序(body 末尾者在上)。以下共享助手供
 // cardMaxModal / 走势图弹窗 / 二级明细弹窗(日期明细/汪汪队明细/基金仓位明细/冰点公示)的开关键路共用。
 // 2026-12-11 返修(F-1/F-2): 复刻卡内可点开的 sigRefHelpModal(推荐方法)/simBacktestModal(模拟回测)同款接入;
-// 其余 .rule-modal 同模式成员(ma3FilterNote/overfitMa3Note/signalHelp/strategyHelp/overfitHelp)入口不在
-// cardMax 复刻卡内, 无法与 cardMax 同屏叠加(混叠双关不可达), 保持原样不扩改。
+// 2026-12-11 二轮扩改(复审实锤可达): ma3FilterNoteModal(复刻卡内 _sigSwitchHtml 的 ⓘ data-ma3-note)与
+// signalHelpModal(复刻卡内 _sigCardTitle 的 ❓ data-signal-help)亦同款接入。其余同模式成员
+// (overfitMa3Note/strategyHelp/overfitHelp)入口不在 cardMax 复刻卡渲染链内(overfit 卡未接 attachMaxBtn,
+// 复刻卡全集无 [data-strategy-help]/[data-overfit-ma3-note]/[data-overfit-help]), 混叠双关不可达, 保持原样。
 // D2(Esc 双关): 原 document 级 Esc 监听各自只判「自己可见」, 走势图叠在 cardMax 上时一次 Esc 两层全关;
 //   改为只关当前最上层可见弹窗, 叠在下层的等下一次 Esc。同一 keydown 事件对象打标, 与监听注册顺序无关,
 //   一次按键至多关一层(五个家族弹窗共用一个标记, 行为一致)。
@@ -8522,13 +8528,17 @@ async function _openSignalHelpModal() {
     document.body.appendChild(modal);
   }
   modal.innerHTML = _signalHelpModalHTML(aggStats);  // 每次重新渲染（含最新统计数据）
-  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  // F-5(2026-12-11 二轮扩改): close 条件化恢复——复刻卡内点 ❓ 打开本弹窗时, body 的 overflow 锁属
+  // cardMax, 旧版无条件清空会让 cardMax 背景跟着滚动; 经共享助手只在无可见 .rule-modal 时才清。
+  const _close = () => { modal.classList.add("hidden"); _restoreBodyScrollAfterRuleModal(); };
   modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
   modal.querySelector(".rule-modal-close").addEventListener("click", _close);
   if (isFirst) {
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    // F-1(2026-12-11 二轮扩改): Esc 经共享助手只关最上层可见弹窗, 消除与 cardMax 的混叠双关
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _close, e); });
   }
   modal.classList.remove("hidden");
+  document.body.appendChild(modal);  // F-2(2026-12-11 二轮扩改): 懒创建单例二次打开移到 body 末尾置顶, 防被后开的 cardMax 盖死(点了没反应)
   document.body.style.overflow = "hidden";
 }
 // click 委托：[data-signal-help] 弹窗（capture 先于 termTip 移动端 pop click，stopPropagation 防双弹）
