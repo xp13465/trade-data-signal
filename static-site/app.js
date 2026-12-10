@@ -11733,6 +11733,21 @@ async function openSignalChartModal(indexId, signal, date, freezeVal, period = "
   _signalModalCharts.forEach((c) => c && c.dispose());
   _signalModalCharts = [];
   renderLoadingState(body);
+  // 修 bug(2026-12-10, 11-30 P2-1 首页轻量化遗留缺口): overview 轻量模式首屏零 echarts, 本弹窗链路
+  // 常规指数分支 indexChart → mkCard 建卡即 echarts.init, 全程无人 loadEcharts → 点信号格报
+  // 「加载失败:echarts is not defined」(线上主站实测, 证据 /tmp/techref-recheck-20261210.md 附带发现段)。
+  // 修法=与各 tab render 入口(renderMarket 等)同款按需加载: 入口即启动下载(与下方数据 fetch 并行),
+  // 渲染图表前 await(见 body.innerHTML="" 前)。loadEcharts 幂等(已加载立即 resolve), 失败重置内部
+  // promise 供重试按钮重新拉取。.catch(()=>{}) 只注册 handler 防「先于 await 抛错时未处理的 rejection」,
+  // 不吞真错误——真正失败仍在下方 await 处抛出, 走既有 catch → renderErrorState(错误文案+重试按钮)。
+  // 需要 echarts 的只有两条路: ①常规指数(else 分支 indexChart 恒用 echarts, 非 lite-aware);
+  // ②非轻量模式(g./s. 值型 valueChartWithSignals 回退 mkCard 路径)。值型+轻量模式走轻量 SVG
+  // (valueChartWithSignals L10108 起 lite-aware, _lwCardShell+_lwSetup), 零 echarts 不触发下载
+  // (保持 P2-1「首屏/轻量路径零 echarts」语义, 避免点恐贪等值型格白等 1MB echarts 下载)。
+  const _isValueType = indexId.startsWith("g.") || indexId.startsWith("s.");
+  const _needsEch = !_isValueType || !siteCfg("charts.lightweight", true);
+  const _echReady = _needsEch ? loadEcharts() : null;
+  if (_echReady) _echReady.catch(() => {});
   const name = idxName || indexIdToName(indexId);
   const _sigIdxCode = idxCode || indexIdToCode(indexId);
   const isFreeze = signal === "freeze";
@@ -11828,6 +11843,9 @@ async function openSignalChartModal(indexId, signal, date, freezeVal, period = "
       const freezePts = chartData.filter((d) => (d.value != null && (d.is_freeze === 1 || d.value <= 20))).map((d) => ({ date: d.date, signal: "freeze", value: d.value }));
       sigs = [...sigs, ...freezePts];
     }
+    // echarts 就绪前保持 loading 态(白屏防护, 见函数入口注释); 加载失败在此抛出走下方 catch → 错误文案+重试。
+    // 值型+轻量模式(_needsEch=false)不等不拉, 直接轻量 SVG 渲染, 与既有生产行为一致。
+    if (_needsEch) await _echReady;
     body.innerHTML = "";
     // 信号弹窗定位路径(2026-08-04)：复用 hoverpop 同款 .term-pop-locate + document 级 click 委托
     // 告知用户指数完整数据在哪个 tab，点击切 tab + 滚动高亮卡片（hoverpop 里那份保留不动）
