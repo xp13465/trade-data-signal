@@ -2242,7 +2242,8 @@ main { padding: 16px 24px; }
    (同特异性 0-1-0, 后者覆盖 width/max-height, 与 .update-rules-modal 同款覆盖位)。 */
 .sig-max-modal-body { width: 96vw; max-width: 1440px; height: 92vh; max-height: 92vh; }
 .sig-max-content { overflow: auto; padding: 14px 16px; font-size: 13px; }
-.sig-max-modal .signal-grid { max-height: none; }  /* 弹窗内不设 300px 限高, 整体由 .sig-max-content 滚动 */
+#sigMaxModal .signal-grid { max-height: none; }  /* 弹窗内不设 300px 限高(L894 .signal-grid 300px), 整体由 .sig-max-content 滚动;
+   ⚠ 必须 ID 选择器: 弹窗元素 class 为 rule-modal(id=sigMaxModal), 无 sig-max-modal class, 原类选择器永不匹配(2026-12-10 修阻断②) */
 @media (max-width: 640px) {
   /* 移动端占满视口: fixed inset 0 直接贴满弹窗容器, 不受 vw/vh 滚动条口径影响。
      ⚠ 必须 ID 选择器 + !important: L4172 全局移动端规则 .rule-modal-body{width:94vw !important} 会抢,

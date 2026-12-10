@@ -11744,6 +11744,13 @@ async function openSignalChartModal(indexId, signal, date, freezeVal, period = "
   const _idxCodeTag = _sigIdxCode ? ` <span class="idx-code-tag" title="${idxCodeTooltip(indexId, _sigIdxCode)}">${_sigIdxCode}</span>` : "";
   titleEl.innerHTML = `${_esc(name)}${_idxCodeTag} · ${_esc(sigLabel)} · ${fmtDate(date)}`;
   modal.classList.remove("hidden");
+  // 2026-12-10 修阻断①(reviewer 报告 C01b): 所有 .rule-modal 同 z-index:110, 叠加顺序纯靠 DOM 顺序
+  // (后 append 者在上)。#signalChartModal 懒创建后永久留存(close 只加 hidden 不 remove), 若先于
+  // #sigMaxModal 创建, 再从最大化弹窗内点格子时它只移除 hidden, DOM 位置不动仍被盖住
+  // (实测 elementFromPoint 顶层=sigMaxModal, 走势图"点击无反应")。修法=每次打开时把自身移到 body
+  // 末尾 = 打开者置顶, 与站点既有嵌套弹窗"后开者在上"范式一致。appendChild 对已挂载节点是移动,
+  // 节点级事件监听随节点保留; .rule-modal 为 fixed inset:0, 不依赖父容器定位, 移动无布局影响。
+  document.body.appendChild(modal);
   document.body.style.overflow = "hidden";
   modal._ctx = { indexId, signal, date, freezeVal, idxName, idxCode };
   try {
