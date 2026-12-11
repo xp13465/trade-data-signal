@@ -142,7 +142,11 @@ def check_fill(con: sqlite3.Connection, f: sqlite3.Row,
                 detail="etf_daily 库不可用, 无法核对 close_settle 收盘依据(只读对账降级)")
         else:
             etf_close = _load_etf_daily_close(etf_con, f["etf_code"], f["fill_date"])
-            if etf_close is None:
+            if f["price_raw"] is None:
+                # 防 float(None) 崩溃(settle 落账价恒非空, NULL=账本坏行; R5 同款告警在后面)
+                add("settle_close_recheck", "FAIL",
+                    detail="close_settle 行 price_raw 缺失, 无法对账")
+            elif etf_close is None:
                 # 引擎缺 close 不落账(settle no_etf_daily_close 直接 fill_failed),
                 # 确认行却在 etf_daily 查无该日 close = 与落账源矛盾。
                 add("settle_close_recheck", "FAIL",
