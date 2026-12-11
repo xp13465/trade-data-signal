@@ -702,6 +702,35 @@ def test_feasibility_close_settle_recheck_uses_etf_daily_close(tmp_path):
     warns3 = [i for i in out3["issues"] if i["rule"] == "settle_close_recheck"]
     assert len(warns3) == 2 and all(i["level"] == "WARN" for i in warns3), warns3
     assert not [i for i in out3["issues"] if i["level"] == "FAIL"], out3
+    # ④ 复审 D-1: --etf-db 指向「存在但无效」的文件(空文件/非 sqlite 垃圾字节/
+    #    无 etf_daily 表的 sqlite 库)—— sqlite connect 懒打开防不住 connect-try,
+    #    必须降 WARN 不裸崩(与缺文件同语义)
+    empty = tmp_path / "empty.db"
+    empty.write_bytes(b"")
+    garbage = tmp_path / "garbage.db"
+    garbage.write_bytes(b"not a sqlite file" * 8)
+    notable = tmp_path / "notable.db"
+    nc = sqlite3.connect(notable)
+    nc.execute("CREATE TABLE other (x)")
+    nc.commit()
+    nc.close()
+    for bad in (empty, garbage, notable):
+        rcb, outb = _run(["--etf-db", str(bad)])
+        assert rcb == 0, (bad.name, outb)  # 降级不崩: 退出码 0(无 FAIL)
+        assert not [i for i in outb["issues"] if i["level"] == "FAIL"], (bad.name, outb)
+        wb = [i for i in outb["issues"] if i["rule"] == "settle_close_recheck"]
+        assert len(wb) == 2 and all(i["level"] == "WARN" for i in wb), (bad.name, wb)
+    # ⑤ 复审 D-3: etf_daily 表在但无该 (code, date) 行 → FAIL「与落账源矛盾」
+    emptable = tmp_path / "emptable.db"
+    ec = sqlite3.connect(emptable)
+    ec.execute("CREATE TABLE etf_daily (etf_code TEXT, date TEXT, open REAL,"
+               " close REAL, accum_nav REAL, etf_name TEXT)")
+    ec.commit()
+    ec.close()
+    rce, oute = _run(["--etf-db", str(emptable)])
+    assert rce == 1, oute
+    fails5 = [i for i in oute["issues"] if i["level"] == "FAIL"]
+    assert len(fails5) == 2 and all(i["rule"] == "settle_close_recheck" for i in fails5), fails5
 
 
 # ---------------------------------------------------------------- ⑧ datalen 回看窗口(F4)

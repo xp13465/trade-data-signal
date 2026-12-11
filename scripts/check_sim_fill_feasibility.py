@@ -17,7 +17,7 @@ docs/auto-trade/execution-semantics-contract.md)。
                              sim_trade_trigger settle 落账 px=etf_bar()['close'],
                              price_time=15:00/bar_time=NULL)机检基准=落账基准:
                              用 etf_daily 同源 close 复核 price_raw; 不一致 FAIL,
-                             etf_daily 库不可用 WARN(只读对账降级, 不冒充)。
+                             etf_daily 库不可用(缺文件/损坏/无表)WARN 降级不冒充。
                              [2026-12-11 审计 G1 假 FAIL 修复: 旧版对 close_settle 行
                              统一拿 order 级 14:55 bar 核 15:00 收盘价, 12-07 159213
                              0.989 vs bar [0.990,0.992] 假 FAIL —— 每个「日收盘突破
@@ -78,6 +78,27 @@ def _load_etf_daily_close(con: sqlite3.Connection, code: str, date: str) -> floa
     if row is None or row[0] is None:
         return None
     return float(row[0])
+
+
+def _open_etf_db_readonly(path: Path) -> sqlite3.Connection | None:
+    """只读打开 etf_daily 库并 ping 表存在; 无效 → None(=不可用, R2b 降 WARN)。
+
+    sqlite3.connect(uri mode=ro) 是懒打开: 损坏文件/非 sqlite 文件要到首条查询才抛
+    DatabaseError, connect-try 防不住(2026-12-11 复审 D-1 复现: --etf-db 手滑传
+    sim_trade.db → no such table: etf_daily 裸崩)。因此在打开处用一条真实查询
+    (sqlite_master 表存在性)强制读文件头, 把「文件在但库无效」(空文件/垃圾字节/
+    无 etf_daily 表)全部收敛到 None 降级路径, 与缺文件同语义(库不可用 WARN)。
+    """
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        row = con.execute("SELECT count(*) FROM sqlite_master WHERE type='table'"
+                          " AND name='etf_daily'").fetchone()
+        if row is None or not row[0]:
+            con.close()
+            return None
+        return con
+    except sqlite3.Error:
+        return None
 
 
 def _load_bars_from_events(con: sqlite3.Connection, order_id: str) -> list:
@@ -149,9 +170,16 @@ def check_fill(con: sqlite3.Connection, f: sqlite3.Row,
             elif etf_close is None:
                 # 引擎缺 close 不落账(settle no_etf_daily_close 直接 fill_failed),
                 # 确认行却在 etf_daily 查无该日 close = 与落账源矛盾。
-                add("settle_close_recheck", "FAIL",
-                    detail="etf_daily 无该 (etf_code, fill_date) close —— 引擎缺 close "
-                           "不落账, 此行与落账源矛盾")
+                # 孤儿 fill(order 缺失 → etf_code NULL)真实原因是 order 缺失, 如实标注
+                # (2026-12-11 复审 D-2: 旧文案误导成 etf_daily 缺数据)。
+                if f["etf_code"] is None:
+                    add("settle_close_recheck", "FAIL",
+                        detail="order 缺失致 etf_code 为 NULL(孤儿 close_settle fill), "
+                               "无法定位落账源对账")
+                else:
+                    add("settle_close_recheck", "FAIL",
+                        detail="etf_daily 无该 (etf_code, fill_date) close —— 引擎缺 "
+                               "close 不落账, 此行与落账源矛盾")
             elif abs(float(f["price_raw"]) - etf_close) > CLOSE_SETTLE_TOL:
                 add("settle_close_recheck", "FAIL", price_raw=f["price_raw"],
                     etf_close=etf_close,
@@ -238,13 +266,11 @@ def main(argv=None) -> int:
         return 2
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
-    etf_con: sqlite3.Connection | None = None
     etf_path = Path(args.etf_db)
+    # 缺文件与无效库(损坏/非 sqlite/无 etf_daily 表)同语义 → None → R2b 降 WARN(D-1)
+    etf_con: sqlite3.Connection | None = None
     if etf_path.exists():
-        try:
-            etf_con = sqlite3.connect(f"file:{etf_path}?mode=ro", uri=True)
-        except sqlite3.Error:
-            etf_con = None
+        etf_con = _open_etf_db_readonly(etf_path)
     try:
         sql = ("SELECT f.*, o.etf_code FROM sim_trade_fill f "
                "LEFT JOIN sim_trade_order o ON o.order_id=f.order_id")
