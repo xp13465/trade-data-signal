@@ -83,8 +83,8 @@
 # 1) 撮合引擎+契约单测(159103 真实 fixture 三模式/负例 09:50@0.600 判 FAIL)
 python3 -m pytest -q scripts/tests/test_sim_exec_fidelity_20261205.py
 
-# 2) 账本可行性机检(只读对账; FAIL 非零退出)
-python3 scripts/check_sim_fill_feasibility.py --db data/sim_trade.db --since 20261201
+# 2) 账本可行性机检(只读对账; FAIL 非零退出; --etf-db 供 R2b close_settle 同源复核, 缺省同 sim_trade_trigger)
+python3 scripts/check_sim_fill_feasibility.py --db data/sim_trade.db --etf-db data/etf_national_team.db --since 20261201
 
 # 3) 三模式端到端冒烟(159103 真实 bar, /tmp)
 python3 /tmp/smoke_sim_exec.py
