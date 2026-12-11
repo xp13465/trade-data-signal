@@ -897,10 +897,13 @@ main { padding: 16px 24px; }
 .signal-grid::-webkit-scrollbar-track { background: transparent; }
 /* 近期技术分析参考点卡片「最大化」按钮 + 全屏弹窗(2026-12-10, 用户需求: 小屏看不全 → 弹窗全屏查看完整内容) */
 /* 按钮absolute右上角浮于卡片(不占布局, 与 .card-time-badge 右下角同为absolute贴纸模式); h3 右侧留位防标题文字压按钮 */
-/* padding-right 42px(旧)只给最大化按钮(right10+宽34)留位; 角标让位右锚 50px 后侵入标题行,
-   须扩到「让位右锚+角标最长文案宽」=50+130(⏳待更新态实测)+gap5≈185px, 否则角标压 h3 行内容
-   (标题文字/窗口切换按钮组, 返工 F1)。h3 本身 flex-wrap(1158行), 宽度不够窗口按钮组自动换行=设计内行为。 */
-.sig-card h3 { padding-right: 185px; }
+/* 桌面按钮按需出现(2026-12-11 用户拍板方案A「最大化按钮需要hover/click才能出现」): hover 能力设备
+   默认只有角标(见文件尾 @media(hover:hover) 按需出现块), padding-right 只给「角标默认右角锚位」留位:
+   8(右锚)+130.2(⏳待更新态实测最长)+边距7≈145px; 按钮出现态(卡片 hover/键盘聚焦)角标左滑到右锚50,
+   属瞬态浮层——按钮+角标短暂浮于标题行右上, 不为瞬态态扩 padding(padding 是常量, 不因 hover 变化,
+   标题不因 hover 换行; 瞬态期角标最长 [50,180.2] 可能与窗口按钮组末尾重叠=方案A接受的取舍,
+   见 docs 报告)。h3 本身 flex-wrap(1158行), 宽度不够窗口按钮组自动换行=设计内行为。 */
+.sig-card h3 { padding-right: 145px; }
 .sig-card .sig-max-btn {
   position: absolute;
   top: 7px;
@@ -921,13 +924,15 @@ main { padding: 16px 24px; }
   cursor: pointer;
 }
 .sig-card .sig-max-btn:hover { color: var(--text-1); border-color: var(--border-strong); }
-/* 修重叠(2026-12-10 用户反馈"最大化按钮和右上角角标叠起来"): 按钮占卡片最右上, t0 时效角标
-   (📍收盘/⚠滞后等 card-time-badge)左移让位错开。只调 .sig-card 特例(不改 .chart-card 全局角标规则,
-   其他卡片无右上按钮不受影响); NEW/HOT 药丸在列表行内 flex 流, 与按钮不同层实测不相交, 不动。
-   right 值 = 按钮right偏移(10) + 按钮宽(桌面34/触屏44) + 6px 间隙; 角标右锚定+max-width:60%+ellipsis,
-   文案变长只向左伸展, 不会再碰按钮(比"按钮动态避让可变宽角标"稳定)。 */
-.sig-card .card-time-badge { right: 50px; }
-/* 触屏(hover:none)与小屏(≤640px)加大可点区域(移动端可点性, 字号≥11px 保持 14px; 高度40→44 满足触控区≥44px) */
+/* 角标让位(2026-12-10 修重叠 → 2026-12-11 方案A重构): 桌面(hover 能力设备)按钮默认隐藏,
+   角标回归全站右角 right:8px(本条 .sig-card right:50px 桌面特例已删除, 由 .chart-card 全局角标规则接管),
+   卡片 hover/按钮出现时才左滑到 right:50px 让位——见文件尾 @media(hover:hover) 按需出现块
+   (含 .card-max-btn:focus-visible 键盘聚焦态, 旧浏览器不支持 :has 时降级=角标不滑)。
+   触屏(hover:none, 任意宽度)与小屏(≤640px)按钮常显=唯一入口, 角标维持让位 right:60px(下方触屏块)。
+   NEW/HOT 药丸在列表行内 flex 流, 与按钮不同层实测不相交, 不动。 */
+/* 触屏(hover:none)与小屏(≤640px)加大可点区域(移动端可点性, 字号≥11px 保持 14px; 高度40→44 满足触控区≥44px)。
+   2026-12-11 方案A「按钮按需出现」仅限 hover 能力设备(文件尾 @media(hover:hover) 块);
+   触屏没有 hover, 常显是唯一入口, 本块整体维持现状不动(按钮常显44×44+角标让位60+h3让位192)。 */
 @media (hover: none), (max-width: 640px) {
   .sig-card .sig-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
   .sig-card .card-time-badge { right: 60px; }
@@ -2266,9 +2271,11 @@ main { padding: 16px 24px; }
   #cardMaxModal .rule-modal-close { width: 44px; height: 44px; display: inline-flex; align-items: center; justify-content: center; }
 }
 /* ── 通用卡片最大化按钮(2026-12-10 泛化, 用户"适用到所有卡"): 所有 .chart-card.has-max 的右上角按钮 ──
-   值与上方 L901 .sig-card .sig-max-btn 同源(⚠ 改一处必同步另一处, L54 多副本同步纪律);
+   值与上方 .sig-card .sig-max-btn 同源(⚠ 改一处必同步另一处, L54 多副本同步纪律);
    全部 :not(.sig-card) 排除——sig 卡由上方 sig 专属规则样式(其 h3 让位/按钮尺寸被 badge 分支独立调优
-   至 185/192px 系, 不被通用 42px 覆盖, 两套规则互不串扰)。 */
+   至 145/192px 系, 不被通用 42px 覆盖, 两套规则互不串扰)。
+   2026-12-11 方案A: 桌面(hover 能力设备)按钮按需出现(默认 opacity:0+pointer-events:none,
+   卡片 hover/:focus-visible 才浮现)——见文件尾 @media(hover:hover) 按需出现块; 本块尺寸/让位值不变。 */
 .chart-card.has-max:not(.sig-card) h3 { padding-right: 42px; }
 /* 带标题右侧切换按钮的热力图卡(h3 flex space-between, 切换组贴右): 让位需覆盖按钮全宽
    (right10 + 宽34 = 44px)再留 4px 呼吸位, 42px 会贴上切换组, 单独放宽到 48px */
@@ -2293,11 +2300,13 @@ main { padding: 16px 24px; }
   cursor: pointer;
 }
 .chart-card:not(.sig-card) .card-max-btn:hover { color: var(--text-1); border-color: var(--border-strong); }
-/* 角标让位(桌面): 有最大化按钮的卡, 右上角 .card-time-badge 左移避开按钮(⚠ 值与 badge 分支
-   .sig-card .card-time-badge 规则同源 50px 同步改; 热力图角标在底部 hm-badge-bottom 不冲突) */
+/* 角标让位: 有最大化按钮的卡, 右上角 .card-time-badge 左移避开按钮(⚠ 值与 badge 分支
+   .sig-card 角标让位规则同源 50px 同步改; 热力图角标在底部 hm-badge-bottom 不冲突)。
+   2026-12-11 方案A后本条生效域=触屏(hover:none 任意宽度)与小屏(≤640px)——按钮常显域;
+   桌面(hover 能力设备)角标默认回归右角 right:8、hover 时才滑到 50(文件尾按需出现块接管覆盖)。 */
 .chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 50px; }
 /* 触屏(hover:none)与小屏(≤640px)加大可点区域与字号(移动端可点性≥44px, 字号≥11px 保持 16px) + 角标进一步让位 60px;
-   ⚠ 值与上方 sig 触屏规则(L923)及 badge 分支移动端规则同步改 */
+   ⚠ 值与上方 sig 触屏规则及 badge 分支移动端规则同步改; 2026-12-11 方案A触屏/小屏维持现状不动(常显域) */
 @media (hover: none), (max-width: 640px) {
   .chart-card:not(.sig-card) .card-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
   .chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 60px; }
@@ -4157,12 +4166,15 @@ main { padding: 16px 24px; }
   /* 盘中标注角标移动端更小，避免遮住 KPI 数值；大卡(走势图)右上角，小卡(KPI)右下角 */
   .card-time-badge { font-size: 11px; padding: 1px 5px; bottom: 5px; right: 6px; }
   .chart-card .card-time-badge { top: 5px; right: 6px; bottom: auto; }
-  /* sig-card 角标让位副本(2026-12-10 修重叠): 本块 right:6px 在源文件更靠后, 会盖掉前面
-     .sig-card .card-time-badge{right:50/60px} 的让位规则, 必须在此同步补副本(多副本同步, 教训 L54 同族)。
-     right:60 = 按钮(≤640px 宽44/right10) 左缘54 + gap6; 641-768px 档按钮宽34(左缘44), 60 同样安全 */
+  /* sig-card 角标让位副本(2026-12-10 修重叠 → 2026-12-11 方案A): 本块 right:6px 在源文件更靠后,
+     会盖掉前面 .sig-card 角标让位规则, 必须在此同步补副本(多副本同步, 教训 L54 同族)。
+     right:60 = 按钮(≤640px 宽44/right10) 左缘54 + gap6; 641-768px 档按钮宽34(左缘44), 60 同样安全。
+     生效域=触屏(hover:none)+小屏; 641-768px 且 hover 能力设备由文件尾 @media(hover:hover) 按需出现块
+     覆盖(角标默认回归右角 right:8/hover 滑到 50, h3 让位 145), 本块对它是兜底非终值 */
   .sig-card .card-time-badge { top: 5px; right: 60px; }
   /* h3 让位副本(返工 F1): 同上, 本块在源文件更靠后须同步副本(多副本同步, 教训 L54 同族);
-     内容区变窄后窗口切换按钮组被 flex-wrap 挤到标题下一行(=设计内换行, 375/1280 档本就第二行形态) */
+     内容区变窄后窗口切换按钮组被 flex-wrap 挤到标题下一行(=设计内换行, 375/1280 档本就第二行形态)。
+     2026-12-11 方案A: 641-768px hover 能力设备由文件尾块覆盖为 145(见上注) */
   .sig-card h3 { padding-right: 192px; }
   .chart-card.hm-badge-bottom .card-time-badge { top: auto; bottom: 5px; right: 6px; }
   .card.kpi .card-time-badge { font-size: 9px; padding: 1px 4px; bottom: 3px; right: 4px; }
@@ -7735,4 +7747,62 @@ select.tds-fade-mode-sel:hover, select.tds-fade-mode-sel:focus { border-color: v
   .fund-screener-grid { grid-template-columns: 1fr; }
   .fund-screener-flabel { min-width: 84px; }
   .fund-screener-collapse { margin-left: auto; }
+}
+
+/* ══ 卡片最大化按钮按需出现(2026-12-11 用户拍板方案A「最大化按钮需要hover/click才能出现」) ══
+   仅桌面=hover 能力设备(hover:hover + pointer:fine)且视口>640px:
+   · 按钮(全部 16 张卡: sig 卡 .sig-max-btn + 其余 15 张 .chart-card .card-max-btn)默认 opacity:0+pointer-events:none,
+     卡片容器 :hover 淡入(0.15s)或 .card-max-btn:focus-visible 键盘聚焦显示(Tab 可达——opacity:0 不移出 tab 序);
+   · 触屏(hover:none, 任意宽度)与小屏(≤640px)完全不走本块: 按钮常显(44×44)是触屏唯一入口, 维持现状
+     (触屏块/768 块原值不动, 本块 min-width:641px 不与 ≤640 域重叠);
+   · sig 角标默认回归全站右角 right:8px(消除原 .sig-card 50px 特例), 卡片 hover/按钮键盘聚焦时左滑到
+     right:50px 让位(与全站按钮位错开); .sig-card:has(...:focus-visible) 为键盘聚焦同款, 旧浏览器不支持
+     :has 时降级=键盘聚焦按钮可见但角标不滑(可接受, 按钮本身仍让开角标位);
+   · 其余 15 卡角标(.has-max 非 hm-badge-bottom)同款 8/50 让位; h3 让位收窄 185→145(=右角锚8+实测
+     最长角标130.2+边距7, 按钮出现态属瞬态浮层不为它扩 padding, 见 .sig-card h3 注释);
+   · ⚠ 本块在文件尾, 对前文(触屏块/768 块副本)是终结覆盖; 改按钮/角标让位值须与前文各副本同源同步(L54)。 */
+@media (hover: hover) and (pointer: fine) and (min-width: 641px) {
+  /* 按钮默认隐藏(不占视觉+不可点, 不挡下层内容) */
+  .sig-card .sig-max-btn,
+  .chart-card:not(.sig-card) .card-max-btn {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.15s ease;
+  }
+  /* 卡片 hover 淡入 / 键盘聚焦(Tab)显示, 恢复可点 */
+  .sig-card:hover .sig-max-btn,
+  .sig-card .sig-max-btn:focus-visible,
+  .chart-card:not(.sig-card):hover .card-max-btn,
+  .chart-card:not(.sig-card) .card-max-btn:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  /* sig 角标: 默认右角(接管原 .sig-card 50px 特例的让位, 回归全站 8px), hover/键盘聚焦左滑让位 */
+  .sig-card .card-time-badge { right: 8px; transition: right 0.15s ease; }
+  .sig-card:hover .card-time-badge,
+  .sig-card:has(.sig-max-btn:focus-visible) .card-time-badge { right: 50px; }
+  /* 其余 15 卡角标同款(热力图 hm-badge-bottom 角标在底部不参与) */
+  .chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 8px; transition: right 0.15s ease; }
+  .chart-card.has-max:not(.sig-card):hover:not(.hm-badge-bottom) .card-time-badge,
+  .chart-card.has-max:not(.sig-card):has(.card-max-btn:focus-visible):not(.hm-badge-bottom) .card-time-badge { right: 50px; }
+  /* sig h3 让位收窄副本: 只给「默认态角标」留位(非旧的 hover 让位态 185/192), 覆盖 768 块 192px 副本 */
+  .sig-card h3 { padding-right: 145px; }
+}
+
+/* ══ hover:hover + pointer:coarse 兜底(2026-12-11 返工 D-1, 复审差集: 触屏笔记本) ══
+   罕见组合=有 hover 能力但主指针粗(触屏笔记本): 按需出现块要求 pointer:fine 不命中,
+   触屏块(hover:none / ≤640px)也不命中 → 两头落空时按钮走基础规则常显(34×30),
+   而 sig 角标走 .chart-card 全局 right:8 → 与常显按钮(right:10, top:7)叠标(12-10 同款视觉回归)。
+   本块按触屏让位口径兜底: 按钮常显 44×44(该组合无可靠 hover, 常显是唯一入口, 同触屏块理据)
+   + 角标 right:60 + sig h3 192; ⚠ 值与触屏块(936-941)/通用触屏块(2310-2313)同源,
+   改让位值须三处同步(L54 多副本纪律); 置于文件尾=终结覆盖。
+   其余组合枚举: hover:none 任意宽→触屏块; hover:hover+pointer:fine+≤640→触屏块(max-width 分支);
+   hover:hover+pointer:fine+>640→上方按需出现块; hover:hover+pointer:coarse→本块。
+   (pointer:none 无指针设备按规范伴随 hover:none → 触屏块, 未实测纯规范推演) */
+@media (hover: hover) and (pointer: coarse) {
+  .sig-card .sig-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
+  .sig-card .card-time-badge { right: 60px; }
+  .sig-card h3 { padding-right: 192px; }
+  .chart-card:not(.sig-card) .card-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
+  .chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 60px; }
 }
