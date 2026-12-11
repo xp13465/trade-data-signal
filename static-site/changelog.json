@@ -375,5 +375,8 @@
   ],
   "20261211-a685": [
     "merge(integration): \u6253\u5305 feat/simfill-check-settle-20261211(\u673a\u68c0close_settle\u4fee\u590d+\u8fd4\u5de5)\u5165\u96c6\u6210\u5206\u652f"
+  ],
+  "20261211-a686": [
+    "merge(integration): \u6253\u5305 feat/pf-backup-second-layer-20261211(public_fund\u5907\u4efd\u7b2c\u4e8c\u5c42,\u5ba1\u67e5PASS)\u5165\u96c6\u6210\u5206\u652f"
   ]
 }
