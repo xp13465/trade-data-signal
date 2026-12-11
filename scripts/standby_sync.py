@@ -509,10 +509,24 @@ class R2Source(Source):
         return raw, json.loads(raw.decode("utf-8"))
 
     def fetch_file(self, key: str, dest: Path) -> None:
-        data = self._s3_get(key)
-        tmp = dest.with_name(dest.name + ".part")
-        tmp.write_bytes(data)
-        os.replace(tmp, dest)
+        """流式下载对象到 dest(.part 临时文件 + 原子替换)。
+
+        2026-12-11 第二层备份(public_fund 大库 ~0.94GB gz 进清单)起改流式:
+        旧实现 `resp.read()` 把整对象读进内存再落盘, 清单只含小库时无碍, 大库
+        0.94GB 会造成每日 ~1GB 级内存尖峰。改为 shutil.copyfileobj 分块(1MiB)直写
+        .part, 内存恒定; 小对象行为与旧实现逐位一致(同一 GET, 同一 .part+replace)。
+        失败时 .part 残留由调用方 sync 循环 `dest.unlink()`/下一轮 `_sweep_staging`
+        清理, 语义不变。
+        """
+        url, req_headers = build_signed_get(
+            self.endpoint, self.bucket, key, self.ak, self.sk,
+            dt.datetime.now(dt.timezone.utc))
+        request = urllib.request.Request(url, headers=req_headers, method="GET")
+        with urllib.request.urlopen(request, timeout=self.timeout,
+                                    context=tls_context()) as resp, \
+                open(dest.with_name(dest.name + ".part"), "wb") as tmp:
+            shutil.copyfileobj(resp, tmp, 1 << 20)
+        os.replace(dest.with_name(dest.name + ".part"), dest)
 
 
 def build_source(args) -> Source:

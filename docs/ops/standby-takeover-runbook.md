@@ -161,7 +161,7 @@ cd /tmp && /Users/linhuichen/code/trade/.venv/bin/python3 \
 | 状态包上传 | 7.613 秒 | `signal-backup2/backup/state_20261115.tar.gz` 1,818,481 B |
 | 清单发布 | 10.531 秒 | `standby/manifest_latest.json` HTTP 200 / 2476 B |
 
-清单内容(实测):`schema_version=1`、`complete=true`、`business_date=2026-11-13`、`files=4`、`source_run=364b4665cd4242c89779f32184c83704`、`excluded` 明写 public_fund 走独立链。
+清单内容(实测):`schema_version=1`、`complete=true`、`business_date=2026-11-13`、`files=4`、`source_run=364b4665cd4242c89779f32184c83704`、`excluded` 明写 public_fund 走独立链(2026-12-11 起语义更新:成功夜 pfdb 进 `files`,缺席夜才记 `excluded`,见 §4.7)。
 取回核验(只读):`GET standby/manifest_latest.json status=200 bytes=2476`;四个包 HEAD/GET 全部 PASS(state 与 sentiment 做了全量 sha 比对,另两个 HEAD 长度 + uncompressed sha 字段存在);`LIST standby/` 只有这一个 key。
 
 接管前 30 秒自检:上面 §3.6 的 `status` 若不再报错、年龄在阈值内,说明这条链当天是通的。若想直接看远端清单,用 `upload_r2.py` 的只读子命令(本轮从源码核实 `list` / `download-db` 属只读白名单,不写任何东西)。
@@ -273,9 +273,17 @@ tar -tzf ~/trade-standby/archive/versions/2026-11-13-364b4665cd4242c89779f321-8b
 内容包含:T0 冻结表 `signal_kelly_etf_freeze.json`(实测 **28,641 条**,键范围 `19910205|sh|buy_aux` ~ `20261113|sw_801960|buy_aux`,文件 5,900,784 B)、采集游标 `baostock_progress.json` / `mootdx_progress.json`、发布状态 `.r2_*_state.json` / `unit_exit_ledger.json`、通知状态(`signal_notified.json` / `nt_signal_notified.json` / `alerts/alert_digest*` / `alerts/warning_buffer*`)、证明台账 `logs/r2-db-source-*.json`(6 个)、`audit/frozen_missing/`(205 个条目)、发布证据 `ops_delivery/`(403 个回执 + 280 个发布证据文件,后者只记对象名/sha/字节数,**不含载荷本体**)。
 失败:数量对不上 ⇒ 记录差多少、差哪些(manifest 里 `missing` 字段),不许"少几个也照用"。
 
-### 4.7 公募库 public_fund(可选,慢链,约 22 分钟)
+### 4.7 公募库 public_fund(可选;2026-12-11 第二层起:优先本地,约 1-3 分钟;回退 R2 流式拉约 22 分钟)
 
-> 这个库**不在集合清单里**(清单里 `excluded` 明写"大库走独立链"),要单独流式拉。实测:压缩 863,305,551 字节 → 解压 3,175,059,456 字节,22 张表,`integrity_check=ok`,最大业务日 20261113。
+> **2026-12-11 第二层备份(用户拍板「按建议走」)后优先本地**:public_fund 已作为
+> **可选文件**进备用机同步清单(`standby_manifest.OPTIONAL_DBS`:同轮 upload-db
+> receipt 有真实指纹才列;缺席夜[源库未变更跳过/上传降级]记 `excluded`,备用机沿用
+> 最近已验证版本)。**备用机 `~/trade-standby/archive/versions/<vid>/backup/
+> public_fund_*.db.gz` 里已有每日同步固化的 gz 副本(sha256 已验)**,接管时优先从
+> 本地取:gunzip 到目标目录即得 `.db`(省 22 分钟网络拉取);本地版本缺失/过旧再回退
+> 下面的 R2 流式拉。注意本地副本覆盖边界:**当夜生产上传失败的日期本地也没有**(归
+> #373 与每日恢复演练告警)。实测口径:压缩 863,305,551 字节 → 解压 3,175,059,456 字节,
+> 22 张表,`integrity_check=ok`,最大业务日 20261113。
 
 ```bash
 mkdir -p ~/trade-standby/restore-drills/<目录>/dbs

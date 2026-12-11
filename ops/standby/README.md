@@ -51,6 +51,8 @@
    `scripts/standby_manifest.py`);**未开启开关前 R2 上无此对象**,首次真实同步前必须确认
    云上开关已开且该 key 存在(用 `standby_sync.py sync --dry-run` 核:它会真的去 R2 读清单,
    key 不存在会报 4xx/`NoSuchKey`;`verify` 只验本地已下载版本,不能用来确认 R2 上有没有对象)。
+   **2026-12-11 起**清单新增可选文件 `public_fund.db`(第二层备份,详见第六节预算更新段:
+   receipt 有真实指纹才列,缺席夜 `excluded` 如实登记,备用机沿用最近已验证版本)。
    - **⚠ 双开关依赖(启用前必读,2026-11-15)**:清单生产者硬依赖状态集捕获产物目录,云上必须
      **同时**开 `STATE_CAPTURE_ENABLED=1`（产出 `CAPTURE_SET_DIR`/state receipt）和
      `STANDBY_MANIFEST_ENABLED=1`（生成发布清单）。**只开清单开关** ⇒ `backup_db.sh`
@@ -142,11 +144,27 @@ source_run / manifest_sha256 / last_success_ts(_utc) / missed_runs_last /
 latest_recovery_point_age_days / last_failure / pending_recovery[] / history[]`
 (本地+UTC 双时区)。
 
-## 六、空间预算(盘点实测)
+## 六、空间预算(盘点实测;2026-12-11 起 public_fund 纳入,预算更新)
 
-完整集合 gzip ≈0.996GiB、解压 ≈3.61GiB;归档根建议 ≥64GiB 可用
-(7 日+4 周 ≈10.95GiB + staging 1.0GiB + 单份解压 3.61GiB + 旧版共存峰值
-≈16.6~19.2GiB,64GiB 含月备扩展余量)。下载前空间检查按「staging gz 合计 +
+**2026-12-11 第二层备份(用户拍板「按建议走」)**:`public_fund.db`(gz 单份
+≈0.94GiB、解压 ≈2.9GiB,云上实测 2026-12-09)作为**可选文件**进同步清单
+(`standby_manifest.OPTIONAL_DBS`:同轮 upload-db receipt 有真实指纹才列;缺席夜
+[源库未变更跳过/上传降级]清单不列、顶层 `excluded` 如实登记,备用机沿用最近一次
+已验证版本,不拒发整份清单)。`R2Source.fetch_file` 同日起改 1MiB 分块流式落盘,
+0.94GiB gz 不再整对象进内存。覆盖边界(诚实声明):第二层覆盖 R2 桶/账号/lifecycle/
+prune 级故障与保留窗口损失(11-01/02 单层断档即此类);**不覆盖当夜生产上传失败**
+(日 key 未落地则备用机也拉不到,归 #373 治本 + 每日恢复演练告警)。
+
+纳入后预算(实测口径叠加):
+- 单版集合 gzip ≈0.996 + 0.94 ≈ **1.94GiB**;解压峰值 ≈3.61(状态集)+ 2.9(pfdb)
+  ≈ **6.5GiB**;
+- 归档稳态(7 日 + 4 周 ≈ 11 版)≈ 11 × 1.94 ≈ **21.3GiB** + staging 1.94GiB;
+- 下载前空间检查自动按新清单合计(staging gz 合计 + 最大对象解压后 × 1.1 +
+  `--min-free-gb 5` 保底)≈ **10.9GiB 峰值**,`--min-free-gb` 自适应,无需改 plist;
+- 本机盘剩余 81G(2026-12-11 实测),21.3GiB 稳态 + 峰值余量充足,仍满足 ≥64GiB
+  建议档;若换机器,归档根仍按 ≥64GiB 评估。
+
+下载前空间检查按「staging gz 合计 +
 最大对象**解压后**大小 × 1.1 + `--min-free-gb` 保底」算峰值;解压后大小取
 manifest 的 `size_uncompressed`,缺省按实测解压比 3.6 估算——不会用压缩大小
 低估需求而击穿 `--min-free-gb`。下载/解压/写盘中途磁盘满同样归

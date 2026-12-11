@@ -59,6 +59,31 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 注意：`download-db` 默认只取 `backup/` 最新（日备份层）；周/月归档如需恢复，用 `upload_r2.py list` 查 key 后手动 GET。
 
 本地还有 `data/backups/` 7 天热备（`RETAIN_DAYS` 默认 7、云上 unit 注入同为 7；`backup_db.sh` 直接 `.db` 不压缩，路径更直接，优先尝试本地再上 R2）。
+**注意**：本地热备**不含 public_fund.db**（云盘 ~89% 满，2.9G raw 放不下；`backup_db.sh` 的 DB_PAIRS 只有小库），public_fund 的本地层就是下面第二层（备用机）。
+
+### 备用机第二层（mac，2026-12-11 起；public_fund 单层断档根治）
+
+**背景**：public_fund.db 此前只有 R2 备份桶一层异地副本，11-01/02 两晚因云上临时空间
+不足（tmp 1692MB < 需求 4004MB，#373）连续两晚无日 key——单层断档不是假设风险。用户
+2026-12-11 拍板「按建议走」：把 public_fund 纳入**备用机 mac standby 同步链**作第二层。
+
+| 层级 | 端点/路径 | 保留 | 说明 |
+| --- | --- | --- | --- |
+| 第一层（R2） | signal-backup2 桶（独立 CF 账号）`backup/` 1 天 + `weekly/` 7 天 + `monthly/` 30 天（public_fund 口径；小库 4/7/90） | 见左 | 既有链路，本单未改 |
+| 第二层（备用机 mac） | 备用机本地 `~/trade-standby/`（独立机器/独立磁盘）`versions/<vid>/` | 日 7 天 + 周 4 份 + 下限 2（`keep_daily 7`/`keep_weekly 4`/`min_keep 2`，与既有 standby 全链相同） | 复用 2026-11-14 起已活在生产的 `standby_sync.py` 全链（每日 01:00 launchd <!-- staleness-ok: 备用机 macOS 本机同步用 launchd,属备用机本地调度而非生产定时任务(生产全在云上 systemd) -->），云上零新增定时任务 |
+
+- **机制**：同一次日备运行后，`standby_manifest.py` 把同轮 upload-db receipt 里的
+  public_fund 真实指纹（gz/raw sha256+size+关键表行数）列进 `standby/manifest_latest.json`
+  （可选文件，缺席不拒发整份清单）；备用机 01:00 拉清单 → 流式下载（2026-12-11 起
+  `R2Source.fetch_file` 改 1MiB 分块流式落盘，0.94GB gz 不再整读进内存）→ sha256
+  双指纹 + SQLite `integrity_check` + 关键表行数校验 → 原子固化 `versions/<vid>` →
+  按日/周/下限三层保留。
+- **诚实边界（不覆盖的模式）**：第二层不覆盖「当夜生产上传失败」（日 key 未落地则
+  备用机也拉不到当天）——该模式归 #373（云上临时空间预检/清理）治本，另有每日恢复
+  演练告警兜底；第二层覆盖的是 **R2 桶/账号/lifecycle/prune 级故障与保留窗口损失**
+  （如 11-01/02 这种「日 key 已落地但 1 天保留窗口内被 prune/账号级故障吞掉」的单层缺口）。
+- **恢复**：从备用机 `~/trade-standby/archive/versions/<vid>/backup/public_fund_*.db.gz`
+  取回（sha256 校验后 gunzip 覆盖），分步手册见 [ops/standby-takeover-runbook.md](ops/standby-takeover-runbook.md)。
 
 ### 模拟交易账本与 5 年日志留存（2026-12-03 G4）
 
@@ -328,7 +353,7 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
   （sentiment/etf_national_team/stock_daily/sim_trade，2026-12-03 F2 补账本，与
   `standby_manifest.REQUIRED_DBS` 同集合；其中 **db_cutoff 最小值只取前三库，sim_trade
   仅 reference_only 不参与**）；public_fund 大库只记源身份（归档走既有
-  `upload-db` R2 链，不重复复制）
+  `upload-db` R2 链，不重复复制；2026-12-11 起另经备用机同步清单作第二层备份，见下文）
 - **sidecar 一致性**：每文件读前后 stat 复查 + 全部复制完 finalize 前 stat+hash 复查；捕获期间
   被修改 ⇒ **整体重试一次**（2026-11-17 起间隔为**正的 2 秒**，并受 **90 秒总窗口**上限约束，
   窗口不够就不等不重试、绝不无限等），仍变 ⇒ 记 `inconsistent`、`uploadable=false`、拒绝宣称完整。
@@ -369,7 +394,12 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
   上传链行为与退出码不变）。内容 = 同轮已上传产物的映射：`business_date` **只取捕获集合
   `db_cutoff.date`**（`all_databases_covered=false`/缺失即拒绝写），files 的 `size`/`sha256_gz`/
   `sha256_uncompressed`/`size_uncompressed` 全部取自同轮 upload-db / upload-state-capture receipt
-  对真实上传字节的指纹（缺失即拒绝，不编造），`public_fund` 记在 `excluded`（归档走独立大库流式链）。
+  对真实上传字节的指纹（缺失即拒绝，不编造）。`public_fund` 大库 = **可选**同步文件
+  （2026-12-11 第二层备份，用户拍板「按建议走」）：同轮 receipt 里有它且有真实指纹 ⇒
+  列进 files（备用机 mac 拉到独立机器/独立磁盘/独立保留）；缺席夜（源库未变更跳过/
+  上传降级）⇒ 清单不列、顶层 `excluded` 如实登记理由（备用机沿用最近一次已验证版本），
+  **不拒发整份清单、不进 REQUIRED_DBS、不参与 business_date**（三个「不」防一晚
+  pfdb 缺席放大成备用机连小库都不同步，见 `standby_manifest.OPTIONAL_DBS` 注）。
   发布为「临时 key → 同桶 CopyObject 覆盖 latest → 删临时 key」，任一步失败不碰 latest（旧清单
   保留）；写前过 `standby_sync.normalize_manifest` 契约校验（单一事实源）。
 - **⚠ 双开关依赖（启用前必读，2026-11-15 补）**：清单生产者**硬依赖状态集捕获产物目录**，

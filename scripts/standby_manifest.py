@@ -19,8 +19,10 @@ business_date), 且 R2 上没有任何生产者 ⇒ 备用机首次同步拿到 
 - 对象级 `business_date` 一律**省略**(standby_sync 缺省继承集合级日期): 各 DB 的 MAX(date)
   可能晚于 db_cutoff, 显式写会误报「该对象业务日期 == 集合日期」; 省略 = 只声明「覆盖到
   集合共同截止点」这层真实语义。
-- `public_fund` 显式排除并写明理由(其归档走独立大库流式链, db_cutoff 口径不含它; 见
-  docs/backup-restore.md §九), 记在顶层 `excluded`(standby_sync 忽略未知字段)。
+- `public_fund` 大库 = **可选**同步文件(2026-12-11 第二层备份, 用户拍板): 同轮 upload-db
+  receipt 里有它且有真实指纹 ⇒ 列进 files(备用机独立机器/独立磁盘/独立保留); 缺席
+  (源库未变更跳过 / 上传降级夜)⇒ 清单不列并在顶层 `excluded` 如实登记理由(备用机沿用
+  最近已验证版本)。不进 REQUIRED_DBS、不参与 business_date(三个「不」见 OPTIONAL_DBS 注)。
 - 发布走「临时 key → 同桶 CopyObject 覆盖 standby/manifest_latest.json → 删临时 key」:
   任何一步失败都不碰 latest(上一份可用清单保留); 写前用 standby_sync.normalize_manifest
   逐项校验契约(单一事实源, 防生产者自说自话)。
@@ -48,10 +50,20 @@ CAPTURE_SCHEMA = "trade-state-capture-v1"
 # (其日期源 signal_date 只在有信号日写, 连续无信号日会误报 stale; 见
 # backup_state_capture.db_cutoff 的 DB_CUTOFF_NAMES/reference_only 口径)。
 REQUIRED_DBS = ("sentiment", "etf_national_team", "stock_daily", "sim_trade")
+# public_fund 大库 = **可选**同步文件(第二层备份, 2026-12-11 用户拍板「按建议走」):
+# 备用机(mac)每日同步把它拉到独立机器/独立磁盘/独立保留, 消除「R2 单层断不丢当天」的
+# 存储侧风险(11-01/02 两晚云上临时空间不足致 R2 无日 key, 见 pending #373)。
+# 三个「不」(与 sim_trade 的 reference_only 先例同精神):
+#   ①不进 REQUIRED_DBS —— 本轮 receipt 缺它(源库未变更跳过 / 上传降级夜)不拒发清单,
+#     否则一晚 pfdb 缺席会让备用机连小库都不同步(放大故障);
+#   ②不参与 business_date/db_cutoff —— pfdb 的业务推进口径与小库不同, 参与会误报 stale;
+#   ③不编造 —— 指纹(size/sha256 gz/raw/tables)全部取自同轮 upload-db receipt 对
+#     实际上传字节算出的真实指纹, 缺任一必需字段就不列(不是拒绝整份清单)。
+OPTIONAL_DBS = ("public_fund",)
 PUBLIC_FUND_EXCLUSION = {
     "name": "public_fund",
-    "reason": ("大库(public_fund.db)归档走独立 upload-db 流式链, db_cutoff 口径不含它; "
-               "接管时按 docs/backup-restore.md 手册单独拉取"),
+    "reason": ("本轮 public_fund.db 未上传(源库未变更跳过或上传降级), 清单不列; "
+               "备用机沿用最近一次已验证版本, 接管时按 docs/backup-restore.md 核对覆盖范围"),
 }
 _SHA64 = re.compile(r"[0-9a-f]{64}")
 
@@ -166,6 +178,33 @@ def build_standby_manifest(set_dir, db_receipt: dict, state_receipt: dict,
             # business_date 故意省略(见模块 docstring)
         })
 
+    # ---- 可选大库 public_fund(2026-12-11 第二层备份): 有真实指纹才列, 缺席不拒发 ----
+    # 形状非法(如 receipt 里有它但缺指纹)按「缺席」处理并在 excluded 如实说明,
+    # 不编造、不因它拒发整份清单(三个「不」见 OPTIONAL_DBS 注)。
+    pf_excluded = True
+    pf_ent = db["objects"].get(OPTIONAL_DBS[0])
+    if isinstance(pf_ent, dict):
+        pf_key = pf_ent.get("key")
+        if (isinstance(pf_key, str) and pf_key.startswith("backup/")
+                and pf_key.endswith(".db.gz")
+                and isinstance((pf_ent.get("gzip") or {}).get("sha256"), str)
+                and isinstance((pf_ent.get("gzip") or {}).get("size"), int)
+                and isinstance((pf_ent.get("raw") or {}).get("sha256"), str)
+                and isinstance((pf_ent.get("raw") or {}).get("size"), int)):
+            files.append({
+                "key": pf_key,
+                "role": "db",
+                "name": "public_fund.db",
+                "size": pf_ent["gzip"]["size"],
+                "sha256_gz": pf_ent["gzip"]["sha256"],
+                "sha256_uncompressed": pf_ent["raw"]["sha256"],
+                "size_uncompressed": pf_ent["raw"]["size"],
+                "tables": {k: v for k, v in (pf_ent.get("tables") or {}).items()
+                           if isinstance(v, int) and not isinstance(v, bool) and v >= 0},
+                # business_date 故意省略(同上)
+            })
+            pf_excluded = False
+
     # ---- 状态集 tar.gz: gzip sha/size + 解压体 sha/size 来自 upload-state-capture receipt ----
     obj = st["objects"].get("state_capture")
     if not isinstance(obj, dict):
@@ -198,7 +237,9 @@ def build_standby_manifest(set_dir, db_receipt: dict, state_receipt: dict,
         "source_run": db["run_id"],
         "archive_hint": "backup/",
         "files": files,
-        "excluded": [dict(PUBLIC_FUND_EXCLUSION)],
+        # public_fund 本轮已列进 files 时不再重复登记 excluded(同一对象只说一次);
+        # 缺席(未变更跳过/降级夜/形状不符)才如实登记, 备用机沿用最近已验证版本。
+        "excluded": [dict(PUBLIC_FUND_EXCLUSION)] if pf_excluded else [],
     }
     try:
         normalize_manifest(manifest)   # 以 standby_sync 契约校验(单一事实源)
