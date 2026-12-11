@@ -11,6 +11,17 @@ docs/auto-trade/execution-semantics-contract.md)。
                              且未显式标 unverified_no_bar —— 可行性主张无数据依据。
   R2 price_outside_bar   FAIL  账本价不在成交依据 bar [low, high](159103 案 0.600 不在
                              [0.613, 0.617] 就是这一类; 引擎 check_price_against_bar 同判定)。
+                             ⚠ 仅适用于「成交依据=order 级分钟 bar」的行; fill_rule=
+                             close_settle 行不走本规则, 由 R2b 用落账同源核对(见下)。
+  R2b settle_close_recheck FAIL close_settle 行(成交依据=etf_daily 当日收盘 15:00,
+                             sim_trade_trigger settle 落账 px=etf_bar()['close'],
+                             price_time=15:00/bar_time=NULL)机检基准=落账基准:
+                             用 etf_daily 同源 close 复核 price_raw; 不一致 FAIL,
+                             etf_daily 库不可用 WARN(只读对账降级, 不冒充)。
+                             [2026-12-11 审计 G1 假 FAIL 修复: 旧版对 close_settle 行
+                             统一拿 order 级 14:55 bar 核 15:00 收盘价, 12-07 159213
+                             0.989 vs bar [0.990,0.992] 假 FAIL —— 每个「日收盘突破
+                             14:55 bar 区间」的卖出日都会假 FAIL]
   R3 time_kind_mismatch  FAIL  声称成交时点与 price_kind 语义矛盾:
                              price_kind=intraday ⇒ bar_time 非空且 fill_time==bar_time;
                              price_kind=open    ⇒ fill_time ∈ {09:30, 22:45}(开盘价口径链)。
@@ -29,7 +40,7 @@ docs/auto-trade/execution-semantics-contract.md)。
 
 用法:
   python3 scripts/check_sim_fill_feasibility.py [--db data/sim_trade.db] \
-      [--since 20261101] [--json]
+      [--etf-db data/etf_national_team.db] [--since 20261101] [--json]
 """
 from __future__ import annotations
 
@@ -47,6 +58,26 @@ import sim_fill_engine as engine  # noqa: E402
 # price_kind=open 的合法 fill_time(开盘价口径链: buy_fill 09:30 / settle 复核 22:45)
 OPEN_FILL_TIMES = ("09:30", "22:45")
 QTY_GROSS_TOL = 0.05   # R5 相对失衡阈值(5%)
+
+# close_settle 行的成交规则标记(与 sim_trade_trigger settle 落账同字面量, 见
+# scripts/sim_trade_trigger.py fill dict "fill_rule": "close_settle")
+CLOSE_SETTLE_FILL_RULE = "close_settle"
+# R2b 收盘复核对账容差(浮点经 sqlite REAL 往返; 落账 px 与 etf_daily close 同值)
+CLOSE_SETTLE_TOL = 1e-6
+
+
+def _load_etf_daily_close(con: sqlite3.Connection, code: str, date: str) -> float | None:
+    """etf_daily (etf_code, date) 的 close —— close_settle 行的落账同源核对基准。
+
+    机检基准=落账基准: sim_trade_trigger settle 落账 px = etf_bar()['close'] 即
+    etf_daily 当日收盘(15:00), 本函数查同表同键取 close, 不自造第二套口径
+    (2026-12-11 审计 G1: 旧版拿 order 级 14:55 bar 核 15:00 收盘价 = 假 FAIL)。
+    """
+    row = con.execute(
+        "SELECT close FROM etf_daily WHERE etf_code=? AND date=?", (code, date)).fetchone()
+    if row is None or row[0] is None:
+        return None
+    return float(row[0])
 
 
 def _load_bars_from_events(con: sqlite3.Connection, order_id: str) -> list:
@@ -75,13 +106,18 @@ def _load_bars_from_events(con: sqlite3.Connection, order_id: str) -> list:
         return []
 
 
-def check_fill(con: sqlite3.Connection, f: sqlite3.Row) -> list[dict]:
-    """逐笔核对一条 fill, 返回违规/告警项列表。"""
+def check_fill(con: sqlite3.Connection, f: sqlite3.Row,
+               etf_con: sqlite3.Connection | None = None) -> list[dict]:
+    """逐笔核对一条 fill, 返回违规/告警项列表。
+
+    etf_con: etf_daily 只读连接(close_settle 行 R2b 核对基准; None=库不可用, 降 WARN)。
+    """
     issues: list[dict] = []
     mode = f["execution_mode"]
     kind = f["price_kind"] or ""
     fill_time = f["fill_time"] or ""
     source = f["price_source"] or ""
+    fill_rule = f["fill_rule"] or ""
 
     def add(code: str, level: str, **detail):
         issues.append({"rule": code, "level": level, "order_id": f["order_id"],
@@ -94,8 +130,29 @@ def check_fill(con: sqlite3.Connection, f: sqlite3.Row) -> list[dict]:
         add("bad_price_source", "FAIL", price_source=source,
             legal=list(sem.PRICE_SOURCES))
 
-    # R1/R2 引擎口径: bar 快照核对
-    if mode in (sem.MODE_QUOTE_AT_ACTION, sem.MODE_LIMIT_OPEN_FALLBACK_1455):
+    # R1/R2 引擎口径: bar 快照核对。
+    # ⚠ 机检基准=落账基准(2026-12-11 审计 G1 假 FAIL 修复): fill_rule=close_settle 行的
+    #   成交依据是 etf_daily 当日收盘 15:00(sim_trade_trigger settle 落账 px=etf_bar()
+    #   ['close'], price_time=15:00/bar_time=NULL/feasibility=unverified_no_bar), 不是
+    #   order 级 14:55 bar —— 绝不拿 14:55 bar 区间核 15:00 收盘价(12-07 159213 0.989
+    #   vs [0.990,0.992] 假 FAIL); 改走 R2b 同源复核。其余 fill_rule 行为不变。
+    if fill_rule == CLOSE_SETTLE_FILL_RULE:
+        if etf_con is None:
+            add("settle_close_recheck", "WARN",
+                detail="etf_daily 库不可用, 无法核对 close_settle 收盘依据(只读对账降级)")
+        else:
+            etf_close = _load_etf_daily_close(etf_con, f["etf_code"], f["fill_date"])
+            if etf_close is None:
+                # 引擎缺 close 不落账(settle no_etf_daily_close 直接 fill_failed),
+                # 确认行却在 etf_daily 查无该日 close = 与落账源矛盾。
+                add("settle_close_recheck", "FAIL",
+                    detail="etf_daily 无该 (etf_code, fill_date) close —— 引擎缺 close "
+                           "不落账, 此行与落账源矛盾")
+            elif abs(float(f["price_raw"]) - etf_close) > CLOSE_SETTLE_TOL:
+                add("settle_close_recheck", "FAIL", price_raw=f["price_raw"],
+                    etf_close=etf_close,
+                    detail="close_settle 记账价 != etf_daily 当日收盘(机检基准=落账基准)")
+    elif mode in (sem.MODE_QUOTE_AT_ACTION, sem.MODE_LIMIT_OPEN_FALLBACK_1455):
         bars = _load_bars_from_events(con, f["order_id"])
         if not bars:
             if (f["feasibility_status"] != sem.FEASIBILITY_UNVERIFIED_NO_BAR
@@ -164,6 +221,9 @@ def check_fill(con: sqlite3.Connection, f: sqlite3.Row) -> list[dict]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="模拟账本成交可行性机检(只读对账)")
     ap.add_argument("--db", default="data/sim_trade.db")
+    ap.add_argument("--etf-db", default="data/etf_national_team.db",
+                    help="etf_daily 库(close_settle 行 R2b 同源复核对账; "
+                         "缺省同 sim_trade_trigger --etf-db; 缺文件降 WARN)")
     ap.add_argument("--since", default=None, help="只核 fill_date >= 该日(YYYYMMDD)")
     ap.add_argument("--json", action="store_true", help="输出 JSON(默认人读文本)")
     args = ap.parse_args(argv)
@@ -174,6 +234,13 @@ def main(argv=None) -> int:
         return 2
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    etf_con: sqlite3.Connection | None = None
+    etf_path = Path(args.etf_db)
+    if etf_path.exists():
+        try:
+            etf_con = sqlite3.connect(f"file:{etf_path}?mode=ro", uri=True)
+        except sqlite3.Error:
+            etf_con = None
     try:
         sql = ("SELECT f.*, o.etf_code FROM sim_trade_fill f "
                "LEFT JOIN sim_trade_order o ON o.order_id=f.order_id")
@@ -184,7 +251,7 @@ def main(argv=None) -> int:
         rows = con.execute(sql + " ORDER BY f.fill_date, f.fill_id", params).fetchall()
         issues: list[dict] = []
         for f in rows:
-            issues.extend(check_fill(con, f))
+            issues.extend(check_fill(con, f, etf_con))
         fails = [i for i in issues if i["level"] == "FAIL"]
         warns = [i for i in issues if i["level"] == "WARN"]
         report = {
@@ -205,6 +272,8 @@ def main(argv=None) -> int:
                       f"{i['side']} fill={i['fill_id'][:12]}… {i.get('detail', '')}")
         return 1 if fails else 0
     finally:
+        if etf_con is not None:
+            etf_con.close()
         con.close()
 
 

@@ -624,6 +624,86 @@ def test_feasibility_r3_legacy_warn_and_unverified_exempt(tmp_path):
     assert not any(i["rule"] == "time_kind_mismatch" for i in b_issues), b_issues
 
 
+def test_feasibility_close_settle_recheck_uses_etf_daily_close(tmp_path):
+    """R2b(2026-12-11 审计 G1 假 FAIL 修复): close_settle 行机检基准=落账基准。
+    ① G1 复现形态: 记账价 0.989=etf_daily 当日收盘@15:00(bar_time=NULL), order 级
+       14:55 bar [0.990,0.992](日收盘突破 bar 区间)—— 旧版 R2 拿 14:55 bar 核出
+       假 FAIL; 修复后该行零 FAIL 零新增告警(price_outside_bar 不再出现);
+    ② 判别力(尺子先验): 真越界 close_settle 行(price != etf_daily close)仍必 FAIL
+       —— 证明修复不是把检查整个放松;
+    ③ etf_daily 库不可用 → WARN 降级(只读对账不冒充), 不 FAIL。"""
+    import check_sim_fill_feasibility as feas
+    # etf_daily 库(与 sim_trade_trigger.etf_bar 同表同键: etf_code+date)
+    etf_db = tmp_path / "etf.db"
+    econ = sqlite3.connect(etf_db)
+    econ.execute("CREATE TABLE etf_daily (etf_code TEXT, date TEXT, open REAL,"
+                 " close REAL, accum_nav REAL, etf_name TEXT)")
+    econ.execute("INSERT INTO etf_daily VALUES (?, '20261207', 0.992, 0.989, 0.989, 'ETF')", (CODE,))
+    econ.commit()
+    econ.close()
+    # 账本: ①G1 复现行(价=close 0.989, 14:55 bar 区间 [0.990,0.992] 在场)
+    #       ②真越界行(价 0.950 != close 0.989)
+    sim_db = tmp_path / "cs.db"
+    con = db.init_db(str(sim_db))
+    now = db.now_iso()
+    con.execute(
+        "INSERT INTO sim_trade_signal (signal_id, signal_date, exec_date, sell_due_date, index_id,"
+        " etf_code, source, frozen_at, trigger_source, created_at)"
+        " VALUES ('s-cs', '20261125', '20261126', '20261207', 'IDX', ?, 'log', ?, 'test', ?)",
+        (CODE, now, now))
+    for oid in ("o-cs-ok", "o-cs-bad"):
+        con.execute(
+            "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, qty_plan,"
+            " intended_at, triggered_at, trigger_source, initial_status, created_at)"
+            " VALUES (?, 's-cs', 'sell', 'close', ?, 100, '14:55', ?, 'test', 'submitted', ?)",
+            (oid, CODE, now, now))
+    def _insert_cs(fill_id, oid, price):
+        con.execute(
+            "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time,"
+            " price_kind, price_raw, shares_real, status, source, execution_mode, price_source,"
+            " price_time, bar_time, fill_rule, feasibility_status, created_at)"
+            " VALUES (?, ?, 'sell', '20261207', '22:45', 'close', ?, 16000, 'confirmed',"
+            " 'etf_daily', 'quote_at_action', 'etf_daily_close', '15:00', NULL,"
+            " 'close_settle', 'unverified_no_bar', ?)", (fill_id, oid, price, now))
+    _insert_cs("f-cs-ok", "o-cs-ok", 0.989)   # ① G1: 价=etf_daily close, 但日收盘突破 14:55 bar
+    _insert_cs("f-cs-bad", "o-cs-bad", 0.950)  # ② 真越界: 价 != etf_daily close
+    # ① 的 order 级 14:55 bar 快照(区间 [0.990, 0.992], 即 G1 假 FAIL 的核对源)
+    bar = {"time": "14:55", "open": 0.992, "high": 0.992, "low": 0.990, "close": 0.990,
+           "volume": 100, "interval": "5min"}
+    con.execute(
+        "INSERT INTO sim_trade_event (event_id, order_id, event_type, event_at, payload, source,"
+        " created_at) VALUES ('e-cs', 'o-cs-ok', 'bar_snapshot', ?, ?, 'test', ?)",
+        (now, json.dumps({"bar": bar, "etf_code": CODE}, ensure_ascii=False), now))
+    con.commit()
+    con.close()
+
+    import io
+    import contextlib
+
+    def _run(extra):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = feas.main(["--db", str(sim_db), *extra, "--json"])
+        return rc, json.loads(buf.getvalue())
+
+    # ①+② 同库跑: ok 行零 issue(旧版此行必 price_outside_bar 假 FAIL), bad 行必 FAIL
+    rc, out = _run(["--etf-db", str(etf_db)])
+    assert rc == 1, out
+    ok_issues = [i for i in out["issues"] if i["fill_id"] == "f-cs-ok"]
+    assert not ok_issues, ok_issues  # ① 修复: 零 FAIL 零新增告警
+    assert not any(i["rule"] == "price_outside_bar" for i in out["issues"]), out
+    bad = [i for i in out["issues"] if i["fill_id"] == "f-cs-bad"]
+    assert any(i["rule"] == "settle_close_recheck" and i["level"] == "FAIL"
+               and abs(i["etf_close"] - 0.989) < 1e-9 and abs(i["price_raw"] - 0.950) < 1e-9
+               for i in bad), bad  # ② 判别力: 真越界仍 FAIL
+    # ③ etf_daily 库不可用: close_settle 行降 WARN 不 FAIL
+    rc3, out3 = _run(["--etf-db", str(tmp_path / "nope.db")])
+    assert rc3 == 0, out3
+    warns3 = [i for i in out3["issues"] if i["rule"] == "settle_close_recheck"]
+    assert len(warns3) == 2 and all(i["level"] == "WARN" for i in warns3), warns3
+    assert not [i for i in out3["issues"] if i["level"] == "FAIL"], out3
+
+
 # ---------------------------------------------------------------- ⑧ datalen 回看窗口(F4)
 def test_bars_datalen_for_scales_with_lookback(tmp_path):
     """F4: 拉取窗口按交易日距离自适应——当日(span<=1)保持默认 60;
