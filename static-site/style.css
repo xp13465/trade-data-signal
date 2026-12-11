@@ -7788,3 +7788,21 @@ select.tds-fade-mode-sel:hover, select.tds-fade-mode-sel:focus { border-color: v
   /* sig h3 让位收窄副本: 只给「默认态角标」留位(非旧的 hover 让位态 185/192), 覆盖 768 块 192px 副本 */
   .sig-card h3 { padding-right: 145px; }
 }
+
+/* ══ hover:hover + pointer:coarse 兜底(2026-12-11 返工 D-1, 复审差集: 触屏笔记本) ══
+   罕见组合=有 hover 能力但主指针粗(触屏笔记本): 按需出现块要求 pointer:fine 不命中,
+   触屏块(hover:none / ≤640px)也不命中 → 两头落空时按钮走基础规则常显(34×30),
+   而 sig 角标走 .chart-card 全局 right:8 → 与常显按钮(right:10, top:7)叠标(12-10 同款视觉回归)。
+   本块按触屏让位口径兜底: 按钮常显 44×44(该组合无可靠 hover, 常显是唯一入口, 同触屏块理据)
+   + 角标 right:60 + sig h3 192; ⚠ 值与触屏块(936-941)/通用触屏块(2310-2313)同源,
+   改让位值须三处同步(L54 多副本纪律); 置于文件尾=终结覆盖。
+   其余组合枚举: hover:none 任意宽→触屏块; hover:hover+pointer:fine+≤640→触屏块(max-width 分支);
+   hover:hover+pointer:fine+>640→上方按需出现块; hover:hover+pointer:coarse→本块。
+   (pointer:none 无指针设备按规范伴随 hover:none → 触屏块, 未实测纯规范推演) */
+@media (hover: hover) and (pointer: coarse) {
+  .sig-card .sig-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
+  .sig-card .card-time-badge { right: 60px; }
+  .sig-card h3 { padding-right: 192px; }
+  .chart-card:not(.sig-card) .card-max-btn { min-width: 44px; min-height: 44px; font-size: 16px; }
+  .chart-card.has-max:not(.sig-card):not(.hm-badge-bottom) .card-time-badge { right: 60px; }
+}
