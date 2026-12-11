@@ -1657,9 +1657,11 @@ function _sigTodayHint() {
 //   绿<30(正常)/黄30-60(关注)/红>60(高风险)。曲线 daily 按选中统计口径滚动派生(无前视); 后端 current 综合分固定 60 窗口单一权威值（卡片不显示）。
 // 2026-08-16 三合一改造③: 两图从 echarts instance 改为 lite 容器引用(_lwSetup 在 _renderOverfitAcc/_renderOverfitRisk 内按 state 每次重建,
 // 随 charts.lightweight 开关切换, 零常驻 echarts.init)。
-let _overfitAccEl = null;    // #overfit-acc-chart 容器(lite SVG 或 echarts fallback)
-let _overfitRiskEl = null;   // #overfit-risk-chart 容器
-let _overfitState = { win: 60, roll: 15, grade: null, sigType: null, k: 1 };  // win=显示范围(30/60/90/180交易日), roll=统计口径(10/15/30/60/100, 默认15), grade=评级(null=全部), sigType=信号类型(null=全部), k=K档(1/2/3/4, 默认1同首页, 两开关独立)
+// 2026-12-11 状态拆分(#387 前置, 用户拍板「按建议走」): 原模块级单例 _overfitAccEl/_overfitRiskEl/_overfitState 拆为
+// **每卡片实例自持**——状态对象与两图容器引用作为参数在 _appendOverfitCard(创建者) ↔ _renderOverfitAcc/_renderOverfitRisk
+// (渲染层)之间显式传递, 多卡并存互不串台(最大化弹窗等二次挂卡场景的前置工程; 本单只拆状态, 最大化按钮是后续另一单)。
+// 字段口径不变: win=显示范围(30/60/90/180交易日), roll=统计口径(10/15/30/60/100, 默认15), grade=评级(null=全部),
+// sigType=信号类型(null=全部), k=K档(1/2/3/4, 默认1同首页, 两开关独立); 每卡默认值与原单例逐字段一致, 单卡行为零变化。
 // 分析参考点AI监控卡维度按钮中文标签(全局: 空态提示 + 标题副标共用)
 const _overfitDimLabels = {
   win: { 30: "30日", 60: "60日", 90: "90日", 180: "180日" },
@@ -1735,11 +1737,11 @@ function _openOverfitHelpModal() {
 
 // 维度取值: 返回当前选中的滚动 .{actual|backtest} 的 [统计口径 roll] 窗口全量序列。
 // 2026-08-16 窗口语义改造v2: 统计口径可切 10/15/30/60/100(默认15), 后端按选中口径输出多套窗口,
-// 前端按 _overfitState.roll 换 key 读取(无对应窗口时 fallback 60)。
+// 前端按 s.roll 换 key 读取(无对应窗口时 fallback 60)。
 // 前端「显示范围」30/60/90/180 只对全量序列做 slice(-w) 截取展示, 不改变统计窗口(_overfitAccSeries 截取)。
 // grade/sigType 都 null -> total; sigType 优先(类型比评级更细分)。
-function _overfitDimRoll(data, kind) {
-  const s = _overfitState;
+// 2026-12-11 状态拆分: s=每卡状态对象(由调用方传入, 原读模块级 _overfitState 单例)。
+function _overfitDimRoll(data, kind, s) {
   const acc = data.accuracy && data.accuracy.rolling;
   let groups = null;
   if (s.sigType) groups = acc && acc.by_signal ? acc.by_signal[s.sigType] : null;
@@ -1760,9 +1762,10 @@ function _overfitSampleInsufficient(data, kind) {
 }
 
 // 取滚动序列 -> {dates[], actual[], backtest[], btEmpty} (可按 grade/sigType 维度, 见 _overfitDimRoll; w=显示范围交易日数)
-function _overfitAccSeries(data, w) {
-  const actFull = _overfitDimRoll(data, "actual");
-  const btFull = _overfitDimRoll(data, "backtest");
+// 2026-12-11 状态拆分: s=每卡状态对象(透传给 _overfitDimRoll)。
+function _overfitAccSeries(data, w, s) {
+  const actFull = _overfitDimRoll(data, "actual", s);
+  const btFull = _overfitDimRoll(data, "backtest", s);
   // 显示范围: 只截取最近 w 个交易日(60 窗口全量序列, 统计口径不随显示范围变)
   const n = w && w > 0 ? w : 60;
   const act = actFull.slice(-n);
@@ -1794,21 +1797,22 @@ function _overfitAccSeries(data, w) {
 // 渲染准确率双曲线(窗口/评级/类型切换时重绘)
 // 2026-08-16 三合一改造③: 走首页轻量 SVG 引擎 _lwSetup(multi-series, 对齐恐贪/A股情绪分外观), 零 echarts.init 首屏提速, 支持 charts.lightweight 开关。
 // 数据是后端聚合好的 rolling 窗口, 前端只读 bank、不做任何 top-K/过滤自算(§23.6 读标记不自算)。
-function _renderOverfitAcc(data) {
-  if (!_overfitAccEl) return;
-  const w = _overfitState.win;
-  const { dates, actual, backtest, btEmpty } = _overfitAccSeries(data, w);
+// 2026-12-11 状态拆分: s=每卡状态对象, accEl=本卡准确率图容器(均由调用方传入, 原读模块级单例)。
+function _renderOverfitAcc(data, s, accEl) {
+  if (!accEl) return;
+  const w = s.win;
+  const { dates, actual, backtest, btEmpty } = _overfitAccSeries(data, w, s);
   const hasBt = !btEmpty && backtest.length > 0;
   // 2026-08-17 无样本数下限(用户拍板「样本数不要做限制」): 仅当该维度确实无任何数据点(dates 为空)才显示空态;
   // 样本少也照常画线(n 值随 tooltip 展示, 看 n 判断可信度)。
   if (dates.length === 0) {
     // P2-1(2026-08-16 reviewer返修): 空态前删 lite 注册, 防残留 render 下次 ⚡ 重渲染旧曲线
-    if (typeof _lwRenderers !== "undefined") _lwRenderers.delete(_overfitAccEl);
-    if (typeof _lwCfgMap !== "undefined") _lwCfgMap.delete(_overfitAccEl);
-    const dimName = _overfitState.sigType ? (_overfitDimLabels.sig[_overfitState.sigType] || _overfitState.sigType)
-      : (_overfitState.grade ? (_overfitDimLabels.grade[_overfitState.grade] || _overfitState.grade) : "该维度");
-    _overfitAccEl.innerHTML = '<div class="overfit-lite-empty" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:11px;padding:0 6px;text-align:center">' +
-      dimName + " " + _overfitState.roll + "日滚动窗口暂无数据</div>";
+    if (typeof _lwRenderers !== "undefined") _lwRenderers.delete(accEl);
+    if (typeof _lwCfgMap !== "undefined") _lwCfgMap.delete(accEl);
+    const dimName = s.sigType ? (_overfitDimLabels.sig[s.sigType] || s.sigType)
+      : (s.grade ? (_overfitDimLabels.grade[s.grade] || s.grade) : "该维度");
+    accEl.innerHTML = '<div class="overfit-lite-empty" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:11px;padding:0 6px;text-align:center">' +
+      dimName + " " + s.roll + "日滚动窗口暂无数据</div>";
     return;
   }
   // 准确率双曲线 lite cfg(实盘 actual 红实线 + 回测 backtest 蓝虚线, 双 series; 对齐 _kpiLiteCfg multi-series 模式)
@@ -1820,7 +1824,7 @@ function _renderOverfitAcc(data) {
     accLegend.push({ name: "回测预期", color: "#409eff" });
     accSeries.push({ type: "line", data: backtest, color: "#409eff", width: 2, dash: "5 5", smooth: true, connectNulls: true, itemColor: null, markLine: [] });
   }
-  _lwSetup(_overfitAccEl, {
+  _lwSetup(accEl, {
     h: 180, pl: 40, pr: 16, pt: 30, pb: 44,
     boundaryGap: true,
     dataZoom: dates.length > 80,
@@ -1839,7 +1843,7 @@ function _renderOverfitAcc(data) {
         const _cx = document.createElement("canvas").getContext("2d");
         if (_cx) { _cx.font = "12px sans-serif"; _lw2 = _cx.measureText("20260928").width || _lw2; }
       } catch (_e) { _lw2 = _lblWEst("20260928", 12); }
-      const _cw = (_overfitAccEl && (_overfitAccEl.getBoundingClientRect().width || _overfitAccEl.offsetWidth)) || 640;
+      const _cw = (accEl && (accEl.getBoundingClientRect().width || accEl.offsetWidth)) || 640;
       const _iwEst = Math.max(120, _cw - 40 - 16);   // 640=兜底; pl40·pr16(本图 cfg)
       return Math.max(1, Math.floor(Math.max(_lw2 * 1.3, 7) / (_iwEst / Math.max(dates.length, 1))) + 1);
     })(),
@@ -1882,8 +1886,8 @@ function _renderOverfitAcc(data) {
 //  - grade/sigType 都 null -> overfit.daily_by_win[roll](total 该口径滚动)
 //  - 否则 -> overfit.daily_by_dim.{grade|sig_type}.{dim}[roll](该维度该口径派生)
 //  返回已按显示范围截取的序列。
-function _overfitRiskSeries(data) {
-  const s = _overfitState;
+// 2026-12-11 状态拆分: s=每卡状态对象(由调用方传入, 原读模块级 _overfitState 单例)。
+function _overfitRiskSeries(data, s) {
   const ov = data && data.overfit;
   if (!ov) return [];
   // daily 与佐证 rolling 必须取同一 bank/维度/统计窗, 不用其它维度兜底证明有效。
@@ -1930,36 +1934,37 @@ function _ovRiskMissingText(p) {
 
 // 渲染综合过拟合风险分曲线(绿黄红分段按值变色 + 参考线 30/60 + 窗口/评级/类型维度切换)
 // 2026-08-16 三合一改造③: 走首页轻量 SVG 引擎 _lwSetup(绿黄红分段 = _lwColorFn, 对齐恐贪/A股情绪分外观)。数据只读 bank、不自算。
-function _renderOverfitRisk(data) {
-  if (!_overfitRiskEl) return;
-  const daily = _overfitRiskSeries(data);
-  const dimName = _overfitState.sigType ? (_overfitDimLabels.sig[_overfitState.sigType] || _overfitState.sigType)
-    : (_overfitState.grade ? (_overfitDimLabels.grade[_overfitState.grade] || _overfitState.grade) : "");
+// 2026-12-11 状态拆分: s=每卡状态对象, riskEl=本卡风险分图容器(均由调用方传入, 原读模块级单例)。
+function _renderOverfitRisk(data, s, riskEl) {
+  if (!riskEl) return;
+  const daily = _overfitRiskSeries(data, s);
+  const dimName = s.sigType ? (_overfitDimLabels.sig[s.sigType] || s.sigType)
+    : (s.grade ? (_overfitDimLabels.grade[s.grade] || s.grade) : "");
   // 2026-09-30 #144: 末端「无回测对照」原因说明。后端 _derive_daily_series 已改「回测 ∪ 实盘」日期并集,
   // 缺实盘的兼容40、缺回测的null及缺佐证均不画成观测; 图题/tooltip说明缺项。
-  const _ovRiskTitleEl = _overfitRiskEl.parentElement && _overfitRiskEl.parentElement.querySelector(".overfit-risk-title");
+  const _ovRiskTitleEl = riskEl.parentElement && riskEl.parentElement.querySelector(".overfit-risk-title");
   const _ovClearTailNote = () => { if (_ovRiskTitleEl) { const s = _ovRiskTitleEl.querySelector(".ov-risk-tail-note"); if (s) s.remove(); } };
   if (!daily.length) {
-    if (typeof _lwRenderers !== "undefined") _lwRenderers.delete(_overfitRiskEl);
-    if (typeof _lwCfgMap !== "undefined") _lwCfgMap.delete(_overfitRiskEl);
+    if (typeof _lwRenderers !== "undefined") _lwRenderers.delete(riskEl);
+    if (typeof _lwCfgMap !== "undefined") _lwCfgMap.delete(riskEl);
     // 2026-08-17 方案B: 卖类无回测对照, 风险分不适用
-    const isSell = _overfitState.sigType === "sell" || _overfitState.sigType === "sell_stop_loss";
+    const isSell = s.sigType === "sell" || s.sigType === "sell_stop_loss";
     const msg = isSell ? (dimName + " 无回测对照, 风险分不适用")
       : (dimName ? dimName + " 无风险分曲线(该维度无数据)" : "暂无风险分曲线");
-    _overfitRiskEl.innerHTML = '<div class="overfit-lite-empty" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:11px;text-align:center">' +
+    riskEl.innerHTML = '<div class="overfit-lite-empty" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:11px;text-align:center">' +
       msg + "</div>";
     _ovClearTailNote();
     return;
   }
   const hasScorePoints = daily.filter(_ovRiskPointValid);
   if (!hasScorePoints.length) {
-    if (typeof _lwRenderers !== "undefined") _lwRenderers.delete(_overfitRiskEl);
-    if (typeof _lwCfgMap !== "undefined") _lwCfgMap.delete(_overfitRiskEl);
+    if (typeof _lwRenderers !== "undefined") _lwRenderers.delete(riskEl);
+    if (typeof _lwCfgMap !== "undefined") _lwCfgMap.delete(riskEl);
     // 全不可评估 -> 保留原无回测保护, 并区分缺实盘或缺评估证据, 不留空白卡
     const onlyBacktestMissing = daily.every((p) => p.missing_backtest && !p.missing_actual);
     const msg = (dimName || "") + " " + (onlyBacktestMissing ? "无回测对照, 风险分不适用" : _ovRiskMissingText({
       missing_actual: daily.some((p) => p.missing_actual), missing_backtest: daily.some((p) => p.missing_backtest) }));
-    _overfitRiskEl.innerHTML = '<div class="overfit-lite-empty" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:11px;text-align:center">' +
+    riskEl.innerHTML = '<div class="overfit-lite-empty" style="height:100%;display:flex;align-items:center;justify-content:center;color:var(--text-3);font-size:11px;text-align:center">' +
       msg + "</div>";
     _ovClearTailNote();
     return;
@@ -1982,7 +1987,7 @@ function _renderOverfitRisk(data) {
     if (v == null) return dates[i] + "<br/>" + _ovRiskMissingText(p);
     return dates[i] + "<br/><span style=\"display:inline-block;width:8px;height:2px;background:" + rgColorFn(i, v) + ";margin-right:4px;vertical-align:middle\"></span>过拟合风险分: " + Math.round(v);
   };
-  _lwSetup(_overfitRiskEl, {
+  _lwSetup(riskEl, {
     h: 160, pl: 40, pr: 16, pt: 30, pb: 44,
     boundaryGap: true,
     dataZoom: dates.length > 80,
@@ -1998,7 +2003,7 @@ function _renderOverfitRisk(data) {
         const _cx = document.createElement("canvas").getContext("2d");
         if (_cx) { _cx.font = "12px sans-serif"; _lw2 = _cx.measureText("20260928").width || _lw2; }
       } catch (_e) { _lw2 = _lblWEst("20260928", 12); }
-      const _cw = (_overfitRiskEl && (_overfitRiskEl.getBoundingClientRect().width || _overfitRiskEl.offsetWidth)) || 640;
+      const _cw = (riskEl && (riskEl.getBoundingClientRect().width || riskEl.offsetWidth)) || 640;
       const _iwEst = Math.max(120, _cw - 40 - 16);   // 640=兜底; pl40·pr16(本图 cfg)
       return Math.max(1, Math.floor(Math.max(_lw2 * 1.3, 7) / (_iwEst / Math.max(dates.length, 1))) + 1);
     })(),
@@ -2407,7 +2412,13 @@ function _readOverfitFadeMode() {
   return (typeof window._KELLY_FADE_DEFAULT_MODE === "string" ? window._KELLY_FADE_DEFAULT_MODE : "new14");
 }
 
-async function _appendOverfitCard(colA2, r, snap) {
+async function _appendOverfitCard(colA2, r, snap, initState) {
+  // 2026-12-11 状态拆分(#387 前置): 状态与图表容器引用每卡自持(原模块级单例 _overfitState/_overfitAccEl/_overfitRiskEl),
+  // 多卡并存互不串台; initState=可选初始状态注入缝(生产调用不传=默认值, 与原单例逐字段一致; 供测试/后续最大化弹窗
+  // 与本卡共享状态用)。本单只拆状态, 最大化按钮是后续另一单。
+  const _ovState = Object.assign({ win: 60, roll: 15, grade: null, sigType: null, k: 1 }, initState || null);
+  let _ovAccEl = null;    // 本卡 #overfit-acc-chart 容器(lite SVG 或 echarts fallback)
+  let _ovRiskEl = null;   // 本卡 #overfit-risk-chart 容器
   const card = document.createElement("div");
   card.className = "chart-card overfit-card";
   card.innerHTML =
@@ -2457,7 +2468,7 @@ async function _appendOverfitCard(colA2, r, snap) {
           [1, 3, 4, 2].map(function (kk) {
             return '<button type="button" class="sig-kbtn' + ((_s.k === kk) ? ' active' : '') + (kk === _rmain ? ' sig-kbtn-main' : '') + '" data-overfit-k="' + kk + '"><span class="sig-kbtn-k">' + kk + '</span><span class="sig-kbtn-r">' + _rname(kk) + (kk === _rmain ? '★主推' : '') + '</span></button>';
           }).join("");
-      })(_overfitState)) +
+      })(_ovState)) +
       // v1.1.5 badge归位(2026-08-24 主控点名): 「K=N · 已过滤top-K」读数从 .overfit-fade-state 移到本独立 span
       //   (原 T3-2 前被 07a72931f 塞进降亏开关旁 state 位, 模式下拉插入后语义错位——K读数属 AI仓位语义,
       //    跟 K按钮组走; .overfit-fade-state 已于 2026-08-24 用户拍板整个删除——「已过滤(仅未命中删线信号)」直展太占位,
@@ -2471,17 +2482,17 @@ async function _appendOverfitCard(colA2, r, snap) {
     // 一行: 显示范围 + 统计口径(两个"范围类"合一行, 2026-08-16 布局重排)
     '<div class="overfit-win-row"><span class="overfit-row-group">' +
       '<span class="overfit-win-label">显示范围</span>' +
-      [30, 60, 90, 180].map((w) => '<button data-overfit-win="' + w + '" class="overfit-win-btn' + (_overfitState.win === w ? ' active' : '') + '">' + w + '日</button>').join("") +
+      [30, 60, 90, 180].map((w) => '<button data-overfit-win="' + w + '" class="overfit-win-btn' + (_ovState.win === w ? ' active' : '') + '">' + w + '日</button>').join("") +
       '</span>' +
       '<span class="overfit-win-group-sep"></span>' +
       '<span class="overfit-row-group">' +
       '<span class="overfit-win-label">统计口径</span>' +
-      [10, 15, 30, 60, 100].map((w) => '<button data-overfit-roll="' + w + '" class="overfit-win-btn' + (_overfitState.roll === w ? ' active' : '') + '">' + w + '日</button>').join("") +
+      [10, 15, 30, 60, 100].map((w) => '<button data-overfit-roll="' + w + '" class="overfit-win-btn' + (_ovState.roll === w ? ' active' : '') + '">' + w + '日</button>').join("") +
       '</span></div>' +
     // 一行: 评级 + 类型(合并, 2026-08-16 布局重排)
     '<div class="overfit-win-row"><span class="overfit-row-group">' +
       '<span class="overfit-win-label">评级</span>' +
-      '<button data-overfit-grade="" class="overfit-win-btn' + (_overfitState.grade == null ? ' active' : '') + '">全部</button>' +
+      '<button data-overfit-grade="" class="overfit-win-btn' + (_ovState.grade == null ? ' active' : '') + '">全部</button>' +
       '<button data-overfit-grade="high" class="overfit-win-btn">高</button>' +
       '<button data-overfit-grade="mid" class="overfit-win-btn">中</button>' +
       '<button data-overfit-grade="low" class="overfit-win-btn">低</button>' +
@@ -2489,7 +2500,7 @@ async function _appendOverfitCard(colA2, r, snap) {
       '<span class="overfit-win-group-sep"></span>' +
       '<span class="overfit-row-group">' +
       '<span class="overfit-win-label">类型</span>' +
-      '<button data-overfit-sig="" class="overfit-win-btn' + (_overfitState.sigType == null ? ' active' : '') + '">全部</button>' +
+      '<button data-overfit-sig="" class="overfit-win-btn' + (_ovState.sigType == null ? ' active' : '') + '">全部</button>' +
       '<button data-overfit-sig="buy" class="overfit-win-btn">主买</button>' +
       '<button data-overfit-sig="buy_aux" class="overfit-win-btn">辅买</button>' +
       '<button data-overfit-sig="buy_special" class="overfit-win-btn">追买</button>' +
@@ -2504,7 +2515,7 @@ async function _appendOverfitCard(colA2, r, snap) {
     // B拆分(2026-08-24): K档扩展明细按需拉取时的 loading/失败提示行(默认隐藏, 纯展示层)
     '<div class="overfit-ext-loading" style="display:none;color:var(--text-3);font-size:11px;padding:6px 2px">K档明细加载中…</div>' +
     '<div class="overfit-empty" style="display:none;color:var(--text-3);font-size:11px;padding:6px 2px">暂无监控数据(盘后21:40打点生成)</div>';
-  // 三组维度按钮(窗口/评级/类型)共享联动: 一次点击任一按钮 -> 更新 _overfitState -> 同时重绘准确率 + 风险分两图
+  // 三组维度按钮(窗口/评级/类型)共享联动: 一次点击任一按钮 -> 更新本卡 _ovState -> 同时重绘准确率 + 风险分两图
   // 2026-08-15 AI降亏过滤开关: _ovFade 开启时切换到后端生成的过滤 bank(data.filtered, {accuracy,overfit} 同构)。
   // 不前端重算(§23.6 读标记不自算): 过滤判定后端打点时已算好, 前端只切读取。
   // 2026-08-16 二次迭代: K档 × 降亏开关两开关独立(用户拍板)。K档(1-4)读 by_k[k](全信号top-K) 或 filtered_by_k[k](降亏过滤后top-K);
@@ -2513,7 +2524,7 @@ async function _appendOverfitCard(colA2, r, snap) {
     if (!_overfitData) return null;
     // 2026-12-03 MA3连3日开关: 开启时优先读 MA3 bank(ext#ma3, 独立人口); 关闭走下方原逻辑(默认零变化)。
     if (_ovMa3) return _overfitData.ma3 || null;
-    const k = _overfitState.k;
+    const k = _ovState.k;
     // T3-2(2026-08-23): 模式≠p8(且降亏开关开)且 recent 明细可用 → 前端组集。
     // p8(默认态)=不走组集 → 现有 bank 原样读取(数字逐位不变 §23.7 默认零变化);
     // 组集失败(recent 缺失/结构异常/聚合异常)自动回退现有 bank 不裸崩。
@@ -2546,7 +2557,7 @@ async function _appendOverfitCard(colA2, r, snap) {
     // 老格式全量主文件也不含 ma3, 同走 ext; 已有 ma3(本次已合并)则不需要。
     if (_ovMa3 && !_overfitData.ma3) return true;
     if (_overfitData.by_k && _overfitData.filtered_by_k) return false;
-    const k = _overfitState.k;
+    const k = _ovState.k;
     if (!(k != null && k >= 1 && k <= 4)) return false;
     const hasRecent = !!(_overfitData.recent && Array.isArray(_overfitData.recent.rows) && _overfitData.recent.rows.length);
     if (_ovFade && _ovModeId !== "p8" && hasRecent) {
@@ -2627,13 +2638,13 @@ async function _appendOverfitCard(colA2, r, snap) {
     }
     const bank = _ovBank();
     if (!bank) return;
-    _renderOverfitAcc(bank);
-    _renderOverfitRisk(bank);
+    _renderOverfitAcc(bank, _ovState, _ovAccEl);
+    _renderOverfitRisk(bank, _ovState, _ovRiskEl);
     // v1.1.5 badge归位重构(2026-08-24): 状态各随其控件——
     //   .overfit-k-state(K按钮组旁)=AI仓位语义「K=N · 已过滤top-K/全信号top-K」
     //   .overfit-fade-state2(模式下拉旁)=当前模式 tag(·NEW 14键 等)
     //   (2026-08-24 用户拍板追加: 原「已过滤(仅未命中删线信号)」直展文案整个删除太占位; 回退提示改走 tooltip)
-    const inK = _overfitState.k != null && _overfitState.k >= 1 && _overfitState.k <= 4;
+    const inK = _ovState.k != null && _ovState.k >= 1 && _ovState.k <= 4;
     const hasRecent = !!(_overfitData && _overfitData.recent && Array.isArray(_overfitData.recent.rows) && _overfitData.recent.rows.length);
     // T3-2: 组集生效(非p8且明细可用)时标注当前模式名, 让用户明确两图口径来源
     const _presetNow = (typeof _tdsFadeModeById === "function") ? _tdsFadeModeById(_ovModeId) : null;
@@ -2644,7 +2655,7 @@ async function _appendOverfitCard(colA2, r, snap) {
       kStateEl.textContent = _ovMa3
         ? "K档暂不叠加(当前=MA3独立人口)"
         : ((inK && _ovFade !== undefined)
-          ? "K=" + _overfitState.k + (_ovFade ? " · 已过滤top-K" : " · 全信号top-K") : "");
+          ? "K=" + _ovState.k + (_ovFade ? " · 已过滤top-K" : " · 全信号top-K") : "");
     }
     const modeStateEl = card.querySelector(".overfit-fade-state2");
     if (modeStateEl) {
@@ -2699,17 +2710,17 @@ async function _appendOverfitCard(colA2, r, snap) {
     const accSub = card.querySelector(".ov-sub-dim");
     const riskSub = card.querySelector(".ov-sub-risk");
     if (accSub) {
-      const isSell = _overfitState.sigType === "sell" || _overfitState.sigType === "sell_stop_loss";
-      const dimName = _overfitState.sigType ? (_overfitDimLabels.sig[_overfitState.sigType] || _overfitState.sigType)
-        : (_overfitState.grade ? (_overfitDimLabels.grade[_overfitState.grade] || _overfitState.grade) : "总体");
+      const isSell = _ovState.sigType === "sell" || _ovState.sigType === "sell_stop_loss";
+      const dimName = _ovState.sigType ? (_overfitDimLabels.sig[_ovState.sigType] || _ovState.sigType)
+        : (_ovState.grade ? (_overfitDimLabels.grade[_ovState.grade] || _ovState.grade) : "总体");
       // 2026-08-17 方案B: 卖类无回测对照, 只画实盘实际单线
       accSub.textContent = dimName + " · " + (isSell ? "仅实盘实际、无回测对照" : "实盘实际 vs 回测预期") + (_ovMa3 ? " · MA3口径" : "");
     }
     if (riskSub) {
-      const dimName = _overfitState.sigType ? (_overfitDimLabels.sig[_overfitState.sigType] || "")
-        : (_overfitState.grade ? (_overfitDimLabels.grade[_overfitState.grade] || "") : "");
+      const dimName = _ovState.sigType ? (_overfitDimLabels.sig[_ovState.sigType] || "")
+        : (_ovState.grade ? (_overfitDimLabels.grade[_ovState.grade] || "") : "");
       // 2026-08-17 方案B: 卖类无回测对照, 风险分不适用
-      const isSell = _overfitState.sigType === "sell" || _overfitState.sigType === "sell_stop_loss";
+      const isSell = _ovState.sigType === "sell" || _ovState.sigType === "sell_stop_loss";
       riskSub.textContent = (isSell ? (dimName + " · 风险分不适用") : (dimName ? dimName + " · 绿黄红分段" : "绿黄红分段")) + (_ovMa3 ? " · MA3口径" : "");
     }
   }
@@ -2723,33 +2734,33 @@ async function _appendOverfitCard(colA2, r, snap) {
     if (winBtn) {
       card.querySelectorAll("[data-overfit-win]").forEach((x) => x.classList.remove("active"));
       winBtn.classList.add("active");
-      _overfitState.win = +winBtn.dataset.overfitWin;
+      _ovState.win = +winBtn.dataset.overfitWin;
     }
     // 2026-08-16 统计口径可切: 两图随选中口径重算(daily_by_win/daily_by_dim/accuracy.rolling 换 key 读取, 非自算)
     if (rollBtn) {
       card.querySelectorAll("[data-overfit-roll]").forEach((x) => x.classList.remove("active"));
       rollBtn.classList.add("active");
-      _overfitState.roll = +rollBtn.dataset.overfitRoll;
+      _ovState.roll = +rollBtn.dataset.overfitRoll;
     }
     if (gradeBtn) {
       card.querySelectorAll("[data-overfit-grade]").forEach((x) => x.classList.remove("active"));
       gradeBtn.classList.add("active");
-      _overfitState.grade = gradeBtn.dataset.overfitGrade || null;
+      _ovState.grade = gradeBtn.dataset.overfitGrade || null;
     }
     if (sigBtn) {
       card.querySelectorAll("[data-overfit-sig]").forEach((x) => x.classList.remove("active"));
       sigBtn.classList.add("active");
-      _overfitState.sigType = sigBtn.dataset.overfitSig || null;
+      _ovState.sigType = sigBtn.dataset.overfitSig || null;
     }
-    // 2026-08-16 K档可点选: 切 _overfitState.k -> _ovBank 读 by_k[k]/filtered_by_k[k] 联动重绘;
+    // 2026-08-16 K档可点选: 切 _ovState.k -> _ovBank 读 by_k[k]/filtered_by_k[k] 联动重绘;
     // off(关)=null -> _ovBank 退化读 filtered/raw(降亏开关控制), 对齐首页「关=退化普通列表」语义
     if (kBtn) {
       card.querySelectorAll("[data-overfit-k]").forEach((x) => x.classList.remove("active"));
       kBtn.classList.add("active");
       if (kBtn.dataset.overfitK === "off") {
-        _overfitState.k = null;
+        _ovState.k = null;
       } else {
-        _overfitState.k = +kBtn.dataset.overfitK;
+        _ovState.k = +kBtn.dataset.overfitK;
       }
     }
     syncOverfitCharts();
@@ -2825,8 +2836,9 @@ async function _appendOverfitCard(colA2, r, snap) {
     _overfitData = data;
     emptyEl.style.display = "none";
     // 2026-08-16 三合一改造③: 不 echoes.init, 仅存容器引用; 每图 _lwSetup 在 _renderOverfitAcc/_renderOverfitRisk 内调用(按 state 重建+支持 lightweight 开关)
-    _overfitAccEl = card.querySelector("#overfit-acc-chart");
-    _overfitRiskEl = card.querySelector("#overfit-risk-chart");
+    // 2026-12-11 状态拆分: 容器引用落本卡局部变量(原写模块级单例)。
+    _ovAccEl = card.querySelector("#overfit-acc-chart");
+    _ovRiskEl = card.querySelector("#overfit-risk-chart");
     syncOverfitCharts();
   } catch (err) {
     emptyEl.style.display = "";
