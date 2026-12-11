@@ -71,6 +71,7 @@ def parse_log(log_path: Path) -> dict:
                 "track_score": float(m.group(6)),
             }
     for buy_date, p in plans.items():
+        # 无行为链 sell_date 行时留空串: 回放器 exec_replay_hist.py 会按交易日历 T+10 兜底补算
         p["sell_date"] = sells.get(buy_date, "")
     return {"plans": plans, "notify_nonempty": notify_nonempty, "notify_all": notify_all}
 
@@ -113,7 +114,8 @@ def main(argv=None) -> int:
     print(f"       对账: 非空标题无明细={only_notify or '无'}; 明细无非空标题={only_detail or '无'}")
     missing_sell = [p["buy_date"] for p in out["plans"] if not p["sell_date"]]
     if missing_sell:
-        print(f"[warn] 以下 buy_date 日志无 sell_date 行(需回放侧按交易日历补算): {missing_sell}")
+        print(f"[warn] 以下 buy_date 日志无 sell_date 行(回放侧 exec_replay_hist.py "
+              f"将按交易日历 T+10 兜底补算,见其 sell_date 兜底 notes): {missing_sell}")
     return 0
 
 

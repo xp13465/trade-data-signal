@@ -182,19 +182,18 @@ def main(argv=None) -> int:
     ap.add_argument("--workdir", required=True, help="回放工作目录(必须 /tmp 下;保留供复核)")
     ap.add_argument("--json-out", default=None, help="机器可读汇总 JSON 落盘路径")
     ap.add_argument("--only", default=None,
-                    help="只回放这些日期(逗号分隔,交易日或 buy_date;试跑/断点续跑用)")
+                    help="只回放这些日期(逗号分隔交易日;含空计划日=补跑 sell-only;试跑/断点续跑用)")
     args = ap.parse_args(argv)
 
     _force_notify_off()
     input_doc = json.loads(Path(args.input).read_text(encoding="utf-8"))
     plans = input_doc["plans"]
+    only = None
     if args.only:
         only = {d.strip() for d in args.only.split(",") if d.strip()}
-        missing = only - {p["buy_date"] for p in plans} - {d for d in only if d.isdigit()}
         plans = [p for p in plans if p["buy_date"] in only]
-        if not plans:
-            # 全是空计划日: 只回放这些交易日的 sell-only
-            pass
+        # 只剩空计划日(断点续跑/试跑传纯空计划日)不在此处报错:
+        # 回放范围改由 only ∩ 交易日历 推导(见下方 exec_days,DEF-1 修复)
     workdir = Path(args.workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     (workdir / "days").mkdir(parents=True, exist_ok=True)
@@ -225,11 +224,22 @@ def main(argv=None) -> int:
     con = sqlite3.connect(f"file:{etf_db}?mode=ro", uri=True)
 
     plan_by_day = {p["buy_date"]: p for p in plans}
-    first_d, last_d = min(plan_by_day), max(plan_by_day)
-    # 回放范围 = 首末计划日之间全部交易日(空计划日补跑 sell-only,见 docstring 修复说明)
-    exec_days = [d for d in trade_dates if first_d <= d <= last_d]
-    if args.only:
-        exec_days = [d for d in exec_days if d in only or plan_by_day.get(d, {}).get("buy_date") in only]
+    if only:
+        # DEF-1 修复(2026-12-11): --only 给定时回放范围 = only ∩ 交易日历——
+        # 纯空计划日(plans 过滤后为空)不再依赖 min(plan_by_day) 崩溃,首末日由日历推导;
+        # 混合情形(计划日+空日)也不再被首末计划日窗口截掉 only 中的空计划日。
+        exec_days = [d for d in trade_dates if d in only]
+        ignored = sorted(d for d in only if d not in td_index)
+        if ignored:
+            print(f"[warn] --only 以下日期不在交易日历,已忽略: {ignored}")
+        if not exec_days:
+            raise SystemExit(f"FAIL: --only 中无交易日历内日期: {sorted(only)}")
+    elif plan_by_day:
+        # 回放范围 = 首末计划日之间全部交易日(空计划日补跑 sell-only,见 docstring 修复说明)
+        first_d, last_d = min(plan_by_day), max(plan_by_day)
+        exec_days = [d for d in trade_dates if first_d <= d <= last_d]
+    else:
+        raise SystemExit("FAIL: 输入 plans 为空(无可回放计划日,也未指定 --only)")
 
     results = []
     for D in exec_days:
@@ -276,11 +286,21 @@ def main(argv=None) -> int:
         if is_plan_day:
             # ---- 非空计划日: 对账 + 计划文件 + 行为链 + 买入场景,跑 place/confirm/tail ----
             code = p["etf_code"]
+            eff_sell_date = p["sell_date"]
+            if not eff_sell_date:
+                # D3-1 兜底(2026-12-11): 提取器日志无 sell_date 行时按交易日历补算
+                # (生产生成器同函数同口径: 信号日后第 10 个交易日),防止空串 sell_date
+                # 在 `str(s.get("sell_date") or "") <= D` 判定恒真致次日立即卖出。
+                T_prev = trade_dates[td_index[D] - 1] if td_index.get(D, 0) > 0 else None
+                eff_sell_date = gen._nth_trading_day_after(trade_dates, T_prev, 10) if T_prev else ""
+                rec["notes"].append(
+                    "sell_date 兜底: 日志无 sell_date 行,按交易日历 T+10 补算="
+                    + (eff_sell_date or "失败(D 不在交易日历/无前一交易日)"))
             rec.update({
                 "etf_code": code, "etf_name": p["etf_name"],
                 "signal": p["signal"], "track_score": p["track_score"],
                 "plan_prev_close": p["prev_close"], "amount": p["amount"],
-                "sell_date": p["sell_date"],
+                "sell_date": eff_sell_date,
                 "planned_shares": gen._shares_planned(p["amount"], p["prev_close"]),
             })
             if td_index.get(D, 0) > 0:
@@ -315,7 +335,7 @@ def main(argv=None) -> int:
             plan_file = day_dir / "nextday_plan.json"
             _write_json(plan_file, {"date": D, "plan": [plan_item]})
             if not any(str(s.get("date")) == D and str(s.get("seq")) == "1" for s in steps_doc["steps"]):
-                new_steps = gen._build_steps_for_plan(plan_item, f"{D} 00:00:00", sell_date=p["sell_date"])
+                new_steps = gen._build_steps_for_plan(plan_item, f"{D} 00:00:00", sell_date=eff_sell_date)
                 steps_doc["steps"].extend(new_steps)
                 _write_json(ctx["steps"], steps_doc)
             scen = dict(bar, prev_close=p["prev_close"], tail_price=bar["close"],
