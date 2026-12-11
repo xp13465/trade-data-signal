@@ -13,14 +13,19 @@
   },
   "source": {
     "decision": "2026-11-30 用户拍板方案 A:统一到现网基准口径 101,467 / 近1年 +7,494 / 回撤 -13,633,并一步到位做单一数据源;2026-08 挖掘的 on9 口径(119,110 / 26,630 / 12,408)弃用。",
-    "origin_run": "2026-11-19 现网 v1.1.7 基准 / K1 / 费后回测(原始实时指标产物与运行日志均已失,无法回放复现)",
+    "artifact": "docs/kelly/analysis/hot-tier-metrics-repro-20261130/hot_metrics_authoritative_artifact.json",
+    "artifact_dir": "docs/kelly/analysis/hot-tier-metrics-repro-20261130/",
+    "repro": "cd /tmp/hot-metrics-repro-20261130 && python3 build_recon_1119.py && python3 hot_tier_compute_recon1119.py && python3 hot_metrics_matrix.py(输入拉取与说明见 docs/kelly/analysis/hot-tier-metrics-repro-20261130/README.md)",
+    "residual": "重放对账=一致:2011-2025 逐年逐位 0 差异、最大回撤逐位一致;唯一残差=2026 年 8 笔未平仓的 current_price 估值时点差 +1,382.50 元(a9 1.36% / b9 1.46%),公示数字不改、残差不抹平。原因=原文件 11-19/11-20 快照 vs 今日重生成数据,非规则/选笔/引擎差异。",
+    "origin_run": "2026-11-19 现网 v1.1.7 基准 / K1 / 费后(sim_core FP_DEF,含卖出印花万5)回测;原始运行 2026-11-22,报告与计算脚本已从会话转录恢复",
     "evidence_chain": [
       "2026-11-22 用户拍板 HOT 角标体系(memory new-hot-badge-system-decision)",
       "2026-11-23 实施把口径文案写进下拉 hotTip(static-site/common.js);该次实施报告 /tmp/hot-visibility-report-20261123.md 已不在,其原话由 2026-11-29 旧债调研报告 /tmp/debt6-research-report-20261129.md §4 引用保底(第 61 行原话:两处口径不同但各自标注,未改数值)",
       "2026-11-29 旧债调研定级 P2:同一档 a9 两处文案用了两套回测数字(debt6 报告 §4)",
-      "2026-11-30 用户拍板方案 A(任务书 /tmp/task-hot-unify-20261130.md)"
+      "2026-11-30 用户拍板方案 A(任务书 /tmp/task-hot-unify-20261130.md)",
+      "2026-11-30 组 2 调研:从会话转录恢复原 11-22 报告+计算脚本,在云上权威数据上重放对账=一致(残差 +1,382.50 已归因);产物落 docs/kelly/analysis/hot-tier-metrics-repro-20261130/"
     ],
-    "honesty": "101,467 / +7,494 / -13,633 的原始回测产物与运行日志均未留存,无法由脚本重跑复现;数字以 2026-11-30 用户拍板 + 2026-11-23/11-29 报告与 common.js 实文互证为准。要重新出数须用户拍板。"
+    "honesty": "11-22 原始 /tmp 产物与运行日志确已不在,但报告全文+计算脚本已从会话转录逐字恢复(见 evidence_chain 与 artifact 的 original_evidence_chain_recovered);今日在云上权威数据上重放,2011-2025 逐年逐位一致、最大回撤一致,仅 2026 年未平仓估值时点残差 +1,382.50 元。公示值以 2026-11-30 用户拍板为准;要重新出数改数字仍须用户拍板。"
   },
   "tiers": {
     "a9": {
@@ -39,7 +44,7 @@
       },
       "baseline_version": "v1.1.7",
       "data_as_of": "20261119",
-      "source": "2026-11-19 现网 v1.1.7 / K1 / 费后回测(产物已失,证据链见根 source.evidence_chain)"
+      "source": "2026-11-19 现网 v1.1.7 / K1 / 费后回测(可复现,产物链见根 source.artifact / source.repro / source.residual)"
     },
     "b9": {
       "tier": "b9",
@@ -58,7 +63,7 @@
       },
       "baseline_version": "v1.1.7",
       "data_as_of": "20261119",
-      "source": "2026-11-19 现网 v1.1.7 / K1 / 费后回测(产物已失,证据链见根 source.evidence_chain)"
+      "source": "2026-11-19 现网 v1.1.7 / K1 / 费后回测(可复现,产物链见根 source.artifact / source.repro / source.residual)"
     }
   }
 }

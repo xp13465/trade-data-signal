@@ -1,0 +1,38 @@
+[1] load trades
+[2] build_mode_pool A
+pool size 8068
+[3] build HITS for 24 keys
+   hit bullAuxBackupStop 714
+   hit d1LowDivYield 1156
+   hit declinePhaseSpecial 273
+   hit excludeAuxCross 379
+   hit excludeSpecialBear 575
+   hit excludeTierNone 2039
+   hit greedy15 1498
+   hit h1VolChgHighA 864
+   hit janMidRating 126
+   hit janMidSpecial 289
+   hit k2c5HkChase 159
+   hit k3ConceptBuy 835
+   hit m1MarginDownBull 500
+   hit n1NorthOutflow 2355
+   hit n2NovSpecialIndustry 67
+   hit p1LowDivBackup 213
+   hit q1QvixLowPct 653
+   hit r10May6NonMay 791
+   hit r1VolRatioLow 612
+   hit r2bSpecialGlobal 425
+   hit r2gLowRatingQ3 1432
+   hit r7MayReinforced 388
+   hit t1LowTurnSpecial 287
+   hit v1HighVol20 276
+[mode] p8 {"keys": ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15"], "n": 1172, "total": 50716.89, "winRate": 51.6, "holding": 8, "mdd": {"mdd": -19784.37, "trough_day": "202
+[mode] p9 {"keys": ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop"], "n": 1079, "total": 57472.85, "winRate": 52.0, "holding": 8, "mdd": {"mdd": -17714.1
+[mode] a9 {"keys": ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop", "t1LowTurnSpecial", "q1QvixLowPct", "m1MarginDownBull", "v1HighVol20", "r1VolRatioLow
+[mode] b9 {"keys": ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop", "t1LowTurnSpecial", "q1QvixLowPct", "m1MarginDownBull", "r1VolRatioLow", "r2bSpecialG
+[mode] c9 {"keys": ["excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial", "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15", "bullAuxBackupStop", "n1NorthOutflow", "t1LowTurnSpecial", "d1LowDivYield", "h1VolChgHighA", "m1MarginDown
+[mode] new14 {"keys": ["r10May6NonMay", "greedy15", "janMidSpecial", "k2c5HkChase", "k3ConceptBuy", "declinePhaseSpecial", "n1NorthOutflow", "t1LowTurnSpecial", "d1LowDivYield", "q1QvixLowPct", "h1VolChgHighA", "m1MarginDownBull", "p1LowDivBackup", "r2bSpecialGlobal"], "n"
+[mode] new15 {"keys": ["r10May6NonMay", "greedy15", "janMidSpecial", "k2c5HkChase", "k3ConceptBuy", "declinePhaseSpecial", "n1NorthOutflow", "t1LowTurnSpecial", "d1LowDivYield", "q1QvixLowPct", "h1VolChgHighA", "m1MarginDownBull", "p1LowDivBackup", "r2bSpecialGlobal", "exc
+[mode] s06 {"keys": null, "n": 586, "total": 125848.59, "winRate": 64.2, "holding": 8, "mdd": {"mdd": -18359.18, "trough_day": "20261118", "recovered": false, "recover_day": null, "recover_days": null}, "peakPosN": 10, "rmh_pct": 125.85, "pf": 2.56, "y1": 5228.83, "y3": 
+[mode] s06p1 {"keys": null, "n": 585, "total": 126401.15, "winRate": 64.3, "holding": 8, "mdd": {"mdd": -18399.09, "trough_day": "20261118", "recovered": false, "recover_day": null, "recover_days": null}, "peakPosN": 10, "rmh_pct": 126.4, "pf": 2.57, "y1": 5590.65, "y3": 5
+WROTE /tmp/hot-metrics-repro-20261130/hot_tier_metrics_recon1119.json
