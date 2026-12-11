@@ -126,7 +126,7 @@ const a = src.indexOf('function _ovBank()');
 const b = src.indexOf('function _ovNeedsExtBank()');
 if (a < 0 || b < 0) throw new Error('_ovBank 未找到');
 const fn = src.slice(a, b);
-const f = new Function('_overfitData','_overfitState','_ovFade','_ovModeId','_ovMa3','_ovAggregateRecent',
+const f = new Function('_overfitData','_ovState','_ovFade','_ovModeId','_ovMa3','_ovAggregateRecent',
   fn + '\nreturn _ovBank();');
 const data = { tag: 'RAW', filtered: { tag: 'FILT' }, ma3: { tag: 'MA3' }, by_k: { '2': { tag: 'K2' } } };
 const st = { k: null };

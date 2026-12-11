@@ -102,9 +102,9 @@ function describe(host){const el=host.querySelector('#overfit-risk-chart'),cfg=_
  text:host.innerText,svg:host.querySelectorAll('svg').length};}
 async function run(){const out=[];
 for(const f of FIXTURES){activeBank=structuredClone(f.bank);localStorage.setItem('tds_overfit_fade',f.fade?'1':'0');
- window._KELLY_FADE_DEFAULT_MODE='p8';_overfitState={win:60,roll:15,grade:null,sigType:null,k:null,...f.state};
- const host=document.createElement('section');host.style.width=Math.max(280,innerWidth-32)+'px';document.body.append(host);await _appendOverfitCard(host,{},{});
- const observed=describe(host);const renderedBank=f.fade?(activeBank.filtered||activeBank):(_overfitState.k?(activeBank.by_k?.[String(_overfitState.k)]||activeBank):activeBank);const seq=_overfitRiskSeries(renderedBank);
+ window._KELLY_FADE_DEFAULT_MODE='p8';const st={win:60,roll:15,grade:null,sigType:null,k:null,...f.state};
+ const host=document.createElement('section');host.style.width=Math.max(280,innerWidth-32)+'px';document.body.append(host);await _appendOverfitCard(host,{},{},st);
+ const observed=describe(host);const renderedBank=f.fade?(activeBank.filtered||activeBank):(st.k?(activeBank.by_k?.[String(st.k)]||activeBank):activeBank);const seq=_overfitRiskSeries(renderedBank,st);
  const expected=seq.map(p=>_ovRiskPointValid(p)?p.risk_score:null);
  check(!observed.scores.length||JSON.stringify(observed.scores)===JSON.stringify(expected),f.case+': plotted missing data');
  for(let i=0;i<observed.scores.length;i++)if(observed.scores[i]===null)check(/不可评估/.test(observed.tips[i]),f.case+': missing tooltip');
@@ -144,13 +144,13 @@ const s06Seq=agg.overfit.daily_by_win['15'];check(s06Seq.some(p=>p.missing_actua
 // Frozen six default scenarios, rerun current source with old public market fixture if supplied.
 const defaults=[];
 if(LEGACY_BASE){_tdsS06State=LEGACY_S06;_tdsS06ByDate={};for(const r of LEGACY_S06.daily)_tdsS06ByDate[_tdsS06NormalizeDate(r.date)]=r;
- for(const cur of DEFAULT_CURRENTS){activeBank=structuredClone(LEGACY_BASE);activeBank.overfit.current=cur;window._KELLY_FADE_DEFAULT_MODE='s06';localStorage.setItem('tds_overfit_fade','1');_overfitState={win:60,roll:15,grade:null,sigType:null,k:1};
- const host=document.createElement('section');host.style.width=Math.max(280,innerWidth-32)+'px';document.body.append(host);await _appendOverfitCard(host,{},{});defaults.push(describe(host));host.remove();}
+ for(const cur of DEFAULT_CURRENTS){activeBank=structuredClone(LEGACY_BASE);activeBank.overfit.current=cur;window._KELLY_FADE_DEFAULT_MODE='s06';localStorage.setItem('tds_overfit_fade','1');
+ const host=document.createElement('section');host.style.width=Math.max(280,innerWidth-32)+'px';document.body.append(host);await _appendOverfitCard(host,{},{},{win:60,roll:15,grade:null,sigType:null,k:1});defaults.push(describe(host));host.remove();}
  check(defaults.every(x=>JSON.stringify(x.scores)===JSON.stringify(defaults[0].scores)),'current changed default curves');}
 // ECharts fallback: capture actual generated option, no fake success from SVG test.
 const fallback=[];const savedSetup=_lwSetup;_lwSetup=(el,cfg,fn)=>fn(el);window.echarts={init:()=>({setOption:opt=>fallback.push(opt)})};
-_overfitState={win:60,roll:15,grade:null,sigType:null,k:null};const host=document.createElement('section');host.innerHTML='<h3 class="overfit-risk-title"></h3><div></div>';document.body.append(host);_overfitRiskEl=host.lastElementChild;
-_renderOverfitRisk(FIXTURES.find(f=>f.case==='new_gap_internal').bank);const opt=fallback.at(-1);check(opt.series[0].data[1]===null&&!opt.series[0].connectNulls,'fallback gap');
+const host=document.createElement('section');host.innerHTML='<h3 class="overfit-risk-title"></h3><div></div>';document.body.append(host);
+_renderOverfitRisk(FIXTURES.find(f=>f.case==='new_gap_internal').bank,{win:60,roll:15,grade:null,sigType:null,k:null},host.lastElementChild);const opt=fallback.at(-1);check(opt.series[0].data[1]===null&&!opt.series[0].connectNulls,'fallback gap');
 check(opt.tooltip.formatter([{dataIndex:1}]).includes('缺实盘数据'),'fallback reason');host.remove();_lwSetup=savedSetup;
 check(!errors.length,'browser errors '+errors.join(','));
 document.getElementById('result').textContent=JSON.stringify({viewport:innerWidth,cases:out,default_cases:defaults,parity_cases:PARITY.length,s06:s06Seq,fallback_checked:true,errors,userAgent:navigator.userAgent});
@@ -247,7 +247,7 @@ def main():
              cut(common, 'var _TDS_S06_MODE_ID =', 'var _TDS_DROUGHT_THRESHOLD ='),
              cut(app, 'function _niceNumber(', 'function _etfTrendGeom('),
              cut(app, 'function _lwValueExtent(', 'function _lwSetHeight('),
-             cut(app, 'let _overfitAccEl =', 'let _sigEtfCache =')]
+             cut(app, 'const _overfitDimLabels =', 'let _sigEtfCache =')]
     rows = fixtures()
     base, s06 = None, None
     frozen_counts = None
