@@ -778,9 +778,11 @@
   // ── 仿真交易 legacy 旧口径(2026-12-11 用户拍板标注)──────────────────────────
   // 判定依据(账本实测 15/15 行, 审计 2026-12-11): execution_mode 为空 且 price_kind=open/空
   // = 2026-12-03 及以前按开盘价记的旧账(quote_at_action 修复 12-07 生效, 台账 L65)。
-  // 契约拍板保留不重算, 但展示必须说清口径, 不误导(整体偏乐观约 714 元, 5/6 笔已核)。
+  // 契约拍板保留不重算, 但展示必须说清口径, 不误导。
+  // 偏差数字口径(审计 2026-12-11): 已核 5 笔 = 59.4+158.4+240.0-26.4+282.2 = 713.6 元
+  // (净额, 含 159795 一笔反向 -26.4); 另 11-25 501019 一笔未核(新浪 5m 无该日 bar)。
   const isLegacyFill = (execMode, priceKind) => !execMode && (priceKind === 'open' || !priceKind);
-  const LEGACY_FILL_NOTE = '旧口径：当时按开盘价记账，与那一刻实际能成交的价格有偏差（整体偏乐观约 714 元，依据 2026-12-11 审计），仅作历史参考，保留不重算。';
+  const LEGACY_FILL_NOTE = '旧口径：当时按开盘价记账，与那一刻实际能成交的价格有偏差（已核实 5 笔合计偏乐观约 714 元，另 1 笔未核；依据 2026-12-11 审计），仅作历史参考，保留不重算。';
   const LEGACY_COST_NOTE = '旧口径：该笔买入按开盘价记成本，与当时实际可成交的价格有偏差（整体偏乐观），仅作历史参考。';
   const legacyBadge = note => { const b = badge('warning', '旧口径·开盘价'); b.title = note; return b; };
 
@@ -805,6 +807,9 @@
       else host.append(empty('没有可展示的历史审计事件', '该成交没有对应的失败/补写事件记录。'));
       return;
     }
+    // 正常触发器链分支也要标(DEF-1 返工, 2026-12-11): 部分 legacy 成交(如 11-30/12-03)的
+    // 触发器日志系 12-06 后补记, trigger_origin='trigger' 走本分支——口径警示不能只挂 legacy 分支
+    if (isLegacyFill(trade.execution_mode, trade.price_kind)) host.append(notice(LEGACY_FILL_NOTE, 'warning'));
     if (!chain.length) { host.append(notice('该成交的触发器不在最近导出的 200 条内，可稍后刷新或查账本 DB。', 'warning')); return; }
     host.append(table(['触发时间', '阶段', '动作', '状态', '原因', '数量', '依据价', '详情'],
       chain.map(t => [time(t.triggered_at), TRIGGER_STAGE[t.stage] || text(t.stage), TRIGGER_ACTION[t.action] || text(t.action),
@@ -1004,7 +1009,7 @@
       summaryHost.append(node('p', 'count-note', '信号 ' + text(counts.signals) + ' · 已平仓 ' + text(counts.closed) + ' · 未平仓 ' + text(counts.open) + ' · 无成交 ' + text(counts.no_fill)));
       // 混合口径说明(2026-12-11): 盈亏汇总含 legacy 旧口径买入成本 → 必须点明, 不误导
       if (legacyShown) summaryHost.append(node('p', 'count-note',
-        '口径说明：盈亏混合两种成交记账——12-03 及以前买入的成本为开盘价旧口径（整体偏乐观约 714 元，依据 2026-12-11 审计，保留不重算），12-07 起买卖两端均按动作时点可成交价记账。'));
+        '口径说明：盈亏混合两种成交记账——12-03 及以前买入的成本为开盘价旧口径（已核实 5 笔合计偏乐观约 714 元，另 1 笔未核；依据 2026-12-11 审计，保留不重算），12-07 起买卖两端均按动作时点可成交价记账。'));
     }
 
     const stageCell = st => {
