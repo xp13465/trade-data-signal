@@ -139,6 +139,10 @@ def test_mid_executemany_fail_rollback_zero_residue(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "fetch_etf_hist", fake_fetch)
     monkeypatch.setattr(mod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(sys, "argv", ["backfill_etf_daily.py", "--sleep", "0"])
+    # 进度 echo 隔离(2026-12-11): 把模块级 PROGRESS_FILE 指到 tmp_path,
+    # 防止跑 main() 向共享 /tmp/agent-progress-etf-backfill.md 追加假进度段
+    # (曾累积 522 段测试夹具输出, 误导主控当成真实回补失败)。
+    monkeypatch.setattr(mod, "PROGRESS_FILE", str(tmp_path / "progress.md"))
 
     rc = mod.main()
 
