@@ -372,5 +372,8 @@
   ],
   "20261211-a684": [
     "fix(home): \u4e8c\u8f6e\u6269\u6539\u2014\u2014ma3FilterNoteModal/signalHelpModal \u63a5\u5165\u5f39\u7a97\u53e0\u5c42\u4e09\u4ef6\u5957(\u9010\u5c42Esc+\u6761\u4ef6\u5316overflow+\u5355\u4f8b\u7f6e\u9876)"
+  ],
+  "20261211-a685": [
+    "merge(integration): \u6253\u5305 feat/simfill-check-settle-20261211(\u673a\u68c0close_settle\u4fee\u590d+\u8fd4\u5de5)\u5165\u96c6\u6210\u5206\u652f"
   ]
 }
