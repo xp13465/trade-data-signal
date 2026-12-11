@@ -47,6 +47,10 @@ ETF_INDEX_MAP_PATH = ROOT / "data" / "etf_index_map.json"
 BOARD_ETF_MAP_PATH = ROOT / "data" / "board_etf_map.json"
 LOF_TRACK_INDEX_PATH = ROOT / "data" / "lof_track_index.json"
 
+# 进度 echo 文件(模块级常量): 单元测试用 monkeypatch.setattr 把它指到 tmp_path,
+# 防止每轮 pytest 向共享 /tmp 文件追加假进度(2026-12-11 缺陷: 累积 522 段测试夹具输出)。
+PROGRESS_FILE = "/tmp/agent-progress-etf-backfill.md"
+
 
 def _get_etf_db_path() -> Path:
     """ETF DB 路径：数据根权威份(data_root()/data/etf_national_team.db)。
@@ -259,7 +263,7 @@ def main():
     success = 0
     fail = 0
     fail_codes = []
-    progress_file = "/tmp/agent-progress-etf-backfill.md"
+    progress_file = PROGRESS_FILE
 
     for i, code in enumerate(codes, 1):
         info = etf_map.get(code, {})

@@ -32,6 +32,9 @@ _DEFAULT_LOW = 85            # LOW_ALERT 触发阈值(离岸CNH B-120 口径重�
 _TARGET_HIGH_WIN = 0.55      # 高位预警下跌占比目标
 _TARGET_LOW_WIN = 0.60       # 低位机会上涨占比目标
 _TARGET_PL = 1.2             # 盈亏比目标
+# 进度 echo 文件(模块级常量): 与 backfill_etf_daily.PROGRESS_FILE 同款常量化,
+# 防止测试/回测调用把进度写到共享 /tmp 硬编码路径(测试可用 monkeypatch 指到 tmp_path)。
+PROGRESS_FILE = "/tmp/agent-progress-alert-backtest.md"
 
 
 def _forward_returns(close: pd.Series, holdings: tuple[int, ...]) -> dict[int, pd.Series]:
@@ -154,7 +157,7 @@ def main():
     args = ap.parse_args()
     report = run(args.start, args.end, args.high_threshold, args.low_threshold)
     print(report)
-    with open("/tmp/agent-progress-alert-backtest.md", "a") as f:
+    with open(PROGRESS_FILE, "a") as f:
         f.write(f"\n\n[回测报告 {args.start}~{args.end or 'latest'}]\n{report}\n")
 
 
