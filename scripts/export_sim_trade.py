@@ -134,8 +134,20 @@ def export_positions(con, etf_con=None) -> list[dict]:
         latest = _etf_latest(etf_con, r["etf_code"])
         shares = float(r["buy_shares_real"] or 0)
         # 视图不带 fee_config, 按 buy_fill_id 回查买入成交的真实费率净额
+        # 2026-12-11 顺带回查买入成交口径 2 列(旧库无列 → NULL, 不报错):
+        # legacy 行(price_kind=open / execution_mode NULL)=开盘价旧口径, UI 持仓成本价据此标注
+        _buy_select = "fee_config"
+        if _has_column(con, "sim_trade_fill", "price_kind"):
+            _buy_select += ", price_kind"
+        else:
+            _buy_select += ", NULL AS price_kind"
+        if _has_column(con, "sim_trade_fill", "execution_mode"):
+            _buy_select += ", execution_mode"
+        else:
+            _buy_select += ", NULL AS execution_mode"
         buy_fee_row = con.execute(
-            "SELECT fee_config FROM sim_trade_fill WHERE fill_id=?", (r["buy_fill_id"],)).fetchone()
+            "SELECT " + _buy_select + " FROM sim_trade_fill WHERE fill_id=?",
+            (r["buy_fill_id"],)).fetchone()
         cfg = _json_loads(buy_fee_row[0] if buy_fee_row else None)
         price = latest["close"] if latest else None
         market_value = round(price * shares, 2) if price is not None and shares else None
@@ -155,6 +167,9 @@ def export_positions(con, etf_con=None) -> list[dict]:
             "signal_date": r["signal_date"], "exec_date": r["exec_date"],
             "sell_due_date": r["sell_due_date"], "amount": amount,
             "buy_date": r["buy_fill_date"], "buy_price": r["buy_price_raw"],
+            # 买入成交口径(2026-12-11): legacy 行(open/execution_mode NULL)=开盘价旧口径, UI 标注
+            "buy_price_kind": (buy_fee_row["price_kind"] if buy_fee_row else None),
+            "buy_execution_mode": (buy_fee_row["execution_mode"] if buy_fee_row else None),
             "shares": shares or None, "buy_cost": r["buy_cost"],
             "latest_price": price, "latest_date": latest["date"] if latest else None,
             "market_value": market_value, "profit": profit, "profit_pct": profit_pct,

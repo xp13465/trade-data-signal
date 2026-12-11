@@ -775,6 +775,15 @@
     if (t) showTrigger(t);
     else { const host = openDetail('触发器详情', '触发器 ' + text(id)); host.append(notice('该触发器不在最近导出的 200 条内，暂无法展示详情。', 'warning')); }
   }
+  // ── 仿真交易 legacy 旧口径(2026-12-11 用户拍板标注)──────────────────────────
+  // 判定依据(账本实测 15/15 行, 审计 2026-12-11): execution_mode 为空 且 price_kind=open/空
+  // = 2026-12-03 及以前按开盘价记的旧账(quote_at_action 修复 12-07 生效, 台账 L65)。
+  // 契约拍板保留不重算, 但展示必须说清口径, 不误导(整体偏乐观约 714 元, 5/6 笔已核)。
+  const isLegacyFill = (execMode, priceKind) => !execMode && (priceKind === 'open' || !priceKind);
+  const LEGACY_FILL_NOTE = '旧口径：当时按开盘价记账，与那一刻实际能成交的价格有偏差（整体偏乐观约 714 元，依据 2026-12-11 审计），仅作历史参考，保留不重算。';
+  const LEGACY_COST_NOTE = '旧口径：该笔买入按开盘价记成本，与当时实际可成交的价格有偏差（整体偏乐观），仅作历史参考。';
+  const legacyBadge = note => { const b = badge('warning', '旧口径·开盘价'); b.title = note; return b; };
+
   function showTriggerChain(trade) {
     const all = list(object(state.simtrade) ? state.simtrade.triggers : []);
     const chain = all.filter(t =>
@@ -787,6 +796,8 @@
       '成交 ' + text(trade.fill_id) + (known(trade.order_id) ? ' / 指令 ' + text(trade.order_id) : ''));
     if (trade.trigger_origin === 'legacy' || !known(trade.trigger_id)) {
       host.append(notice('该笔成交早于触发器日志上线，无触发器记录（legacy）。以下为账本真实历史审计事件，不是触发器日志。', 'warning'));
+      // legacy 成交同时点明价格口径(2026-12-11): 开盘价旧账, 与当时可成交价有偏差
+      if (isLegacyFill(trade.execution_mode, trade.price_kind)) host.append(notice(LEGACY_FILL_NOTE, 'warning'));
       const evs = list(trade.legacy_events);
       if (evs.length) host.append(table(['事件', '时间', '原因 / 详情'],
         evs.map(e => [text(e.event_type), fullTime(e.event_at), text(object(e.payload) ? (e.payload.reason || e.payload) : e.payload)]),
@@ -893,6 +904,18 @@
     if (src.note) meta.append(node('p', 'small muted', src.note));
 
     const positions = list(d.positions);
+    // 持仓买入口径(2026-12-11): legacy 买入的成本价=开盘价旧口径 → 标注;
+    // 新版 JSON 以 buy_price_kind/buy_execution_mode 字段为准; 旧版 JSON 无字段时
+    // 退回成交流水里同标的同日的买入行对齐判定(legacy 买入的 buy_trigger_origin
+    // 实测为 'trigger'(触发器日志后来补记), 不能当 legacy 判据)
+    const isLegacyPos = p => {
+      if (p.buy_execution_mode) return false;
+      if (p.buy_price_kind) return p.buy_price_kind === 'open';
+      const fill = list(d.trades).find(t => t.side === 'buy' && t.etf_code === p.etf_code
+        && String(t.fill_date) === String(p.buy_date));
+      return fill ? isLegacyFill(fill.execution_mode, fill.price_kind) : false;
+    };
+    const legacyPosCount = positions.filter(isLegacyPos).length;
     const positionRows = positions.map(p => {
       const name = append(node('div', 'inline-pair'), node('span', 'mono', p.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', p.etf_name || ''));
       const price = p.latest_price !== null && p.latest_price !== undefined
@@ -904,14 +927,25 @@
           node('span', (p.profit < 0 ? 'error-text ' : 'success-text ') + 'num-amount', signed(p.profit) + ' 元'),
           node('span', 'num-sep', '·'),
           node('span', 'num-pct', pct(p.profit_pct)));
-      return [name, p.buy_date || 'unknown', money(p.buy_price), money(p.shares), price, money(p.market_value), profit, p.sell_due_date || 'unknown', triggerLink(p.buy_trigger_id)];
+      // legacy 买入的持仓: 成本价按开盘价旧口径记, 挂角标说明偏差(hover 看全文)
+      const buyCost = isLegacyPos(p)
+        ? append(node('div', 'inline-pair'), node('span', 'mono', money(p.buy_price)), legacyBadge(LEGACY_COST_NOTE))
+        : money(p.buy_price);
+      return [name, p.buy_date || 'unknown', buyCost, money(p.shares), price, money(p.market_value), profit, p.sell_due_date || 'unknown', triggerLink(p.buy_trigger_id)];
     });
-    $('simtrade-positions').replaceChildren(table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日', '触发器'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6]));
+    $('simtrade-positions').replaceChildren(...[(legacyPosCount
+      ? node('p', 'count-note', '旧口径提醒：' + legacyPosCount + ' 笔持仓的买入成本按开盘价旧口径记账（12-03 及以前）。' + LEGACY_COST_NOTE) : null),
+      table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日', '触发器'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6])].filter(Boolean));
 
     // 成交口径标签(2026-12-05 仿真保真度: 价格列必须说清依据, 历史行明确标「开盘价」)
     const KIND_LABEL = { intraday: '时点现价', open: '开盘价', close: '收盘价', mark: '标记价' };
     const priceCell = t => {
-      // execution_mode 6 列 NULL = legacy 历史行(开盘价口径, 保留不重算) → 统一标「开盘价」
+      // legacy 旧口径行(2026-12-11 拍板标注): 开盘价旧账与当时可成交价有偏差 → 黄色角标+hover 说明
+      if (isLegacyFill(t.execution_mode, t.price_kind)) {
+        return append(node('div', 'inline-pair'), node('span', 'mono', money(t.price)),
+          legacyBadge(LEGACY_FILL_NOTE),
+          node('span', 'small muted', (t.fill_time ? t.fill_time + ' 记账' : '')));
+      }
       const kind = t.price_kind || 'open';
       const label = KIND_LABEL[kind] || text(kind);
       return append(node('div', 'inline-pair'), node('span', 'mono', money(t.price)),
@@ -927,14 +961,19 @@
           button('历史', () => showTriggerChain(t)));
       return [t.fill_date || 'unknown', t.side === 'buy' ? '买入' : '卖出', name, priceCell(t), money(t.shares), money(t.fee), slip, statusCell, trigCell];
     });
-    // 按 price_kind 分组统计(回测口径=开盘价 / 模拟成交口径=时点现价, 并列展示)
+    // 按 price_kind 分组统计(模拟成交口径=时点现价/收盘价, legacy=开盘价, 并列展示)
     const byKind = object(d.trade_meta?.by_price_kind) ? d.trade_meta.by_price_kind : {};
     const kindNote = Object.keys(byKind).length
       ? '成交口径分组：' + Object.keys(byKind).map(k => (KIND_LABEL[k] || k) + ' ' + byKind[k] + ' 笔').join(' · ')
-        + '（开盘价=回测口径沿用/历史行；时点现价=模拟成交口径，按动作时点最后一笔）'
-      : '成交口径：历史行按开盘价（回测口径沿用）；新成交起按时点现价（模拟成交口径，见 docs/auto-trade/execution-semantics-contract.md）';
-    $('simtrade-trades').replaceChildren(node('p', 'count-note', kindNote),
-      table(['成交日', '方向', '标的', '价格(成交口径)', '份额', '费用', '滑点估算', '状态', '触发器'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6]));
+        + '（时点现价=按动作发生那一刻的成交价记账；收盘价=按当日收盘结算价记账）'
+      : '成交口径：时点现价=按动作时点最后一笔；收盘价=当日收盘结算（见 docs/auto-trade/execution-semantics-contract.md）';
+    // legacy 旧口径提醒(2026-12-11): 12-03 及以前的开盘价旧账在列必须说清偏差, 不误导
+    const legacyShown = list(d.trades).filter(t => isLegacyFill(t.execution_mode, t.price_kind)).length;
+    const legacyNote = legacyShown
+      ? node('p', 'count-note', '旧口径提醒：本列表含 ' + legacyShown + ' 笔 2026-12-03 及以前的旧口径成交。' + LEGACY_FILL_NOTE + ' 12-07 起的成交均按动作时点可成交价记账。')
+      : null;
+    $('simtrade-trades').replaceChildren(...[node('p', 'count-note', kindNote), legacyNote,
+      table(['成交日', '方向', '标的', '价格(成交口径)', '份额', '费用', '滑点估算', '状态', '触发器'], tradeRows, '账本运行中，暂无记录', [3, 4, 5, 6])].filter(Boolean));
 
     renderTriggers(d);
 
@@ -963,6 +1002,9 @@
       summaryHost.append(grid);
       const counts = object(summary.counts) ? summary.counts : {};
       summaryHost.append(node('p', 'count-note', '信号 ' + text(counts.signals) + ' · 已平仓 ' + text(counts.closed) + ' · 未平仓 ' + text(counts.open) + ' · 无成交 ' + text(counts.no_fill)));
+      // 混合口径说明(2026-12-11): 盈亏汇总含 legacy 旧口径买入成本 → 必须点明, 不误导
+      if (legacyShown) summaryHost.append(node('p', 'count-note',
+        '口径说明：盈亏混合两种成交记账——12-03 及以前买入的成本为开盘价旧口径（整体偏乐观约 714 元，依据 2026-12-11 审计，保留不重算），12-07 起买卖两端均按动作时点可成交价记账。'));
     }
 
     const stageCell = st => {
