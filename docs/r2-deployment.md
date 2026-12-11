@@ -58,7 +58,7 @@
 
 ### 1.3 DB 备份方案
 
-DB 原件（sentiment.db 125MB / etf_national_team.db 179MB / stock_daily.db 175MB / public_fund.db 2.9GB，2026-10-24 云上实测 2,921,410,560 B）超 GitHub 100MB 限制，且 sqlite 二进制 git diff 无差异化日志价值。**DB 只靠 R2 signal-backup2 私有桶异地备份**（独立 CF 账号；gz 分层：小库 14 daily + 28 weekly + 365 monthly，大库 public_fund 为 7 daily + 28 weekly + 180 monthly）+ 主库单副本（trade/data，盘毁靠 R2 恢复）。**2026-10-28 起 `staticdata/db/` 与代码仓 `data/*.db` 两份本地重复副本均不再复制**（deploy.sh 加 `*.db` 排除；staticdata 侧开关 `STATICDATA_DB_LOCAL_COPY=1` 可开回），异地唯一保障=R2。
+DB 原件（sentiment.db 125MB / etf_national_team.db 179MB / stock_daily.db 175MB / public_fund.db 2.9GB，2026-10-24 云上实测 2,921,410,560 B）超 GitHub 100MB 限制，且 sqlite 二进制 git diff 无差异化日志价值。**DB 异地保障=R2 signal-backup2 私有桶 + 备用机 mac 第二层**（R2 独立 CF 账号；gz 分层现行值：小库 4 daily + 7 weekly + 90 monthly，public_fund 为 1 daily + 7 weekly + 30 monthly——2026-12-07 拍板收紧、2026-12-09 public_fund 日备再 2→1；2026-12-11 起 public_fund 另经备用机 standby 同步链作第二层，见 [backup-restore.md](backup-restore.md) 备用机第二层节）+ 主库单副本（trade/data，盘毁靠 R2 恢复）。**2026-10-28 起 `staticdata/db/` 与代码仓 `data/*.db` 两份本地重复副本均不再复制**（deploy.sh 加 `*.db` 排除；staticdata 侧开关 `STATICDATA_DB_LOCAL_COPY=1` 可开回）。
 
 `public_fund.db` 走独立链路（2026-10-25 补入 `upload-db`）：SQLite 在线 backup API 取一致快照（WAL 模式下含未 checkpoint 的已提交事务）→ 4MiB 分块流式 gzip → 64MiB 分片流式 multipart 上传，全程不把 2.9GB 读进内存（云主机 RAM 3G）。源文件 size+mtime 与 `data/.r2_db_backup_state.json` 台账一致时跳过上传（数据没变不重复传 0.79GB）；落桶 `backup/public_fund_YYYYMMDD.db.gz`，与 sentiment/etf 同一套 `backup/ weekly/ monthly/` 前缀。
 
