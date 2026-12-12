@@ -42,6 +42,7 @@ tester 可直接读。
 | `console_attribution.test.mjs` | 上者的自动化测试(node 内置 test runner):`node --test scripts/playwright-accept/console_attribution.test.mjs`,覆盖「我们的 document→FAIL / 第三方·srcdoc→INFO / 挑战页→UNREACHABLE / 4xx→加载失败 / 退出码优先级 / 导航落地跨 origin·同源异路径→UNREACHABLE / **E7–E10 策略归属(我们策略⇒FAIL·含 app.min.js 脚本 URL / 外来策略⇒INFO / 拿不到策略⇒fail-closed / 第三方恒 INFO)** / **E2–E3 Chrome 141 内联脚本·eval 方言(真实原文取自 /tmp/probe-csp2/out.log)** / **E13–E17 双同名头 1319 字真实样本(907+1+411 切成 2 条 + 第三方排除 + 外来注入两方言 INFO + 真踩我们白名单仍 FAIL + location 空两分支)**」+ 归一化与边界(共 32 例) |
 
 > 新增脚本在此索引追加一行。(2026-08-26 补登历史 16 个一次性/专项探针;small-items-batch 六件验收为内联临时断言未落脚本文件,无新增行)
+> ⚠️ 已废弃(2026-12-13):`at_overfit144_acc.mjs` / `at_overfit144_before.mjs` / `at_overfit144_final2.mjs` —— overfitCard 已做闭包状态拆分(0b4cb1ae6,initState 注入缝),这批 #144 探针引用的模块级符号 `_overfitState`/`_ovAccEl`/`_ovRiskEl` 已不存在,运行必失败;文件保留仅作历史参考,勿在新验收中引用,新验收走 app.js 的 `_appendOverfitCard` initState 注入缝。
 
 ## 安装
 
