@@ -929,7 +929,9 @@
       const profit = p.profit === null || p.profit === undefined
         ? node('span', 'muted', '待最新价')
         : append(node('div', 'num-pair'),
-          node('span', (p.profit < 0 ? 'error-text ' : 'success-text ') + 'num-amount', signed(p.profit) + ' 元'),
+          // A股红涨绿跌(盈红亏绿, 2026-12-13 用户点名): 与全站 trade_sim/style.css 同口径(#e6492e/#2e8b57);
+          // 原 error-text/success-text(亏红盈绿)=国际配色, 错。0 不着色。
+          node('span', (p.profit > 0 ? 'pnl-gain ' : p.profit < 0 ? 'pnl-loss ' : '') + 'num-amount', signed(p.profit) + ' 元'),
           node('span', 'num-sep', '·'),
           node('span', 'num-pct', pct(p.profit_pct)));
       // legacy 买入的持仓: 成本价按开盘价旧口径记, 挂角标说明偏差(hover 看全文)
@@ -996,7 +998,8 @@
         if (s) {
           const m = node('div', 'metrics auto');
           append(m, metric('已平仓笔数', text(s.n), '信号总数 ' + text(s.n_total_signals)),
-            metric('总盈亏', signed(s.total_profit), '元', Number(s.total_profit) < 0 ? 'bad' : ''),
+            // A股红涨绿跌(盈红亏绿, 2026-12-13): 原亏=bad红/盈=无色, 漏盈红档; 改按符号走 pnl-gain/pnl-loss
+            metric('总盈亏', signed(s.total_profit), '元', Number(s.total_profit) > 0 ? 'pnl-gain' : Number(s.total_profit) < 0 ? 'pnl-loss' : ''),
             metric('胜率', pct(s.win_rate), '盈利笔数占比'),
             metric('峰值资金收益率', pct(s.rmh), '总盈亏 / 峰值占用资金', 'accent'),
             metric('最大回撤', pct(s.dd_pct), '相对峰值占用资金'));
@@ -1038,8 +1041,10 @@
       [['calc', '回填 · 回测等价口径'], ['real', '回填 · 真实口径']].forEach(([key, title]) => {
         const s = object(backfill[key]) ? backfill[key] : {};
         const panel = node('section', 'panel');
+        // 总盈亏同 A股红涨绿跌(盈红亏绿, 2026-12-13): 与汇总 metric 卡同口径
+        const pnlSpan = v => node('span', v > 0 ? 'pnl-gain' : v < 0 ? 'pnl-loss' : '', signed(v) + ' 元');
         append(panel, node('h2', '', title), pairs([
-          ['笔数 n', text(s.n)], ['总盈亏', signed(s.total_profit) + ' 元'],
+          ['笔数 n', text(s.n)], ['总盈亏', pnlSpan(s.total_profit)],
           ['峰值资金收益率', pct(s.rmh)], ['最大回撤', pct(s.dd_pct)],
         ]));
         grid.append(panel);

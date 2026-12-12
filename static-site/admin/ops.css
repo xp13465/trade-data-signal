@@ -65,3 +65,12 @@ th.num-cell { text-align: right; }
   .num-pair { flex-direction: column; align-items: flex-end; row-gap: 1px; }
   .num-pair .num-sep { display: none; }
 }
+
+/* 模拟交易账本盈亏配色（2026-12-13 用户点名修正）：A 股红涨绿跌——盈利/上涨=红(#e6492e)、
+   亏损/下跌=绿(#2e8b57)、0 不着色；与全站统一口径一致（static-site/style.css:433 注释、
+   app.js _tradeSimColorPct、trade_sim.html 同色值）。数据语义色硬编码不随主题变，
+   不复用 error-text/success-text（那是运维语义：错误红/成功绿，方向恰好相反）。 */
+.pnl-gain { color: #e6492e; }
+.pnl-loss { color: #2e8b57; }
+.metric.pnl-gain .metric-value { color: #e6492e; }
+.metric.pnl-loss .metric-value { color: #2e8b57; }
