@@ -378,5 +378,8 @@
   ],
   "20261211-a686": [
     "merge(integration): \u6253\u5305 feat/pf-backup-second-layer-20261211(public_fund\u5907\u4efd\u7b2c\u4e8c\u5c42,\u5ba1\u67e5PASS)\u5165\u96c6\u6210\u5206\u652f"
+  ],
+  "20261213-a687": [
+    "merge(integration): \u6253\u5305 feat/ovprobe-deprecate-20261213(\u65e7overfit\u63a2\u9488\u6807\u5e9f,\u5ba1\u67e5PASS)\u5165\u96c6\u6210\u5206\u652f"
   ]
 }
