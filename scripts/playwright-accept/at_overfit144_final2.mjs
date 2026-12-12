@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// ⚠️ 已废弃(2026-12-13):overfitCard 已做闭包状态拆分(0b4cb1ae6,initState 注入缝),本探针引用的模块级符号 _overfitState/_ovAccEl/_ovRiskEl 已不存在,运行必失败。新验收走 app.js 的 _appendOverfitCard initState 注入缝。文件保留仅作历史参考,勿在新验收中引用。
 // #144 最终验收(二等): 探针包装 _renderOverfitRisk 捕获页面实际渲染的 daily 数组(dates/vals),
 // 同时包装 _lwSetup 捕获 _lwSVG 的 path 段数与 x 轴标签, 定量证明末端 null 无桥接假线。
 import { chromium } from "playwright";

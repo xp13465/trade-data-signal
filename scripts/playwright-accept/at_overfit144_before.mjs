@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// ⚠️ 已废弃(2026-12-13):overfitCard 已做闭包状态拆分(0b4cb1ae6,initState 注入缝),本探针引用的模块级符号 _overfitState/_ovAccEl/_ovRiskEl 已不存在,运行必失败。新验收走 app.js 的 _appendOverfitCard initState 注入缝。文件保留仅作历史参考,勿在新验收中引用。
 // #144 before 对照: 修复前产物(末点停在回测侧 0915)的页面渲染序列捕获, 报末3dates/末3scores 做前后对照
 import { chromium } from "playwright";
 import fs from "fs";

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+// ⚠️ 已废弃(2026-12-13):overfitCard 已做闭包状态拆分(0b4cb1ae6,initState 注入缝),本探针引用的模块级符号 _overfitState/_ovAccEl/_ovRiskEl 已不存在,运行必失败。新验收走 app.js 的 _appendOverfitCard initState 注入缝。文件保留仅作历史参考,勿在新验收中引用。
 // #144 举一反三验收: accuracy 图同根因修复 —— 探针包装 _overfitAccSeries 捕获 dates/actual/backtest,
 // 断言: ①dates 末点=20260916(实盘有、回测缺并入) ②actual 末点有值 ③backtest 末端 null(回测缺, 不桥接)
 // ④interactive win/roll/grade/sig/k 无 pageerror ⑤全程无 JS 错误
