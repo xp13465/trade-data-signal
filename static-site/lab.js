@@ -10450,7 +10450,9 @@ function _labKellyEvoSVG(days, mode) {
   const areaPts = linePts + ` ${sx(pts.length - 1).toFixed(1)},${(mt + ph).toFixed(1)} ${sx(0).toFixed(1)},${(mt + ph).toFixed(1)}`;
   const lastVal = vals[vals.length - 1];
   const up = lastVal >= vals[0];
-  const lineColor = up ? "var(--mx-good-fg,#26a69a)" : "var(--mx-bad-fg,#ef5350)";
+  // 2026-12-13: 回退色字面量由国际配色(#26a69a绿/#ef5350红)改为 A股口径(涨红#26a69a→#c92a2a, 跌绿#ef5350→#2e7d32),
+  // 与 --mx-good-fg(红=好)/--mx-bad-fg(绿=差) 变量实义同向; 变量在 :root 已定义, 回退仅在变量缺失时触发, 现两向一致。
+  const lineColor = up ? "var(--mx-good-fg,#c92a2a)" : "var(--mx-bad-fg,#2e7d32)";
   let yLabels = "";
   for (let i = 0; i <= 4; i++) {
     const v = yMin + ((yMax - yMin) * i) / 4;
