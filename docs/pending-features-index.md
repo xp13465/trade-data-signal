@@ -586,3 +586,11 @@
 | # | 功能 | 出处 | 方案摘要 | 依赖/前置 | 状态 |
 |---|---|---|---|---|---|
 | 387 | **overfitCard 接入最大化弹窗** | 2026-12-10 全卡最大化审查(`docs/ops/cardmax-20261210/card-max-review-20261210.md`) | `_buildOverfitCard` 拆分+initState 快照缝接 attachMaxBtn("overfit"),弹窗副本独立闭包不回写首页;顺带修 overfitHelp Esc 死监听既有 bug + D3 警示色修红侧(--mx-good-fg,原绿侧双错) | 全局单例状态层拆分(0b4cb1ae6,前置已完成) | **已合 main(2026-12-13)**:`233f479be` + 统一 bump `c13a02995`;内审 PASS(/tmp/ovmax-review-20261213.md,复跑 28/28 + D3 独立选边同意);CI Quality Gate 绿;线上 build 20261213-a688,app.min.js/lab.min.css md5 与 main 逐位一致 |
+
+## 二十三、2026-12-13 deploy 停摆告警调研产出(当晚落档;调研报告 /tmp/deploy-alert-rca-20261213.md)
+
+| # | 功能 | 出处 | 方案摘要 | 依赖/前置 | 状态 |
+|---|---|---|---|---|---|
+| 388 | **停摆类告警文案按实际失败段位生成** | 2026-12-13 deploy 停摆调研(`alert_denoise_rules.py:1803` STALL_IMPACT 硬编码) | 现文案「整条发布链停摆: R2 上传/static-site/数据备份全部未更新」硬编码,本次实际只停 staticdata 灾备 git 备份;改为按真实失败段位生成(如「staticdata git 备份未更新」),不夸大 | 无 | 待派(不急,下次告警文案批次一起) |
+| 389 | **deploy 失败状态文件补 first_fail_at 字段** | 同上(`deploy_fail_tracker.py:95-110` 状态文件只写 last_fail_at/consecutive_fail) | 告警「首次发生: 未知」= 状态文件无 first_fail_at,`stall_context`(:1827-1862)诚实降级为「未知」;补记该字段让停摆告警带真实首见时点 | 无 | 待派 |
+| 390 | **alert_state.json 历史残留键清理机制** | 同上(云上 alert_state.json 累积 231 键,first_seen 最早 2026-07-27,无清理) | 残留键易被误读为「当前未恢复故障 231 个」;设计已恢复/过期键的清理或归档策略(保守方案=只归档不删,保留可反查) | 需先拍板清理/归档窗口 | 待派(需用户拍板策略) |

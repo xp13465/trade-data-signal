@@ -174,13 +174,14 @@
 - **④ 与 §5.2 关系**:§5.2 模型参数层省 token,本条价格档位层省钱;都属"遇成本问题先查参数/配置层"
 
 ## 18. 防重犯索引表(2026-08-08 起,每次犯错追加;原文全量已归档)
-用户定:慢慢积累经验迭代完美。每次犯错记录于此 + 防重犯条款,不重犯同类。**明细原文全量已归档 `docs/archive/CLAUDE-errors-2026-08.md`(65 过错+31 经验+5 token 段+每日归纳,可 git show 溯源)。本节只保留滚动窗口:最近 15 过错 + 10 经验;全量 65L+31E 锚点见归档文件末尾「防重犯锚点索引」块(线性列表,分「过错锚点」「经验锚点」两节,`grep 锚点id` 可反向追原文;计数与锚点集一致性 + 每条锚点的「机检=」字段 + 四份归属清单「零丢失校验」等式,均由 `scripts/check_ledger.py` 机检)。**
+用户定:慢慢积累经验迭代完美。每次犯错记录于此 + 防重犯条款,不重犯同类。**明细原文全量已归档 `docs/archive/CLAUDE-errors-2026-08.md`(66 过错+31 经验+5 token 段+每日归纳,可 git show 溯源)。本节只保留滚动窗口:最近 15 过错 + 10 经验;全量 66L+31E 锚点见归档文件末尾「防重犯锚点索引」块(线性列表,分「过错锚点」「经验锚点」两节,`grep 锚点id` 可反向追原文;计数与锚点集一致性 + 每条锚点的「机检=」字段 + 四份归属清单「零丢失校验」等式,均由 `scripts/check_ledger.py` 机检)。**
 
 **教训单一事实源(2026-10-18 定,评鉴 P9)**:台账(本节 + 归档锚点块)是教训的**发布源**——新教训**先入台账、先取锚点号**,再被别人引用;**角色 skill / memory 只放「锚点 id + 一句话」引用,不复制全文**(防同一教训分叉成多处同体副本、改一处漏一处);漏网教训补录标「**补录(事故日期 YYYY-MM-DD)**」,落在归档锚点块(**不占按日期倒序的滚动窗口**,故按事故日期归位);每条锚点行尾带「**机检=是(闸门:<名>)/否**」字段(判据见归档块头)。**验收口径**:教训类改动自验须含「台账锚点行(含机检字段)+ 引用处只写锚点 id」两项,缺=验收不过。
 
 ### 最近 15 条过错(按日期倒序)
 | 锚点 | 日期 | 主题 | 一句话防重犯 | 归档 |
 |---|---|---|---|---|
+| L66 | 12-13 | 主控纯文档直推 main 绕过统一入口,漏「云上 pull 同步」致 deploy 停摆告警(11:56/12:05/19:29 三笔治理文档直推,云上 main 落后 3 commit;16:41+21:15 deploy 段2 push 两次 non-fast-forward 被拒,凑满阈值 2 发停摆告警;实际只停 staticdata 灾备备份 16h+,R2/站点/DB 备份正常) | ①直推 main(哪怕纯文档)隐性代价=漏掉 main-merge 内建的云上同步与 CI 自查链——时间允许一律走 main-merge 入口 ②确需直推,push 后**立即**补云上 `git pull --ff-only` 并核 branch=main、HEAD==origin/main(同 L61 手法) ③停摆类告警文案必须按实际失败段位生成,禁整链硬编码夸大 | archive:锚点块本条(L66) |
 | L65 | 12-05 | 仿真交易「能跑通」≠「真实可成交」(159103 实测:09:50 定时器运行的 `buy_fill` 账本记 `0.600@09:30(price_kind=open)`,而 09:50 bar close=0.617——模拟账本把回测口径开盘价冒充成动作时点可成交价;用户点破「最基本的问题都发现不了么」并拍板「模拟交易的核心是仿真并且真实可成交」) | 仿真/回测/影子账户类系统价格必须绑定**动作时点可成交价**(`quote_at_action`:该时点 bar close 且落在 [low,high] 内,区间外 unfillable;缺 bar 不成交,绝不回退开盘价);成交留 bar/price_kind/快照审计链;与真实客户端三模式+同构日志;识别缺口靠逐笔时点可成交性对账(§auto-trade/execution-semantics-contract.md) | archive:锚点块本条(L65) |
 | L64 | 11-30 | 体检修复清单「挑着派」漏项 → 当天真实事故上门(体检 A 域 P2-2「公募日更把指数源与净值发布绑死」在整理批次时被漏派;16:20 公募日更实测:净值采集成功 24475 行、baostock 指数超时 reconnect 3/3 失败 → 整链 exit=124 跳过 export+deploy,净值发布被指数故障阻断。用户原话「历史遗留 不管是否着急 只要属于该修的 都修」) | 收到 N 项修复清单必须按编号逐项对照派单(N→N 映射:派了哪几项/哪几项不派+理由),禁止挑着派;收尾再对一遍编号全闭合;「漏派 = 等真实事故上门」(§5.8 修复批次清单编号对齐) | archive:锚点块本条(L64) |
 | L63 | 11-30 | 主控在主会话同步 sleep 等 CI/merge、亲自反复查 CI API/云上状态(用户点破「怎么你一直卡着。主会话平时不是不干活么」;主控半小时内多次 sleep 300-600s 等合并轮询,违反只调度定位) | 长任务禁止主会话同步等待——等待交巡检 cron 驱动(收到巡检/通知才验收+调度);只读核验派 tester/researcher 或写进巡检步骤;主控亲自白名单=启动 merge/建改巡检/验收报告/治理文档/汇报拍板;无进展零输出(§0.3) | archive:锚点块本条(L63) |
@@ -195,7 +196,6 @@
 | L54 | 10-27 | 生产定时任务改**执行时点**,全文时点副本没同批跟(2026-10-22 云上三个 timer 一起改点:futures 20:05/21:00→19:45/21:20、lhb 18:30→18:50、public-fund-daily 16:30→16:20;副本拖 5 天分批补:10-25 才登记、10-26 修前端、10-27 只补了 futures 4 份文档 7 处) | ①改时点必须同批扫全文时点副本逐处同步(docs 散文/数据字典/部署表/前端硬编码/任务清单模板五类展示位) ②判「文档错还是代码错」前先查云上真实 timer(`systemctl cat <unit>.timer`),不许按文档反推 ③既有 staleness 闸门只认固定字面量、不覆盖任意自定义时点 ⇒ 主动上报主控复核(全文见归档 L54) | archive:锚点块本条(L54,2026-10-27) |
 | L52 | 10-18 | 改「被 tests/ 源码形状守卫盯的源文件」未跑全量 pytest(P4 `c7e49bf48` 把 `check_data_gap_alerts.py` B2 判据由 mtime+generated_at 双源收敛为 mtime 单源,而 `scripts/tests/test_222_trades_meta_strip.py:162` 源码形状守卫仍断言旧串「ts_cands」⇒ 主干 CI #891 `quality-gate-static` **确定性红**;次日 `bd5c2c697` 同步守卫才绿) | 改 `scripts/` **任何源码**后自验必含**全量 `pytest -q scripts/tests/`**(不止改动直接相关的用例)——`tests/` 里存在**源码形状守卫**(grep 源文件字面量),源形状一变守卫即红,本机只跑「相关用例绿」≠ 全绿(教训族 →memory `tests-freeze-today-must-inject`;CI 门禁口径 →memory `ci-sim-reverify-dispatch-discipline`) | archive:锚点块本条(L52,2026-10-18 补归档) |
 | L51 | 10-15 | CI 假绿·时敏测试跨天红(#252 包用例把数据日期写死成"出生当天",被测代码取真实 `date.today()` ⇒ 引入当天 CI 绿、**次日必红**;10-14 引入、10-15 才暴露,期间无人察觉) | 凡**被测代码内部**取 `today()`/`now()`,用例**必须注入/冻结运行日**,禁写死日期字面量;交测试类改动前必验「隔天仍绿」(冻结运行日平移一天跑全量,**别替换标准库 `date`/`datetime` 类**⇒ 假失败)+ 过判别力关(改坏生产逻辑看会不会真红)(→memory `tests-freeze-today-must-inject` + role-tester skill §5.3.1 第三条硬约束) | archive:锚点块本条(L51,2026-10-18 补归档;memory `tests-freeze-today-must-inject`) |
-| L50 | 10-06 | 审查 harness 误执行生产脚本(#195 批4 独立审 reviewer 首版 probe harness 的 DEBUG trap 门控写成「REPO 与 GIT_REPO 同时非空才拦」,而 main 版脚本**只设 REPO 不设 GIT_REPO** ⇒ 门永假 ⇒ `fapi_daily_syn.sh` 被真跑 ~2 分 16 秒;独立取证判**零外发/零落库**,唯一副作用 = dev 树 `data/daily-k.parquet` 被覆盖 181MB) | 审查/测试的探针**一律 static-only**:验 resolve 类只需 source 目标 **lib**(经 stdin 管道喂 `bash -s`),**绝不 source/exec 业务脚本主体**;harness 门控禁用「环境变量是否齐」这类**可被真实形态绕过**的条件,必须正面白名单(只许执行显式声明的文件);派单把「禁跑业务脚本」写成**可核验项**(输出文件时间戳/`pgrep`)+ 事故后必有**独立取证**(不采信自述)(→memory `probe-harness-must-not-exec-prod-scripts`) | archive:锚点块本条(L50) |
 ### 最近 10 条经验(按 E 编号倒序=最新;全量 31 条见归档锚点索引块)
 | 锚点 | 经验 | 适用 | 归档 |
 |---|---|---|---|
@@ -224,6 +224,7 @@
 
 ## 8. 改完必须推送(摘要;操作细节见 .claude/skills/role-implementer §3-§3.1)
 - **push main 统一入口(防再犯机制 D,2026-08-19)**:agent 只 commit + push **feat 分支**,**禁止 agent 直接 push main**;merge+push main 一律由主控走 `scripts/main-merge.sh <feat>` 统一入口(内含 §14 安全窗口/merge/base 新鲜/统一 build_min+bump/check_version_progress/push main/push 后自动自查 CI 结论)。**所有改动(含纯文档/仅文档提交)一律走本入口,禁直推 main**。改前端源码的 feat 由 main-merge.sh 统一 bump 版本串(机制 C,worktree agent 不自行 bump)。commit message 末尾加 `Co-Authored-By: Claude <noreply@anthropic.com>`
+- ⚠️ **直推 main 的隐性代价(L66,2026-12-13)**:main-merge 之外任何直推(哪怕纯文档)都会漏掉内建的「push 后云上 git pull 同步」——云上 main 落后 ⇒ deploy 段2 push 被拒 ⇒ 停摆告警(事故链见 archive L66)。时间允许一律走 main-merge 入口;确需直推,push 后**立即**补云上 `git pull --ff-only` 并核 branch=main、HEAD==origin/main。来源锚点=L66;机检=否(直推与云上同步均不可机检,行为纪律);复审期限:挂具类 6 个月(push 后自动云上同步 hook / main-merge 强制闸门落地即退役)
 - 不 add **根目录 data/** 下任何文件(sentiment.db/etf_national_team.db/signal_stats.json 保持本地 M / untracked 不推);**`static-site/data/` 是正常上线渠道**,后端新增 JSON 字段/新品种必须跑 `bash scripts/deploy.sh` 推数据上线(R2 架构准则全文见 implementer skill §3.1)
 - 线上 curl 验证任一域名到新版即算上线 OK,不卡单域名 404(ss.fx8.store CF 主站优先 / sss.sugas.site / s.sugas.site)
 - ⚠️ **push main 后必自查 CI 结论(2026-10-07 用户定,自查 + 自动修正规范)**:每次 push main **自动**拉最新 run 结论——`curl -s --max-time 20 "https://api.github.com/repos/xp13465/trade-data-signal/actions/runs?per_page=3"`(public 仓免鉴权;**禁 -v/-i**),看 `conclusion`;**FAIL ⇒ 立即派修,不等用户发现**(=自动修正);**本机 mac 自测/pytest 通过 ≠ CI 绿**(CI=Ubuntu 环境差异致假绿;实例 2026-10-07 #223④ 测试写死「本机无 systemctl」⇒ CI 自合 main `2e1a564d5` 起红 2 轮无人察觉)。**机制已内建**:`scripts/main-merge.sh` push 后自动轮询 CI 并在 FAIL 时醒目告警+非零退出(细节见 implementer skill §3)
