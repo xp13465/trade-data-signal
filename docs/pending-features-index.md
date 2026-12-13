@@ -585,4 +585,4 @@
 
 | # | 功能 | 出处 | 方案摘要 | 依赖/前置 | 状态 |
 |---|---|---|---|---|---|
-| 387 | **overfitCard 接入最大化弹窗** | 2026-12-10 全卡最大化审查(`docs/ops/cardmax-20261210/card-max-review-20261210.md`) | 需先单独立卡拆全局单例状态层(_overfitState/_overfitAccEl/固定图表 ID 三重冲突,审查核实论见出处报告) | 全局单例状态层拆分立卡在前 | **待用户拍板** |
+| 387 | **overfitCard 接入最大化弹窗** | 2026-12-10 全卡最大化审查(`docs/ops/cardmax-20261210/card-max-review-20261210.md`) | `_buildOverfitCard` 拆分+initState 快照缝接 attachMaxBtn("overfit"),弹窗副本独立闭包不回写首页;顺带修 overfitHelp Esc 死监听既有 bug + D3 警示色修红侧(--mx-good-fg,原绿侧双错) | 全局单例状态层拆分(0b4cb1ae6,前置已完成) | **已合 main(2026-12-13)**:`233f479be` + 统一 bump `c13a02995`;内审 PASS(/tmp/ovmax-review-20261213.md,复跑 28/28 + D3 独立选边同意);CI Quality Gate 绿;线上 build 20261213-a688,app.min.js/lab.min.css md5 与 main 逐位一致 |
