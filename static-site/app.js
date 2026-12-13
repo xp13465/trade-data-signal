@@ -1658,7 +1658,7 @@ function _sigTodayHint() {
 // 2026-08-16 三合一改造③: 两图从 echarts instance 改为 lite 容器引用(_lwSetup 在 _renderOverfitAcc/_renderOverfitRisk 内按 state 每次重建,
 // 随 charts.lightweight 开关切换, 零常驻 echarts.init)。
 // 2026-12-11 状态拆分(#387 前置, 用户拍板「按建议走」): 原模块级单例 _overfitAccEl/_overfitRiskEl/_overfitState 拆为
-// **每卡片实例自持**——状态对象与两图容器引用作为参数在 _appendOverfitCard(创建者) ↔ _renderOverfitAcc/_renderOverfitRisk
+// **每卡片实例自持**——状态对象与两图容器引用作为参数在 _buildOverfitCard(创建者, #387 前为 _appendOverfitCard) ↔ _renderOverfitAcc/_renderOverfitRisk
 // (渲染层)之间显式传递, 多卡并存互不串台(最大化弹窗等二次挂卡场景的前置工程; 本单只拆状态, 最大化按钮是后续另一单)。
 // 字段口径不变: win=显示范围(30/60/90/180交易日), roll=统计口径(10/15/30/60/100, 默认15), grade=评级(null=全部),
 // sigType=信号类型(null=全部), k=K档(1/2/3/4, 默认1同首页, 两开关独立); 每卡默认值与原单例逐字段一致, 单卡行为零变化。
@@ -1715,13 +1715,18 @@ function _openOverfitHelpModal() {
     document.body.appendChild(modal);
   }
   modal.innerHTML = _overfitHelpModalHTML();
-  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  // #387(2026-12-13): overfit 卡接入 cardMax 后本弹窗可从最大化弹窗内打开, 按 12-11 D2/D3 家族同款处理——
+  // 关闭改 _restoreBodyScrollAfterRuleModal(下层还有可见 .rule-modal 时不解滚动锁); Esc 改 document 级
+  // + 只关最上层(原 listener 挂在不可聚焦的 modal 元素上从不触发, Esc 实际关不掉, 一并修正);
+  // 打开时 appendChild 到 body 末尾置顶(先开过本弹窗再开 cardMax 时, 不被 cardMax 盖住)。
+  const _close = () => { modal.classList.add("hidden"); _restoreBodyScrollAfterRuleModal(); };
   modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
   modal.querySelector(".rule-modal-close").addEventListener("click", _close);
   if (isFirst) {
-    modal.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _close, e); });
   }
   modal.classList.remove("hidden");
+  document.body.appendChild(modal);  // 置顶(后开者在上, 同 openCardMaxModal C01b 修法)
   document.body.style.overflow = "hidden";
 }
 // click 委托：[data-overfit-help] 弹窗(capture 先于 term-pop，stopPropagation 防双弹)
@@ -2364,7 +2369,8 @@ function _armOverfitMonitorFallbacks() {
   });
 }
 
-// 由 _appendOverfitCard 在卡片入 DOM 后调用: 卡进入视口前 200px 即触发预取。
+// 由 _buildOverfitCard 在卡片构造时调用(首页路径紧接同 tick 挂载, 弹窗副本 #387 同样适用):
+// 卡进入视口前 200px 即触发预取(观察游离元素合法, 插入 DOM 后生效)。
 function _watchOverfitCard(el) {
   if (!el || el === _overfitMonitorCardEl) return;
   _overfitMonitorCardEl = el;
@@ -2412,15 +2418,24 @@ function _readOverfitFadeMode() {
   return (typeof window._KELLY_FADE_DEFAULT_MODE === "string" ? window._KELLY_FADE_DEFAULT_MODE : "new14");
 }
 
-async function _appendOverfitCard(colA2, r, snap, initState) {
+function _buildOverfitCard(r, snap, initState, opts) {
   // 2026-12-11 状态拆分(#387 前置): 状态与图表容器引用每卡自持(原模块级单例 _overfitState/_overfitAccEl/_overfitRiskEl),
-  // 多卡并存互不串台; initState=可选初始状态注入缝(生产调用不传=默认值, 与原单例逐字段一致; 供测试/后续最大化弹窗
-  // 与本卡共享状态用)。本单只拆状态, 最大化按钮是后续另一单。
+  // 多卡并存互不串台; initState=可选初始状态注入缝(生产调用不传=默认值, 与原单例逐字段一致; 供测试/最大化弹窗
+  // 与本卡共享初始状态用)。
+  // #387(2026-12-13): 拆出同步构造器 —— 首页 _appendOverfitCard 与最大化弹窗 host render 共用本构造器
+  // (先例: 全卡最大化引擎 feat/card-maximize-all-20261210 各卡一处接入 attachMaxBtn, 不另造轮子);
+  // opts.chartH=弹窗内两图放大高度(其余图表卡先例 _cardMaxChartH)。数据加载尾段独立为 card._ovReady
+  // promise: _appendOverfitCard await 它保持「await 完成=图已渲染」语义不变(浏览器测试依赖); 弹窗副本
+  // fire-and-forget(数据走共享 promise 缓存, 到达即重绘)。
   const _ovState = Object.assign({ win: 60, roll: 15, grade: null, sigType: null, k: 1 }, initState || null);
   let _ovAccEl = null;    // 本卡 #overfit-acc-chart 容器(lite SVG 或 echarts fallback)
   let _ovRiskEl = null;   // 本卡 #overfit-risk-chart 容器
   const card = document.createElement("div");
   card.className = "chart-card overfit-card";
+  card._ovState = _ovState;  // #387: 状态引用挂卡元素, attachMaxBtn render 经此读取当前状态快照注入弹窗副本
+  // #387: 弹窗副本两图放大(先例 _cardMaxChartH); 首页默认 180/160 不变(§23.7 冻结零变化)。
+  const _accH = (opts && opts.chartH) ? opts.chartH : 180;
+  const _riskH = (opts && opts.chartH) ? Math.round(opts.chartH * 160 / 180) : 160;
   card.innerHTML =
     '<h3>🎛️ 分析参考点AI监控' +
     _overfitHoverTip("AI监控2.0: 上=准确率(实盘 vs 回测) 下=综合过拟合风险分(0-100)。点击❓看完整使用指南") +
@@ -2509,9 +2524,9 @@ async function _appendOverfitCard(colA2, r, snap, initState) {
       '<button data-overfit-sig="sell_stop_loss" class="overfit-win-btn">止损卖</button>' +
       '</span></div>' +
     '<div class="overfit-acc-title">准确率 <span class="ov-sub ov-sub-dim">实盘实际 vs 回测预期</span></div>' +
-    '<div id="overfit-acc-chart" style="height:180px;width:100%"></div>' +
+    '<div id="overfit-acc-chart" style="height:' + _accH + 'px;width:100%"></div>' +
     '<div class="overfit-risk-title">综合过拟合风险分 <span class="ov-sub ov-sub-risk">绿黄红分段</span></div>' +
-    '<div id="overfit-risk-chart" style="height:160px;width:100%"></div>' +
+    '<div id="overfit-risk-chart" style="height:' + _riskH + 'px;width:100%"></div>' +
     // B拆分(2026-08-24): K档扩展明细按需拉取时的 loading/失败提示行(默认隐藏, 纯展示层)
     '<div class="overfit-ext-loading" style="display:none;color:var(--text-3);font-size:11px;padding:6px 2px">K档明细加载中…</div>' +
     '<div class="overfit-empty" style="display:none;color:var(--text-3);font-size:11px;padding:6px 2px">暂无监控数据(盘后21:40打点生成)</div>';
@@ -2765,8 +2780,8 @@ async function _appendOverfitCard(colA2, r, snap, initState) {
     }
     syncOverfitCharts();
   });
-  colA2.appendChild(card);
-  // #325: 卡入 DOM 后挂"进视口前 200px 预取"(可见才拉, 见 _watchOverfitCard 注释)。
+  // #325: 卡挂"进视口前 200px 预取"(可见才拉, 见 _watchOverfitCard 注释); 挂载到容器由调用方执行
+  // (IntersectionObserver 观察游离元素合法, 插入后即生效; 首页路径 append 与构造同 tick 完成)。
   _watchOverfitCard(card);
 
   // 空数据/加载失败守卫: 不裸崩(fetchJSON 自带 .gz fallback + 15s 超时; 本卡 fetch 已传 60000, D件套)
@@ -2827,23 +2842,54 @@ async function _appendOverfitCard(colA2, r, snap, initState) {
       syncOverfitCharts();
     });
   }
-  try {
-    // P2-1(2026-11-30): 轻量图表默认零 echarts, 本卡两图走 _lwSetup 的 SVG 渲染;仅轻量关闭(回落 echarts)才加载。
-    if (!siteCfg("charts.lightweight", true)) await loadEcharts();
-    // v1.1.5: 走共享 promise(_fetchOverfitMonitor, 与首页枯竭 chip 同一份数据防 27MB 双拉; 失败语义不变)
-    const data = await _fetchOverfitMonitor();
-    if (!data || !data.accuracy || !data.overfit) throw new Error("overfit 数据不完整");
-    _overfitData = data;
-    emptyEl.style.display = "none";
-    // 2026-08-16 三合一改造③: 不 echoes.init, 仅存容器引用; 每图 _lwSetup 在 _renderOverfitAcc/_renderOverfitRisk 内调用(按 state 重建+支持 lightweight 开关)
-    // 2026-12-11 状态拆分: 容器引用落本卡局部变量(原写模块级单例)。
-    _ovAccEl = card.querySelector("#overfit-acc-chart");
-    _ovRiskEl = card.querySelector("#overfit-risk-chart");
-    syncOverfitCharts();
-  } catch (err) {
-    emptyEl.style.display = "";
-    emptyEl.textContent = "监控数据加载失败(盘后生成)。" + (`${err && err.message ? " " + err.message : ""}`);
+  async function _ovLoadTail() {
+    try {
+      // P2-1(2026-11-30): 轻量图表默认零 echarts, 本卡两图走 _lwSetup 的 SVG 渲染;仅轻量关闭(回落 echarts)才加载。
+      if (!siteCfg("charts.lightweight", true)) await loadEcharts();
+      // v1.1.5: 走共享 promise(_fetchOverfitMonitor, 与首页枯竭 chip 同一份数据防 27MB 双拉; 失败语义不变)
+      const data = await _fetchOverfitMonitor();
+      if (!data || !data.accuracy || !data.overfit) throw new Error("overfit 数据不完整");
+      _overfitData = data;
+      emptyEl.style.display = "none";
+      // 2026-08-16 三合一改造③: 不 echoes.init, 仅存容器引用; 每图 _lwSetup 在 _renderOverfitAcc/_renderOverfitRisk 内调用(按 state 重建+支持 lightweight 开关)
+      // 2026-12-11 状态拆分: 容器引用落本卡局部变量(原写模块级单例)。
+      _ovAccEl = card.querySelector("#overfit-acc-chart");
+      _ovRiskEl = card.querySelector("#overfit-risk-chart");
+      syncOverfitCharts();
+    } catch (err) {
+      emptyEl.style.display = "";
+      emptyEl.textContent = "监控数据加载失败(盘后生成)。" + (`${err && err.message ? " " + err.message : ""}`);
+    }
   }
+  card._ovReady = _ovLoadTail();
+  return card;
+}
+
+// #387(2026-12-13): 原 async _appendOverfitCard 等价包装 —— 构造 + 挂最大化按钮 + 挂载 + await 数据尾段,
+// 保持「await _appendOverfitCard 完成 = 图已渲染」语义(浏览器测试 risk-assessment-browser-20261107.py 依赖;
+// 该离线测试按锚点切 app.js 片段加载, 片段内无 attachMaxBtn, 故 typeof 守卫降级跳过挂按钮不炸)。
+async function _appendOverfitCard(colA2, r, snap, initState) {
+  const card = _buildOverfitCard(r, snap, initState);
+  // #387(2026-12-13): 接入首页卡片最大化通用引擎(先例 feat/card-maximize-all-20261210, 交互/视觉遵从同一约定)。
+  // 按钮只挂首页卡(弹窗副本 render 直接调 _buildOverfitCard 不经本包装, 天然无按钮无嵌套)。
+  // render 契约=经本构造器新建独立弹窗副本卡(状态拆分后每卡闭包自持), initState 注入缝带上本卡当前
+  // _ovState 快照 —— 弹窗内交互改的是副本自己的闭包状态, 不回写本卡; 关闭弹窗副本随之销毁, 本卡状态
+  // 零破坏(需求: 「最大化打开/关闭不得破坏闭包内 _ovState 系状态; 同页多卡各自独立不倒退单例」)。
+  // 降亏/MA3 两开关与模式下拉初值走各自 localStorage 记忆(与首页卡同源同值, §22), 不另接线。
+  if (typeof attachMaxBtn === "function") {
+    attachMaxBtn(card, {
+      id: "overfit",
+      title: () => "🎛️ 分析参考点AI监控",
+      render: (wrap) => {
+        const _s = card._ovState;
+        const st = _s ? { win: _s.win, roll: _s.roll, grade: _s.grade, sigType: _s.sigType, k: _s.k } : null;
+        wrap.appendChild(_buildOverfitCard(r, snap, st, { chartH: _cardMaxChartH() }));
+      },
+    });
+  }
+  colA2.appendChild(card);
+  await card._ovReady;
+  return card;
 }
 
 // 2026-08-05 信号 ETF 数据缓存：index_id -> etfs（_renderSignalGrid 填充，hoverpop 取 top1 显名称代码）。
@@ -3260,7 +3306,7 @@ function _openOverfitMa3NoteModal() {
     modal.className = "rule-modal hidden";
     document.body.appendChild(modal);
   }
-  const _close = () => { modal.classList.add("hidden"); document.body.style.overflow = ""; };
+  const _close = () => { modal.classList.add("hidden"); _restoreBodyScrollAfterRuleModal(); };
   modal.innerHTML =
     '<div class="rule-modal-overlay"></div>' +
     '<div class="rule-modal-body"><div class="rule-modal-header"><h3>💡 监控卡 MA3连3日过滤 · 完整公示</h3><button class="rule-modal-close" aria-label="关闭">&times;</button></div>' +
@@ -3269,10 +3315,13 @@ function _openOverfitMa3NoteModal() {
     '</div></div>';
   modal.querySelector(".rule-modal-overlay").addEventListener("click", _close);
   modal.querySelector(".rule-modal-close").addEventListener("click", _close);
+  // #387(2026-12-13): 同 _openOverfitHelpModal —— overfit 卡接入 cardMax 后本弹窗可叠在最大化弹窗上,
+  // 按 12-11 D2/D3 家族同款处理(Esc 只关最上层 / 关闭不误解下层滚动锁 / 打开置顶)。
   if (isFirst) {
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _close(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !modal.classList.contains("hidden")) _escCloseTopRuleModal(modal, _close, e); });
   }
   modal.classList.remove("hidden");
+  document.body.appendChild(modal);  // 置顶(后开者在上, 同 openCardMaxModal C01b 修法)
   document.body.style.overflow = "hidden";
 }
 (function _initOverfitMa3NoteDelegation() {
@@ -8057,9 +8106,11 @@ function _renderCardMaxBody(id, modal) {
 // cardMaxModal / 走势图弹窗 / 二级明细弹窗(日期明细/汪汪队明细/基金仓位明细/冰点公示)的开关键路共用。
 // 2026-12-11 返修(F-1/F-2): 复刻卡内可点开的 sigRefHelpModal(推荐方法)/simBacktestModal(模拟回测)同款接入;
 // 2026-12-11 二轮扩改(复审实锤可达): ma3FilterNoteModal(复刻卡内 _sigSwitchHtml 的 ⓘ data-ma3-note)与
-// signalHelpModal(复刻卡内 _sigCardTitle 的 ❓ data-signal-help)亦同款接入。其余同模式成员
-// (overfitMa3Note/strategyHelp/overfitHelp)入口不在 cardMax 复刻卡渲染链内(overfit 卡未接 attachMaxBtn,
-// 复刻卡全集无 [data-strategy-help]/[data-overfit-ma3-note]/[data-overfit-help]), 混叠双关不可达, 保持原样。
+// signalHelpModal(复刻卡内 _sigCardTitle 的 ❓ data-signal-help)亦同款接入。
+// #387(2026-12-13): overfit 卡接入 attachMaxBtn 后, 复刻卡内 [data-overfit-ma3-note]/[data-overfit-help]
+// 变为可达 —— overfitMa3NoteModal/overfitHelpModal 两弹窗已同款改造(Esc 只关最上层/关闭不误解下层滚动锁/
+// 打开置顶, 见 _openOverfitHelpModal 注释)。strategyHelp 入口仍不在任何 cardMax 复刻卡渲染链内
+// (复刻卡全集无 [data-strategy-help]), 混叠双关不可达, 保持原样。
 // D2(Esc 双关): 原 document 级 Esc 监听各自只判「自己可见」, 走势图叠在 cardMax 上时一次 Esc 两层全关;
 //   改为只关当前最上层可见弹窗, 叠在下层的等下一次 Esc。同一 keydown 事件对象打标, 与监听注册顺序无关,
 //   一次按键至多关一层(五个家族弹窗共用一个标记, 行为一致)。

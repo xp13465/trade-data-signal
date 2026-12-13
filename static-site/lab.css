@@ -1385,13 +1385,19 @@
 .lab-kelly-evo-modal { max-width: 980px; }
 .lab-kelly-evo-body { font-size: 12px; color: var(--text-3); }
 .lab-kelly-evo-meta { margin-bottom: 8px; }
-.lab-kelly-evo-warn { padding: 6px 10px; margin: 6px 0; border: 1px solid var(--mx-bad-fg, #ef5350); background: rgba(239, 83, 80, 0.08); border-radius: 4px; color: var(--mx-bad-fg, #ef5350); font-weight: 600; }
+/* D3(2026-12-13, sim-color 同族判定): 此红为「质量警示/错误」语义(快照滞后/快照缺行 fail-open/加载失败提示),
+   非涨跌盈亏——勿当涨跌色改。原 var(--mx-bad-fg, #ef5350) 双错: ①变量取了矩阵绿侧(--mx-bad-fg 浅肤=绿#2e7d32),
+   警示文字实渲染成绿色; ②回退字面量 #ef5350=国际红, 与 A股口径不符。按站内错误态惯例
+   (style.css .notify-status.err / .collect-health-tag--error 均取红侧矩阵)改为 --mx-good-fg(红=好/错误红),
+   回退 #c92a2a=A股口径红(与 lab.js 迷你曲线 2026-12-13 上批修法同源); 背景淡红同步改为 #c92a2a 的 8% 透明。 */
+.lab-kelly-evo-warn { padding: 6px 10px; margin: 6px 0; border: 1px solid var(--mx-good-fg, #c92a2a); background: rgba(201, 42, 42, 0.08); border-radius: 4px; color: var(--mx-good-fg, #c92a2a); font-weight: 600; }
 .lab-kelly-evo-modes { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0 6px; }
 .lab-kelly-evo-mode { font-size: 11px; padding: 2px 10px; border: 1px solid var(--border); border-radius: 4px; background: transparent; color: var(--text-2); cursor: pointer; }
 .lab-kelly-evo-mode.active { background: var(--primary); color: #fff; border-color: var(--primary); }
 .lab-kelly-evo-curve { width: 100%; margin: 4px 0; }
 .lab-kelly-evo-empty { padding: 24px 8px; text-align: center; color: var(--text-3); border: 1px dashed var(--border); border-radius: 4px; }
-.lab-kelly-evo-error { margin-top: 8px; color: var(--mx-bad-fg, #ef5350); }
+/* D3(2026-12-13): 同上 .lab-kelly-evo-warn 判定——加载失败=错误语义, 取红侧矩阵+A股口径回退, 勿当涨跌色改 */
+.lab-kelly-evo-error { margin-top: 8px; color: var(--mx-good-fg, #c92a2a); }
 .lab-kelly-evo-foot { margin: 6px 0 10px; line-height: 1.6; }
 .lab-kelly-evo-table { width: 100%; border-collapse: collapse; font-size: 11px; }
 .lab-kelly-evo-table th, .lab-kelly-evo-table td { border: 1px solid var(--border); padding: 3px 5px; text-align: center; white-space: nowrap; }
