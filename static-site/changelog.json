@@ -381,5 +381,8 @@
   ],
   "20261213-a687": [
     "merge(integration): \u6253\u5305 feat/ovprobe-deprecate-20261213(\u65e7overfit\u63a2\u9488\u6807\u5e9f,\u5ba1\u67e5PASS)\u5165\u96c6\u6210\u5206\u652f"
+  ],
+  "20261213-a688": [
+    "feat(overfit): #387 overfitCard \u63a5\u5165\u5361\u7247\u6700\u5927\u5316\u5f39\u7a97 + D3 lab.css \u8b66\u793a\u8272\u4fee\u7ea2\u4fa7"
   ]
 }
