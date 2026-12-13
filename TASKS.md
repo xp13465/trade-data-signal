@@ -36,7 +36,7 @@
 | timer 时点收口 + 新装 unit 登记 + 全站文案 | done(线上三查 PASS) | `509dc0cc2`/`2b9db07da`/`5d260fe33`,bump `413022630` | 三站线上实测(2026-12-04):`ss.fx8.store` / `sss.sugas.site` / `s.sugas.site` 的 `/lab.min.js` 均 575006B 且含「14:57 尾盘兜底」与 `t<1457` 判定;三站 index 引 `lab.min.js?v=20261204-a679`;云上快照 51 service / 58 timer 与登记表 51==51 无漂移 |
 | 今晚 21:00 备份 / 21:40 overfit gzip / 22:30 nextday 三跑观察 | done | tester 只读核验 22:55 | 备份 5/5 + manifest 前进;overfit gzip PASS;nextday 2/2 按变化文件数计属设计(计划空、steps 未变)。台账 `/tmp/main-backlog-20261203.md` |
 | timer 安装(AUTO_EXEC=false) | done | ops implementer 23:50 | 12-04 00:00 已安装 7 个 timer(active),AUTO_EXEC=false、service 未启动;重叠与 dry-run 文件级副作用见 `docs/auto-trade/executor-systemd-sample.md` §0.0。台账 `/tmp/main-backlog-20261203.md` |
-| 3 个交易日观察后启 sim AUTO_EXEC | done | 12-09 01:08 设 enabled=true | GATE=PASS;实际 `sell_cutoff=20261217`(用户拍板,非原计划 20261209);备份+dry-run 见上一条;台账 `/tmp/main-backlog-20261203.md` |
+| 3 个交易日观察后启 sim AUTO_EXEC | done | 12-09 01:08 设 enabled=true | GATE=PASS;实际 `sell_cutoff=20261217`(用户拍板,非原计划 20261209);**12-13 用户拍板:不动,12-16 14:55 trigger 链自动卖 159103 全 16600 份,到期日 12-17 无人为动作**(账单 `/tmp/sellcutoff-bill-20261213.md`);台账 `/tmp/main-backlog-20261203.md` |
 | K>1 保持默认关;备份时点 21:00→00:30 | resolved(12-03 21:00 已 5/5,不挪) | 12-04 00:00 状态核验 | K>1 已拍板保持默认关;备份时点不挪(12-03 21:00 备份 5/5);台账 `/tmp/main-backlog-20261203.md` |
 | lhb/rzhb 守卫推广 | done | 已合 main(集成分支 `feat/deploy-guard-lhb-rzhb-20261203`) | 守卫报告 `docs/ops/lhb-rzhb-guard-20261203.md`;机检登记见 `docs/ops/machine-check-registry.md` |
 | 真实客户端地址自测 | in-progress(本地桩) / needs-decision(真实端点) | 本地桩 E2E 进行中;仅真实端点联调待地址 | 等用户提供地址 + token;不写「本地已 PASS」,待 tester 报告落定 |
