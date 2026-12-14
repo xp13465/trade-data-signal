@@ -14,8 +14,10 @@
   5. doc 生成源计数 115 unit = 54 service + 61 timer(2026-12-14 起, 独立复核
      test_exec_timer_watch_install 的同款断言, 防只改安装包/只改登记表的单边漂移)。
 
-云上快照 parity(systemd-units-cloud-snapshot.txt)暂不钉: 云上尚未安装(2026-12-14
-本轮只入库), 第二轮安装后快照 txt 同批重生成再补(L55 四副本纪律)。
+云上快照 parity(systemd-units-cloud-snapshot.txt)2026-12-14 轮3 已钉: 照 exec-timer-watch
+先例(commit 5d4284164「快照先行入库, 尚未装云上」)同款——云上未装时快照先追加
+@@@FILE 块过 main-merge 7.8 doc==快照对账面, 装机后云上 patrol --check-snapshot
+对账真值(L55 四副本纪律; 快照块==安装包字节由本测试钉死)。
 
 static-only: 只读文件与常量, 不跑 systemctl / 不 import 业务模块。
 """
@@ -31,6 +33,7 @@ import gen_systemd_units as gsu  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 DOC = ROOT / "docs/deploy/systemd-units-20260912.md"
+SNAP = ROOT / "docs/deploy/systemd-units-cloud-snapshot.txt"
 INSTALL_DIR = ROOT / "ops/sim-fill-watch/install"
 
 WATCH_SERVICE = "trade-sim-fill-watch.service"
@@ -52,6 +55,9 @@ def test_install_files_byte_parity_with_doc_source():
         expected = gsu.render_unit(units).encode()
         assert path.read_bytes() == expected, (
             f"{name} 与生成源不一致(改字段请改 doc §2.48 再重渲染, 不直接改安装包)")
+        # 云上快照(main-merge 7.8 doc==快照对账面)含同款段(快照先行入库, exec-timer-watch 先例)
+        snap_seg = f"@@@FILE:{name}\n".encode() + expected
+        assert snap_seg in SNAP.read_bytes(), f"云上快照缺 {name} 段(7.8 doc==快照会 FAIL)"
 
 
 def test_timer_key_fields():

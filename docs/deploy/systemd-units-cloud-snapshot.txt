@@ -1617,3 +1617,37 @@ Persistent=false
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-sim-fill-watch.service
+[Unit]
+Description=Sim trade fill watchdog (readonly sim_trade.db, notify per new fill, silent when none)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sim_trade_fills.py
+# 内层预算: sqlite 查询 30s + 单笔通知 90s × 上限 10 笔 = 930s 最坏; 外层 1200s 留梯度。
+# 改 QUERY_TIMEOUT_S/NOTIFY_TIMEOUT_S/DEFAULT_MAX_FILLS 必须同步复算外层(L55 四副本纪律:
+# 代码 / 本节生成源 / 云上快照 / 云上真实 unit)。
+TimeoutStartSec=1200
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/sim_fill_watch_launchd.out
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/sim_fill_watch_launchd.err
+@@@FILE:trade-sim-fill-watch.timer
+[Unit]
+Description=Sim trade fill watchdog every fifteen minutes
+
+[Timer]
+Unit=trade-sim-fill-watch.service
+OnCalendar=*-*-* *:00/15:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

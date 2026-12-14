@@ -3,10 +3,10 @@
 `trade-sim-fill-watch.service/.timer` 的**唯一权威生成源** =
 `docs/deploy/systemd-units-20260912.md` §2.48 的 ini 块;本目录文件由
 `gen_systemd_units.render_unit` 从生成源逐字节渲染,**禁手改**(改字段请改 doc §2.48
-再重渲染)。doc 生成源 / 本安装包 byte-parity 由
-`scripts/tests/test_sim_fill_watch_install_20261214.py` 机检(云上快照
-`docs/deploy/systemd-units-cloud-snapshot.txt` 与云上真实 unit 待第二轮安装后同批补齐,
-L55 四副本纪律)。
+再重渲染)。doc 生成源 / 本安装包 / 云上快照三方 byte-parity 由
+`scripts/tests/test_sim_fill_watch_install_20261214.py` 机检(快照已先行入库照
+exec-timer-watch 先例 commit 5d4284164,云上真实 unit 安装后由云上巡检
+`--check-snapshot` 对账,L55 四副本纪律)。
 
 ## 云上安装/更新流程(手动,unit 文件 git pull 不自动更新)
 
@@ -26,4 +26,4 @@ sudo systemctl start trade-sim-fill-watch.service && journalctl -u trade-sim-fil
 ```
 
 改超时/时点/上限:改 `scripts/check_sim_trade_fills.py` 顶部常量或 doc §2.48 ini 块
-→ 重渲染安装包 → 按上面流程同步云上 → 快照 txt 同批重生成(L55 四副本纪律)。
+→ 重渲染安装包 → 快照 txt 同批重生成 → 按上面流程同步云上(L55 四副本纪律)。
