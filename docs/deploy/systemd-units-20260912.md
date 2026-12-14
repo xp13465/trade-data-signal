@@ -2365,8 +2365,12 @@ exit 0 零输出零告警(这是本看门狗的目的,不是缺陷);有新成交
 (键 `sim_fill_notify|{fill_id}`),发送成功才推进水位。脚本
 `scripts/check_sim_trade_fills.py`(只读连接 `file:...?mode=ro`,状态文件
 `data/alerts/sim_fill_watch_state.json` 原子写,水位=sim_trade_fill.rowid 单调递增,
-etf_code 需 join sim_trade_order——云上 2026-12-14 只读实测核实)。退出码 0 正常 /
-2 库无法判定(稳定键 `sim_fill_watch_db|unobservable`,L60)/ 3 状态格式告警未真发出 /
+etf_code 需 join sim_trade_order——云上 2026-12-14 只读实测核实;**水位回退守卫**
+(2026-12-14 审查返修 D1):每轮对账 db_max_rowid,水位高于之=DB 备份恢复/回滚 ⇒
+一次回退告警(稳定键 `sim_fill_watch_regress|{旧水位}`,6h)+ 水位重置 db_max
+无条件先行,防吞新成交)。退出码 0 正常 /
+2 库无法判定(稳定键 `sim_fill_watch_db|unobservable`,L60)/ 3 守护告警(状态初始化/
+水位回退)未真发出(自愈/重置均已完成,非 0 仅为 fail-visible) /
 4 成交通知未真发出(水位不推进下轮重试)——**unit 不设 SuccessExitStatus**, 2/3/4
 fail-visible 进 08:27 巡检。告警四元组登记:
 `docs/ops/alert-checker-registry-20261015.md` §2.6 #51。时点:每 15 分钟

@@ -28,6 +28,11 @@
     重写口径 = 水位取当前 max(rowid)(诚实降级: 旧水位无法确认, 从当前最大行起算,
     重置点之前的成交不再补报, 正文写明这一代价)。
   - 每笔成交**发送成功才推进水位**(原子写 tmp+replace), 部分失败下一轮只重试未发笔。
+  - **水位回退守卫(2026-12-14 审查返修 D1)**: DB 从备份恢复/回滚后 max(rowid) 可能
+    低于已存水位 ⇒ `rowid > watermark` 恒空 ⇒ 新成交**静默漏报**。每轮正常路径先取
+    db_max_rowid 对账, `watermark > db_max` ⇒ 发一条回退告警(稳定键
+    `sim_fill_watch_regress|{旧水位}`, 6h 窗)+ 把水位重置为 db_max(**重置无条件先行,
+    防吞新成交优先于告警送达**; 回退点之后的新成交从回滚后现状重新拉平通知)。
 
 【告警四元组(docs/ops/alert-checker-registry-20261015.md §2.6 #51)】
   默认 tier: `--severe`(critical 直发邮件; 成交通知走直发是为了替代主会话巡检的即时性)
@@ -39,7 +44,9 @@
 【退出码】(供 systemd 与单测判定; unit 不设 SuccessExitStatus, 只有 0 是成功)
   0 = 无新成交(零输出) / 新成交全部通知成功
   2 = sim_trade.db 无法判定(缺库/缺表/查询失败; 稳定键告警一次, L60)
-  3 = 状态文件格式告警未真发出(自愈被通知失败挡住, 下轮重试)
+  3 = 守护告警(状态初始化/水位回退)未真发出——对应自愈/重置**均已完成**(状态文件
+      已是新水位, 下轮不再重发该守护告警), 非 0 让单元进 systemd failed 状态可见
+      (fail-visible; 不承诺下轮重试)
   4 = 成交通知未真发出(水位不推进, 下轮重试)
 
 【硬红线: 只读】对 sim_trade.db 一律只读连接(`file:...?mode=ro`); 本脚本自身只写
@@ -163,13 +170,17 @@ def fetch_new_fills(db_path: Path, watermark: int, limit: int) -> list[dict]:
         con.close()
 
 
+def _side_cn(side) -> str:
+    """side 中文(2026-12-14 审查返修: 非常规值不冒充「卖出」, 显式标未知)。"""
+    return {"buy": "买入", "sell": "卖出"}.get(side, f"未知(side={side})")
+
+
 def fill_subject(fill: dict) -> str:
-    side = "买入" if fill["side"] == "buy" else "卖出"
-    return f"仿真交易{side}成交 {fill['etf_code']} @{fill['price_raw']}"
+    return f"仿真交易{_side_cn(fill['side'])}成交 {fill['etf_code']} @{fill['price_raw']}"
 
 
 def fill_body(fill: dict, now_iso: str) -> str:
-    side = "买入" if fill["side"] == "buy" else "卖出"
+    side = _side_cn(fill["side"])
     lines = [
         f"仿真交易{side}成交(由云上看门狗 trade-sim-fill-watch 发现, 替代主会话巡检):",
         f"- 标的: {fill['etf_code']}",
@@ -267,13 +278,13 @@ def main(argv: list[str] | None = None) -> int:
             state = {"version": STATE_VERSION, "watermark_rowid": baseline,
                      "last_fill_id": None, "last_check_at": now_iso}
             if not sent and not args.dry_run:
-                # 自愈已完成但格式告警没真发出: rc=3 让单元可见, 下轮重试同一稳定键。
+                # 自愈已完成(状态已重写, 下轮不再触发格式告警/不再重发该键);
+                # rc=3 让单元进 systemd failed 状态可见(fail-visible, 不承诺下轮重试)。
                 return 3
 
-    # ② 查水位之后的新成交(只读)。
-    try:
-        fills = fetch_new_fills(db_path, state["watermark_rowid"], args.max_fills)
-    except Exception as exc:  # noqa: BLE001  缺表/查询失败 = 无法判定, 不装健康
+    # ② 取 db max(rowid)(回退对账用)→ 查水位之后的新成交(只读)。缺表/库/查询失败
+    #    = 无法判定, 不装健康(rc2, 稳定键告警一次, L60)。
+    def _unobservable(exc: Exception) -> int:
         print(f"SIM_FILL_WATCH_ERROR 无法判定: {type(exc).__name__}: {exc}", file=sys.stderr)
         if not args.dry_run:
             _notify(repo, "仿真交易成交看门狗无法判定",
@@ -282,6 +293,44 @@ def main(argv: list[str] | None = None) -> int:
                     f"price_raw/shares_real, etf_code 需 join sim_trade_order)\n- 时点: {now_iso}",
                     "sim_fill_watch_db|unobservable", FORMAT_ALERT_DEDUP_WINDOW)
         return 2
+
+    try:
+        db_max = db_max_rowid(db_path)
+    except Exception as exc:  # noqa: BLE001
+        return _unobservable(exc)
+
+    # ②b 水位回退守卫(2026-12-14 审查返修 D1): DB 从备份恢复/回滚后 max(rowid)
+    #     可能低于已存水位 ⇒ fetch 恒空 ⇒ 新成交静默漏报。对账发现回退 ⇒ 发一条
+    #     回退告警(稳定键含旧水位, 6h 窗)+ 水位重置为 db_max。重置**无条件先行**
+    #     (不吞新成交优先于告警送达); 告警未真发出 ⇒ rc3 fail-visible(水位已重置,
+    #     下轮不再补发回退告警, 由 systemd failed 状态通道兜底可见)。
+    if state["watermark_rowid"] > db_max:
+        old_wm = state["watermark_rowid"]
+        regress_key = f"sim_fill_watch_regress|{old_wm}"
+        state = {"version": STATE_VERSION, "watermark_rowid": db_max,
+                 "last_fill_id": None, "last_check_at": now_iso}
+        if args.dry_run and not explicit_state:
+            print(f"[sim_fill_watch] dry-run: 水位回退告警 (key={regress_key}, "
+                  f"{old_wm} -> {db_max}); 默认状态文件不重写(零副作用)")
+        else:
+            write_state(state_path, state)  # 重置先于告警送达
+            if args.dry_run:
+                print(f"[sim_fill_watch] dry-run: 水位回退告警 (key={regress_key}, "
+                      f"{old_wm} -> {db_max})")
+            elif not _notify(repo, "仿真交易成交看门狗水位回退",
+                             f"水位回退: 状态文件水位(rowid={old_wm}) 高于 DB 当前"
+                             f"max(rowid)={db_max}, 疑似 DB 从备份恢复/回滚。"
+                             f"已把水位重置为 {db_max}, 回退点之后的新成交将从回滚后"
+                             f"现状重新拉平通知(重置点之前的差额行不再补报)。\n"
+                             f"- db: {db_path}\n- 状态文件: {state_path}"
+                             f"\n- 重置时点: {now_iso}",
+                             regress_key, FORMAT_ALERT_DEDUP_WINDOW):
+                return 3
+
+    try:
+        fills = fetch_new_fills(db_path, state["watermark_rowid"], args.max_fills)
+    except Exception as exc:  # noqa: BLE001
+        return _unobservable(exc)
 
     # ③ 核心目的: 无新成交 → exit 0 零输出零告警。
     if not fills:

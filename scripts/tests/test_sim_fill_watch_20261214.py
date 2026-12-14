@@ -12,6 +12,9 @@
   ⑥ notify 发送失败 → rc4 且水位不推进, 下轮重试成功
   ⑦ DB 缺失 → rc2 + 稳定键告警一次(L60 无法判定分支)
   ⑧ 单轮上限: 超出部分下轮接着发(水位只推进到最后成功笔)
+  ⑩ 水位回退守卫(2026-12-14 审查返修 D1): 水位>db_max ⇒ 一条回退告警+水位重置
+     db_max + 后续新成交正常报; ⑩b 回退告警失败 rc3 且重置仍先行
+  ⑪ side 非常规值渲染「未知(side=值)」(schema CHECK 拦入库, 渲染层纯函数直测)
 
 测试纪律: 临时 DB(sim_trade_db.init_db, 全新库不碰生产, L50) + `_notify` 打桩
 (禁真发邮件, L48) + `--now` 冻结运行时(L51 家族: 不依赖真实 today/now)。
@@ -224,3 +227,54 @@ def test_dedup_key_contains_fill_id(env):
     assert env.run() == 0
     keys = [c["key"] for c in env.rec.calls]
     assert keys == ["sim_fill_notify|f00000001", "sim_fill_notify|f00000002"]
+
+
+# ⑩ 水位回退守卫(2026-12-14 审查返修 D1): DB 从备份恢复/回滚后 max(rowid) 低于
+#    水位 ⇒ 不静默漏报: 一条回退告警(稳定键含旧水位)+ 水位重置 db_max + 新成交正常报
+def test_watermark_regression_alerts_rebases_and_notifies_new(env):
+    con = stdb.connect(env.db)
+    for _ in range(5):
+        _insert_fill(con)   # rowid 1..5, db_max=5
+    con.close()
+    _write_state(env.state, 10)  # 水位虚高(模拟 DB 从备份恢复/回滚)
+    assert env.run() == 0
+    regress = [c for c in env.rec.calls if c["key"].startswith("sim_fill_watch_regress|")]
+    assert len(regress) == 1 and regress[0]["key"] == "sim_fill_watch_regress|10"
+    assert regress[0]["window"] == w.FORMAT_ALERT_DEDUP_WINDOW
+    assert "水位回退" in regress[0]["subject"] and "10" in regress[0]["body"]
+    # 重置点之前的行(≤5)不补报(诚实降级, 与格式自愈同口径)
+    assert [c for c in env.rec.calls if c["key"].startswith("sim_fill_notify|")] == []
+    assert json.loads(env.state.read_text())["watermark_rowid"] == 5
+    # 后续新 fill 正常报(回滚后现状重新拉平, 不吞新成交)
+    con = stdb.connect(env.db)
+    r6 = _insert_fill(con)
+    con.close()
+    assert env.run() == 0
+    fills = [c for c in env.rec.calls if c["key"].startswith("sim_fill_notify|")]
+    assert len(fills) == 1 and fills[0]["key"] == "sim_fill_notify|f00000006"
+    assert json.loads(env.state.read_text())["watermark_rowid"] == r6
+
+
+# ⑩b 回退告警发送失败 → rc3(fail-visible)且水位重置仍完成(防吞新成交优先于告警送达)
+def test_watermark_regression_notify_failure_rc3(env):
+    con = stdb.connect(env.db)
+    _insert_fill(con)       # db_max=1
+    con.close()
+    _write_state(env.state, 7)
+    env.rec.returns = False
+    assert env.run() == 3
+    assert json.loads(env.state.read_text())["watermark_rowid"] == 1  # 重置已先行
+
+
+# ⑪ side 非常规值渲染为「未知(side=值)」不冒充卖出(2026-12-14 审查返修小修 4)。
+#     schema 层 CHECK(side IN ('buy','sell')) 已拦非法值入库, 故渲染层用纯函数直测
+#     (防御形态: schema 若放开/手写库不崩, 显示不误导)。
+def test_unknown_side_rendered_as_unknown():
+    fill = {"side": "swap", "etf_code": "159103", "price_raw": 0.617,
+            "shares_real": 10000.0, "fill_date": "20261214", "fill_time": None,
+            "price_kind": "close", "price_source": "realtime",
+            "status": "confirmed", "fill_id": "funknown"}
+    assert "未知(side=swap)" in w.fill_subject(fill)
+    assert "未知(side=swap)" in w.fill_body(fill, NOW)
+    assert "卖出" not in w.fill_subject(fill)
+    assert w._side_cn("buy") == "买入" and w._side_cn("sell") == "卖出"
