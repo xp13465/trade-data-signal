@@ -1,0 +1,11 @@
+[Unit]
+Description=Sim trade fill watchdog every fifteen minutes
+
+[Timer]
+Unit=trade-sim-fill-watch.service
+OnCalendar=*-*-* *:00/15:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

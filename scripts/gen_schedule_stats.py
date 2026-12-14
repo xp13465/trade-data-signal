@@ -398,6 +398,13 @@ CLOUD_MANAGED_UNITS = [
     # 文档生成源 + 云上快照同批登记(docs/deploy/systemd-units-20260912.md §2.47)。
     "trade-r2-capacity-guard.service",
     "trade-r2-capacity-guard.timer",
+    # 2026-12-14 仿真交易成交看门狗(#391): 每 15 分钟只读 sim_trade.db 水位后新成交,
+    # 有新成交 notify 直发一封/无新成交零输出, 替代主会话巡检(用户 2026-12-14 拍板)。
+    # 同 exec-timer-watch/r2-capacity-guard 口径: 巡检型 unit, 无「固定业务时点→任务统计」
+    # 映射, 不入 UNIT_REGISTRY(防污染执行统计/覆盖数), 与文档生成源 §2.48 + 安装包
+    # ops/sim-fill-watch/install/ 同批登记。
+    "trade-sim-fill-watch.service",
+    "trade-sim-fill-watch.timer",
 ]
 
 # 日志侧可解析的任务(=旧 19 行: 17 TASKS + 2 EXTRA), 用于 log 口径回滚与覆盖数。

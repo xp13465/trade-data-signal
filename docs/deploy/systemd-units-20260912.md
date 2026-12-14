@@ -18,6 +18,7 @@
 > - **历史链(逐项,含 commit 可反查)**:`2026-09-12` 首版 = **35 周期 + 1 backup_db = 36 timer**(`6f7e5b13a`);`2026-09-14` 新增 `trade-lof-track-index`(§2.6-1)→ **36 周期**(`9993cfba5`);`2026-09-17` #45 补 `trade-nextday-gap-check`(§2.14-1)→ **37 周期**(`fd6d5c78d`);`2026-10-03` P0-1 新增 `trade-check-monitor-heartbeat`(§2.36)→ **38 周期**;`2026-10-05` #160 新增 `trade-r2-consistency`(§2.37,§22 一致性巡检)→ **39 周期 = 40 timer**;`2026-10-05` #191 新增 `trade-cloud-unit-patrol`(§2.38,云上 unit 直连巡检)→ **40 周期 = 41 timer**;`2026-10-16` #264 新增 `trade-alert-weekly-review`(§2.39,告警周度 review 挂载)→ **41 周期 = 42 timer** ✓。
 > - **云上 mtime 交叉验证(独立第二源)**:42 个 `trade-*.timer` 中 34 个 mtime 停在 `2026-09-14`(= 迁移批 36 减去之后被改过的 `trade-update-all`(10-04 周日错峰)与 `trade-nextday-plan`(09-17));其余 8 个 = 6 新增(lof-track-index 09-15 / nextday-gap-check 09-17 / check-monitor-heartbeat 10-03 / r2-consistency 10-05 / cloud-unit-patrol 10-05 / alert-weekly-review 10-16)+ 2 修改。34 + 8 = 42,与**全文 42 对**(§2 区内物理 38 对,`### 2.37`/`### 2.38`/`### 2.39` 三对物理落在 §6、`trade-backup-db` 对落在 §4;= 41 周期 + 1 backup_db)、`gen_systemd_units.py --check` 的 84 单元(42 timer + 42 service)三源一致。
 > - **旧数字差异(§0「37」/§1.4「32」/§1.7「36」)**:三者均按当时点数、未随后续新增重算——「37」= 迁移批基线经 #45 后的中途值;「32」= 37 − 5(当时 append 例外 shell 型数);「36」= 阶段4b 统一环境变量时的 service 数。本次统一重算:**§0 = 41 周期**(= 42 − 1 backup_db)、**§1.4(其余不 append)= 33**(全 42 service 分区:7 个 shell 型 + 2 个 python heredoc 型 + 其余 **33** = 42 ✓;注意分区对象是**全部 42 个 service**而非 41 周期,故不能拿「41 − 7」推)、**§1.7 = 42**(全 service 均注入三 env,实测)。
+> - **2026-12-14 更新(仿真交易成交看门狗 #391)**:§2.48 新增 `trade-sim-fill-watch.service/.timer`(每 15 分钟只读 `sim_trade.db` 水位后的新成交,发现新成交走 notify 直发一封、无新成交零输出零告警;治主会话巡检刷屏,用户 2026-12-14 拍板「可以 做吧」),`gen_systemd_units.py --check` 现 **115 unit = 54 service + 61 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(19→21),安装包 `ops/sim-fill-watch/install/`,告警四元组登记 `docs/ops/alert-checker-registry-20261015.md` §2.6 #51;**云上尚未安装**(2026-12-14 本轮只入库代码+文档,第二轮派单安装;check_unit_registry_drift 真实侧=静态 doc∪动态 systemctl,登记与 doc 同批 ⇒ 不构成漂移告警)。
 > - **2026-12-10 更新(R2 免费额度护栏)**:§2.47 新增 `trade-r2-capacity-guard.service/.timer`(每日 08:07 只读 LIST 三桶,老账号 2 桶合计 + 新账号单桶判 R2 免费额度 10GB,2026-12-10 用户拍板),`gen_systemd_units.py --check` 现 **113 unit = 53 service + 60 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(17→19),安装包 `ops/r2-guard/install/`,云上已于 2026-12-10 安装启用(手动 `systemctl start` 验证 PASS,详见 `docs/backup-restore.md` §九)。
 > - **2026-12-06 核正(执行器 timer 看门狗云上安装态)**:下条 12-05 所述「尚未装云上」已过期——云上已于 **2026-12-05 01:46** 安装并启用 `trade-exec-timer-watch.service/.timer`(云上单元与仓库安装包逐字节 sha256 一致,timer active,下次触发 2026-12-07 09:58),「登记先行到安装落地」的已知时间窗漂移告警窗口已结束;§2.46 状态行已同步核正。
 > - **2026-12-05 更新(执行器 timer 看门狗安装包入库)**:§2.46 新增 `trade-exec-timer-watch.service/.timer`(09:58/15:15/23:15 只读 systemd 看门狗),`gen_systemd_units.py --check` 现 **111 unit = 52 service + 59 timer**;同批 `CLOUD_MANAGED_UNITS` 登记 +2(15→17)。安装包入库时点尚未装云上——云上安装批原计划 12-08 开 AUTO_EXEC 前同批落地(已于 12-05 提前完成,见上条 12-06 核正)。
@@ -2348,6 +2349,67 @@ Description=R2 free-tier capacity guard daily 08:07
 [Timer]
 Unit=trade-r2-capacity-guard.service
 OnCalendar=*-*-* 08:07:00 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+```
+
+### 2.48 仿真交易成交看门狗(每 15 分钟,只读 sim_trade.db;2026-12-14 #391)
+
+用户 2026-12-14 拍板「可以 做吧」。**病灶**:仿真交易成交流水(sim_trade.db `sim_trade_fill`
+表)此前无任何推送通道,主会话只能挂 15 分钟一拍的核账巡检定时器轮询 DB,每拍往主会话落文本
+刷屏;本看门狗把「新成交发现」搬进云上 timer,替代主会话巡检。**核心契约**:无新成交 ⇒
+exit 0 零输出零告警(这是本看门狗的目的,不是缺陷);有新成交 ⇒ 每笔一封直发
+(键 `sim_fill_notify|{fill_id}`),发送成功才推进水位。脚本
+`scripts/check_sim_trade_fills.py`(只读连接 `file:...?mode=ro`,状态文件
+`data/alerts/sim_fill_watch_state.json` 原子写,水位=sim_trade_fill.rowid 单调递增,
+etf_code 需 join sim_trade_order——云上 2026-12-14 只读实测核实)。退出码 0 正常 /
+2 库无法判定(稳定键 `sim_fill_watch_db|unobservable`,L60)/ 3 状态格式告警未真发出 /
+4 成交通知未真发出(水位不推进下轮重试)——**unit 不设 SuccessExitStatus**, 2/3/4
+fail-visible 进 08:27 巡检。告警四元组登记:
+`docs/ops/alert-checker-registry-20261015.md` §2.6 #51。时点:每 15 分钟
+(`*:00/15`)对齐原主会话巡检拍频;只读 sqlite + 只写自家状态文件,不推 main、
+不写共享 DB,与 §14 盘后时点(15:35/16:00/17:50/20:35/22:00)不构成冲突。
+安装包 `ops/sim-fill-watch/install/`(service/timer 从本节 ini 块逐字节生成,由
+`scripts/tests/test_sim_fill_watch_install_20261214.py` 校验 doc 生成源/安装包
+byte-parity)。**云上尚未安装**(登记先行,第二轮派单装;check_unit_registry_drift
+真实侧=静态∪动态,登记与 doc 同批 ⇒ 无漂移告警)。
+
+`trade-sim-fill-watch.service`:
+```ini
+[Unit]
+Description=Sim trade fill watchdog (readonly sim_trade.db, notify per new fill, silent when none)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sim_trade_fills.py
+# 内层预算: sqlite 查询 30s + 单笔通知 90s × 上限 10 笔 = 930s 最坏; 外层 1200s 留梯度。
+# 改 QUERY_TIMEOUT_S/NOTIFY_TIMEOUT_S/DEFAULT_MAX_FILLS 必须同步复算外层(L55 四副本纪律:
+# 代码 / 本节生成源 / 云上快照 / 云上真实 unit)。
+TimeoutStartSec=1200
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/sim_fill_watch_launchd.out
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/sim_fill_watch_launchd.err
+```
+
+`trade-sim-fill-watch.timer`:
+```ini
+[Unit]
+Description=Sim trade fill watchdog every fifteen minutes
+
+[Timer]
+Unit=trade-sim-fill-watch.service
+OnCalendar=*-*-* *:00/15:00 Asia/Shanghai
 AccuracySec=1s
 Persistent=false
 
