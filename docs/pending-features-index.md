@@ -600,3 +600,9 @@
 | # | 功能 | 出处 | 方案摘要 | 依赖/前置 | 状态 |
 |---|---|---|---|---|---|
 | 391 | **仿真交易成交看门狗(云上脚本+告警链,治主会话巡检刷屏)** | 2026-12-14 用户拍板(主会话 15 分钟巡检每拍落文本刷屏,「没差异就不用刷给我了」→根治=搬进云上 timer) | 新增 `scripts/check_sim_trade_fills.py`:每 15 分钟只读 sim_trade.db 水位(rowid)后的新成交(join order 取 etf_code),有新成交每笔一封 notify 直发(键 `sim_fill_notify\|{fill_id}`,发送成功才推进水位),无新成交 exit 0 零输出;状态缺/坏→一次稳定键格式告警+自愈重写(L60);unit 登记 CLOUD_MANAGED_UNITS(19→21)+ doc §2.48 + 安装包 `ops/sim-fill-watch/install/` + 告警四元组 §2.6 #51 | 第二轮派单:云上安装 timer+快照 txt 重生成 | **已完成(2026-12-14)**:main @311695414(CI 三工作流全绿)+云上装机完成(scp+install+enable --now,TimeoutStartUSec=1200s 实测 20min);首跑 20:26 手动 RC=0+状态初始化一次告警,20:30/20:45 定时拍 rc=0 零输出零告警(「无新成交零输出」契约定时链路实测成立);快照 parity 115 unit 逐字段一致(#189 机检通过) |
+
+## 二十五、2026-12-16 模拟交易总盈亏逐笔明细弹窗(#392;用户「点击2个数字我需要弹窗看到明细」)
+
+| # | 功能 | 出处 | 方案摘要 | 依赖/前置 | 状态 |
+|---|---|---|---|---|---|
+| 392 | **管理台模拟交易「总盈亏」双口径逐笔明细弹窗** | 2026-12-16 用户(看不到 2454 怎么组成的,要点击双口径两个总盈亏数字弹窗看逐笔构成) | `export_sim_trade.py` 新增 `export_closed_positions()`(:337,行集/行序/算式与 sim_trade_review 同源,单行同函数 `_row_profit`);admin ops.js `metricClickable` 按钮化+`showPnlBreakdown(caliber)` 弹窗(calc/real 各自弹各自口径),合计直取 `summary.total_profit` 前端不重算,legacy 混合口径说明进弹窗;空数据/旧 JSON 不弹窗不报错;单测含 Σ逐行==summary 一致性+missing_db | 无 | **已完成(2026-12-17)**:main @80ce11a8c(reviewer PASS,2 非阻断:Σ 一致为数据依赖非机制保证——前端不重算用户可见零影响;closed_positions 不截断——当前量级无碍)+CI 三工作流全绿+上线验证 PASS(线上 ops.js 含 showPnlBreakdown×2,simtrade.json closed_positions=True 6 笔,R2 上传+purge 1/1);浏览器离线 11 断言全过(双口径×双视口+old-json/empty 不弹+pageerror=0)。遗留:deploy.sh 末行结论因 ssh 挂死未取得,靠产物级验证兜底已知悉;待办候选=告警噪音 7 天统计/胜率/回撤卡同类明细(实施方举一反三清单) |
