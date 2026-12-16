@@ -409,6 +409,14 @@
     $(target).replaceChildren(node('p', 'count-note', '这里只展示版本化声明／历史观察，不自动映射为实时服务健康。' + (state.errors.knowledge ? ' 知识库更新未完成。' : '')), table(['记录', '声明 / 原始运行态', '调度 / 频次', '原始观察时间', '健康语义', ''], rows));
   }
   function metric(label, value, foot, cls = '') { return append(node('div', 'metric ' + cls), node('div', 'metric-label', label), node('div', 'metric-value', value), node('div', 'metric-foot', foot)); }
+  // #392(2026-12-16): 可点击 metric —— 点数字弹明细; button 原生可聚焦、Enter/Space 可开(键盘可达)
+  function metricClickable(label, value, foot, cls, onClick) {
+    const el = node('button', 'metric metric-link ' + cls);
+    el.type = 'button'; el.title = '点击查看逐笔明细'; el.setAttribute('aria-label', label + '，点击查看逐笔明细');
+    append(el, node('div', 'metric-label', label), node('div', 'metric-value', value), node('div', 'metric-foot', foot));
+    el.addEventListener('click', onClick);
+    return el;
+  }
   function overviewLink(label, tab, value) { return button(label + '  ·  ' + value + ' →', () => setTab(tab), 'overview-link'); }
   function renderOverview() {
     const host = $('overview-content');
@@ -818,6 +826,42 @@
     const raw = node('details'); append(raw, node('summary', '', '该链原始 JSON'), node('pre', '', JSON.stringify(chain, null, 2)));
     host.append(raw);
   }
+  // #392(2026-12-16): 「总盈亏」弹窗 —— 已平仓逐笔构成。数据=导出端 closed_positions
+  // (与 summary 同源同算式: Σ逐行==summary.total_profit 逐位一致, 由导出端保证);
+  // 合计行直接取 summary.total_profit, 前端不重算。caliber: 'calc'|'real'。
+  function showPnlBreakdown(caliber) {
+    const d = object(state.simtrade) ? state.simtrade : {};
+    const rows = list(d.closed_positions);
+    const isCalc = caliber === 'calc';
+    const s = object(d.summary) && object(d.summary[caliber]) ? d.summary[caliber] : null;
+    const money = v => v !== null && v !== undefined && Number.isFinite(Number(v)) ? Number(v).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) : '—';
+    const signed = v => v !== null && v !== undefined && Number.isFinite(Number(v)) ? (Number(v) > 0 ? '+' : '') + money(v) : '—';
+    const host = openDetail('总盈亏明细 · ' + (isCalc ? '回测等价口径（calc）' : '真实可执行口径（real）'),
+      '已平仓逐笔 ' + rows.length + ' 笔 · 点击卡片「总盈亏」打开');
+    if (!rows.length) { host.append(empty('暂无已平仓明细', '账本运行中，尚无已平仓记录')); return; }
+    // legacy 混合口径说明进弹窗(与卡片口径说明同源文案, 2026-12-11 审计): 不误导
+    const legacyCount = rows.filter(p => p.buy_legacy).length;
+    if (legacyCount) host.append(notice('口径说明：明细含 ' + legacyCount + ' 笔 2026-12-03 及以前的旧口径买入，成本为开盘价（已核实 5 笔合计偏乐观约 714 元，另 1 笔未核；依据 2026-12-11 审计，保留不重算），12-07 起买卖两端均按动作时点可成交价记账。', 'warning'));
+    const profitOf = p => isCalc ? p.profit_calc : p.profit_real;
+    const tableRows = rows.map(p => {
+      const profit = Number(profitOf(p));
+      return [
+        append(node('div', 'inline-pair'), node('span', 'mono', p.etf_code || 'unknown'),
+          node('span', 'num-sep', '·'), node('span', 'small muted', p.etf_name || '')),
+        append(node('div'), node('span', '', text(p.buy_date) + ' @ ' + money(p.buy_price)),
+          p.buy_legacy ? legacyBadge(LEGACY_COST_NOTE) : null),
+        node('span', '', text(p.sell_date) + ' @ ' + money(p.sell_price)),
+        money(p.shares),
+        node('span', profit > 0 ? 'pnl-gain' : profit < 0 ? 'pnl-loss' : '', signed(profit)),
+        p.fee_real === null || p.fee_real === undefined ? '—' : money(p.fee_real) + '（真实口径）',
+      ];
+    });
+    host.append(table(['标的', '买入(日 @ 价)', '卖出(日 @ 价)', '份额', '盈亏（' + (isCalc ? 'calc' : 'real') + '）', '费用'], tableRows,
+      '暂无已平仓记录', [3, 4, 5]));
+    // 合计=卡片同源 summary.total_profit(不前端重算; 与逐行 Σ 逐位一致由导出端保证)
+    host.append(node('p', 'count-note', '合计：' + (s ? signed(s.total_profit) + ' 元（' + rows.length + ' 笔，与卡片「总盈亏」同源）' : '—')));
+  }
+
   function showTrigger(t) {
     const host = openDetail('触发器详情 · ' + (TRIGGER_ACTION[t.action] || text(t.action)), '触发器 ' + text(t.trigger_id));
     const ms = v => v === null || v === undefined ? '—' : text(v) + ' 毫秒';
@@ -997,9 +1041,17 @@
         append(panel, node('h2', '', title), node('p', 'small muted', foot + '；只计已平仓，未平仓估值标记不计入。'));
         if (s) {
           const m = node('div', 'metrics auto');
+          // #392(2026-12-16): 总盈亏可点弹逐笔构成明细; 有明细数据才渲染成按钮
+          // (新账本 0 笔/旧版 JSON 无 closed_positions → 普通卡, 不弹窗不报错)。
+          // calc 卡弹 calc 明细、real 卡弹 real 明细(两弹窗同标的两行数字不同, 与 DB 视图一致)。
+          const closedRows = list(d.closed_positions);
+          const pnlCls = Number(s.total_profit) > 0 ? 'pnl-gain' : Number(s.total_profit) < 0 ? 'pnl-loss' : '';
+          const pnlCard = closedRows.length
+            ? metricClickable('总盈亏', signed(s.total_profit), '元 · 点数字看逐笔明细', pnlCls, () => showPnlBreakdown(key))
+            : metric('总盈亏', signed(s.total_profit), '元', pnlCls);
           append(m, metric('已平仓笔数', text(s.n), '信号总数 ' + text(s.n_total_signals)),
             // A股红涨绿跌(盈红亏绿, 2026-12-13): 原亏=bad红/盈=无色, 漏盈红档; 改按符号走 pnl-gain/pnl-loss
-            metric('总盈亏', signed(s.total_profit), '元', Number(s.total_profit) > 0 ? 'pnl-gain' : Number(s.total_profit) < 0 ? 'pnl-loss' : ''),
+            pnlCard,
             metric('胜率', pct(s.win_rate), '盈利笔数占比'),
             metric('峰值资金收益率', pct(s.rmh), '总盈亏 / 峰值占用资金', 'accent'),
             metric('最大回撤', pct(s.dd_pct), '相对峰值占用资金'));

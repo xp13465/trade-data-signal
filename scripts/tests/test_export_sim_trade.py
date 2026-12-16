@@ -98,8 +98,85 @@ def test_missing_db_still_writes_legal_json(tmp_path):
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload["source"]["status"] == "missing"
     assert payload["positions"] == [] and payload["trades"] == [] and payload["runs"] == []
+    assert payload["closed_positions"] == []  # #392: 空库也无明细, 弹窗数据为空态
     assert payload["backfill"]["available"] is False
     assert payload["generated_at"]
+
+
+def _seed_two_closed(path: Path):
+    """#392 用例种子: 两笔已平仓(signal_date 一前一后, 检验行序)+一笔未平仓。
+
+    第二笔(159949)刻意用非整数价: profit_calc=1010.5-999.0=11.5 / profit_real=1009.7-998.5=11.2,
+    两口径逐行可分辨(D4 同思路), 多行 Σ 检验「同源同序同算式」的逐位一致。
+    """
+    _seed(path)
+    con = db.connect(path)
+    try:
+        _signal(con, "s_closed_early", code="159949", sig="20260105", exe="20260106", due="20260119")
+        _order(con, "o_early_buy", "s_closed_early", "buy", "159949")
+        _order(con, "o_early_sell", "s_closed_early", "sell", "159949")
+        # 买入 calc net=999.0, real net=998.5/gross=1001.2(费 2.7)
+        _fill(con, "f_early_buy", "o_early_buy", "buy", "20260106", 1.11, 900.0,
+              net=999.0, real_net=998.5, real_gross=1001.2)
+        # 卖出 calc net=1010.5, real net=1009.7/gross=1012.3(费 2.6)
+        _fill(con, "f_early_sell", "o_early_sell", "sell", "20260119", 1.13, 900.0,
+              kind="close", net=1010.5, real_net=1009.7, real_gross=1012.3)
+        con.commit()
+    finally:
+        con.close()
+
+
+def test_closed_positions_breakdown_matches_summary(tmp_path):
+    """#392: 已平仓逐笔明细=「总盈亏」弹窗数据。
+
+    核心口径(用户需求「点总盈亏看逐笔构成」): Σ逐行 profit_calc ==
+    summary.calc.total_profit、Σprofit_real == summary.real.total_profit,
+    **逐位一致**(同源=同一视图行集, 同序=review 的 counted 排序, 同算式=review
+    同一函数 _row_profit); 前端弹窗合计直接取 summary, 不重算。
+    """
+    ledger = tmp_path / "sim.db"
+    _seed_two_closed(ledger)
+    out = tmp_path / "simtrade.json"
+    exp.main(["--db", str(ledger), "--out", str(out), "--log-dir", str(tmp_path / "logs"),
+              "--etf-db", str(tmp_path / "no-etf.db")])
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    rows = payload["closed_positions"]
+    # 行数 = counts.closed(已平仓全集, 不截断——截断会破坏 Σ==total 的一致性)
+    assert len(rows) == payload["summary"]["counts"]["closed"] == 2
+    # 行序 = review 的 counted 排序(signal_date, etf_code 升序): 早信号在前
+    assert [r["etf_code"] for r in rows] == ["159949", "510500"]
+    early, late = rows
+    # 逐笔字段齐全(弹窗展示: 标的/买日@价/卖日@价/份额/盈亏/费用/口径标记)
+    for r in rows:
+        for key in ("etf_code", "etf_name", "signal_date", "exec_date", "amount",
+                    "buy_date", "buy_price", "buy_price_kind", "buy_execution_mode",
+                    "buy_legacy", "sell_date", "sell_price", "shares",
+                    "profit_calc", "profit_real", "fee_real"):
+            assert key in r, f"closed_positions 缺字段 {key}"
+    assert (early["buy_date"], early["buy_price"], early["sell_date"], early["sell_price"],
+            early["shares"]) == ("20260106", 1.11, "20260119", 1.13, 900.0)
+    # 两口径逐行可分辨: calc 557/11.5, real 552/11.2000...(种子 D4 值; real 用
+    # 同算式表达式断言, 不写 11.2 字面量——二进制浮点 1009.7-998.5 != 11.2)
+    assert (late["profit_calc"], late["profit_real"]) == (557.0, 552.0)
+    assert (early["profit_calc"], early["profit_real"]) == (1010.5 - 999.0, 1009.7 - 998.5)
+    # Σ逐行 == summary.total_profit 逐位一致(float 同序同算式; calc/real 分别断言,
+    # 防「real 面板误用 calc 数」类变异漏网)
+    assert sum(r["profit_calc"] for r in rows) == payload["summary"]["calc"]["total_profit"]
+    assert sum(r["profit_real"] for r in rows) == payload["summary"]["real"]["total_profit"]
+    # legacy 旧口径标记: 种子买入均为 kind='open' 且无 execution_mode(台账 L65 旧账)
+    assert all(r["buy_legacy"] is True and r["buy_price_kind"] == "open" for r in rows)
+    # 费用 = 该笔买卖两笔 fee_config.real 段费用之和: late 7.0+15.0 / early 2.7+2.6
+    assert late["fee_real"] == 22.0
+    assert early["fee_real"] == 5.3
+    # 与 DB 视图同构抽查: late 行的 profit_calc/profit_real 直接来自视图同名列
+    con = db.connect(ledger)
+    try:
+        vrow = con.execute(
+            "SELECT profit_calc, profit_real FROM v_sim_trade_position WHERE etf_code='510500'"
+        ).fetchone()
+    finally:
+        con.close()
+    assert (late["profit_calc"], late["profit_real"]) == (vrow["profit_calc"], vrow["profit_real"])
 
 
 def test_empty_db_file_reports_empty(tmp_path):

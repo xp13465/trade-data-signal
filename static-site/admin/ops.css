@@ -74,3 +74,10 @@ th.num-cell { text-align: right; }
 .pnl-loss { color: #2e8b57; }
 .metric.pnl-gain .metric-value { color: #e6492e; }
 .metric.pnl-loss .metric-value { color: #2e8b57; }
+
+/* 总盈亏可点卡（#392, 2026-12-16）：button 化保键盘可达（Enter/Space 原生可触发），
+   视觉沿用 .metric 卡，仅加 hover 边框提示可点；触屏 hover 无意义也不碍事。 */
+button.metric-link { display: block; width: 100%; padding: 14px; text-align: left; color: inherit; font: inherit; background: var(--card); }
+button.metric-link:hover { border-color: var(--accent); }
+button.metric-link:hover .metric-value { color: var(--accent); }
+button.metric-link:focus-visible { outline: 3px solid #13a99b88; outline-offset: 3px; }

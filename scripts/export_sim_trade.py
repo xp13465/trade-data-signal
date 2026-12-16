@@ -11,11 +11,15 @@
                 + buy_trigger_id/sell_trigger_id(双向链接触发器日志; 历史 NULL=legacy)
   2. trades     成交流水(近 N 条, 买/卖/价格/份额/费用/滑点估算)
                 + trigger_id/trigger_status/trigger_origin/trigger_count(+legacy_events)
-  3. summary    累计指标, calc(回测等价)与 real(真实可执行)双口径分开,
+  3. closed_positions  已平仓逐笔配对明细(admin「总盈亏」弹窗数据, 用户需求 #392):
+                标的/买卖日与价/份额/profit_calc/profit_real/legacy 口径标记/该笔费用;
+                与 summary 同源同算式(行集/行序=review 的 closed 排序, 每行盈亏=review
+                同一函数 _row_profit), Σ逐行 == summary.total_profit 逐位一致(测试断言)
+  4. summary    累计指标, calc(回测等价)与 real(真实可执行)双口径分开,
                 算法直接复用 sim_trade_review.review(不重写指标实现)
-  4. backfill   可选「回填全史对照」(--backfill-db 指定, 未配置则 available=false)
-  5. runs       最近 3 个业务日四阶段运行状态(账本事件 + 每日 JSONL 日志)
-  6. triggers   逐笔触发器日志(近 N 条, --trigger-recent, 默认 200) + trigger_meta/trigger_stats
+  5. backfill   可选「回填全史对照」(--backfill-db 指定, 未配置则 available=false)
+  6. runs       最近 3 个业务日四阶段运行状态(账本事件 + 每日 JSONL 日志)
+  7. triggers   逐笔触发器日志(近 N 条, --trigger-recent, 默认 200) + trigger_meta/trigger_stats
 
 公开面白名单: 触发器行的 request_payload/response_payload/broker_account 等未来真实客户端
 原始报文/资金账号一律不导出(simtrade.json 是公开静态产物)。``export_triggers`` 的
@@ -330,6 +334,73 @@ def export_summary(con, etf_con=None) -> dict:
     return out
 
 
+def export_closed_positions(con) -> list[dict]:
+    """已平仓逐笔配对明细(admin「总盈亏」弹窗数据, 用户需求 #392: 点总盈亏看逐笔构成)。
+
+    与 export_summary 同源同算式, 保证 Σ逐行 == summary.total_profit 逐位一致:
+      - 行集/行序 = sim_trade_review.review 的 counted(include_marks=False 时=closed,
+        按 signal_date, etf_code 升序), 每行盈亏 = review 同一函数 _row_profit;
+      - 前端弹窗合计直接取 summary.total_profit, 不在前端重算。
+    legacy 口径标记与前端 isLegacyFill 同判定(ops.js): 买入成交无 execution_mode 且
+    price_kind 为 open/缺省 = 2026-12-03 及以前的开盘价旧口径(台账 L65, 保留不重算)。
+    费用 = 该笔买卖两笔 fee_config.real 段费用之和(与 _fee_of 同式; 全缺 → None)。
+    """
+    rows = con.execute(
+        "SELECT * FROM v_sim_trade_position ORDER BY signal_date, etf_code").fetchall()
+    closed = [r for r in rows if r["closed"]]
+    closed.sort(key=lambda r: (r["signal_date"], r["etf_code"]))
+    # 买入/卖出成交的口径与费率按 fill_id 回查(旧库无列 → NULL, 不报错; 同 export_positions 手法)
+    sel = ", ".join(
+        c if _has_column(con, "sim_trade_fill", c) else f"NULL AS {c}"
+        for c in ("price_kind", "execution_mode", "fee_config"))
+    fills: dict[str, tuple | None] = {}
+
+    def _fill_ctx(fill_id):
+        if not fill_id:
+            return None
+        if fill_id not in fills:
+            row = con.execute(
+                f"SELECT {sel} FROM sim_trade_fill WHERE fill_id=?", (fill_id,)).fetchone()
+            fills[fill_id] = tuple(row) if row else None
+        return fills[fill_id]
+
+    def _real_fee(cfg_raw):
+        """fee_config.real 段费用 = gross - net(与 _fee_of 同式); 缺失返回 None。"""
+        real = _json_loads(cfg_raw).get("real")
+        if not isinstance(real, dict):
+            return None
+        gross, net = real.get("gross"), real.get("net")
+        if gross is None or net is None:
+            return None
+        return round(float(gross) - float(net), 4)
+
+    out = []
+    for r in closed:
+        buy = _fill_ctx(r["buy_fill_id"]) or (None, None, None)
+        sell = _fill_ctx(r["sell_fill_id"]) or (None, None, None)
+        _, buy_mode, buy_cfg = buy
+        sell_cfg = sell[2]
+        buy_kind = buy[0]
+        # legacy 判定只对真实存在的买入成交做(防「无买入成交但 closed」的极端行误标)
+        buy_legacy = bool(r["buy_fill_id"]) and not buy_mode and (buy_kind == "open" or not buy_kind)
+        fees = [f for f in (_real_fee(buy_cfg), _real_fee(sell_cfg)) if f is not None]
+        out.append({
+            "etf_code": r["etf_code"], "etf_name": r["etf_name"],
+            "signal_date": r["signal_date"], "exec_date": r["exec_date"],
+            "amount": float(r["amount"] or 10000),
+            "buy_date": r["buy_fill_date"], "buy_price": r["buy_price_raw"],
+            "buy_price_kind": buy_kind, "buy_execution_mode": buy_mode,
+            "buy_legacy": buy_legacy,
+            "sell_date": r["sell_fill_date"], "sell_price": r["sell_price_raw"],
+            "shares": r["buy_shares_real"],
+            # 逐行盈亏 = review 同一函数同序累计 ⇒ Σ == summary.total_profit 逐位一致
+            "profit_calc": review_mod._row_profit(r, "calc"),
+            "profit_real": review_mod._row_profit(r, "real"),
+            "fee_real": round(sum(fees), 4) if fees else None,
+        })
+    return out
+
+
 def export_backfill(path: str | Path | None) -> dict:
     if not path:
         return {"available": False, "reason": "未配置回填对照库(--backfill-db)"}
@@ -428,7 +499,7 @@ def build_payload(db_path: str, out_path: str, backfill_db=None,
         # 公开 /data/ 链路: 只写库文件名, 不泄服务器绝对路径(审查缺陷 D6)
         "source": {"db": Path(db_path).name, "db_exists": Path(db_path).exists(),
                    "status": "ok", "note": None},
-        "positions": [], "trades": [],
+        "positions": [], "trades": [], "closed_positions": [],
         "trade_meta": {"shown": 0, "total": 0, "limit": recent, "by_price_kind": {}},
         "triggers": [], "trigger_meta": {"shown": 0, "total": 0, "limit": trigger_recent},
         "trigger_stats": {"by_status": {}, "by_executor": {}},
@@ -458,6 +529,7 @@ def build_payload(db_path: str, out_path: str, backfill_db=None,
             payload["triggers"], payload["trigger_meta"], payload["trigger_stats"] = \
                 export_triggers(con, trigger_recent)
             payload["summary"] = export_summary(con, etf_con)
+            payload["closed_positions"] = export_closed_positions(con)
             payload["runs"] = export_runs(con, log_dir)
         except sqlite3.Error as exc:
             msg = str(exc)
@@ -496,6 +568,7 @@ def main(argv=None) -> int:
     print(json.dumps({
         "out": str(out_path), "status": payload["source"]["status"],
         "positions": len(payload["positions"]), "trades": payload["trade_meta"]["shown"],
+        "closed_positions": len(payload["closed_positions"]),
         "triggers": payload["trigger_meta"]["shown"], "runs": len(payload["runs"]),
     }, ensure_ascii=False))
     # 退出码语义(审查缺陷 D5): 只有 error(账本损坏/读取失败)非零, 让发布脚本/systemd
