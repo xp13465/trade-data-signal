@@ -19,7 +19,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 2. **R2 异地备份**（`backup_db.sh` L82-88 调 `upload_r2.py upload-db`）：
    - gzip 压缩上传（102MB→30MB），私有桶 `signal-backup2`（独立 CF 账号；#178 2026-10-05 起的新写入桶，老桶 `signal-backup` 为迁移前 legacy 存量、只读不搬）
    - 覆盖 sentiment.db + etf_national_team.db + stock_daily.db + **sim_trade.db**（2026-12-03 G4 补入：模拟交易账本含冻结信号/成交/审计事件，历史不可重算）+ **public_fund.db**（2026-10-25 补入；2.9GB 大库走「SQLite 在线 backup 快照 → 4MiB 分块流式 gzip → 64MiB 分片流式上传」，不整库进内存；源文件 size+mtime 未变时跳过上传，台账 `data/.r2_db_backup_state.json`）
-   - 三层保留：日 `backup/` 4 天（public_fund 1 天）+ 周 `weekly/` 7 天 + 月 `monthly/` 90 天（public_fund 30 天）——2026-10-03 曾由 30 天缩减至 14 天，2026-12-07 用户拍板再收紧、2026-12-09 public_fund 日备再 2→1 至现值（方案见 docs/ops/r2-backup-bucket-capacity-20261002.md + /tmp/r2-backup-bucket-audit-20261207.md，目标 R2 稳态 ≤10GB 且多留余量）；public_fund 因单份实测约 0.94GB（2026-12-09；首测 0.79GB/790,650,717 B/2026-10-25，库随交易日增长），单独更短（1/7/30）
+   - 三层保留：日 `backup/` 4 天（public_fund 1 天）+ 周 `weekly/` 7 天 + 月 `monthly/` 30 天（public_fund 30 天）——2026-10-03 曾由 30 天缩减至 14 天，2026-12-07 用户拍板再收紧、2026-12-09 public_fund 日备再 2→1、2026-12-17 #395 小库月备再 90→30 至现值（满窗稳态 ≤9GiB；方案见 docs/ops/r2-backup-bucket-capacity-20261002.md + /tmp/r2-backup-bucket-audit-20261207.md + docs/ops/395-monthly-shorten-impl-20261217.md）；public_fund 因单份实测约 0.94GB（2026-12-09；首测 0.79GB/790,650,717 B/2026-10-25，库随交易日增长），单独更短（1/7/30）
    - `_prune_r2_backup` 分层清理（代码为主；R2 lifecycle 是否在位未实测——GetBucketLifecycleConfiguration 403，需 CF 控制台/更高权限 token 确认）
    - **断点续传（2026-11-28 起；2026-11-29 返修 BLOCK-1；2026-12-03 P0-A/C 修订）**：multipart 上传每完成一片即把 `upload_id` + 已传分片 ETag 落盘 `data/.r2_multipart_resume.json`（7 天过期），下轮先 ListParts 与服务端对账，只补缺片。**public_fund 大库的上传落在稳定 staging key `backup_db/public_fund.db.gz`（不按日期轮换），续传身份取 gz 的 sha256（内容口径，2026-12-03 起；旧台账的 size+mtime_ns 仍兼容，逐位匹配则续传并升级为新口径），台账按稳定链名归档；完成后同桶服务端复制到当日 `backup/public_fund_<YYYYMMDD>.db.gz`（复制失败回退直传本地 gz）**——原因是 multipart `upload_id` 绑定创建时的 key，若直接把「日轮换 key」当续传键，隔夜 ListParts 必然 404，续传命中率为 0。改用内容口径的原因：`public_fund.db` 每晚 21:10/21:22 被 FOF 净值采集写入，size+mtime 身份必变，跨晚续传从未命中。**staging 生命周期（2026-12-07 起）**：`backup_db/public_fund.db.gz` 只在「上传中/失败/中止」期间常驻（跨晚续传的前提）；**日 key 已落地且来源证明复核通过后即 DELETE staging**（它与日 key 是同一内容的重复份，常驻白占 ≈0.94GB）；删除失败只警告不判备份失败（残留=旧现状，下一晚覆盖写、内容口径续传身份不受影响）。**ListParts 瞬时网络失败（SSL/EOF/超时/5xx/408/429）只返回 503，保留 upload_id 与台账，不 DELETE**；只有确认不存在（404/NoSuchUpload）或身份变更才 DELETE 重开。网络类失败按现有 5 次有界退避重试，返回分类 `network`；数据类（4xx 非 429/403 等）返回 `data`；未分类记 `unknown`。成功/放弃后才清理台账。
    - **进程内多轮重试 + 分片短超时（2026-12-03 P0-A/B）**：`public_fund.db` 上传失败后在同一进程再跑 2–3 轮（`R2_PFDB_UPLOAD_ROUNDS`，默认 3，上限 5），**每轮复用同一份 gz 与同一份续传台账**（只补缺片），轮间 `R2_PFDB_UPLOAD_RETRY_BACKOFF`（默认 45s，0–300 可配）退避；`data` 类失败不重试、工作预算不足不开新轮，日志逐轮写「第 N/M 轮 + 分类 + 本轮耗时 + 台账已保留分片数」。multipart 分片的 socket 超时单独取 `R2_UPLOAD_PART_TIMEOUT`（默认 120s，0/负数 = 关闭并沿用全局），大单文件 PUT 仍用全局 `R2_UPLOAD_HTTP_TIMEOUT`（云上 600s）——12-02 实测单分片卡死按 600s×5 次≈50 分钟，缩短后同样窗口可多跑 1–2 轮。
@@ -44,7 +44,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 | --- | --- | --- | --- |
 | 日备份 | `backup/<name>_YYYYMMDD.db.gz` | 4 天（小库）/ 1 天（public_fund） | 每日恢复点（首选）；清理带守卫：每个库至少保留最新一份（非交易日/上传失败夜不删成 0 份） |
 | 周备份 | `weekly/<name>_YYYYMMDD.db.gz` | 7 天 | 本周首次上传，跨周损坏兜底 |
-| 月备份 | `monthly/<name>_YYYYMMDD.db.gz` | 90 天（小库）/ 30 天（public_fund） | 本月首次上传，长期归档 |
+| 月备份 | `monthly/<name>_YYYYMMDD.db.gz` | 30 天（小库，2026-12-17 #395 由 90 缩短）/ 30 天（public_fund） | 本月首次上传，长期归档 |
 
 查可用备份列表（`list` 的位置参数是 `<前缀> <桶名>`，**不是** `--bucket`；写成 `--bucket` 会被当成桶名，返回 `InvalidBucketName`）：
 ```bash
@@ -69,7 +69,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 
 | 层级 | 端点/路径 | 保留 | 说明 |
 | --- | --- | --- | --- |
-| 第一层（R2） | signal-backup2 桶（独立 CF 账号）`backup/` 1 天 + `weekly/` 7 天 + `monthly/` 30 天（public_fund 口径；小库 4/7/90） | 见左 | 既有链路，本单未改 |
+| 第一层（R2） | signal-backup2 桶（独立 CF 账号）`backup/` 1 天 + `weekly/` 7 天 + `monthly/` 30 天（public_fund 口径；小库 4/7/30，2026-12-17 #395 月备由 90 缩短） | 见左 | 既有链路，本单未改 |
 | 第二层（备用机 mac） | 备用机本地 `~/trade-standby/`（独立机器/独立磁盘）`versions/<vid>/` | 日 7 天 + 周 4 份 + 下限 2（`keep_daily 7`/`keep_weekly 4`/`min_keep 2`，与既有 standby 全链相同） | 复用 2026-11-14 起已活在生产的 `standby_sync.py` 全链（每日 01:00 launchd <!-- staleness-ok: 备用机 macOS 本机同步用 launchd,属备用机本地调度而非生产定时任务(生产全在云上 systemd) -->），云上零新增定时任务 |
 
 - **机制**：同一次日备运行后，`standby_manifest.py` 把同轮 upload-db receipt 里的
@@ -87,7 +87,7 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 
 ### 模拟交易账本与 5 年日志留存（2026-12-03 G4）
 
-- **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 4 天 + `weekly/` 7 天 + `monthly/` 90 天（public_fund 为 1/7/30）→ 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
+- **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 4 天 + `weekly/` 7 天 + `monthly/` 30 天（2026-12-17 #395 由 90 缩短；public_fund 为 1/7/30）→ 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
 - **留存巡检**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续且**最新日志月 ≥ 上一自然月** / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、**日志停写（最新月过旧）**、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。本批次未装云上 timer，建议批次1验收后并入 `trade-schedule-monitor` 或独立 23:05 timer：
   ```bash
   # 独立 timer 样例(未安装; 安装前先登记 unit 台账/机检)

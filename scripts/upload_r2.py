@@ -6134,7 +6134,7 @@ def cmd_upload_db():
     public_fund 的周副本(2026-10-27 起)改为同桶服务端复制(源=当日 backup/ key),不再重传 790MB。
 
     上传到 BACKUP_BUCKET(signal-backup2 独立账号私有桶,不绑公开域名,#178);
-    _prune_r2_backup 分层清 signal-backup2(小库 backup/4 + weekly/7 + monthly/90,
+    _prune_r2_backup 分层清 signal-backup2(小库 backup/4 + weekly/7 + monthly/30,
     public_fund 按 per_name_days 覆盖为 1/7/30)。
     DB 路径取 $REPO/data（与 backup_db.sh 一致，launchd 下 REPO=trade-data）。"""
     import datetime as _dt, sqlite3, tempfile
