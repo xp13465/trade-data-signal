@@ -92,6 +92,14 @@ ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 'cd /home/ubuntu/code/trade-data-sig
 - 当晚 staticdata 灾备 commit 恢复(告警「staticdata 超阈值」停发);
 - 过拟合监控 unit 次日运行: 若 exit=1 复发(protected-versions 上传预算根因未随迁出消除), 需另立项治上传预算, 不属本批。
 
+### §五补:装机执行记录(2026-12-17 17:43, 主控执行)
+- dry-run 口径澄清: `large_json_excludes.py --print` 列 5331 项=**排除规则全集**(8 大类 + 8 单文件), 实际仍在 git index 的只有 `data/overfit_monitor_ext.json` 1 个(8 大类目录 9 月已迁出), 实跑幂等跳过 5330、摘出 1, 与本报告「只动 overfit_monitor_ext.json」口径吻合。
+- 首跑失败一次: 直接 ssh 跑缺 `REPO` 环境变量 ⇒ upload_r2.py 找不到 `.env`(生产靠 systemd `Environment=REPO=...` 注入)。带上 `REPO=/home/ubuntu/code/trade-data GIT_REPO=...` 重跑成功。**后续人工在云上跑任何 upload_r2.py 子命令都要带这组环境。**
+- 硬顺序①上传 R2 私有桶 + manifest 生成 ✓(docs/large-json-backup-manifest.md 17:42 更新);②rm --cached ✓(磁盘保留 21,350,818B)。
+- 积压 catch-up: commit `725358aa`(2d5d589d→725358aa, 12-04..12-17 共 13 天 185 文件)已 push origin/main。
+- 机检 `check_large_json_excluded.py --repo /home/ubuntu/code/trade-data-signal` ✓ 无 >20MB tracked;staticdata `git status` 0 脏。
+- 意外发现: 16:45 deploy 自拉起 backfill 时段1卡在 large-json 13 天积压上传(网络传输, 非死锁);积压期间每晚段2 被「>20MB 跳过 commit」守卫拦 ⇒ 积压只增不减——本批迁出后守卫不再触发, 21:00/22:00 灾备链应自愈恢复日更(次日观察确认)。
+
 ## 六、装机生效方式
 
 改动 1/2 均在**云上 git pull 后随既有链路生效**(verify-r2 跑在 deploy 链 timer; history_audit 跑在各采集/回补链), 无新 unit、无前端、无数据产物重跑(纯告警链行为, §22 多展示位一致性不适用: 无用户可见展示位)。
