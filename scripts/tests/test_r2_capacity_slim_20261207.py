@@ -7,7 +7,7 @@ protected-versions 18.0GiB 里 99.7% 是 nav_bucket 逐日旧版快照(无 prune
 
 覆盖:
   ① 常量即拍板: pre-upload 7→2 / 小库 14/28/365→4/7/90 / public_fund 7/28/180→2/7/30
-     (2026-12-09 日备再 2→1) / nav_bucket 窗口 1 天;
+     (2026-12-09 日备再 2→1; 2026-12-17 #395 小库月备再 90→30, 现 4/7/30) / nav_bucket 窗口 1 天;
   ② cmd_upload_db 用新窗口调 _prune_r2_backup(小库 4/7/90 + per_name map);
   ③ _prune_protected_nav_versions 保留集三类(最新一版/窗口内/journal 引用)+ 其余删;
   ④ dry-run 零删除 / --expect 不符整轮零删 / 删后复查不一致 loud raise;
@@ -66,7 +66,7 @@ def test_constants_new_windows():
     assert ur._PROTECTED_NAV_PREFIX == f"protected-versions/v1/{ur.BUCKET}/nav_bucket/"
 
 
-# ── ② cmd_upload_db 调用面: 小库 4/7/90 + per_name map(源码形状断言) ───────────
+# ── ② cmd_upload_db 调用面: 小库 4/7/30(#395) + per_name map(源码形状断言) ────
 def test_cmd_upload_db_uses_new_windows():
     src = inspect.getsource(ur.cmd_upload_db)
     m = re.search(r"_prune_r2_backup\(([^)]*)\)", src, re.S)
@@ -79,9 +79,9 @@ def test_cmd_upload_db_uses_new_windows():
         and "monthly_days=R2_BACKUP_MONTHLY_DAYS" in call, \
         f"小库窗口应接 #393 参数区常量, 实际: {call}"
     assert "per_name_days=_PUBLIC_FUND_RETENTION_DAYS" in call, "per_name map 必须接常量"
-    # 常量值 = 2026-12-07 拍板(小库 4/7/90), 与旧字面量口径逐位一致
+    # 常量值 = 2026-12-07 拍板(小库 4/7/90)+ 2026-12-17 #395 拍板(月备 90→30)⇒ 4/7/30
     assert ur.R2_BACKUP_KEEP_DAYS == 4 and ur.R2_BACKUP_WEEKLY_DAYS == 7 \
-        and ur.R2_BACKUP_MONTHLY_DAYS == 90, "#393 参数区小库窗口应为 4/7/90"
+        and ur.R2_BACKUP_MONTHLY_DAYS == 30, "小库窗口应为 4/7/30(#395 月备缩短)"
 
 
 # ── 公共桩: 冻结时间的对象集 ────────────────────────────────────────────────

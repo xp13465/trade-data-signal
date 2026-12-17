@@ -290,7 +290,7 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
     防止「常量结构错但单层测试绿」的假绿。
     """
     # 2026-12-07 拍板新窗口: 小库 4/7/90 + public_fund 按 map 1/7/30(旧 14/28/365+7/28/180 已收紧;
-    # 2026-12-09 日备再 2→1)
+    # 2026-12-09 日备再 2→1; 2026-12-17 #395 小库月备再 90→30, 生产口径 4/7/30)
     now = datetime.now()
     d0 = now.strftime("%Y%m%d")
     d1 = (now - timedelta(days=1)).strftime("%Y%m%d")
@@ -318,18 +318,20 @@ def test_prune_r2_backup_consumes_public_fund_retention(monkeypatch):
         return 204, b""
 
     monkeypatch.setattr(ur, "s3_request", fake_s3)
-    # 与生产入口 cmd_upload_db 完全同参(小库 4/7/90 + per_name map)
-    ur._prune_r2_backup(keep_days=4, weekly_days=7, monthly_days=90,
+    # 与生产入口 cmd_upload_db 完全同参(接 #393 参数区常量, #395 月备 90→30 后口径 4/7/30)
+    ur._prune_r2_backup(keep_days=ur.R2_BACKUP_KEEP_DAYS,
+                        weekly_days=ur.R2_BACKUP_WEEKLY_DAYS,
+                        monthly_days=ur.R2_BACKUP_MONTHLY_DAYS,
                         per_name_days=ur._PUBLIC_FUND_RETENTION_DAYS)
 
-    assert len(deleted) == 5
+    assert len(deleted) == 6
     assert f"backup/public_fund_{d3}.db.gz" in deleted         # pf 备份 1 天 → 删(3 > 1, 有当日 key)
     assert f"backup/sentiment_{d3}.db.gz" not in deleted        # 小库备份 4 天 → 留(3 < 4)
     assert f"weekly/public_fund_{d10}.db.gz" in deleted         # pf 周备 7 天 → 删(10 > 7, 有 d1)
     assert f"weekly/sentiment_{d10}.db.gz" in deleted           # 小库周备 7 天 → 删(10 > 7)
     assert f"monthly/public_fund_{d40}.db.gz" in deleted       # pf 月备 30 天 → 删(40 > 30)
-    assert f"monthly/sentiment_{d40}.db.gz" not in deleted      # 小库月备 90 天 → 留(40 < 90)
-    assert f"monthly/sentiment_{d100}.db.gz" in deleted         # 小库月备 90 天 → 删(100 > 90)
+    assert f"monthly/sentiment_{d40}.db.gz" in deleted          # 小库月备 30 天 → 删(40 > 30, #395 由 90 缩短)
+    assert f"monthly/sentiment_{d100}.db.gz" in deleted         # 小库月备 30 天 → 删(100 > 30)
     # 窗口内新 key(含守卫视角的"最新一份")必须全保留
     for kept in (f"backup/public_fund_{d0}.db.gz", f"backup/sentiment_{d0}.db.gz",
                  f"weekly/public_fund_{d1}.db.gz", f"weekly/sentiment_{d1}.db.gz",

@@ -87,7 +87,7 @@ def _mk_s3(monkeypatch, status=204):
 def test_params_centered_values():
     assert ur.R2_BACKUP_KEEP_DAYS == 4, "小库日备 4 天(2026-12-07 拍板)"
     assert ur.R2_BACKUP_WEEKLY_DAYS == 7, "周备 7 天"
-    assert ur.R2_BACKUP_MONTHLY_DAYS == 90, "月备 90 天"
+    assert ur.R2_BACKUP_MONTHLY_DAYS == 30, "月备 30 天(2026-12-17 #395 拍板由 90 缩短)"
     assert ur.R2_STATE_CAPTURE_KEEP_DAYS == 14, "state 集合 14 天"
     assert ur._PREUPLOAD_RETENTION_DAYS == 2, "pre-upload 2 天(2026-12-07 拍板)"
     assert ur.R2_PRUNE_MAX_DELETE_PER_ROUND == 500, "单轮删除缺省上限 500(#393 约束5)"

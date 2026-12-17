@@ -351,14 +351,17 @@ SERVICE = "s3"
 # 审计 /tmp/r2-backup-bucket-audit-20261207.md); #393 把散落硬编码集中到本区 + 补删除防护/告警。
 # 稳态复算(#393 返修按 reviewer 2026-12-17 生产桶实测锚重写, 单份实测: pf 日备 927.9MiB /
 # pf 周备 920.4 / pf 月备 882.7 / 小库月备 ~57.6 / state 17.5 MiB):
-#   backup/ ≈2141-3069MiB(小库 4天 + pf 1-2份) + weekly/ 2份 ≈2324 + monthly/ 满窗 3份 ≈3375
+#   backup/ ≈2141-3069MiB(小库 4天 + pf 1-2份) + weekly/ 2份 ≈2324 + monthly/ 满窗 N份×~1125
 #   + pre-upload/ 2天 ≈1372-2058 + claude-backup ~30 + state 14天×17.5 ≈245
-#   ⇒ 满窗稳态合计 ≈ 9.1-10.7GiB。⚠ 现状(2026-12-17)monthly 仅 1 份 pf ≈7.7GiB 达标;
-#   90 天满窗(2027-03 起)超「≤9GiB」目标 —— weekly pf 副本去除(省 ~1.8GiB)/monthly pf 窗口
-#   缩短待拍板, 2027-03 前须定(详见 pending-features-index #393)。
+#   ⇒ 满窗稳态合计(区间上端保守口径) = 7726 + N×1125 MiB。
+# #395(2026-12-17 用户拍板「缩短 month」, 替代「去 weekly pf 副本」方案, 满窗确定性 ≤9GiB):
+#   monthly 满窗份数 N = ceil(窗口天数/30)(月备每月一份)。候选实测账单 —— 90 天窗 N=3
+#   ⇒ 10.84GiB / 60 天窗 N=2 ⇒ 9.74GiB / 45 天窗 N=2 ⇒ 9.74GiB(均超 9GiB ✗)/
+#   30 天窗 N=1 ⇒ 8.64GiB ≤9GiB ✓(区间下端 ≈7.07GiB)。**30 是满足 ≤9GiB 的最大窗口**,
+#   故小库月备 90→30。pf 月备窗口本就 30(1 份), 本拍板不动。
 R2_BACKUP_KEEP_DAYS = 4          # backup/ 小库日备(sentiment/etf_national_team/stock_daily/sim_trade)
 R2_BACKUP_WEEKLY_DAYS = 7       # weekly/ 周备(小库)
-R2_BACKUP_MONTHLY_DAYS = 90    # monthly/ 月备(小库)
+R2_BACKUP_MONTHLY_DAYS = 30    # monthly/ 月备(小库; 2026-12-17 #395 用户拍板由 90 缩短, 满窗 3份→1份)
 R2_STATE_CAPTURE_KEEP_DAYS = 14  # backup/state_*.tar.gz 状态集合
 # public_fund 大库(0.94GB/份)分层覆盖: 日备 1 天(2026-12-09 由 2 收紧)/周备 7/月备 30。
 # backup_db/ 是 multipart staging 前缀(跨晚续传, 不按日期轮换), 不参与分层清理;
@@ -5018,7 +5021,7 @@ def _maybe_upload_monthly(name, payload, today_str, bucket=None):
 
     判断:查 monthly/<name>_ 最新 key 日期,若与今天不在同一年+月则上传。
     月备份 = 当日日备份的副本,保留期由 _prune_r2_backup 的 monthly_days 参数管
-    (2026-12-07 起生产口径: 小库 90 天/public_fund 30 天),防长期损坏/误删。"""
+    (2026-12-17 #395 起生产口径: 小库 30 天/public_fund 30 天),防长期损坏/误删。"""
     import datetime as _dt
     bkt = bucket or BACKUP_BUCKET
     today = _dt.datetime.strptime(today_str, "%Y%m%d").date()
@@ -5222,8 +5225,9 @@ def _prune_r2_backup(keep_days=14, weekly_days=28, monthly_days=365, bucket=None
       - monthly/ 月备份: monthly_days
 
     函数缺省值保持旧口径(14/28/365)兼容既有调用/测试; 生产口径由调用方 cmd_upload_db
-    传入: 小库 4/7/90 + public_fund 按 _PUBLIC_FUND_RETENTION_DAYS 覆盖(2026-12-07 用户
-    拍板收紧, R2 备份桶 51GB 压到稳态 ≈9GB, /tmp/r2-backup-bucket-audit-20261207.md)。
+    传入: 小库 4/7/30(月备 2026-12-17 #395 由 90 缩短) + public_fund 按
+    _PUBLIC_FUND_RETENTION_DAYS 覆盖(2026-12-07 用户拍板收紧, R2 备份桶 51GB 压到稳态 ≈9GB,
+    /tmp/r2-backup-bucket-audit-20261207.md)。
     #393(2026-12-17): 保留期常量集中至顶部参数区(R2_BACKUP_KEEP_DAYS 等, 单一事实源);
     层内删除防护/失败告警见 _prune_layer docstring(#393 约束3/5)。
     三层独立清理,防窗口外及长期的损坏/误删。
@@ -5628,6 +5632,7 @@ _DB_BACKUP_STATE_FILE = ".r2_db_backup_state.json"
 # 稳态 ≈9GB; 小库(sentiment/etf_national_team/stock_daily/sim_trade)同步收紧为 4/7/90,
 # 由 cmd_upload_db 传参, 不在本 map 内); 2026-12-09 用户拍板日备再 2→1(目标 R2 稳态 ≤10GB
 # 且多留余量, 大库 ≈ 0.94GB×(1+1+1) ≈ 2.8GB; 周备 7/月备 30 不变)。
+# 2026-12-17 #395 用户拍板: 小库月备 90→30(满窗 3份→1份, 稳态上端 8.64GiB ≤9GiB 确定性达标)。
 # _PUBLIC_FUND_RETENTION_DAYS 已移至顶部 #393 参数集中区(单一事实源; 值不变 1/7/30)。
 _PFDB_STAGING_KEY = "backup_db/public_fund.db.gz"
 # staging 生命周期(2026-12-07 R2 压容量, 用户拍板): ①上传中/失败/中止 = 保留(跨晚同一
@@ -6109,7 +6114,7 @@ def cmd_upload_db():
 
     sentiment.db -> backup/sentiment_YYYYMMDD.db.gz (日备份,4天)
                 -> weekly/sentiment_YYYYMMDD.db.gz  (周备份,本周首次,7天/1周)
-                -> monthly/sentiment_YYYYMMDD.db.gz (月备份,本月首次,90天/3月)
+                -> monthly/sentiment_YYYYMMDD.db.gz (月备份,本月首次,30天/1月,#395)
     etf_national_team.db 同上(<name>=etf_national_team)。
     stock_daily.db 同上(<name>=stock_daily,2026-10-28 补入:本地两份重复副本停档后
     它是唯一没有异地备份的库)。
@@ -6120,7 +6125,8 @@ def cmd_upload_db():
     保留期 2026-12-07 用户拍板收紧(小库 14/28/365 → 4/7/90, 大库 7/28/180 → 2/7/30,
     R2 备份桶 51GB 压到稳态 ≈9GB; 依据 /tmp/r2-backup-bucket-audit-20261207.md);
     2026-12-09 用户拍板日备再 2→1(目标 R2 稳态 ≤10GB 且多留余量, 单份实测约 0.94GB;
-    周备 7/月备 30 不变)。
+    周备 7/月备 30 不变);
+    2026-12-17 #395 用户拍板小库月备 90→30(「缩短 month」, 满窗 3份→1份, 稳态 ≤9GiB)。
 
     上传前 gzip 压缩（实测 sentiment.db 82MB->24MB,29%），R2 key 带 .gz 后缀。
     本地 .db 备份不变（backup_db.sh 仍存 .db，方便直接恢复），仅 R2 侧压缩。
@@ -6147,10 +6153,10 @@ def cmd_upload_db():
         ("sentiment.db", "sentiment"),
         ("etf_national_team.db", "etf_national_team"),
         # 2026-10-28 补入: 代码仓 data/*.db 与 staticdata/db 两份本地副本停档后, stock_daily.db
-        # 只剩主库一份 ⇒ 必须进 R2 异地备份链(与 etf_national_team 同形态, 走小库默认 4/7/90 保留)。
+        # 只剩主库一份 ⇒ 必须进 R2 异地备份链(与 etf_national_team 同形态, 走小库默认 4/7/30 保留)。
         ("stock_daily.db", "stock_daily"),
         # 2026-12-03 G4 补入: 模拟交易账本(历史不可重算 —— 冻结信号/成交/审计事件),
-        # 与其它库同走日/周/月三层(backup/ weekly/ monthly/), 保留期同小库默认 4/7/90。
+        # 与其它库同走日/周/月三层(backup/ weekly/ monthly/), 保留期同小库默认 4/7/30。
         ("sim_trade.db", "sim_trade"),
     ]
     ok = 0
@@ -6212,7 +6218,8 @@ def cmd_upload_db():
     total = len(targets) + (0 if pf_ok is None else 1)
     if pf_ok:
         ok += 1
-    # 2026-12-07 用户拍板: 小库 4/7/90 + public_fund 按日/周/月 1/7/30(2026-12-09 日备再 2→1)。
+    # 2026-12-07 用户拍板: 小库 4/7/90 + public_fund 按日/周/月 1/7/30(2026-12-09 日备再 2→1);
+    # 2026-12-17 #395 用户拍板小库月备 90→30(满窗 3份→1份, 稳态 ≤9GiB)。
     # #393(2026-12-17): 天数改引顶部参数集中区常量(单一事实源), 值不变零行为漂移。
     _prune_r2_backup(keep_days=R2_BACKUP_KEEP_DAYS, weekly_days=R2_BACKUP_WEEKLY_DAYS,
                       monthly_days=R2_BACKUP_MONTHLY_DAYS,
