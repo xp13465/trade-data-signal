@@ -118,3 +118,8 @@ cd <repo>
 | ⑤ 极值边界 | **测** | 51 恰好越 mass_mismatch 阈值 50: 门控生效=0 计数不告警, 门控失效(负控)=51 计数必告警——阈值两侧都有用例锁定 |
 | ⑥ 回滚路径 | **测(等价)** | 无状态迁移/无数据格式变更, 回滚=git revert 即回旧行为; test_252 旧断言形态在 git 历史可追 |
 | ⑦ 并发与重入 | **不测并发** | CI 串行; 生产侧 verify-r2 单实例 timer。摘要吸收并发安全=既有侧车锁机制(F03), 本批未动 |
+
+## 九、披露(commit 治理, §23.11)
+
+- 主 commit `86f415fa7` attribution 正确。
+- 报告补记 commit `1dae48d19` 的 `Co-Authored-By` 行笔误(`norereply`):纯文档一笔、无功能影响,按「不擅自 force push」纪律不 amend 重写已推历史,在此披露;如需修正可在 main-merge squash/rebase 时顺带处理。
