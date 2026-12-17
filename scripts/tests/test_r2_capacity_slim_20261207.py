@@ -72,9 +72,16 @@ def test_cmd_upload_db_uses_new_windows():
     m = re.search(r"_prune_r2_backup\(([^)]*)\)", src, re.S)
     assert m, "cmd_upload_db 里找不到 _prune_r2_backup 调用"
     call = m.group(1)
-    assert "keep_days=4" in call and "weekly_days=7" in call and "monthly_days=90" in call, \
-        f"小库窗口应为 4/7/90, 实际: {call}"
+    # #393(2026-12-17): 硬编码天数改为顶部参数区常量引用(单一事实源), 守卫同步改判
+    # 「调用接常量 + 常量值即拍板」双条件, 不再锚字面量天数。
+    assert "keep_days=R2_BACKUP_KEEP_DAYS" in call \
+        and "weekly_days=R2_BACKUP_WEEKLY_DAYS" in call \
+        and "monthly_days=R2_BACKUP_MONTHLY_DAYS" in call, \
+        f"小库窗口应接 #393 参数区常量, 实际: {call}"
     assert "per_name_days=_PUBLIC_FUND_RETENTION_DAYS" in call, "per_name map 必须接常量"
+    # 常量值 = 2026-12-07 拍板(小库 4/7/90), 与旧字面量口径逐位一致
+    assert ur.R2_BACKUP_KEEP_DAYS == 4 and ur.R2_BACKUP_WEEKLY_DAYS == 7 \
+        and ur.R2_BACKUP_MONTHLY_DAYS == 90, "#393 参数区小库窗口应为 4/7/90"
 
 
 # ── 公共桩: 冻结时间的对象集 ────────────────────────────────────────────────
