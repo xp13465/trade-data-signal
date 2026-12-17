@@ -75,7 +75,11 @@ def test_signal_audit_flags_disappear_and_appear(recorder):
     assert len(rows) == 2
     assert {r[1] for r in rows} == {"disappeared", "appeared"}
     assert len(recorder) == 1
-    assert "历史行被重写 2 条" in recorder[0]["subject"]
+    # #394(2026-12-17): notice subject 归一化(去波动数字, 摘要 buffer 幂等合并一行),
+    # 量级从 subject 移到 body(首条明细样例仍在, 全量在审计表)。
+    assert recorder[0]["subject"] == ("[历史行改写-提示] signal_daily 历史行被重写"
+                                      "(当日多轮, 计数见 x N 与审计表)")
+    assert "发生改写 2 条" in recorder[0]["body"]
     # 2026-10-21: 配对型别变更(每日全量重算设计行为)降为 notice(非 severe, 每日去重)。
     assert recorder[0]["subject"].startswith("[历史行改写-提示]")
     assert recorder[0]["severe"] is False
@@ -131,7 +135,9 @@ def test_index_audit_flags_material_change(recorder):
     assert "3126" in changes[0]["before_val"] and "2987.8" in changes[0]["after_val"]
     assert len(_audit_rows(conn, "index_daily")) == 1
     assert len(recorder) == 1
-    assert "值改写1" in recorder[0]["subject"]
+    # #394: notice subject 归一化(见 test_signal_audit_flags_disappear_and_appear 同批注释)
+    assert recorder[0]["subject"].startswith("[历史行改写-提示] index_daily")
+    assert "发生改写 1 条(值改写1)" in recorder[0]["body"]
 
 
 def test_index_audit_ignores_rounding_noise(recorder):

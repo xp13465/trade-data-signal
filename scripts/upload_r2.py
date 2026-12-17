@@ -7307,6 +7307,37 @@ def _verify_r2_notification_handled(result) -> bool:
             and any(result.get(ch) is True for ch in (*channels, "digested")))
 
 
+def _fund_nav_primary_ran_today() -> bool:
+    """#394 P2(2026-12-17): fund-nav 正主上传链(upload_fund_nav)当日是否已成功跑过。
+
+    背景(12-15 诊断报告 P2): verify-r2 排在正主上传链之前跑(如 16:32 deploy 段 vs
+    正主 18:00/21:39)时, nav_bucket 本地已被公募日更重写而 R2 仍是前夜版 —— 这是
+    时窗错位的结构性滞后, 不是故障, 却把 fund-nav 抽样 100 个全算成 mismatch,
+    每周贡献 2~3 条 verify_r2_mass_mismatch 噪声告警。
+
+    判据(可观测、可反查): fund-nav 通道增量状态文件 .r2_fund_nav_state.json 的
+    updated_at 字段(上传引擎每轮收尾写, 与 verify 同机同时区=云上 Asia/Shanghai)
+    日期 == 今天 ⇒ 正主已跑 ⇒ 之后 mismatch 属真故障候选, 照常计数告警;
+    日期 < 今天 ⇒ 未跑 ⇒ 时窗错位, mismatch 只补传不计数。
+    文件缺失/无字段/格式异常 ⇒ True(fail-open: 无法判定时保持旧告警行为,
+    宁多报不弄瞎真故障判别维度, memory: alert-denoise-keep-fault-discriminator;
+    stderr 打一行可反查的判定失败原因)。
+    """
+    path = STATIC_DIR.parent / "data" / ".r2_fund_nav_state.json"
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            st = json.load(f)
+        ts = str(st.get("updated_at") or "")
+        if len(ts) < 10:
+            raise ValueError(f"updated_at 缺失/过短: {ts!r}")
+        # 与上传引擎写 updated_at 的 time.strftime 同源同机, 直接本地时区日期比对
+        return ts[:10] == time.strftime("%Y-%m-%d")
+    except Exception as e:
+        print(f"[verify-r2] fund-nav 正主已跑判定失败(fail-open 照常计数): "
+              f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return True
+
+
 def cmd_verify_r2():
     """verify-r2 周期全量对账(层3 防漏传机检, 设计文档 §3.4)。
 
@@ -7454,7 +7485,17 @@ def cmd_verify_r2():
                 if not ok:
                     mismatches.append(f)
         if mismatches:
-            total_mismatch_found += len(mismatches)
+            # #394 P2(2026-12-17): fund-nav 时窗错位门控 —— 正主上传链(18:00/21:39)当日
+            # 未跑时, nav_bucket 本地已重写而 R2 仍旧版 = 结构性滞后非故障。自动补传照做
+            # (漂移防护/自愈机制不变, R2 很快跟上), 但 mismatch 不计入 total_mismatch_found
+            # (即不计入 mass_mismatch 告警判据)—— 只消灭时窗错位噪声; 正主当日已跑后仍
+            # mismatch = 真故障, 走 else 照常计数照常告警。判定失败 fail-open(见函数 docstring)。
+            if label == "fund-nav" and not _fund_nav_primary_ran_today():
+                print(f"[verify-r2] fund-nav: 正主上传链当日未跑(.r2_fund_nav_state.json "
+                      f"updated_at 非今日), {len(mismatches)} 个时窗错位 mismatch 仅补传"
+                      f"不计数(#394 P2)", flush=True)
+            else:
+                total_mismatch_found += len(mismatches)
             mm_rels = sorted(str(f.relative_to(local_dir)) for f in mismatches)
             # #188(2026-10-05) 修法②: 落文件名(旧实现只打计数「发现 N 个」查不出是谁)
             print(f"[verify-r2] {label}: 发现 {len(mismatches)} 个不一致/缺失 key(共查 {ch_checked}), 自动补传: "

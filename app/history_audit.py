@@ -611,7 +611,17 @@ def _alert(src_table: str, changes: list, run_date: str, dedup_window: int,
     if extra_note:
         design_note = (design_note + "\n" if design_note else "") + extra_note
     tag = "" if critical else "-提示"
-    subject = f"[历史行改写{tag}] {src_table} 历史行被重写 {n} 条({'/'.join(parts)})"
+    if critical:
+        # critical 直发通道: 保留条数/构成变化(单条事件, 数字即关键信息, 不参与摘要合并)。
+        subject = f"[历史行改写{tag}] {src_table} 历史行被重写 {n} 条({'/'.join(parts)})"
+    else:
+        # #394(2026-12-17): notice 级 subject 归一化 —— 摘要 buffer 幂等键 = subject 哈希
+        # (notify.py --defer-digest 走 key=None ⇒ _ledger_key_of(subject, None)), 而 subject
+        # 含条数/构成(每次重算必不同)⇒ 同日 25 个变体逐条入 23:25 摘要刷屏(12-15 诊断
+        # history_overwrite 项)。归一化后同表同日合并成一行, 幂等命中走 bump_hits(摘要可见
+        # 「x N (最近 HH:MM)」); 首条 body 保留明细样例, 全量明细仍在 history_overwrite_audit 表。
+        # 只改通知形态, 审计记录零改动(派单要求: 只改通知通道)。
+        subject = f"[历史行改写-提示] {src_table} 历史行被重写(当日多轮, 计数见 x N 与审计表)"
     sample = "; ".join(_one(c) for c in changes[:_SAMPLE_N])
     body = (
         f"{src_table} 的**历史行**(date < {run_date})在本次重算/采集前后发生改写 {n} 条"
