@@ -105,7 +105,7 @@ cd <repo>
 .venv/bin/python -m pytest -q scripts/tests/   # 全量, 原样末行见 §三
 ```
 
-配套 commit: `<!-- COMMIT_HASH -->`(分支 feat/alert-noise-rootfix-20261217)
+配套 commit: `86f415fa7`(分支 feat/alert-noise-rootfix-20261217, 已 push origin;报告占位 hash 的补记在后续 commit)
 
 ## 八、边界维度清单(§5.8③ 实施关出口, reviewer §10.8 独立复核对账用)
 
