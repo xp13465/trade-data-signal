@@ -349,9 +349,13 @@ SERVICE = "s3"
 # ---- #393(2026-12-17): signal-backup2 保留策略参数集中区(单一事实源,勿在别处散写天数) ----
 # 背景: 治「只进不出」无限累积。2026-12-07/12-09 用户已拍板收紧(df29520de/429e42554/cfd4bc9e5,
 # 审计 /tmp/r2-backup-bucket-audit-20261207.md); #393 把散落硬编码集中到本区 + 补删除防护/告警。
-# 稳态复算(按 2026-12-17 实测日增, 详见任务报告): backup/ 小库 4天×242MiB + public_fund 1-2份
-# ×928MiB + weekly 2份×1.17GiB + monthly ≈1.6GiB + pre-upload 2天×686MiB + state 14天×17MiB
-# ≈ 7.3-8.5GiB ≤ 9GiB(免费额度 10GiB 留 1G 缓冲)。
+# 稳态复算(#393 返修按 reviewer 2026-12-17 生产桶实测锚重写, 单份实测: pf 日备 927.9MiB /
+# pf 周备 920.4 / pf 月备 882.7 / 小库月备 ~57.6 / state 17.5 MiB):
+#   backup/ ≈2141-3069MiB(小库 4天 + pf 1-2份) + weekly/ 2份 ≈2324 + monthly/ 满窗 3份 ≈3375
+#   + pre-upload/ 2天 ≈1372-2058 + claude-backup ~30 + state 14天×17.5 ≈245
+#   ⇒ 满窗稳态合计 ≈ 9.1-10.7GiB。⚠ 现状(2026-12-17)monthly 仅 1 份 pf ≈7.7GiB 达标;
+#   90 天满窗(2027-03 起)超「≤9GiB」目标 —— weekly pf 副本去除(省 ~1.8GiB)/monthly pf 窗口
+#   缩短待拍板, 2027-03 前须定(详见 pending-features-index #393)。
 R2_BACKUP_KEEP_DAYS = 4          # backup/ 小库日备(sentiment/etf_national_team/stock_daily/sim_trade)
 R2_BACKUP_WEEKLY_DAYS = 7       # weekly/ 周备(小库)
 R2_BACKUP_MONTHLY_DAYS = 90    # monthly/ 月备(小库)
@@ -365,9 +369,17 @@ _PUBLIC_FUND_RETENTION_DAYS = {
     "weekly/": {"public_fund": 7},
     "monthly/": {"public_fund": 30},
 }
-# 删除安全阈值(#393 约束5): 单轮 prune 待删 key 数超此值 → 告警并中止本轮删除(人工复核),
-# 防规则配错/解析错把整层误删。正常日稳态单轮删除量级 ≈ 日增对象数(几十~几百)。
+# 删除安全阈值(#393 约束5): 单轮 prune 待删 key 数超上限 → 告警并中止本轮删除(人工复核),
+# 防规则配错/解析错把整层误删。**按层配置**(F1 返修: reviewer 2026-12-17 生产桶实测 pre-upload
+# 日滑出 3834(12-15)/4244(12-16) 个, 与 backup 等层量级完全不同, 单一 500 会把 pre-upload
+# 正常清理每轮误中止+告警轰炸+「只进不出」复发):
+#   - 缺省 500: backup//weekly//monthly//state_* 各层实测日滑出 0-6 个/天, 余量 80 倍+;
+#   - pre-upload/ 6000: 实测日峰值 4244 × 1.4(留 40% 余量)。若告警持续响即日滑出逼近上限,
+#     届时按实测再校。
 R2_PRUNE_MAX_DELETE_PER_ROUND = 500
+R2_PRUNE_MAX_DELETE_PER_LAYER = {
+    "pre-upload/": 6000,
+}
 # pre-upload/ 前缀保留天数(export-guard L5 覆盖前备份, 过期按天 prune 防无限增长);
 # 2026-12-07 用户拍板由 7 天收紧为 2 天。原定义在 _prune_pre_upload 旁, #393 移入本参数区。
 _PREUPLOAD_RETENTION_DAYS = 2
@@ -2293,26 +2305,34 @@ def _notify_prune_alert(bucket, layer, reason, detail, sample=None):
         print(f"⚠ notify 告警发送失败(不阻塞): {_e}", file=sys.stderr)
 
 
-def _prune_safety_check(bucket, layer, stale, keep_keys):
-    """#393 约束5 删除前防护: 待删集与保留白名单对账 + 单轮删除量上限。
+def _prune_safety_check(bucket, layer, stale, keep_keys, limit=None):
+    """#393 约束5 删除前防护: 待删集与不可删底线集对账 + 单轮删除量上限(按层)。
 
-    - 白名单对账: stale ∩ keep 非空 ⇒ 判定规则/解析错误, 告警并中止(宁可不删也不错删);
-      keep = 该层全部 key 中「不在待删集」的(窗口内 + 每 name 最新守卫 + 不匹配日期正则的)。
-    - 单轮上限: len(stale) > R2_PRUNE_MAX_DELETE_PER_ROUND ⇒ 告警并中止本轮删除, 留人工复核
-      (防规则配错把整层误删; 正常稳态单轮 ≈ 日增对象数)。
+    - 底线对账(F2 返修: keep 必须**独立构造**, 不许再写 `set(keys)-set(stale)`——那是
+      stale 的补集, 与 stale 数学上恒不相交 = 死防护): stale ∩ keep_keys 非空 ⇒ 窗口参数
+      配错(0/负数)/时钟漂移/判定逻辑回归, 告警并中止(宁可不删也不错删)。
+      keep_keys 由调用点独立构造: pre-upload/=当日完整前缀(纯前缀匹配, 与 stale 判定的
+      日期解析+cutoff 两条路径, 窗口配 0/负或 cutoff 算错即拦截); _prune_layer/=每 name
+      最新守卫 key(回归断言: 守卫逻辑被未来改动破坏时拦截)+当日日期 key;
+      _prune_state_captures/=当日 state key(独立字符串构造)。
+    - 单轮上限(F1 返修按层校准): len(stale) > limit ⇒ 告警并中止本轮删除, 留人工复核。
+      limit 缺省 = R2_PRUNE_MAX_DELETE_PER_LAYER[layer], 无按层配置时用缺省
+      R2_PRUNE_MAX_DELETE_PER_ROUND(各层量级依据见参数区注释)。
     返回 (ok, reason): ok=True 放行; ok=False 已发告警, 调用方必须跳过本轮删除。"""
     if not stale:
         return True, ""
     inter = sorted(set(stale) & set(keep_keys))
     if inter:
         _notify_prune_alert(bucket, layer, "whitelist-intersection",
-                            f"待删集与保留白名单相交 {len(inter)} 个(规则或解析错误)",
+                            f"待删集与不可删底线集相交 {len(inter)} 个(窗口参数配错/时钟漂移/判定回归)",
                             sample=inter)
         return False, f"whitelist-intersection n={len(inter)}"
-    if len(stale) > R2_PRUNE_MAX_DELETE_PER_ROUND:
+    cap = limit if limit is not None else R2_PRUNE_MAX_DELETE_PER_LAYER.get(
+        layer, R2_PRUNE_MAX_DELETE_PER_ROUND)
+    if len(stale) > cap:
         _notify_prune_alert(bucket, layer, "over-max-per-round",
-                            f"单轮待删 {len(stale)} 个 > 上限 {R2_PRUNE_MAX_DELETE_PER_ROUND}")
-        return False, f"over-max-per-round {len(stale)}>{R2_PRUNE_MAX_DELETE_PER_ROUND}"
+                            f"单轮待删 {len(stale)} 个 > 上限 {cap}")
+        return False, f"over-max-per-round {len(stale)}>{cap}"
     return True, ""
 
 
@@ -2320,7 +2340,8 @@ def _prune_pre_upload(today_str, label="", now=None):
     """删除 BACKUP_BUCKET/pre-upload/ 下超过保留期(默认 2 天, _PREUPLOAD_RETENTION_DAYS)的旧备份 key。
 
     按 key 前缀日期 `pre-upload/<YYYYMMDD>/` 解析, 早于 cutoff 直接 DELETE。
-    #393(2026-12-17): ①加删除前白名单对账+单轮上限(_prune_safety_check, 约束5);
+    #393(2026-12-17, F1/F2 返修): ①删除前底线对账(当日前缀, 独立构造)+单轮上限(按层,
+      pre-upload/=6000, 实测日峰值 4244×1.4; _prune_safety_check, 约束5);
     ②DELETE 必须返回 204 才计成功, 失败收尾统一告警(约束3, 原「吞异常不查状态码」根治);
     ③LIST 失败也告警(否则旧 key 堆积无人知晓)。prune 本身仍不抛、不影响上传主流程。
     now(测试注入用): 缺省 datetime.now()。
@@ -2349,8 +2370,11 @@ def _prune_pre_upload(today_str, label="", now=None):
             stale.append(k)
     if not stale:
         return
-    # #393 约束5: 白名单对账(keep = 全部 key − 待删集) + 单轮上限, 不过关整轮不删。
-    keep_keys = set(keys) - set(stale)
+    # #393 约束5(F2 返修: 独立构造底线, 不用 stale 补集): 当日完整前缀 key 永不可删——
+    # 纯前缀匹配(与本函数 stale 判定的「日期解析+cutoff」是两条独立路径), 窗口参数配 0/负
+    # 或 cutoff 计算错时当日 key 落进 stale, 在此拦截 + 单轮上限(按层, pre-upload/=6000)。
+    today_prefix = f"pre-upload/{now_dt.strftime('%Y%m%d')}/"
+    keep_keys = {k for k in keys if k.startswith(today_prefix)}
     ok, reason = _prune_safety_check(bkt, "pre-upload/", stale, keep_keys)
     if not ok:
         print(f"[{label}] ⚠ pre-upload prune: 安全检查不过({reason}), 本轮中止删除", flush=True)
@@ -5123,8 +5147,9 @@ def _prune_layer(prefix, keep_days, bucket=None, per_name_days=None, now=None):
       会误删刚传的当日 key。守卫只多保 1 份(正常有更新 key 时超期旧 key 照删), 稳态容量
       不增加; 不影响 per_name_days 语义(窗口判定不变, 守卫只在其后兜底)。state 类
       *.tar.gz 等不匹配日期正则的 key 维持既有跳过(不删也不参与守卫)。
-    #393(2026-12-17): ①两阶段化(先算待删集 → 白名单对账+单轮上限 → 再删, 约束5, 见
-      _prune_safety_check); ②删除失败收尾统一告警(约束3, 原来只 print ⚠ 静默);
+    #393(2026-12-17, F2 返修): ①两阶段化(先算待删集 → 底线对账+单轮上限 → 再删, 约束5,
+      见 _prune_safety_check; 底线=守卫 key 回归断言+当日 key, 独立构造非 stale 补集);
+      ②删除失败收尾统一告警(约束3, 原来只 print ⚠ 静默);
       ③now 参数供测试冻结运行日注入(L51), 缺省 = 当前时刻。"""
     import re, datetime as _dt
     bkt = bucket or BACKUP_BUCKET
@@ -5139,8 +5164,8 @@ def _prune_layer(prefix, keep_days, bucket=None, per_name_days=None, now=None):
         if not g:
             continue
         nm, ds = g.group("name"), g.group("ds")
-        if nm not in latest or ds > latest[nm]:
-            latest[nm] = ds
+        if nm not in latest or ds > latest[nm][0]:
+            latest[nm] = (ds, key)
     stale = []
     for key in keys:
         g = _rx.match(key)
@@ -5158,16 +5183,18 @@ def _prune_layer(prefix, keep_days, bucket=None, per_name_days=None, now=None):
                     keep = days
                     break
         if kd < now - _dt.timedelta(days=keep):
-            if latest.get(nm) == ds:
+            if latest.get(nm, ("", ""))[0] == ds:
                 print(f"  守卫保留 {bkt}/{key}(超 {keep} 天, 但为 {nm} 最新一份, "
                       f"防非交易日/上传失败夜删成 0 份)")
                 continue
             stale.append(key)
     if not stale:
         return 0
-    # #393 约束5: 待删集与保留白名单对账(keep = 全部 key − 待删集, 含守卫份与不匹配
-    # 日期正则的 key) + 单轮删除量上限; 不过关整轮不删(告警由 _prune_safety_check 发)。
-    keep_keys = set(keys) - set(stale)
+    # #393 约束5(F2 返修: 底线集独立构造, 不用 stale 补集): ①每 name 最新守卫 key(回归断言,
+    # 守卫判定逻辑被未来改动破坏时在此拦截)+②当日日期 key(窗口参数配 0/负时兜底拦截)。
+    today_ds = now.strftime("%Y%m%d")
+    keep_keys = {tup[1] for tup in latest.values()}
+    keep_keys |= {k for k in keys if _rx.match(k) and _rx.match(k).group("ds") == today_ds}
     ok, reason = _prune_safety_check(bkt, prefix, stale, keep_keys)
     if not ok:
         print(f"  ⚠ {prefix} prune 安全检查不过({reason}), 本轮中止删除")
@@ -6332,8 +6359,8 @@ def _prune_state_captures(keep_days=None, bucket=None, now=None):
     """删 backup/state_YYYYMMDD.tar.gz 超过 keep_days 的旧集合(_prune_layer 的 .db.gz
     正则不匹配 tar.gz, 状态集单独清理, 防无限堆积)。keep_days 缺省取 #393 参数区
     R2_STATE_CAPTURE_KEEP_DAYS(14, 与 backup/ 层同口径)。
-    #393(2026-12-17): 加白名单对账+单轮上限(_prune_safety_check)+删除失败告警(约束3/5)
-    + now 测试注入(L51)。"""
+    #393(2026-12-17, F2 返修): 底线对账(当日 key 独立构造)+单轮上限(_prune_safety_check)
+    +删除失败告警(约束3/5)+ now 测试注入(L51)。"""
     import re, datetime as _dt
     keep_days = keep_days if keep_days is not None else R2_STATE_CAPTURE_KEEP_DAYS
     bkt = bucket or BACKUP_BUCKET
@@ -6349,8 +6376,9 @@ def _prune_state_captures(keep_days=None, bucket=None, now=None):
             stale.append(key)
     if not stale:
         return 0
-    # #393 约束5: 对账(keep = 全部 key − 待删集) + 单轮上限。
-    keep_keys = set(keys) - set(stale)
+    # #393 约束5(F2 返修: 独立构造底线): 当日 state key 永不可删(独立字符串构造, 与
+    # stale 判定的日期解析路径解耦; keep_days 配 0/负或 cutoff 算错即拦截)+单轮上限。
+    keep_keys = {f"backup/state_{now.strftime('%Y%m%d')}.tar.gz"}
     ok, reason = _prune_safety_check(bkt, "backup/state_*", stale, keep_keys)
     if not ok:
         print(f"  ⚠ state capture prune 安全检查不过({reason}), 本轮中止删除")

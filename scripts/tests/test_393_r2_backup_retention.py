@@ -6,12 +6,15 @@
   ②无异常量中止(单轮误判可整层删光);
   ③无白名单对账; ④参数散落硬编码。#393 补齐并集中到顶部参数区。
 
-覆盖(派单验收四场景 + 回归):
+覆盖(派单验收四场景 + F1/F2 返修 + 回归):
   ①到期删 / 未到期留(_prune_layer + _prune_pre_upload + _prune_state_captures, now 注入冻结运行日);
   ②删除失败告警(notify 打桩先证生效; 非 204 不计成功);
-  ③异常量中止(>500 整轮零删除 + 告警);
-  ④白名单对账(stale∩keep 非空 → 中止; 守卫最新一份仍保留);
-  ⑤参数集中即拍板(常量值 + cmd_upload_db 接常量形状, 详见 test_r2_capacity_slim_20261207.py ②);
+  ③异常量中止(F1 返修按层校准: pre-upload 实测日峰值 4244 正常删 / 6001 中止,
+    backup 层 600>500 缺省上限中止);
+  ④底线对账(F2 返修独立构造: pre-upload/state 窗口配负 ⇒ 当日 key 落进待删集 → 整轮中止
+    + 告警——生产可达构造; 守卫最新一份仍保留; 单元级交集行为验证);
+  ⑤参数集中即拍板(常量值 + 按层上限 map + cmd_upload_db 接常量形状,
+    详见 test_r2_capacity_slim_20261207.py ②);
   ⑥dedup 抑制路径(check_dedup=False 不重复发)。
 
 零网络 / 零外发: s3_request / _list_keys 全打桩, notify 三函数打桩(§18 L48 /
@@ -87,7 +90,10 @@ def test_params_centered_values():
     assert ur.R2_BACKUP_MONTHLY_DAYS == 90, "月备 90 天"
     assert ur.R2_STATE_CAPTURE_KEEP_DAYS == 14, "state 集合 14 天"
     assert ur._PREUPLOAD_RETENTION_DAYS == 2, "pre-upload 2 天(2026-12-07 拍板)"
-    assert ur.R2_PRUNE_MAX_DELETE_PER_ROUND == 500, "单轮删除上限 500(#393 约束5)"
+    assert ur.R2_PRUNE_MAX_DELETE_PER_ROUND == 500, "单轮删除缺省上限 500(#393 约束5)"
+    # F1 返修: pre-upload 按层独立上限(2026-12-17 生产桶实测日滑出 3834/4244, 6000=峰值×1.4)
+    assert ur.R2_PRUNE_MAX_DELETE_PER_LAYER == {"pre-upload/": 6000}, \
+        "pre-upload 单独 6000(实测日峰值 4244 留 40% 余量), 其余层走缺省 500"
     assert ur._PUBLIC_FUND_RETENTION_DAYS == {
         "backup/": {"public_fund": 1},
         "weekly/": {"public_fund": 7},
@@ -157,35 +163,71 @@ def test_notify_prune_alert_send_path(monkeypatch):
     assert log.updated == [f"r2_prune_{TEST_BUCKET}_pre-upload/"], "发过即占窗"
 
 
-# ── ④ 异常量中止(约束5: 单轮 >500 → 告警并中止本轮) ─────────────────────────
+# ── ④ 异常量中止(F1 返修按层校准: backup 层缺省 500, pre-upload 层 6000) ────────
 def test_prune_layer_over_limit_aborts(monkeypatch, nlog):
-    keys = [f"backup/sentiment_{(NOW - timedelta(days=5 + i // 100)).strftime('%Y%m%d')}.db.gz"
-            for i in range(600)]  # 600 个超期(每个 name 只保最新一份 ⇒ 600 个不同 name)
-    # 构造 600 个不同 <name> 使全部非最新(每个 name 配一个更新的兄弟), 全部判 stale
+    """backup 层 600 个待删 > 缺省上限 500 ⇒ 整轮零删除 + 告警(各层日滑出实测 0-6 个/天)。"""
     keys = []
-    for i in range(600):
+    for i in range(600):  # 600 个不同 <name>, 每个配「最新留 + 超期删」两份
         nm = f"db{i}"
         keys.append(f"backup/{nm}_{(NOW - timedelta(days=1)).strftime('%Y%m%d')}.db.gz")   # 最新 留
         keys.append(f"backup/{nm}_{(NOW - timedelta(days=9)).strftime('%Y%m%d')}.db.gz")    # 超期 删
     monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: keys)
     calls = _mk_s3(monkeypatch)
     deleted = ur._prune_layer("backup/", 4, bucket=TEST_BUCKET, now=NOW)
-    assert deleted == 0 and not calls, "601 个待删 > 上限 500 ⇒ 整轮零删除"
+    assert deleted == 0 and not calls, "600 个待删 > 缺省上限 500 ⇒ 整轮零删除"
     assert len(nlog.sent) == 1, "中止必须告警(over-max-per-round)"
     assert "over-max-per-round" in nlog.sent[0][0]
 
 
-# ── ⑤ 白名单对账(stale∩keep 非空 → 中止) ─────────────────────────────────
+# ── ⑤ 底线对账(F2 返修: 独立构造, 生产可达) ─────────────────────────────────
 def test_prune_safety_check_intersection_blocks():
+    """单元级: 检查器对相交集的行为(生产路径经独立构造 keep 传入, 见下方两用例)。"""
     stale = ["a", "b"]
     keep = {"b", "c"}
     ok, reason = ur._prune_safety_check(TEST_BUCKET, "backup/", stale, keep)
-    assert not ok and "whitelist-intersection" in reason, "待删集与保留集相交必须中止"
+    assert not ok and "whitelist-intersection" in reason, "待删集与底线集相交必须中止"
 
 
 def test_prune_safety_check_ok(monkeypatch, nlog):
     ok, reason = ur._prune_safety_check(TEST_BUCKET, "backup/", ["a", "b"], {"c"})
     assert ok and reason == "" and not nlog.sent, "正常量级且无交集应放行零告警"
+
+
+def test_prune_safety_check_per_layer_limit(monkeypatch, nlog):
+    """F1: 同一函数按层取上限——pre-upload/ 用 6000, 未配置层用缺省 500。"""
+    ok1, _ = ur._prune_safety_check(TEST_BUCKET, "pre-upload/",
+                                    [f"k{i}" for i in range(6000)], set())
+    ok2, reason2 = ur._prune_safety_check(TEST_BUCKET, "backup/",
+                                          [f"k{i}" for i in range(501)], set())
+    assert ok1, "pre-upload 6000 个应放行(=上限, 非 >)"
+    assert not ok2 and "500" in reason2, "backup 层 501 个走缺省 500 中止"
+
+
+def test_prune_pre_upload_negative_window_recent_floor_blocks(monkeypatch, nlog):
+    """F2 生产可达构造: pre-upload 窗口配负 ⇒ 当日 key 落进待删集 → 独立前缀底线拦截。
+
+    当日底线(纯前缀匹配)与 stale 判定(日期解析+cutoff)是两条路径, 窗口参数错即触发。
+    """
+    monkeypatch.setattr(ur, "BACKUP_BUCKET", TEST_BUCKET)
+    monkeypatch.setattr(ur, "_PREUPLOAD_RETENTION_DAYS", -1)
+    today = NOW.strftime("%Y%m%d")
+    keys = [f"pre-upload/{today}/data/f{i}.json" for i in range(3)]
+    monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: keys)
+    calls = _mk_s3(monkeypatch)
+    ur._prune_pre_upload(today, label="test", now=NOW)
+    assert not calls, "当日 key 进待删集必须整轮中止(底线拦截)"
+    assert len(nlog.sent) == 1 and "whitelist-intersection" in nlog.sent[0][0]
+
+
+def test_prune_state_captures_negative_window_recent_floor_blocks(monkeypatch, nlog):
+    """F2 生产可达构造: state 层 keep_days 配负 ⇒ 当日 state key 落进待删集 → 拦截。"""
+    today = NOW.strftime("%Y%m%d")
+    keys = [f"backup/state_{today}.tar.gz"]
+    monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: list(keys))
+    calls = _mk_s3(monkeypatch)
+    deleted = ur._prune_state_captures(keep_days=-1, bucket=TEST_BUCKET, now=NOW)
+    assert deleted == 0 and not calls, "当日 state key 进待删集必须整轮中止"
+    assert len(nlog.sent) == 1 and "whitelist-intersection" in nlog.sent[0][0]
 
 
 # ── ⑥ _prune_pre_upload: 到期删 / 未到期留 / 失败计数 / 异常量中止 ────────────
@@ -212,15 +254,32 @@ def test_prune_pre_upload_non204_not_counted_and_alerts(monkeypatch, nlog, capsy
     assert nlog.checked[0][0] == f"r2_prune_{TEST_BUCKET}_pre-upload/"
 
 
-def test_prune_pre_upload_over_limit_aborts(monkeypatch, nlog):
+def test_prune_pre_upload_peak_4244_deletes(monkeypatch, nlog):
+    """F1 锚定: 实测日峰值 4244(2026-12-16)个待删 < 按层上限 6000 ⇒ 正常删除零告警。
+
+    F1 根因: 原 500 上限对 pre-upload 正常量级误判 → 每轮中止 + critical 轰炸 + 只进不出复发。
+    """
     monkeypatch.setattr(ur, "BACKUP_BUCKET", TEST_BUCKET)
     d_old = (NOW - timedelta(days=3)).strftime("%Y%m%d")
-    keys = [f"pre-upload/{d_old}/data/f{i}.json" for i in range(501)]
+    keys = [f"pre-upload/{d_old}/data/f{i}.json" for i in range(4244)]
     monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: keys)
     calls = _mk_s3(monkeypatch)
     ur._prune_pre_upload(NOW.strftime("%Y%m%d"), label="test", now=NOW)
-    assert not calls, "501 个待删 > 上限 500 ⇒ 整轮零删除"
+    assert len(calls) == 4244, "实测日峰值量级必须正常放行(按层上限 6000)"
+    assert not nlog.sent, "正常量级放行 ⇒ 零告警"
+
+
+def test_prune_pre_upload_over_limit_aborts(monkeypatch, nlog):
+    monkeypatch.setattr(ur, "BACKUP_BUCKET", TEST_BUCKET)
+    d_old = (NOW - timedelta(days=3)).strftime("%Y%m%d")
+    keys = [f"pre-upload/{d_old}/data/f{i}.json" for i in range(6001)]
+    monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: keys)
+    calls = _mk_s3(monkeypatch)
+    ur._prune_pre_upload(NOW.strftime("%Y%m%d"), label="test", now=NOW)
+    assert not calls, "6001 个待删 > 按层上限 6000 ⇒ 整轮零删除"
     assert len(nlog.sent) == 1, "中止必须告警"
+    assert "over-max-per-round" in nlog.sent[0][0] and "6000" in nlog.sent[0][2], \
+        "告警详情应含按层上限值 6000"
 
 
 def test_prune_pre_upload_list_fail_alerts(monkeypatch, nlog):
