@@ -32,8 +32,13 @@ def model_row(name='overfit_high'):
 def test_real_rule_population_separates_model_from_ops_but_keeps_old_ruler():
     ns = producer()
     rows = [model_row(name) for name in ns['ALERT_RULES']]
-    assert {'overfit_' + name for name in ns['ALERT_RULES']} == a.OVERFIT_MODEL_KEYS
+    # 2026-12-18: overfit_high 分级后 SEVERE(>=74) 走独立 dedup 键 overfit_overfit_high_severe,
+    # 业务人群登记集须同步收录(见 scripts/alert_noise_count.py OVERFIT_MODEL_KEYS 注释)。
+    assert ({'overfit_' + name for name in ns['ALERT_RULES']}
+            | {'overfit_overfit_high_severe'}) == a.OVERFIT_MODEL_KEYS
     assert all(a.operations_kind(row)[0] == 'operations' for row in rows)
+    severe_row = dict(model_row(), key='overfit_overfit_high_severe')
+    assert a.operations_kind(severe_row)[0] == 'operations'
     account = a.outbound_account(rows, ['2026-11-11'])
     assert account['populations'] == {'business': len(rows)}
     assert all(c['declared_success_rows'] == 0 for c in account['channels'].values())
