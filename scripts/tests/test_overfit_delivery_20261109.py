@@ -77,7 +77,7 @@ def worker_fixture(tmp_path, monkeypatch, *, locked=False, fail=False, mismatch=
     data.mkdir(parents=True)
     for name in ('overfit_monitor.json', 'overfit_monitor_ext.json'):
         body = {'generated_at': '2026-11-09 21:40', 'publication_run_id':'fixture-generation-a', 'test': name}
-        keys = ('accuracy', 'overfit', 'filtered') if name == 'overfit_monitor.json' else ('by_k', 'filtered_by_k')
+        keys = ('accuracy', 'overfit', 'filtered') if name == 'overfit_monitor.json' else ('by_k', 'filtered_by_k', 'ma3')
         body.update({key: {} for key in keys})
         (data / name).write_text(json.dumps(body, separators=(',', ':')))
     from scripts import check_overfit_split_parity

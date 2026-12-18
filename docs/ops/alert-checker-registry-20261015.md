@@ -56,7 +56,7 @@
 | 9 | `nextday_gap_check.sh`(包装层) | `trade-nextday-gap-check.timer` 09:26 | critical(`--severe`) | 3600 | `plan` | 首报必达 | — |
 | 10 | `nextday_plan_generator.py` | `trade-nextday-plan.timer` 22:30 | critical(`--severe`) | 3600 | `plan` | 首报必达 | — |
 | 11 | `nextday_plan.sh`(包装层) | `trade-nextday-plan.timer` 22:30 | critical(`--severe`) | 3600 | `plan` | 首报必达 | — |
-| 12 | `overfit_monitor.py` | `trade-overfit-monitor.timer` 21:40 | WARN→notice / SEVERE→critical | 86400 | `monitor` | 首报必达 | 聚合域待对齐 |
+| 12 | `overfit_monitor.py` | `trade-overfit-monitor.timer` 21:40 | WARN→notice / SEVERE→critical | 82800 | `monitor` | 首报必达 | 聚合域待对齐(2026-12-18 #398② 由 86400 改正: 2026-11-11 RCA 改 23h=82800 时本表漏同步) |
 | 13 | `kelly_intraday_gate_decider.py` | `trade-kelly-intraday-rerun.timer` 09:40 | warning | 1800 / 21600 / 86400 / 7d(按子类) | `kelly` | 首报必达 | — |
 | 14 | `kelly_intraday_rerun.sh` | `trade-kelly-intraday-rerun.timer` 09:40 | warning / critical(`--severe`,失败分支) | 1800 | `kelly` | 首报必达 | — |
 | 15 | `alert_denoise_rules.py`(R4 状态写失败) | 各调用点(备份链) | warning | 86400 | `backup` | 入聚合 | — |

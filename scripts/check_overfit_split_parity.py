@@ -56,6 +56,7 @@ def split_full(src: dict):
         "version": src.get("version"),
         "by_k": src["by_k"],
         "filtered_by_k": src["filtered_by_k"],
+        "ma3": src["ma3"],
     }
     return main, ext
 
@@ -118,7 +119,7 @@ def check(src_path: str | None, main_path: str, ext_path: str) -> int:
         print(f"  {'PASS' if ok else 'FAIL'} 主文件含 {k}")
         if not ok:
             fails.append(f"main 缺 {k}")
-    for k in ("generated_at", "by_k", "filtered_by_k"):
+    for k in ("generated_at", "by_k", "filtered_by_k", "ma3"):
         ok = k in ext
         print(f"  {'PASS' if ok else 'FAIL'} ext 含 {k}")
         if not ok:

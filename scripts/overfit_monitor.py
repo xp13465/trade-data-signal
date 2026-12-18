@@ -1613,9 +1613,10 @@ def deliver_alerts(alerts, dry_run=False):
         return alerts
     # SEVERE 优先发; warn 也发(不轰炸: 同类型 23h dedup, 见 NOTIFY_DEDUP_WINDOW_SECS)
     # 键带级别后缀(2026-12-18): WARN 已发后次日升到 SEVERE(如 60→74)必须重新发出, 不能被同键
-    # 23h 窗口吞掉真红区(降噪铁律: 降级只动级别, 升级照报)。降级方向(SEVERE→WARN 回落)仍共用
-    # WARN 键, 23h 内抑制(降级回落不重报)。SEVERE 键需同步登记: scripts/alert_noise_count.py
-    # OVERFIT_MODEL_KEYS(业务人群精确匹配, §22 登记点)。
+    # 23h 窗口吞掉真红区(降噪铁律: 降级只动级别, 升级照报)。降级方向(SEVERE→WARN 回落): SEVERE 日
+    # 只给 _severe 键落窗, WARN 键当日无记录, 次日回落到 60-73 时 WARN 键视同首报、照发一条回落
+    # 提醒; 仅 WARN→WARN 在 23h 窗内(如同日重跑)才被抑制(不重报)。SEVERE 键需同步登记:
+    # scripts/alert_noise_count.py OVERFIT_MODEL_KEYS(业务人群精确匹配, §22 登记点)。
     for a in alerts:
         dedup = "overfit_" + a["type"] + ("_severe" if a["level"] == "SEVERE" else "")
         state, err = send_notify(a["subject"], a["body"], a["level"],
