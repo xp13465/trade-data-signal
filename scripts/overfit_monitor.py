@@ -1359,7 +1359,7 @@ def calc_d3_param(trades_by_date):
     return 20
 
 
-def calc_quadrant_health(trades_by_date, window=60):
+def calc_quadrant_health(trades_by_date, window=60, prev_health=None):
     """维度4: 象限退化检测(回测口径, 数据充足)。
 
     对每个象限, 算近 window 个有交易日的胜率 vs 全史胜率(回测预期)。
@@ -1367,6 +1367,14 @@ def calc_quadrant_health(trades_by_date, window=60):
     退化比例 = 退化的象限数 / 重点象限总数(低样本跳过)。
     同时返回每象限 {last_n_win_rate, backtest_exp(n & 全史胜率), degraded, last_n} 供前端 quadrant_health。
     数据不足(重点象限近窗样本<20)返 None。
+
+    小样本滞回(2026-12-18 任务#396): 近窗样本数 <20(与 degraded 判定门槛同一口径)时, 该象限沿用
+    上一次运行的判定(prev_health[q]["degraded"], 持久化落点=上次 OUT_JSON/OUT_EXT_JSON 的
+    quadrant_health), 防近窗样本 0↔84 摆动(rating_high 实测)让 d4/综合分 58↔60 跨黄线机制性抖动。
+    样本恢复 >=20 后照常重算。沿用标记 degraded_carry=True; 无上次判定(首跑/旧 JSON)保持现状
+    (degraded=None, 不进 scored)。last_win_rate/last_n 仍报本次实算值(诚实: 本次确实无样本)。
+    阈值 20 内联字面量(与下方 rec_n >= 20 同源), 不引用模块级新名字 —— 保持 ast 抽取式单测
+    exec 兼容(test_overfit_assessment_20261107 NAMES 限定)。
     """
     QUADS = ["sig_main", "sig_aux", "sig_special", "sig_backup",
              "mkt_a", "mkt_hk", "mkt_global", "mkt_industry", "mkt_concept",
@@ -1402,13 +1410,18 @@ def calc_quadrant_health(trades_by_date, window=60):
         }
         if rec_n >= 20 and health[q]["last_win_rate"] is not None:
             health[q]["degraded"] = health[q]["last_win_rate"] < exp - 10
+        elif rec_n < 20 and prev_health:
+            prev_q = prev_health.get(q) if isinstance(prev_health, dict) else None
+            if prev_q and prev_q.get("degraded") is not None:
+                health[q]["degraded"] = prev_q["degraded"]
+                health[q]["degraded_carry"] = True
     return health
 
 
-def calc_d4_quadrant(trades_by_date, window=60):
+def calc_d4_quadrant(trades_by_date, window=60, prev_health=None):
     """维度4得分: 退化比例×100。重点象限这里=所有有数据象限中 degraded 的比例。
-    无退化信号返低分; 数据不足返 None。"""
-    health = calc_quadrant_health(trades_by_date, window)
+    无退化信号返低分; 数据不足返 None。prev_health 透传 calc_quadrant_health 做小样本滞回。"""
+    health = calc_quadrant_health(trades_by_date, window, prev_health)
     if not health:
         return None
     scored = [h for h in health.values() if h.get("degraded") is not None and h["n"] >= 20]
@@ -1481,8 +1494,13 @@ def assessed_prev_scores(prev):
 
 
 # ── 预警 ─────────────────────────────────────────────────────────────────────
+# overfit_high 分级(2026-12-18 用户拍板, 任务#396): 触发条件保持 >=60 不变(判定阈值本身不动),
+# 仅告警级别分级 —— 60~73 为 WARN 提醒级(60 分仍是黄区, 机制性抖动 58↔60 不再走 SEVERE 轰炸),
+# >=74 为 SEVERE 严重级(真红区照报, 如 10-22 的 74 分)。severe_at 写在规则表内且 _mk_alert 不引用
+# 模块级新名字(保持 ast 抽取式单测 exec 兼容, 见 scripts/tests/test_overfit_assessment_20261107.py NAMES)。
 ALERT_RULES = {
-    "overfit_high": {"level": "SEVERE", "desc": "综合过拟合风险分 >=60(预警线; 60分仍为黄区)"},
+    "overfit_high": {"level": "WARN", "severe_at": 74,
+                     "desc": "综合过拟合风险分 >=60(60~73 提醒级 WARN / >=74 严重级 SEVERE; 60分仍为黄区)"},
     "risk_climbing": {"level": "WARN", "desc": "风险分连续 5 日攀升"},
     "quadrant_degrade": {"level": "WARN", "desc": "重点象限连续 10 日实盘胜率 < 回测预期-15pp"},
     # 触发条件在 evaluate_alerts: d2>=60(衰减率 >10%, 即 >0.10 归 60 档); 文案必须与阈值一致。
@@ -1516,6 +1534,11 @@ def evaluate_alerts(risk_score, prev_scores, d1, d2, d3, d4, date):
 
 def _mk_alert(typ, risk_score, date, **kw):
     rule = ALERT_RULES[typ]
+    # 分级(2026-12-18): severe_at 规则在综合分达到该值时升 SEVERE, 否则按规则基础 level(WARN)。
+    # 只动告警级别, 不动触发条件(evaluate_alerts 的 >=60 判定保持)。
+    level = rule["level"]
+    if rule.get("severe_at") is not None and risk_score is not None and risk_score >= rule["severe_at"]:
+        level = "SEVERE"
     assessment = kw["assessment"]
     score_label = f"{risk_score}分" if risk_score is not None else "综合风险不可评估"
     subject = f"[过拟合监控] {score_label} · {rule['desc']}"
@@ -1523,7 +1546,7 @@ def _mk_alert(typ, risk_score, date, **kw):
     missing_text = ", ".join(assessment["missing_dims"]) or "无"
     body = (
         f"<b>过拟合监控预警</b> · 数据日期 {date}<br>"
-        f"触发规则: <b>{rule['desc']}</b>(级别 {rule['level']})<br>"
+        f"触发规则: <b>{rule['desc']}</b>(级别 {level})<br>"
         f"当前综合风险分: {score_text}<br>"
         f"评估状态: {assessment['assessment_status']} · 权重覆盖 {assessment['coverage']:.0%} · 缺维: {missing_text}<br>"
         f"数据截至: {assessment['as_of']} · 已知维度贡献(非综合分): {assessment['partial_score']}<br>"
@@ -1535,7 +1558,7 @@ def _mk_alert(typ, risk_score, date, **kw):
         body += f"D2 样本外衰减: {kw['d2']}<br>"
     if kw.get("d3") is not None:
         body += f"D3 参数稳定: {kw['d3']}<br>"
-    return {"type": typ, "level": rule["level"], "subject": subject, "body": body,
+    return {"type": typ, "level": level, "subject": subject, "body": body,
             "date": date, "risk_score": risk_score,
             **{k: assessment[k] for k in ("assessment_status", "missing_dims", "coverage", "as_of", "partial_score")}}
 
@@ -1589,8 +1612,12 @@ def deliver_alerts(alerts, dry_run=False):
             a["notify_error"] = "dry_run"
         return alerts
     # SEVERE 优先发; warn 也发(不轰炸: 同类型 23h dedup, 见 NOTIFY_DEDUP_WINDOW_SECS)
+    # 键带级别后缀(2026-12-18): WARN 已发后次日升到 SEVERE(如 60→74)必须重新发出, 不能被同键
+    # 23h 窗口吞掉真红区(降噪铁律: 降级只动级别, 升级照报)。降级方向(SEVERE→WARN 回落)仍共用
+    # WARN 键, 23h 内抑制(降级回落不重报)。SEVERE 键需同步登记: scripts/alert_noise_count.py
+    # OVERFIT_MODEL_KEYS(业务人群精确匹配, §22 登记点)。
     for a in alerts:
-        dedup = "overfit_" + a["type"]
+        dedup = "overfit_" + a["type"] + ("_severe" if a["level"] == "SEVERE" else "")
         state, err = send_notify(a["subject"], a["body"], a["level"],
                                  dry_run=dry_run, dedup_key=dedup)
         a["sent"] = state == "sent"
@@ -1606,14 +1633,25 @@ def deliver_alerts(alerts, dry_run=False):
 
 
 # ── 主流程 ───────────────────────────────────────────────────────────────────
-def load_prev_state():
-    if os.path.exists(OUT_JSON):
+def _load_json_if_exists(path):
+    """读 JSON 产物, 缺失/损坏返 {}(滞回/历史序列消费方按『无上次记录』降级, 不阻断打点)。"""
+    if os.path.exists(path):
         try:
-            with open(OUT_JSON, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except (json.JSONDecodeError, OSError):
             return {}
     return {}
+
+
+def load_prev_state():
+    return _load_json_if_exists(OUT_JSON)
+
+
+def load_prev_ext_state():
+    """上次 ext 产物(K档/MA3 bank)。象限小样本滞回(2026-12-18)各 bank 口径各自沿用
+    自己的上次判定(§22: 不拿 raw 的判定给 K档用), 故 ext 侧单独一份。"""
+    return _load_json_if_exists(OUT_EXT_JSON)
 
 
 def _derive_daily_series(bt_roll, act_roll, current_risk, latest_date, win=60, min_n=20):
@@ -1695,7 +1733,8 @@ def derive_daily_for_rolls(bt_roll, act_roll, latest_date, min_n=20):
     }
 
 
-def _compute_bank(by_date, close_map, trades_by_date, grade_map, latest_signal, ts_map=None):
+def _compute_bank(by_date, close_map, trades_by_date, grade_map, latest_signal, ts_map=None,
+                 prev_health=None):
     """由（已可选过滤的）原始样本计算 accuracy + overfit 两棵子树。
     被 build_output 调用多次：未过滤(raw) + 过滤(filtered, AI宏删线层) + by_k(全信号top-K 4套) + filtered_by_k(降亏过滤后top-K 4套)。
     D2/D3/D4/象限用过滤后的 trades_by_date(保持一致, 见 §5.1/§5.4)。
@@ -1758,8 +1797,8 @@ def _compute_bank(by_date, close_map, trades_by_date, grade_map, latest_signal, 
     d2_detail = {}
     d2 = calc_d2_oos(trades_by_date, detail=d2_detail)
     d3 = calc_d3_param(trades_by_date)
-    quadrant_health = calc_quadrant_health(trades_by_date, 60)
-    d4 = calc_d4_quadrant(trades_by_date, 60)
+    quadrant_health = calc_quadrant_health(trades_by_date, 60, prev_health)
+    d4 = calc_d4_quadrant(trades_by_date, 60, prev_health)
     risk, risk_detail = compute_risk(d1, d2, d3, d4, as_of=latest_signal)
 
     out = {
@@ -1978,16 +2017,33 @@ def build_output(rebuild=False, dry_run=False):
                     bull_state=build_market_state_hs300(close_map),
                     tier_map=load_board_etf_track_tier())
 
+    # 上次产物(象限小样本滞回输入, 2026-12-18): 各 bank 口径读回**自己**上次写的
+    # quadrant_health(主文件 raw/filtered; ext 文件 K档/MA3), §22 口径隔离不互用。
+    prev = load_prev_state()
+    prev_ext = load_prev_ext_state()
+
+    def _prev_quad(bank, *bank_path):
+        """取某 bank 上次 quadrant_health; bank_path 为 ext 文件内的子键路径(by_k, k 等)。"""
+        node = bank
+        for key in bank_path:
+            if not isinstance(node, dict):
+                return None
+            node = node.get(key)
+        if not isinstance(node, dict):
+            return None
+        overfit = node.get("overfit")
+        return overfit.get("quadrant_health") if isinstance(overfit, dict) else None
+
     # 两棵 bank: 未过滤(现状) + 过滤(AI宏删线层) —— 前端「AI降亏过滤」开关切换读取
     bank_raw = _compute_bank(by_date_raw, close_map, trades_by_date_raw, grade_map, latest_signal,
-                             ts_map=ctx.ts_map)
+                             ts_map=ctx.ts_map, prev_health=_prev_quad(prev))
     if conn_ok:
         by_date_filt = filter_actual_by_date(by_date_raw, ctx, grade_map)
     else:
         by_date_filt = {}
     trades_by_date_filt = filter_trades_by_date(trades_by_date_raw, ctx, mode_filt=AFG_MODES)
     bank_filt = _compute_bank(by_date_filt, close_map, trades_by_date_filt, grade_map, latest_signal,
-                              ts_map=ctx.ts_map)
+                              ts_map=ctx.ts_map, prev_health=_prev_quad(prev, "filtered"))
 
     # MA3连3日 bank(2026-12-03 监控卡开关): 与 filtered 同构, 独立一份; 只剔成交 ma3=="hit"
     # (miss/na 保留, 与首页/lab post 口径逐字一致)。落 ext 文件(懒加载)而非主文件:
@@ -1996,7 +2052,7 @@ def build_output(rebuild=False, dry_run=False):
     ma3_status_index = build_ma3_status_index(trades_by_date_raw)
     by_date_ma3 = filter_actual_by_ma3(by_date_raw, ma3_status_index) if conn_ok else {}
     bank_ma3 = _compute_bank(by_date_ma3, close_map, trades_by_date_ma3, grade_map, latest_signal,
-                             ts_map=ctx.ts_map)
+                             ts_map=ctx.ts_map, prev_health=_prev_quad(prev_ext, "ma3"))
 
     # K 档(2026-08-16): K 档 × 降亏开关两开关独立(用户拍板修正) —— 前端:
     #   降亏开 + K 档 = filtered_by_k[k](降亏过滤人口 top-K); 降亏关 + K 档 = by_k[k](全信号人口 top-K)。
@@ -2010,13 +2066,13 @@ def build_output(rebuild=False, dry_run=False):
         by_date_raw_k = filter_by_date_by_kept(by_date_raw, kept_raw) if conn_ok else {}
         trades_raw_k = filter_trades_by_kept(trades_by_date_raw, kept_raw)
         by_k[str(k)] = _compute_bank(by_date_raw_k, close_map, trades_raw_k, grade_map, latest_signal,
-                                     ts_map=ctx.ts_map)
+                                     ts_map=ctx.ts_map, prev_health=_prev_quad(prev_ext, "by_k", str(k)))
         # 降亏过滤人口 top-K(降亏开): 由过滤后 by_date_filt 选 top-K
         kept_filt = build_topk_kept_map(by_date_filt, ctx, grade_map, k)
         by_date_filt_k = filter_by_date_by_kept(by_date_filt, kept_filt)
         trades_filt_k = filter_trades_by_kept(trades_by_date_filt, kept_filt)
         filtered_by_k[str(k)] = _compute_bank(by_date_filt_k, close_map, trades_filt_k, grade_map, latest_signal,
-                                              ts_map=ctx.ts_map)
+                                              ts_map=ctx.ts_map, prev_health=_prev_quad(prev_ext, "filtered_by_k", str(k)))
 
     # 预警主口径 = 未过滤的风险分(现状行为不变); filtered 仅作前端对比数据
     d1 = bank_raw["overfit"]["current"]["d1"]
@@ -2025,15 +2081,15 @@ def build_output(rebuild=False, dry_run=False):
     d4 = bank_raw["overfit"]["current"]["d4"]
     risk = bank_raw["overfit"]["current"]["risk_score"]
 
-    prev = load_prev_state()
+    # prev/prev_ext 已在象限滞回段加载(见 _prev_quad); 此处只派生历史序列。
     prev_scores = assessed_prev_scores(prev)
-    today = date_cls.today().strftime("%Y%m%d")
     alerts = evaluate_alerts(risk, prev_scores, d1, d2, d3, d4, latest_signal)
 
     # 构造输出
     out = {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-        "version": "v3",  # v3 (2026-12-04): D2 衰减公式修正为 (调参胜率-检验胜率)/调参胜率 + current.d2_detail 审计字段
+        "version": "v4",  # v4 (2026-12-18): overfit_high 告警分级(60~73 WARN / >=74 SEVERE, 触发仍>=60) + 象限小样本滞回(quadrant_health 新增 degraded_carry 键)
+        # v3 (2026-12-04): D2 衰减公式修正为 (调参胜率-检验胜率)/调参胜率 + current.d2_detail 审计字段
         "config": {
             "default_k": DEFAULT_K, "modes": AFG_MODES, "overfit_mode": OVERFIT_MODE,
             "windows": WINDOWS, "weights": {"d1": W_D1, "d2": W_D2, "d3": W_D3, "d4": W_D4},

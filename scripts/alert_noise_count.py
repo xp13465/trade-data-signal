@@ -488,8 +488,12 @@ BUSINESS_PREFIXES = (
 # These are model-risk notifications produced by overfit_monitor.ALERT_RULES,
 # not failures to run the monitor. Keep the historical alert-group ruler intact;
 # only the strict cross-channel operations account applies this narrow exclusion.
-OVERFIT_MODEL_KEYS = frozenset('overfit_' + name for name in (
-    'overfit_high', 'risk_climbing', 'quadrant_degrade', 'oos_fail', 'param_spike'))
+# overfit_overfit_high_severe (2026-12-18): overfit_high 告警分级后 SEVERE(>=74) 走独立 dedup 键
+# (升级不被 23h WARN 键吞掉), 业务人群识别须同步收录。
+OVERFIT_MODEL_KEYS = frozenset(
+    ['overfit_' + name for name in (
+        'overfit_high', 'risk_climbing', 'quadrant_degrade', 'oos_fail', 'param_spike')]
+    + ['overfit_overfit_high_severe'])
 
 
 def _overfit_model_notice(rec):
