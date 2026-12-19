@@ -4067,6 +4067,8 @@ def cmd_upload_data_large():
             "data-large", "upload-data-large", "data",
             "(signal_kelly_trades.json 主档/overfit_monitor*/大 range {id}-{all,5y,3y}.json "
             "为首页走势图/过拟合监控/模拟回测主档数据源)"))
+    # #397: 台账消费闭环补口(详见 _record_standalone_gate_closure docstring)
+    _record_standalone_gate_closure(uploaded_keys)
     # 清 CF 边缘缓存(同 cmd_upload_industry 模式):uploaded_keys 含 "data/" 前缀,
     # cache_prefix="/r2/" -> "/r2/data/{name}" 匹配 r2ProxyHandler cacheKey。
     # 不用 "/r2/data/" 否则双 data 致 purge 无效。
@@ -4302,6 +4304,10 @@ def cmd_upload_all_data(publication_lock_held=False):
             "all-data", "upload-all-data", "data",
             "(board_etf_map/daily_brief*/signal_stats/news_digest 等为首页 AI 建议/每日前瞻/"
             "信号统计/新闻看板数据源)"))
+    # #397: 台账消费闭环补口(详见 _record_standalone_gate_closure docstring)—— signal_stats/
+    # signal_freq 的正主上传=本通道(deploy all-data 段), 原先上传成功不写台账, per-key ts
+    # 停在历史 ⇒ 时窗门控误判「正主当日未跑」。实际上传成功即登记(幂等)。
+    _record_standalone_gate_closure(uploaded_keys)
     # 阶段2：上传成功后清 CF 边缘缓存（purge_cache 失败不中断; 只 purge 本次实际上传 key）
     purge_cache(uploaded_keys)
     result_path = os.environ.get("R2_EXPORT_CONTEXT_RESULT_PATH")
@@ -4662,6 +4668,27 @@ def _record_standalone_keys(keys) -> None:
                 fcntl.flock(_lf.fileno(), fcntl.LOCK_UN)
     except OSError as e:
         print(f"⚠ 独立链产物 key 登记失败(不影响上传): {e}", file=sys.stderr)
+
+
+# #397(2026-12-19) 台账消费闭环补口(调研报告 §五.风险2 推荐处置): 这两个 key 的
+# 「正主上传链」= deploy R2 段的 all-data/data-large 通道(runner 17:50 生成, deploy 上传),
+# 不经 upload-data-files / turnover / intraday 三个既有登记点 ⇒ 台账 per-key ts 停在历史,
+# verify-r2 时窗门控(_standalone_primary_uploaded_today)会把它们误判「正主当日未跑」压报。
+# 本通道族实际上传成功即登记(幂等, 一处收尾调用); 只收这两个 key, 其余 all-data 对象各有
+# 正主登记链, 不扩面。
+_STANDALONE_GATE_CLOSURE_KEYS = frozenset({"data/signal_stats.json", "data/signal_freq.json"})
+
+
+def _record_standalone_gate_closure(uploaded_keys) -> None:
+    """all-data / data-large 收尾: 实际上传成功的 signal_stats/signal_freq 补登记台账(#397)。
+
+    只登记本轮**实际上传成功**的 key(增量引擎返回值; 内容未变不上传也不登记 —— 该场景
+    R2 与本地一致无 mismatch, 门控无消费需求)。_record_standalone_keys 内部已有死键过滤/
+    flock+原子写/失败不阻断, 此处不另造兜底。
+    """
+    hits = [k for k in uploaded_keys if k in _STANDALONE_GATE_CLOSURE_KEYS]
+    if hits:
+        _record_standalone_keys(hits)
 
 
 # ---- 2026-10-11 告警降噪(②): verify-r2 独立链产物脱节「小规模偶发补传 ⇒ 仅日志」 ----
@@ -7345,6 +7372,74 @@ def _fund_nav_primary_ran_today() -> bool:
         return True
 
 
+# #397(2026-12-19): 独立链时窗门控升级阈值 —— 台账 per-key ts 距今超过该时长仍 mismatch
+# ⇒ 照报(防「链真死被门控静默」)。依据(12-18 调研报告 §四): 周末正常空窗最长 = 周五
+# 20:35 盘后轮 → 周一 09:25 首轮 ≈ 61h(OnCalendar 定义; 节假日本地生成端同样停更 ⇒
+# 本地==R2 不 mismatch, 不误触发), 72h = 61h + 11h 裕量; 低于 72h(如 48h)会把周末
+# 正常空窗误判成故障。intraday 僵死类故障会在第 3 天被此判据抓到。
+_STANDALONE_GATE_ESCALATION_HOURS = 72
+
+
+def _standalone_primary_uploaded_today(key, ledger, now=None) -> bool:
+    """#397(2026-12-19): 独立链产物 key 的正主上传链当日是否已成功上传(时窗门控, 方案 A')。
+
+    背景(12-18 调研报告): verify-r2 排在独立链正主上传之前跑(00:47/02:15 凌晨轮 vs 正主
+    08:00/18:10/20:35/22:55 等)时, 本地已被生成端重写而 R2 仍是前轮版 —— 时窗错位的结构性
+    滞后被算成「独立链产物脱节」, 12 月实发 4 条误报(2 直发 + 2 摘要)。门控只消灭该时窗噪声。
+
+    判据(可观测、可反查): 台账 per-key ts = `_record_standalone_keys` 每次成功上传刷新的
+    「最后成功上传时刻」, 实测与 16 条链排期逐条吻合(调研报告 §三) ⇒ ts 日期==今天 即
+    「正主当日已成功上传」。与 fund-nav 门控(_fund_nav_primary_ran_today)同款 fail-open
+    设计: 一切判定异常分支返回 True(照报), 宁多报不弄瞎真故障判别维度
+    (memory: alert-denoise-keep-fault-discriminator); 台账缺失/损坏另有
+    verify_r2_standalone_ledger_gap 告警兜底, 不静默。
+
+      ts 日期 == 今天        → True(正主当日已跑; 此后仍 mismatch = 真故障候选, 照计照报);
+      ts 距今 > 72h(阈值见上) → True(升级判据: 正主链≥72h 未成功上传, 照报防链真死被静默);
+      其余(ts 日期 < 今天)   → False(时窗错位: mismatch 只补传不计数不记名);
+      key 不在台账 / ts 缺失或不可解析 / ts 在未来(时钟回拨) → True(fail-open, stderr 留一行可反查)。
+
+    返修 F1(2026-12-19, reviewer FAIL 报告): 原实现无时区归一 —— 生产 _now() 返回
+    Asia/Shanghai 的 aware datetime, 而台账 ts 经 _parse_standalone_ts 恒 naive ⇒
+    `when > now` / `now - when` 直接 TypeError, 打瘫整轮 verify-r2(含自愈补传)。
+    修法 = 抄同文件 _standalone_entry_active 的既有归一写法(when/now 两侧对齐) +
+    整体 try/except→True 兜底(与 #394 前例同款 fail-open, 异常放行不阻断主流程)。
+    _parse_standalone_ts 的 epoch 分支(fromtimestamp)与 _legacy_ledger_ts 的
+    mtime→localtime 产物同为 naive, 由本函数的归一一并覆盖。
+    """
+    try:
+        ts = ledger.get(key)
+        if ts is None:
+            print(f"[verify-r2] {key}: 台账无该 key 上传时刻, fail-open 照报(#397)",
+                  file=sys.stderr, flush=True)
+            return True
+        when = _parse_standalone_ts(ts)
+        if when is None:
+            print(f"[verify-r2] {key}: 台账 ts 不可解析({ts!r}), fail-open 照报(#397)",
+                  file=sys.stderr, flush=True)
+            return True
+        now = now or _now()
+        # 时区归一(返修 F1, 与 _standalone_entry_active 同款): 台账 ts 恒 naive, 而
+        # _now() 生产态为 aware ⇒ 直接比较/相减会 TypeError, 统一按对侧时区解释。
+        if when.tzinfo is None and now.tzinfo is not None:
+            when = when.replace(tzinfo=now.tzinfo)
+        elif when.tzinfo is not None and now.tzinfo is None:
+            now = now.replace(tzinfo=when.tzinfo)
+        if when.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d") or when > now:
+            return True
+        age = now - when
+        if age >= datetime.timedelta(hours=_STANDALONE_GATE_ESCALATION_HOURS):
+            print(f"[verify-r2] {key}: 正主上传链已 {int(age.total_seconds() // 3600)}h 未成功上传"
+                  f"(≥{_STANDALONE_GATE_ESCALATION_HOURS}h 升级判据), 照报(#397)",
+                  file=sys.stderr, flush=True)
+            return True
+        return False
+    except Exception as exc:  # noqa: BLE001 - fail-open 兜底(#394 同款), 异常放行不吞真故障
+        print(f"[verify-r2] {key}: 时窗门控判定异常({exc!r}), fail-open 照报(#397 返修)",
+              file=sys.stderr, flush=True)
+        return True
+
+
 def cmd_verify_r2():
     """verify-r2 周期全量对账(层3 防漏传机检, 设计文档 §3.4)。
 
@@ -7370,6 +7465,7 @@ def cmd_verify_r2():
     repaired_names = []          # #188: 补传涉及的文件名清单(现只打计数→落文件名, 便于反查是谁)
     stale_standalone_names = []  # #188: 独立链产物中发现 R2 脱节的文件名(层4 外围告警用)
     stale_standalone_bytes = 0   # 2026-10-11 降噪②: 上述脱节文件合计字节(规模阈值判据用)
+    gated_standalone_names = []  # #397: 独立链时窗错位对象(正主当日未跑, 只补传不计数不记名)
     total_mismatch_found = 0  # export-guard L6: 对账发现的不一致/缺失 key 总数(跨通道累计)
     # #188 P2-1(2026-10-05): 读一次独立链产物台账(全通道同一份); 非 ok 状态收尾告警。
     # 2026-10-11 hotfix: full(周日)模式也读 —— full 下 to_check 已是全池, 台账不参与「扩覆盖面」,
@@ -7378,7 +7474,11 @@ def cmd_verify_r2():
     #   「平日退回旧行为」误导文案)。
     #   台账 missing/corrupt 的「平日覆盖退化」告警语义仅针对平日增量模式 → full 不置 ledger_state,
     #   避免周日误报(下方 ledger_state in (missing, corrupt) 分支)。
-    standalone_keys, _ledger_state = _load_standalone_keys(warn=not full)
+    # #397(2026-12-19): 改调 _load_standalone_ledger 拿 dict{key: ts} —— 时窗门控
+    # (_standalone_primary_uploaded_today)需要 per-key「最后成功上传时刻」; keys 集合语义
+    # 不变(台账全部 key, 不做过期过滤, 覆盖面只增不减)。
+    standalone_ledger, _ledger_state, _ledger_migrated = _load_standalone_ledger(warn=not full)
+    standalone_keys = set(standalone_ledger)
     ledger_state = None if full else _ledger_state
 
     for ch in _R2_CHANNELS:
@@ -7492,24 +7592,42 @@ def cmd_verify_r2():
                 if not ok:
                     mismatches.append(f)
         if mismatches:
+            mm_rels = sorted(str(f.relative_to(local_dir)) for f in mismatches)
+            # #397(2026-12-19) 方案 A': 独立链产物 per-key 时窗门控 —— 按台账 per-key ts 判
+            # 「正主上传链当日已成功上传」(判据详见 _standalone_primary_uploaded_today)。
+            # 未跑(ts 日期<今天)的 standalone mismatch = 时窗错位, 只补传: 不计入
+            # total_mismatch_found(即不计入 mass_mismatch 判据)、不记名 stale_standalone_names
+            # (「连续多轮」语义收窄为真故障, 时窗错位不攒轮次); 已跑仍 mismatch / ts>72h
+            # 升级 / 台账异常 fail-open ⇒ 照计照报, 真故障判别维度零收窄。
+            _std_set = {str(f.relative_to(local_dir)) for f in standalone_files}
+            _gate_gated = [n for n in mm_rels if n in _std_set
+                           and not _standalone_primary_uploaded_today(
+                               f"{r2_prefix}/{n}", standalone_ledger)]
+            _gated_set = set(_gate_gated)
             # #394 P2(2026-12-17): fund-nav 时窗错位门控 —— 正主上传链(18:00/21:39)当日
             # 未跑时, nav_bucket 本地已重写而 R2 仍旧版 = 结构性滞后非故障。自动补传照做
             # (漂移防护/自愈机制不变, R2 很快跟上), 但 mismatch 不计入 total_mismatch_found
             # (即不计入 mass_mismatch 告警判据)—— 只消灭时窗错位噪声; 正主当日已跑后仍
             # mismatch = 真故障, 走 else 照常计数照常告警。判定失败 fail-open(见函数 docstring)。
+            # (与 #397 独立链门控正交: fund-nav 前缀 nav_bucket/ 不在 data/ 台账 key 内。)
             if label == "fund-nav" and not _fund_nav_primary_ran_today():
                 print(f"[verify-r2] fund-nav: 正主上传链当日未跑(.r2_fund_nav_state.json "
                       f"updated_at 非今日), {len(mismatches)} 个时窗错位 mismatch 仅补传"
                       f"不计数(#394 P2)", flush=True)
             else:
-                total_mismatch_found += len(mismatches)
-            mm_rels = sorted(str(f.relative_to(local_dir)) for f in mismatches)
+                total_mismatch_found += len(mismatches) - len(_gate_gated)
             # #188(2026-10-05) 修法②: 落文件名(旧实现只打计数「发现 N 个」查不出是谁)
             print(f"[verify-r2] {label}: 发现 {len(mismatches)} 个不一致/缺失 key(共查 {ch_checked}), 自动补传: "
                   f"{_fmt_name_list(mm_rels)}")
+            if _gate_gated:
+                # #397 透明段(调研报告 §五.6): 让「为什么计数比发现数少」可反查, 不留口径疑惑
+                print(f"[verify-r2] {label}: 其中 {len(_gate_gated)} 个为独立链时窗错位"
+                      f"(正主当日未跑, 已补传不计数不记名): {_fmt_name_list(_gate_gated)}(#397)",
+                      flush=True)
+                gated_standalone_names.extend(f"{r2_prefix}/{n}" for n in _gate_gated)
             # #188: 独立链产物里出现脱节 → 记名, 收尾走层4 外围告警(与链路解耦, 防「告警与链路同亡」)
-            _std_set = {str(f.relative_to(local_dir)) for f in standalone_files}
-            stale_here = [n for n in mm_rels if n in _std_set]
+            # #397: 门控 False(时窗错位)的不记名; 补传 _upload_glob(下方)不动 —— 自愈链不变
+            stale_here = [n for n in mm_rels if n in _std_set and n not in _gated_set]
             if stale_here:
                 stale_standalone_names.extend(f"{r2_prefix}/{n}" for n in stale_here)
                 # 2026-10-11 降噪②: 累加脱节文件字节(规模阈值判据; stat 失败按 0 计不阻断)
@@ -7573,6 +7691,12 @@ def cmd_verify_r2():
     # 「某条排期上传链已连续失败/被截断, 靠我这次全池兜底才补上」。dedup 6h 防轰炸。
     if stale_standalone_names:
         # 2026-10-11 降噪②: 规模/轮次判据 —— 正常小规模偶发补传 ⇒ 仅日志; 超常/连续多轮 ⇒ 照常告警。
+        # #397 透明段(调研报告 §五.6): 告警正文注明本轮另有几个时窗错位对象被门控压掉,
+        # 防「为什么只剩 1 个也报警/不报警」的口径疑惑; 仅日志场景同样在 stderr 留一行可反查。
+        if gated_standalone_names:
+            print(f"[verify-r2] ℹ 另有 {len(gated_standalone_names)} 个独立链对象为时窗错位"
+                  f"(正主当日未跑, 已补传不计数不记名): {_fmt_name_list(gated_standalone_names)}"
+                  f"(#397)", file=sys.stderr, flush=True)
         _stale_now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         _stale_count = len(stale_standalone_names)
         _stale_consecutive = _compute_stale_consecutive_rounds(
@@ -7605,7 +7729,10 @@ def cmd_verify_r2():
                         f"连续第 {_stale_consecutive} 轮脱节; 触发判据={_reason}"
                         f"(阈值: 文件数≥{_STALE_ALERT_COUNT_THRESHOLD} 或 字节≥{_STALE_ALERT_BYTES_THRESHOLD} "
                         f"或 连续≥{_STALE_ALERT_CONSECUTIVE_THRESHOLD}轮)。"
-                        f"【注】正常小规模偶发补传已降级为仅日志, 本条出现即说明规模/轮次偏离常态。\n"
+                        + (f"另有 {len(gated_standalone_names)} 个独立链对象为时窗错位"
+                           f"(正主当日未跑, 已补传不计数不记名, #397): "
+                           f"{_fmt_name_list(gated_standalone_names)}。\n" if gated_standalone_names else "")
+                        + f"【注】正常小规模偶发补传已降级为仅日志, 本条出现即说明规模/轮次偏离常态。\n"
                         f"本条对象仅来自本轮实际对账清单，不能用固定示例池代替。\n"
                         f"上述补传成功数为本轮全通道合计，不表示这些对象的生成/上传源头已恢复。\n"
                         f"对象来源、生成版本与持续脱节原因待核；"

@@ -324,7 +324,7 @@ def test_verify_r2_repair_upload_uses_per_channel_gzip_flag(tmp_path, monkeypatc
 
     monkeypatch.setattr(ur, "s3_head", _fake_store_head(store))
     monkeypatch.setattr(ur, "_assert_no_double_upload", lambda d: True)
-    monkeypatch.setattr(ur, "_load_standalone_keys", lambda warn=True: ({}, "ok"))
+    monkeypatch.setattr(ur, "_load_standalone_ledger", lambda warn=True: ({}, "ok", False))  # #397: verify-r2 改读 ledger dict(空台账=门控 fail-open, 语义同旧桩)
     monkeypatch.setattr(ur, "_upload_glob", _fake_upload)
     ur.cmd_verify_r2()
     by_prefix = {c["prefix"]: c for c in calls}
@@ -345,7 +345,7 @@ def test_verify_r2_gzip_channel_compressed_md5_plain_channel_plaintext(tmp_path,
     repairs = []
     monkeypatch.setattr(ur, "s3_head", _fake_store_head(store))
     monkeypatch.setattr(ur, "_assert_no_double_upload", lambda d: True)
-    monkeypatch.setattr(ur, "_load_standalone_keys", lambda warn=True: ({}, "ok"))
+    monkeypatch.setattr(ur, "_load_standalone_ledger", lambda warn=True: ({}, "ok", False))  # #397: verify-r2 改读 ledger dict(空台账=门控 fail-open, 语义同旧桩)
     monkeypatch.setattr(ur, "_upload_glob",
                         lambda *a, **k: (repairs.append(k.get("only_files")), (0, 0, [], []))[1])
     ur.cmd_verify_r2()
@@ -369,7 +369,7 @@ def test_verify_r2_global_switch_would_misjudge_plaintext_channel(tmp_path, monk
     repairs = []
     monkeypatch.setattr(ur, "s3_head", _fake_store_head(store))
     monkeypatch.setattr(ur, "_assert_no_double_upload", lambda d: True)
-    monkeypatch.setattr(ur, "_load_standalone_keys", lambda warn=True: ({}, "ok"))
+    monkeypatch.setattr(ur, "_load_standalone_ledger", lambda warn=True: ({}, "ok", False))  # #397: verify-r2 改读 ledger dict(空台账=门控 fail-open, 语义同旧桩)
     monkeypatch.setattr(ur, "_upload_glob",
                         lambda *a, **k: (repairs.append(k.get("only_files")), (0, 0, [], []))[1])
     monkeypatch.setattr(ur, "_channel_gzip_enabled", lambda label: True)   # 错误: 全局 gzip

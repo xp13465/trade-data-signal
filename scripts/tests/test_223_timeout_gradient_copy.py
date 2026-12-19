@@ -87,6 +87,8 @@ def _render_alert_bodies():
            # 2026-10-11 降噪②: 脱节告警正文新增规模/判据字段(本渲染 env 补上)
            "_stale_count": 4, "stale_standalone_bytes": 4096, "_stale_consecutive": 16,
            "_reason": "连续多轮脱节",
+           # #397(2026-12-19): 脱节告警正文新增「时窗错位透明段」(gated 非空才拼, 此处给空集)
+           "gated_standalone_names": [],
            "_STALE_ALERT_COUNT_THRESHOLD": 3, "_STALE_ALERT_BYTES_THRESHOLD": 1048576,
            "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 3}
     out = {}

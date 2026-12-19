@@ -488,7 +488,9 @@ def test_verify_repair_uses_same_protected_write(client, monkeypatch):
     f.put('public', KEY, b'old'); f.fail_backup = True
     monkeypatch.setattr(m, '_R2_CHANNELS', [{'label': 'fixture', 'local_dir': lambda: p.parent,
         'patterns': ['*.json'], 'r2_prefix': 'data', 'state_name': None}])
-    monkeypatch.setattr(m, '_load_standalone_keys', lambda **kw: ({KEY}, 'ok'))
+    # #397(2026-12-19): verify-r2 改调 _load_standalone_ledger(dict 形态); ts=None ⇒ 门控
+    # fail-open 照报 = 旧桩语义(记名/计数)不变。
+    monkeypatch.setattr(m, '_load_standalone_ledger', lambda **kw: ({KEY: None}, 'ok', False))
     with pytest.raises(SystemExit): m.cmd_verify_r2()
     assert f.objects['public', KEY][0] == b'old'
 

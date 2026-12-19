@@ -170,15 +170,24 @@ class Upload:
             "sys": fake_sys, "Path": Path, "os": os, "ROOT": Path("/home/fixture/trade"),
             "REPO_EXPLICIT": True, "BUCKET": "invalid-fixture", "PUBLIC": "https://invalid.example",
             "STATIC_DIR": self.local.parent, "hashlib": hashlib, "json": json,
-            "datetime": types.SimpleNamespace(date=types.SimpleNamespace(today=lambda: day), datetime=Clock),
+            "datetime": types.SimpleNamespace(date=types.SimpleNamespace(today=lambda: day), datetime=Clock,
+                                               timedelta=dt.timedelta),
             "_MULTIPART_THRESHOLD": 100 * 1024 * 1024,
             "_R2_CHANNELS": [{"label": "fixture", "local_dir": lambda: self.local,
                               "patterns": ["*.json"], "r2_prefix": "fixture", "state_name": None}],
             "_LEDGER_MISSING": "missing", "_LEDGER_CORRUPT": "corrupt",
             "_STALE_ALERT_COUNT_THRESHOLD": 1, "_STALE_ALERT_BYTES_THRESHOLD": 999999,
             "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 2, "_assert_no_double_upload": lambda p: True,
-            "_load_standalone_keys": lambda **kw: (set(self.remote) if kind == "stale" else set(),
-                                                   "missing" if kind == "ledger" else "ok"),
+            # #397(2026-12-19): verify-r2 改调 _load_standalone_ledger(拿 per-key ts 做时窗门控)。
+            # 桩值 ts=None ⇒ 门控 fail-open 照报 = 旧桩(纯 keys 集合)语义不变。
+            # #397 返修 F1(2026-12-19): kind="gated" = 真实 ts 场景(ts=冻结场景前一天,
+            # 24h<72h)—— 旧桩全用 ts=None/空台账短路, 零覆盖「生产 aware now + 真实 ts」
+            # 组合(沙箱 Clock.now(tz) 恒返回 aware), 补上后由 test_standalone_gate_real_ts_no_typeerror
+            # 证明门控归一后正常判定而非 TypeError(见 #397 返修报告)。
+            "_load_standalone_ledger": lambda **kw: (
+                ({k: "2024-01-03 23:35:00" for k in self.remote} if kind == "gated"
+                 else {k: None for k in (self.remote if kind == "stale" else [])}),
+                "missing" if kind == "ledger" else "ok", False),
             "_compute_stale_consecutive_rounds": lambda *a: 1,
             "_reset_stale_state_if_clean": lambda: None,
             "_standalone_keys_path": lambda: sb.tmp / "ledger.json",
@@ -186,10 +195,14 @@ class Upload:
             "s3_head": self.head, "s3_request": self.put,
         }
         tree, path = source("upload_r2.py")
-        constants(tree, {"_A_CLASS", "_TRADE_FALLBACK_OK", "_PRIVATE_ONLY_CMDS", "_READ_ONLY_CMDS"}, ns)
+        constants(tree, {"_A_CLASS", "_TRADE_FALLBACK_OK", "_PRIVATE_ONLY_CMDS", "_READ_ONLY_CMDS",
+                         "_STANDALONE_GATE_ESCALATION_HOURS", "_NOW_OVERRIDE_ENV",
+                         "_STANDALONE_TS_FMT"}, ns)
         load(tree, path, {"_is_production_writer", "_is_public_bucket_write", "guard_repo_default",
                           "_verify_r2_notification_handled", "cmd_verify_r2", "_upload_glob",
                           "_file_md5", "_channel_files", "_uniform_sample", "_fmt_name_list",
+                          # #397: cmd_verify_r2 的时窗门控(生产同源实现, 沙箱必须一并载入)
+                          "_standalone_primary_uploaded_today", "_parse_standalone_ts", "_now",
                           # 2026-12-04 gzip 推广批1: cmd_verify_r2 经此 helper 判定通道存储编码
                           # (生产同源调用), 沙箱必须一并载入真实实现, 否则 NameError。
                           "_tradesim_gzip_enabled", "_channel_gzip_enabled"}, ns)
@@ -331,6 +344,22 @@ def test_cloud_automatic_repair(sandbox, sunday, kind, count):
     f.verify()
     assert len(f.puts) == count
     assert all(f.remote["fixture/" + p.name] == p.read_bytes() for p in f.local.glob("*.json"))
+
+
+def test_standalone_gate_real_ts_no_typeerror(sandbox, capsys):
+    """#397 返修 F1(2026-12-19): 真实 ts + 生产形态 aware now, 门控不得 TypeError。
+
+    场景 = 沙箱 Clock.now(tz) 返回的 **aware** datetime(生产 _now() 同形态), 台账 ts =
+    冻结场景前一天(24h < 72h)的真实值。门控应压掉该 mismatch(不计数不告警), 但自动
+    补传照做(自愈链不变)—— 原实现此处直接 TypeError 打瘫整轮 verify-r2(reviewer FAIL)。
+    """
+    f = Upload(sandbox, "gated")
+    f.verify()
+    assert len(f.puts) == 1, "时窗错位(ts<今天, <72h)也必须照常自动补传"
+    assert f.sends == [], "时窗错位 mismatch 被门控压掉, 不得发任何告警"
+    out = capsys.readouterr().out
+    assert "独立链时窗错位" in out and "(#397)" in out, "透明日志必须出现"
+    assert "大量不一致" not in out, "计数被压掉 ⇒ 不得触发大量不一致告警打印"
 
 
 def test_cloud_upload_failure_is_not_success(sandbox):
