@@ -200,6 +200,16 @@ def _sw_trend_fetch(sw_id, date):
              _tof(last.get("markup")), _tof(last.get("bargainsum")))]
 
 
+# #401(2026-12-19, intraday 23h 挂死根因修复): 概念快照外呼超时阈值。
+# akshare 内部 requests.get 无 timeout(stock_board_concept_ths.py:108), 对端假死时
+# requests/urllib3 默认 read timeout=None = 永久阻塞; socket.setdefaulttimeout 对
+# requests 无效(urllib3 Timeout 对象, 见 intraday_snapshot._safe_call_em 注释)。
+# 故照抄同款 daemon 线程 + join 先例(intraday_snapshot.py:1655-1671 / fetchers.
+# py:69 _safe_call_guarded), 单次调用 15s 放行: 2026-12-17 14:15 轮同花顺假死,
+# 该无兜底调用把整条 intraday 链挂死 23h(日志止于 39/39 进度条)。
+_THS_SNAPSHOT_TIMEOUT = 15.0
+
+
 def _ths_concept_info_fetch(thsc_id, concept_name, date):
     """同花顺概念板块当日快照合成 OHLC 补采。
 
@@ -211,14 +221,38 @@ def _ths_concept_info_fetch(thsc_id, concept_name, date):
           close=昨收×(1+板块涨幅/100) pct=板块涨幅
           amount=成交额(亿)×1e8(转元,对齐 _collect_ths_concept 历史序列入库单位)
 
+    #401: ak.stock_board_concept_info_ths 内部(概念名映射+快照两步)全是无 timeout
+    requests, 用 daemon 线程 + join(_THS_SNAPSHOT_TIMEOUT) 整体兜底——挂死时单概念
+    最多等 15s 即放弃(返回 [] 走既有失败分支), 不再拖死整条采集链。单次不重试
+    (与改前语义一致: 失败仅 log_collect warn, 由调用方 fail 计数/下次任务再补)。
+    守卫放在本函数 = 两个调用方(intraday fetch_concept_realtime / backfill 概念补采)
+    共用同一根因点, 不在各自调用处打补丁。
+
     返回 [(date, thsc_id, open, high, low, close, pct, amount)] 或 []。
     """
-    import akshare as ak
-    try:
-        df = ak.stock_board_concept_info_ths(symbol=concept_name)
-    except Exception as e:  # noqa: BLE001
-        log_collect(date, thsc_id, "warn", f"概念快照获取异常: {e}")
+    import threading
+    box = {}
+
+    def _fetch():
+        try:
+            import akshare as ak
+            box["res"] = ak.stock_board_concept_info_ths(symbol=concept_name)
+        except Exception as e:  # noqa: BLE001
+            box["res"] = e
+
+    _t = threading.Thread(target=_fetch, daemon=True)
+    _t.start()
+    _t.join(_THS_SNAPSHOT_TIMEOUT)
+    if _t.is_alive():
+        # 源假死: 主流程放弃等待(后台 daemon 线程进程结束自动回收), 走既有失败分支。
+        log_collect(date, thsc_id, "warn",
+                    f"概念快照获取超时>{_THS_SNAPSHOT_TIMEOUT}s(源假死, 放弃等待)")
         return []
+    res = box.get("res")
+    if isinstance(res, Exception):
+        log_collect(date, thsc_id, "warn", f"概念快照获取异常: {res}")
+        return []
+    df = res
     if df is None or len(df) == 0:
         return []
     # 快照为 项目/值 两列，转 dict 便于按项目名取值

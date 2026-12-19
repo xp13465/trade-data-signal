@@ -15,6 +15,16 @@ Environment=TRADE_DIR=/home/ubuntu/code/trade-data-signal
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/ab_direction_anchor.out.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/ab_direction_anchor.err.log
+@@@FILE:trade-ab-direction-anchor.timer
+[Unit]
+Description=Trade ab-direction-anchor daily 21:15 (源 com.trade.ab-direction-anchor)
+
+[Timer]
+OnCalendar=*-*-* 21:15:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-alert-weekly-review.service
 [Unit]
 Description=Trade alert-weekly-review (#264 告警周度 review:top-talkers+四元组扫描)
@@ -32,6 +42,16 @@ EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/alert-weekly-review-launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/alert-weekly-review-launchd.err
+@@@FILE:trade-alert-weekly-review.timer
+[Unit]
+Description=Trade alert-weekly-review weekly Mon 08:20 (#264 告警周度 review)
+
+[Timer]
+OnCalendar=Mon *-*-* 08:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-backfill-evening.service
 [Unit]
 Description=Trade backfill-evening (源 com.trade.backfill-evening)
@@ -46,9 +66,21 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/backfill_metrics.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=5400
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/backfill_evening_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/backfill_evening_launchd.err
+@@@FILE:trade-backfill-evening.timer
+[Unit]
+Description=Trade backfill-evening 3 points (源 com.trade.backfill-evening)
+
+[Timer]
+OnCalendar=*-*-* 16:35:00
+OnCalendar=*-*-* 21:00:00
+OnCalendar=*-*-* 02:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-backup-db.service
 [Unit]
 Description=Trade backup_db (sqlite .backup 热备 + 推 R2 signal-backup + verify)
@@ -65,6 +97,16 @@ ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/backup_db.sh
 Environment=RETAIN_DAYS=7
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 TimeoutStartSec=12600
+@@@FILE:trade-backup-db.timer
+[Unit]
+Description=Trade backup_db daily 21:00 (从 update_all.sh 内嵌拆出)
+
+[Timer]
+OnCalendar=*-*-* 21:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-brief-push.service
 [Unit]
 Description=Trade brief-push (源 com.trade.brief-push)
@@ -82,6 +124,16 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/brief_push_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/brief_push_launchd.err
+@@@FILE:trade-brief-push.timer
+[Unit]
+Description=Trade brief-push daily 20:45 (源 com.trade.brief-push)
+
+[Timer]
+OnCalendar=*-*-* 20:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-check-data-gap.service
 [Unit]
 Description=Trade check-data-gap (源 com.trade.check-data-gap)
@@ -99,6 +151,16 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/check_data_gap_launchd.out
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/check_data_gap_launchd.err
+@@@FILE:trade-check-data-gap.timer
+[Unit]
+Description=Trade check-data-gap Mon..Fri 22:35 (源 com.trade.check-data-gap)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 22:35:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-check-monitor-heartbeat.service
 [Unit]
 Description=Trade check-monitor-heartbeat (P0-1 schedule-monitor 心跳消费方)
@@ -117,6 +179,16 @@ EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/check_monitor_heartbeat_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/check_monitor_heartbeat_launchd.err
+@@@FILE:trade-check-monitor-heartbeat.timer
+[Unit]
+Description=Trade check-monitor-heartbeat every 15min :11/:26/:41/:56 (P0-1 心跳消费方)
+
+[Timer]
+OnCalendar=*-*-* *:11,26,41,56:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-cloud-unit-patrol.service
 [Unit]
 Description=Trade cloud-unit-patrol (#191 云上 unit 直连 vs 仓库快照漂移巡检)
@@ -134,6 +206,16 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
 # 外层 600 > 内层(读 ~80 个小 unit 文件 + python 比对,秒级;外层即唯一看门狗,留梯度)
 TimeoutStartSec=600
+@@@FILE:trade-cloud-unit-patrol.timer
+[Unit]
+Description=Trade cloud-unit-patrol daily 08:27 (#191 云上 unit 直连巡检)
+
+[Timer]
+OnCalendar=*-*-* 08:27:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-daily-brief.service
 [Unit]
 Description=Trade daily-brief --multi (源 com.trade.daily-brief)
@@ -151,6 +233,16 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 TimeoutStartSec=1740
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/daily_brief_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/daily_brief_launchd.err
+@@@FILE:trade-daily-brief.timer
+[Unit]
+Description=Trade daily-brief daily 20:40 (源 com.trade.daily-brief)
+
+[Timer]
+OnCalendar=*-*-* 20:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-daily-summary-supplement.service
 [Unit]
 Description=Trade daily-summary-supplement (源 com.trade.daily-summary-supplement)
@@ -168,6 +260,16 @@ TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/daily_summary_supplement_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/daily_summary_supplement_launchd.err
 Environment=FX_ACTIVATION_ENABLED=1
+@@@FILE:trade-daily-summary-supplement.timer
+[Unit]
+Description=Trade daily-summary-supplement daily 20:25 (源 com.trade.daily-summary-supplement)
+
+[Timer]
+OnCalendar=*-*-* 20:25:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-etf-national-team.service
 [Unit]
 Description=Trade etf-national-team (源 com.trade.etf-national-team)
@@ -185,6 +287,17 @@ EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=0
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/etf_national_team_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/etf_national_team_launchd.err
+@@@FILE:trade-etf-national-team.timer
+[Unit]
+Description=Trade etf-national-team 2 points (源 com.trade.etf-national-team)
+
+[Timer]
+OnCalendar=*-*-* 20:07:00
+OnCalendar=*-*-* 21:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-etf-track-index.service
 [Unit]
 Description=Trade etf-track-index (源 com.trade.etf-track-index)
@@ -202,6 +315,51 @@ EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/etf-track-index-launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/etf-track-index-launchd.err
+@@@FILE:trade-etf-track-index.timer
+[Unit]
+Description=Trade etf-track-index weekly Sun 03:30 (源 com.trade.etf-track-index)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-exec-timer-watch.service
+[Unit]
+Description=Executor 7 timer silent-stop watchdog
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+# D10: 必须与 AUTO_EXEC 同批置 1。若装 timer 时这里仍为 0, 脚本走 dry 分支: 发现异常会 exit 1,
+# 被 check_failed_units 当「单元失败」再报一次(且拿不到本脚本正文)——装 timer 与开 AUTO_EXEC 同批。
+Environment=EXEC_ALERTS_ENABLED=1
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_exec_timers_fresh.py --notify
+# D12 最坏路径: 7 条都异常最多 7 次告警 + 同日可能还有 7 次恢复 = 14 次发送; 单次 notify 超时 30s
+# ⇒ 14×30=420s, 加 7×systemctl 10s=70s, 约 490s < 外层 600s(留 110s 梯度)。改内层超时必须同步改外层。
+TimeoutStartSec=600
+@@@FILE:trade-exec-timer-watch.timer
+[Unit]
+Description=09:58/15:15/23:15 executor timer freshness watchdog
+
+[Timer]
+Unit=trade-exec-timer-watch.service
+OnCalendar=Mon..Fri 09:58 Asia/Shanghai
+OnCalendar=Mon..Fri 15:15 Asia/Shanghai
+OnCalendar=Mon..Fri 23:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-fapi-daily.service
 [Unit]
 Description=Trade fapi-daily (源 com.trade.fapi-daily)
@@ -222,6 +380,16 @@ MemoryMax=2G
 MemorySwapMax=512M
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/fapi_daily_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/fapi_daily_launchd.err
+@@@FILE:trade-fapi-daily.timer
+[Unit]
+Description=Trade fapi-daily daily 18:10 (源 com.trade.fapi-daily)
+
+[Timer]
+OnCalendar=*-*-* 18:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-fetch-news.service
 [Unit]
 Description=Trade fetch-news (源 com.trade.fetch-news)
@@ -238,6 +406,16 @@ ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-
 TimeoutStartSec=1080
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/fetch_news_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/fetch_news_launchd.err
+@@@FILE:trade-fetch-news.timer
+[Unit]
+Description=Trade fetch-news hourly :01/:45 (源 com.trade.fetch-news)
+
+[Timer]
+OnCalendar=*-*-* *:01,45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-fof-nav-backfill.service
 [Unit]
 Description=Trade FOF/QDII net-value backfill (#333, soft stop 21:35)
@@ -252,6 +430,16 @@ Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=OPS_DELIVERY_EVIDENCE_ENABLED=1
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/run_fof_nav_backfill.sh
 TimeoutStartSec=900
+@@@FILE:trade-fof-nav-backfill.timer
+[Unit]
+Description=Trade FOF/QDII nav backfill daily 21:22 (soft stop 21:35)
+
+[Timer]
+OnCalendar=*-*-* 21:22:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-fof-nav-collect.service
 [Unit]
 Description=Trade FOF/QDII net-value collector (#333 batch1, 源 com.trade.fof-nav-collect)
@@ -266,6 +454,16 @@ Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=OPS_DELIVERY_EVIDENCE_ENABLED=1
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/run_fof_nav_collect.sh
 TimeoutStartSec=600
+@@@FILE:trade-fof-nav-collect.timer
+[Unit]
+Description=Trade FOF/QDII nav collect daily 21:10
+
+[Timer]
+OnCalendar=*-*-* 21:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-freeze-orphan-cleanup.service
 [Unit]
 Description=Trade freeze-orphan-cleanup daily 21:50 dry-run (源 #124)
@@ -282,6 +480,16 @@ Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 TimeoutStartSec=600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/freeze_cleanup_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/freeze_cleanup_launchd.err
+@@@FILE:trade-freeze-orphan-cleanup.timer
+[Unit]
+Description=Trade freeze-orphan-cleanup daily 21:50 dry-run (源 #124)
+
+[Timer]
+OnCalendar=*-*-* 21:50:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-futures-backfill.service
 [Unit]
 Description=Trade futures-backfill (源 com.trade.futures-backfill)
@@ -296,9 +504,20 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/futures_backfill.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/futures_backfill_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/futures_backfill_launchd.err
+@@@FILE:trade-futures-backfill.timer
+[Unit]
+Description=Trade futures-backfill 2 points (源 com.trade.futures-backfill)
+
+[Timer]
+OnCalendar=*-*-* 19:45:00
+OnCalendar=*-*-* 21:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-gold-night.service
 [Unit]
 Description=Trade gold-night (源 com.trade.gold-night)
@@ -316,6 +535,16 @@ EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=2700
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/gold_night_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/gold_night_launchd.err
+@@@FILE:trade-gold-night.timer
+[Unit]
+Description=Trade gold-night daily 02:40 (源 com.trade.gold-night)
+
+[Timer]
+OnCalendar=*-*-* 02:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-intraday-snapshot.service
 [Unit]
 Description=Trade intraday-snapshot (源 com.trade.intraday-snapshot)
@@ -330,668 +559,9 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/intraday_snapshot.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/intraday_snapshot_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/intraday_snapshot_launchd.err
-@@@FILE:trade-kelly-intraday-rerun.service
-[Unit]
-Description=Trade kelly-intraday-rerun (源 com.trade.kelly-intraday-rerun)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/kelly_intraday_rerun.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-SuccessExitStatus=5
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/kelly_intraday_rerun_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/kelly_intraday_rerun_launchd.err
-@@@FILE:trade-lab-auto.service
-[Unit]
-Description=Trade lab-auto (源 com.trade.lab-auto)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/update_lab.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/update_lab_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/update_lab_launchd.err
-@@@FILE:trade-lhb-backfill.service
-[Unit]
-Description=Trade lhb-backfill (源 com.trade.lhb-backfill)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/lhb_backfill.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/lhb_backfill_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/lhb_backfill_launchd.err
-@@@FILE:trade-lof-track-index.service
-[Unit]
-Description=Trade lof-track-index (源 com.trade.lof-track-index)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/fetch_lof_track_index.py
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=360
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/lof-track-index-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/lof-track-index-launchd.err
-@@@FILE:trade-nextday-gap-check.service
-[Unit]
-Description=Trade nextday-gap-check (源 com.trade.nextday-gap-check)
-
-[Service]
-User=ubuntu
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/nextday_gap_check.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-TimeoutStartSec=1800
-@@@FILE:trade-nextday-plan.service
-[Unit]
-Description=Trade nextday-plan (源 com.trade.nextday-plan)
-
-[Service]
-User=ubuntu
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/nextday_plan.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-TimeoutStartSec=600
-@@@FILE:trade-overfit-monitor.service
-[Unit]
-Description=Trade overfit-monitor (源 com.trade.overfit-monitor)
-
-[Service]
-User=ubuntu
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/overfit_monitor.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-TimeoutStartSec=1920
-@@@FILE:trade-pf-score-daily.service
-[Unit]
-Description=Trade pf-score-daily (源 com.trade.pf-score-daily)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/pf_score_daily.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/pf-score-daily-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/pf-score-daily-launchd.log
-@@@FILE:trade-pf-score-weekly.service
-[Unit]
-Description=Trade pf-score-weekly (源 com.trade.pf-score-weekly)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/pf_score_weekly.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=4140
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/pf-score-weekly-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/pf-score-weekly-launchd.log
-@@@FILE:trade-pf-stage0-manager.service
-[Unit]
-Description=Trade pf-stage0-manager (源 com.trade.pf-stage0-manager)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_manager.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-manager-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-manager-launchd.log
-@@@FILE:trade-pf-stage0-nav.service
-[Unit]
-Description=Trade pf-stage0-nav (源 com.trade.pf-stage0-nav)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_nav.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-nav-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-nav-launchd.log
-@@@FILE:trade-pf-stage0-overview.service
-[Unit]
-Description=Trade pf-stage0-overview (源 com.trade.pf-stage0-overview)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_overview.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=26820
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-overview-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-overview-launchd.log
-@@@FILE:trade-pf-stage0-risk.service
-[Unit]
-Description=Trade pf-stage0-risk (源 com.trade.pf-stage0-risk)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_risk.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-risk-launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-risk-launchd.log
-@@@FILE:trade-public-fund-daily.service
-[Unit]
-Description=Trade public-fund-daily (源 com.trade.public-fund-daily)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-Environment=OPS_DELIVERY_EVIDENCE_ENABLED=1
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_daily.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=2100
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_launchd.err
-@@@FILE:trade-public-fund-estimation.service
-[Unit]
-Description=Trade public-fund-estimation (源 com.trade.public-fund-estimation)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_estimation.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.err
-@@@FILE:trade-public-fund-full.service
-[Unit]
-Description=Trade public-fund-full (源 com.trade.public-fund-full)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_full.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_full_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_full_launchd.err
-@@@FILE:trade-public-fund-quarterly.service
-[Unit]
-Description=Trade public-fund-quarterly (源 com.trade.public-fund-quarterly)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_quarterly.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_quarterly_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_quarterly_launchd.err
-@@@FILE:trade-r2-consistency.service
-[Unit]
-Description=Trade r2-consistency (#160 §22 三站一致性巡检)
-ConditionPathExists=/home/ubuntu/code/trade-data/scripts/check_r2_consistency.sh
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/check_r2_consistency.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=1800
-@@@FILE:trade-rzhb-backfill.service
-[Unit]
-Description=Trade rzhb-backfill (源 com.trade.rzhb-backfill)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/rzhb_backfill.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/rzhb_backfill_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/rzhb_backfill_launchd.err
-@@@FILE:trade-s06-snapshot.service
-[Unit]
-Description=Trade s06-snapshot (源 com.trade.s06-snapshot)
-
-[Service]
-User=ubuntu
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/s06_snapshot.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-TimeoutStartSec=7020
-@@@FILE:trade-schedule-monitor.service
-[Unit]
-Description=Trade schedule-monitor (源 com.trade.schedule-monitor)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/schedule_monitor.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-LoadCredential=ops_ingest_token:/etc/trade-ops-monitor/ingest.token
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/schedule_monitor_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/schedule_monitor_launchd.err
-@@@FILE:trade-self-heal.service
-[Unit]
-Description=Trade self-heal (源 com.trade.self-heal)
-
-[Service]
-User=ubuntu
-Type=oneshot
-KillMode=process
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/self_heal.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/self_heal_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/self_heal_launchd.err
-@@@FILE:trade-sim-trade@.service
-[Unit]
-Description=Sim trade ledger stage %i (A mode signal-triggered paper trading)
-Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/home/ubuntu/code/trade-data-signal
-Environment=SIM_TRADE_ENABLED=1
-Environment=TZ=Asia/Shanghai
-Environment=PYTHONUNBUFFERED=1
-# 业务日期统一取当天(北京时间)。非交易日执行 = 空跑: 无待定格信号 / 无到期持仓, 不写任何行。
-# 生产开关 SIM_TRADE_ENABLED=1 必须显式给, 缺省等于关闭写库。
-ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data-signal/.venv/bin/python /home/ubuntu/code/trade-data-signal/scripts/sim_trade_trigger.py --stage %i --date $(date +%%Y%%m%%d) --db /home/ubuntu/code/trade-data/data/sim_trade.db --data-dir /home/ubuntu/code/trade-data/static-site/data --etf-db /home/ubuntu/code/trade-data/data/etf_national_team.db --trade-dates /home/ubuntu/code/trade-data/data/trade_dates.txt --log-dir /home/ubuntu/code/trade-data/data/logs'
-TimeoutStartSec=600
-Nice=10
-Restart=no
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/sim_trade_systemd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/sim_trade_systemd.log
-@@@FILE:trade-simtrade-export.service
-[Unit]
-Description=Sim trade ledger: export simtrade.json + publish to R2 data/ (22:55)
-Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
-After=network-online.target trade-sim-trade@settle.service
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-User=ubuntu
-Group=ubuntu
-WorkingDirectory=/home/ubuntu/code/trade-data-signal
-Environment=TZ=Asia/Shanghai
-Environment=PYTHONUNBUFFERED=1
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=CODE=/home/ubuntu/code/trade-data-signal
-# 只导出 simtrade.json 一个文件并走 upload-data-files(data/ 前缀), 不跑全量 export/deploy, 不推 main。
-ExecStart=/bin/bash /home/ubuntu/code/trade-data-signal/scripts/simtrade_export_publish.sh
-TimeoutStartSec=300
-Nice=10
-Restart=no
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/simtrade_export.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/simtrade_export.log
-@@@FILE:trade-turnover-backfill.service
-[Unit]
-Description=Trade turnover-backfill (源 com.trade.turnover-backfill)
-
-[Service]
-User=ubuntu
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/turnover_backfill.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-TimeoutStartSec=0
-@@@FILE:trade-update-all.service
-[Unit]
-Description=Trade update-all (源 com.trade.update-all)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/update_all.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/update_all_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/update_all_launchd.err
-@@@FILE:trade-us-stock-morning.service
-[Unit]
-Description=Trade us-stock-morning (源 com.trade.us-stock-morning)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/us_stock_morning.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/us_stock_morning_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/us_stock_morning_launchd.err
-@@@FILE:trade-ab-direction-anchor.timer
-[Unit]
-Description=Trade ab-direction-anchor daily 21:15 (源 com.trade.ab-direction-anchor)
-
-[Timer]
-OnCalendar=*-*-* 21:15:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-alert-weekly-review.timer
-[Unit]
-Description=Trade alert-weekly-review weekly Mon 08:20 (#264 告警周度 review)
-
-[Timer]
-OnCalendar=Mon *-*-* 08:20:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-backfill-evening.timer
-[Unit]
-Description=Trade backfill-evening 3 points (源 com.trade.backfill-evening)
-
-[Timer]
-OnCalendar=*-*-* 16:35:00
-OnCalendar=*-*-* 21:00:00
-OnCalendar=*-*-* 02:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-backup-db.timer
-[Unit]
-Description=Trade backup_db daily 21:00 (从 update_all.sh 内嵌拆出)
-
-[Timer]
-OnCalendar=*-*-* 21:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-brief-push.timer
-[Unit]
-Description=Trade brief-push daily 20:45 (源 com.trade.brief-push)
-
-[Timer]
-OnCalendar=*-*-* 20:45:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-check-data-gap.timer
-[Unit]
-Description=Trade check-data-gap Mon..Fri 22:35 (源 com.trade.check-data-gap)
-
-[Timer]
-OnCalendar=Mon..Fri *-*-* 22:35:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-check-monitor-heartbeat.timer
-[Unit]
-Description=Trade check-monitor-heartbeat every 15min :11/:26/:41/:56 (P0-1 心跳消费方)
-
-[Timer]
-OnCalendar=*-*-* *:11,26,41,56:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-cloud-unit-patrol.timer
-[Unit]
-Description=Trade cloud-unit-patrol daily 08:27 (#191 云上 unit 直连巡检)
-
-[Timer]
-OnCalendar=*-*-* 08:27:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-daily-brief.timer
-[Unit]
-Description=Trade daily-brief daily 20:40 (源 com.trade.daily-brief)
-
-[Timer]
-OnCalendar=*-*-* 20:40:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-daily-summary-supplement.timer
-[Unit]
-Description=Trade daily-summary-supplement daily 20:25 (源 com.trade.daily-summary-supplement)
-
-[Timer]
-OnCalendar=*-*-* 20:25:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-etf-national-team.timer
-[Unit]
-Description=Trade etf-national-team 2 points (源 com.trade.etf-national-team)
-
-[Timer]
-OnCalendar=*-*-* 20:07:00
-OnCalendar=*-*-* 21:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-etf-track-index.timer
-[Unit]
-Description=Trade etf-track-index weekly Sun 03:30 (源 com.trade.etf-track-index)
-
-[Timer]
-OnCalendar=Sun *-*-* 03:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-fapi-daily.timer
-[Unit]
-Description=Trade fapi-daily daily 18:10 (源 com.trade.fapi-daily)
-
-[Timer]
-OnCalendar=*-*-* 18:10:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-fetch-news.timer
-[Unit]
-Description=Trade fetch-news hourly :01/:45 (源 com.trade.fetch-news)
-
-[Timer]
-OnCalendar=*-*-* *:01,45:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-fof-nav-backfill.timer
-[Unit]
-Description=Trade FOF/QDII nav backfill daily 21:22 (soft stop 21:35)
-
-[Timer]
-OnCalendar=*-*-* 21:22:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-fof-nav-collect.timer
-[Unit]
-Description=Trade FOF/QDII nav collect daily 21:10
-
-[Timer]
-OnCalendar=*-*-* 21:10:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-freeze-orphan-cleanup.timer
-[Unit]
-Description=Trade freeze-orphan-cleanup daily 21:50 dry-run (源 #124)
-
-[Timer]
-OnCalendar=*-*-* 21:50:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-futures-backfill.timer
-[Unit]
-Description=Trade futures-backfill 2 points (源 com.trade.futures-backfill)
-
-[Timer]
-OnCalendar=*-*-* 19:45:00
-OnCalendar=*-*-* 21:20:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-gold-night.timer
-[Unit]
-Description=Trade gold-night daily 02:40 (源 com.trade.gold-night)
-
-[Timer]
-OnCalendar=*-*-* 02:40:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
 @@@FILE:trade-intraday-snapshot.timer
 [Unit]
 Description=Trade intraday-snapshot 30 points (源 com.trade.intraday-snapshot)
@@ -1031,6 +601,24 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-kelly-intraday-rerun.service
+[Unit]
+Description=Trade kelly-intraday-rerun (源 com.trade.kelly-intraday-rerun)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/kelly_intraday_rerun.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=600
+SuccessExitStatus=5
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/kelly_intraday_rerun_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/kelly_intraday_rerun_launchd.err
 @@@FILE:trade-kelly-intraday-rerun.timer
 [Unit]
 Description=Trade kelly-intraday-rerun daily 09:40 (源 com.trade.kelly-intraday-rerun)
@@ -1041,6 +629,23 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-lab-auto.service
+[Unit]
+Description=Trade lab-auto (源 com.trade.lab-auto)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/update_lab.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=3600
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/update_lab_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/update_lab_launchd.err
 @@@FILE:trade-lab-auto.timer
 [Unit]
 Description=Trade lab-auto daily 19:00 (源 com.trade.lab-auto)
@@ -1051,6 +656,23 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-lhb-backfill.service
+[Unit]
+Description=Trade lhb-backfill (源 com.trade.lhb-backfill)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/lhb_backfill.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=3600
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/lhb_backfill_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/lhb_backfill_launchd.err
 @@@FILE:trade-lhb-backfill.timer
 [Unit]
 Description=Trade lhb-backfill 2 points (源 com.trade.lhb-backfill)
@@ -1062,6 +684,23 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-lof-track-index.service
+[Unit]
+Description=Trade lof-track-index (源 com.trade.lof-track-index)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/fetch_lof_track_index.py
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=360
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/lof-track-index-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/lof-track-index-launchd.err
 @@@FILE:trade-lof-track-index.timer
 [Unit]
 Description=Trade lof-track-index weekly Sun 04:00 (源 com.trade.lof-track-index)
@@ -1072,6 +711,97 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-nextday-exec@confirm.timer
+# /etc/systemd/system/trade-nextday-exec@confirm.timer
+[Unit]
+Description=09:45 成交确认 + 昨日 submitted 持仓对账
+[Timer]
+Unit=trade-nextday-exec@confirm.service
+OnCalendar=Mon-Fri 09:45 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@place.timer
+# /etc/systemd/system/trade-nextday-exec@place.timer
+[Unit]
+Description=09:15 挂单(限价=昨收)
+[Timer]
+Unit=trade-nextday-exec@place.service
+OnCalendar=Mon-Fri 09:15 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@sell.timer
+# /etc/systemd/system/trade-nextday-exec@sell.timer
+[Unit]
+Description=14:58 D+10 到期市价卖出(tail 之后 1 分钟,避让同一 steps 写锁)
+[Timer]
+Unit=trade-nextday-exec@sell.service
+OnCalendar=Mon-Fri 14:58 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@.service
+# /etc/systemd/system/trade-nextday-exec@.service
+[Unit]
+Description=Nextday auto-trade executor (%i)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+# AUTO_EXEC 总开关在 data/auto_exec.json 内,enabled=false 时本单元零写入
+Environment=SIM_TRADE_ENABLED=1
+Environment=EXEC_ALERTS_ENABLED=1
+# 日期由脚本内部取当天(--date 缺省 = 今天),不依赖未定义的 ${EXEC_DATE}
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
+TimeoutStartSec=600
+@@@FILE:trade-nextday-exec@summary.timer
+# /etc/systemd/system/trade-nextday-exec@summary.timer
+[Unit]
+Description=15:05 当日汇总 + 熔断记账
+[Timer]
+Unit=trade-nextday-exec@summary.service
+OnCalendar=Mon-Fri 15:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-exec@tail.timer
+# /etc/systemd/system/trade-nextday-exec@tail.timer
+[Unit]
+Description=14:57 尾盘兜底(撤单+市价)
+[Timer]
+Unit=trade-nextday-exec@tail.service
+OnCalendar=Mon-Fri 14:57 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-nextday-gap-check.service
+[Unit]
+Description=Trade nextday-gap-check (源 com.trade.nextday-gap-check)
+
+[Service]
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/nextday_gap_check.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+TimeoutStartSec=1800
 @@@FILE:trade-nextday-gap-check.timer
 [Unit]
 Description=Trade nextday-gap-check Mon..Fri 09:26 (源 com.trade.nextday-gap-check)
@@ -1082,278 +812,27 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-nextday-plan.service
+[Unit]
+Description=Trade nextday-plan (源 com.trade.nextday-plan)
+
+[Service]
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/nextday_plan.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+TimeoutStartSec=600
 @@@FILE:trade-nextday-plan.timer
 [Unit]
 Description=Trade nextday-plan Mon..Fri 22:30 (源 com.trade.nextday-plan)
 
 [Timer]
 OnCalendar=Mon..Fri *-*-* 22:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-overfit-monitor.timer
-[Unit]
-Description=Trade overfit-monitor Mon..Fri 21:40 (源 com.trade.overfit-monitor)
-
-[Timer]
-OnCalendar=Mon..Fri *-*-* 21:40:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-pf-score-daily.timer
-[Unit]
-Description=Trade pf-score-daily daily 16:00 (源 com.trade.pf-score-daily)
-
-[Timer]
-OnCalendar=*-*-* 16:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-pf-score-weekly.timer
-[Unit]
-Description=Trade pf-score-weekly Sun 03:17 (源 com.trade.pf-score-weekly)
-
-[Timer]
-OnCalendar=Sun *-*-* 03:17:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-pf-stage0-manager.timer
-[Unit]
-Description=Trade pf-stage0-manager monthly 1st 02:47 (源 com.trade.pf-stage0-manager)
-
-[Timer]
-OnCalendar=*-*-01 02:47:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-pf-stage0-nav.timer
-[Unit]
-Description=Trade pf-stage0-nav Fri 01:43 (源 com.trade.pf-stage0-nav)
-
-[Timer]
-OnCalendar=Fri *-*-* 01:43:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-pf-stage0-overview.timer
-[Unit]
-Description=Trade pf-stage0-overview Sun 02:17 (源 com.trade.pf-stage0-overview)
-
-[Timer]
-OnCalendar=Sun *-*-* 02:17:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-pf-stage0-risk.timer
-[Unit]
-Description=Trade pf-stage0-risk monthly 15th 02:33 (源 com.trade.pf-stage0-risk)
-
-[Timer]
-OnCalendar=*-*-15 02:33:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-public-fund-daily.timer
-[Unit]
-Description=Trade public-fund-daily 2 points (源 com.trade.public-fund-daily)
-
-[Timer]
-OnCalendar=*-*-* 16:20:00
-OnCalendar=*-*-* 17:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-public-fund-estimation.timer
-[Unit]
-Description=Trade public-fund-estimation 4 points (源 com.trade.public-fund-estimation)
-
-[Timer]
-OnCalendar=*-*-* 10:00:00
-OnCalendar=*-*-* 11:00:00
-OnCalendar=*-*-* 13:30:00
-OnCalendar=*-*-* 14:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-public-fund-full.timer
-[Unit]
-Description=Trade public-fund-full daily 22:00 (源 com.trade.public-fund-full)
-
-[Timer]
-OnCalendar=*-*-* 22:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-public-fund-quarterly.timer
-[Unit]
-Description=Trade public-fund-quarterly 3 points (源 com.trade.public-fund-quarterly)
-
-[Timer]
-OnCalendar=*-*-* 03:00:00
-OnCalendar=*-*-* 04:00:00
-OnCalendar=*-*-* 07:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-r2-consistency.timer
-[Unit]
-Description=Trade r2-consistency daily 23:20 (#160 §22 三站一致性)
-
-[Timer]
-OnCalendar=*-*-* 23:20:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-rzhb-backfill.timer
-[Unit]
-Description=Trade rzhb-backfill 1 point (源 com.trade.rzhb-backfill)
-
-[Timer]
-OnCalendar=*-*-* 08:00:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-s06-snapshot.timer
-[Unit]
-Description=Trade s06-snapshot Mon..Fri 20:35 (源 com.trade.s06-snapshot)
-
-[Timer]
-OnCalendar=Mon..Fri *-*-* 20:35:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-schedule-monitor.timer
-[Unit]
-Description=Trade schedule-monitor every 15min :00/:15/:30/:45 (源 com.trade.schedule-monitor)
-
-[Timer]
-OnCalendar=*-*-* *:00,15,30,45:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-self-heal.timer
-[Unit]
-Description=Trade self-heal every 15min :07/:22/:37/:52 (源 com.trade.self-heal)
-
-[Timer]
-OnCalendar=*-*-* *:07,22,37,52:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-sim-trade-buy-fill.timer
-[Unit]
-Description=Sim trade ledger: record real buy fills (exec day 09:50)
-Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
-
-[Timer]
-# 执行日 09:50: 开盘 20 分钟后取开盘价, 避开 09:30 集合竞价
-OnCalendar=Mon..Fri *-*-* 09:50:00
-AccuracySec=30s
-Persistent=false
-Unit=trade-sim-trade@buy_fill.service
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-sim-trade-sell-order.timer
-[Unit]
-Description=Sim trade ledger: record 14:55 real-time sell orders (due day)
-Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
-
-[Timer]
-# 卖出日 14:55: 尾盘 5 分钟前的实时价, 与 D+10 收盘结算分列两条成交
-OnCalendar=Mon..Fri *-*-* 14:55:00
-AccuracySec=30s
-Persistent=false
-Unit=trade-sim-trade@sell_order.service
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-sim-trade-settle.timer
-[Unit]
-Description=Sim trade ledger: confirm buy fills + settle D+10 close (22:50)
-Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
-
-[Timer]
-# 22:50: 在 signal(22:45) 之后, 避免同库并发写竞争; 仍在 23:00 安全窗口之前
-OnCalendar=Mon..Fri *-*-* 22:50:00
-AccuracySec=30s
-Persistent=false
-Unit=trade-sim-trade@settle.service
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-sim-trade-signal.timer
-[Unit]
-Description=Sim trade ledger: freeze tomorrow's buy signals (T 22:45)
-Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
-
-[Timer]
-# 信号日 22:45: 当天收盘数据与 nextday_plan.json 已生成(盘后任务 22:00 之后)
-OnCalendar=Mon..Fri *-*-* 22:45:00
-AccuracySec=30s
-# 故意不补跑: 补跑昨天的信号定格毫无意义, 还会让 exec_date 错位
-Persistent=false
-Unit=trade-sim-trade@signal.service
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-simtrade-export.timer
-[Unit]
-Description=Sim trade ledger: daily export to admin workbench (22:55)
-
-[Timer]
-OnCalendar=Mon..Fri *-*-* 22:55:00
-AccuracySec=30s
-Persistent=false
-Unit=trade-simtrade-export.service
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-turnover-backfill.timer
-[Unit]
-Description=Trade turnover-backfill Mon..Fri 21:10 (源 com.trade.turnover-backfill)
-
-[Timer]
-OnCalendar=Mon..Fri *-*-* 21:10:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-update-all.timer
-[Unit]
-Description=Trade update-all daily 17:50 (Mon..Sat) / Sun 22:30 错峰 (源 com.trade.update-all)
-
-[Timer]
-OnCalendar=Mon..Sat 17:50:00
-OnCalendar=Sun 22:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-us-stock-morning.timer
-[Unit]
-Description=Trade us-stock-morning daily 05:00 (源 com.trade.us-stock-morning)
-
-[Timer]
-OnCalendar=*-*-* 05:00:00
 Persistent=true
 
 [Install]
@@ -1411,8 +890,6 @@ StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=trade-ops-monitor
 @@@FILE:trade-ops-monitor.timer
-# observed_at_utc=2026-11-08T04:57:32.993693Z
-# /etc/systemd/system/trade-ops-monitor.timer
 [Unit]
 Description=Collect private Trade operations snapshot every fifteen minutes
 
@@ -1425,160 +902,306 @@ Unit=trade-ops-monitor.service
 
 [Install]
 WantedBy=timers.target
-@@@FILE:trade-nextday-exec@.service
+@@@FILE:trade-overfit-monitor.service
 [Unit]
-Description=Nextday auto-trade executor (%i)
-After=network-online.target
+Description=Trade overfit-monitor (源 com.trade.overfit-monitor)
 
 [Service]
-Type=oneshot
 User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+Type=oneshot
 WorkingDirectory=/home/ubuntu/code/trade-data
 Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/overfit_monitor.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-Environment=TZ=Asia/Shanghai
-Environment=SIM_TRADE_ENABLED=1
-Environment=EXEC_ALERTS_ENABLED=1
-ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_exec.py --stage %i
+TimeoutStartSec=1920
+@@@FILE:trade-overfit-monitor.timer
+[Unit]
+Description=Trade overfit-monitor Mon..Fri 21:40 (源 com.trade.overfit-monitor)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 21:40:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-pf-score-daily.service
+[Unit]
+Description=Trade pf-score-daily (源 com.trade.pf-score-daily)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/pf_score_daily.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=600
-@@@FILE:trade-nextday-exec@place.timer
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/pf-score-daily-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/pf-score-daily-launchd.log
+@@@FILE:trade-pf-score-daily.timer
 [Unit]
-Description=09:15 挂单(限价=昨收)
+Description=Trade pf-score-daily daily 16:00 (源 com.trade.pf-score-daily)
+
 [Timer]
-Unit=trade-nextday-exec@place.service
-OnCalendar=Mon-Fri 09:15 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
+OnCalendar=*-*-* 16:00:00
+Persistent=true
+
 [Install]
 WantedBy=timers.target
-@@@FILE:trade-nextday-exec@confirm.timer
+@@@FILE:trade-pf-score-weekly.service
 [Unit]
-Description=09:45 成交确认 + 昨日 submitted 持仓对账
-[Timer]
-Unit=trade-nextday-exec@confirm.service
-OnCalendar=Mon-Fri 09:45 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-nextday-exec@tail.timer
-[Unit]
-Description=14:57 尾盘兜底(撤单+市价)
-[Timer]
-Unit=trade-nextday-exec@tail.service
-OnCalendar=Mon-Fri 14:57 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-nextday-exec@sell.timer
-[Unit]
-Description=14:58 D+10 到期市价卖出(tail 之后 1 分钟,避让同一 steps 写锁)
-[Timer]
-Unit=trade-nextday-exec@sell.service
-OnCalendar=Mon-Fri 14:58 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-nextday-exec@summary.timer
-[Unit]
-Description=15:05 当日汇总 + 熔断记账
-[Timer]
-Unit=trade-nextday-exec@summary.service
-OnCalendar=Mon-Fri 15:05 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-sell-due-reminder.service
-[Unit]
-Description=D+10 到期卖出提醒
-[Service]
-Type=oneshot
-User=ubuntu
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-Environment=TZ=Asia/Shanghai
-Environment=EXEC_ALERTS_ENABLED=0
-ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sell_due_reminder.py
-TimeoutStartSec=120
-@@@FILE:trade-sell-due-reminder.timer
-[Unit]
-Description=14:50 到期卖出提醒
-[Timer]
-Unit=trade-sell-due-reminder.service
-OnCalendar=Mon-Fri 14:50 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
-[Install]
-WantedBy=timers.target
-@@@FILE:trade-sim-reconcile.service
-[Unit]
-Description=Sim trade ledger reconciliation (mock, daily)
-After=network-online.target
-Wants=network-online.target
+Description=Trade pf-score-weekly (源 com.trade.pf-score-weekly)
 
 [Service]
-Type=oneshot
 User=ubuntu
-Group=ubuntu
+Type=oneshot
 WorkingDirectory=/home/ubuntu/code/trade-data
 Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/pf_score_weekly.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-Environment=TZ=Asia/Shanghai
-Environment=EXEC_ALERTS_ENABLED=1
-ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_reconcile.py --date $(date +%%Y%%m%%d) --force'
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=4140
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/pf-score-weekly-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/pf-score-weekly-launchd.log
+@@@FILE:trade-pf-score-weekly.timer
+[Unit]
+Description=Trade pf-score-weekly Sun 03:17 (源 com.trade.pf-score-weekly)
+
+[Timer]
+OnCalendar=Sun *-*-* 03:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-pf-stage0-manager.service
+[Unit]
+Description=Trade pf-stage0-manager (源 com.trade.pf-stage0-manager)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_manager.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=0
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-manager-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-manager-launchd.log
+@@@FILE:trade-pf-stage0-manager.timer
+[Unit]
+Description=Trade pf-stage0-manager monthly 1st 02:47 (源 com.trade.pf-stage0-manager)
+
+[Timer]
+OnCalendar=*-*-01 02:47:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-pf-stage0-nav.service
+[Unit]
+Description=Trade pf-stage0-nav (源 com.trade.pf-stage0-nav)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_nav.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=0
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-nav-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-nav-launchd.log
+@@@FILE:trade-pf-stage0-nav.timer
+[Unit]
+Description=Trade pf-stage0-nav Fri 01:43 (源 com.trade.pf-stage0-nav)
+
+[Timer]
+OnCalendar=Fri *-*-* 01:43:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-pf-stage0-overview.service
+[Unit]
+Description=Trade pf-stage0-overview (源 com.trade.pf-stage0-overview)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_overview.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=26820
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-overview-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-overview-launchd.log
+@@@FILE:trade-pf-stage0-overview.timer
+[Unit]
+Description=Trade pf-stage0-overview Sun 02:17 (源 com.trade.pf-stage0-overview)
+
+[Timer]
+OnCalendar=Sun *-*-* 02:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-pf-stage0-risk.service
+[Unit]
+Description=Trade pf-stage0-risk (源 com.trade.pf-stage0-risk)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/stage0_risk.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=0
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/stage0-risk-launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/stage0-risk-launchd.log
+@@@FILE:trade-pf-stage0-risk.timer
+[Unit]
+Description=Trade pf-stage0-risk monthly 15th 02:33 (源 com.trade.pf-stage0-risk)
+
+[Timer]
+OnCalendar=*-*-15 02:33:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-public-fund-daily.service
+[Unit]
+Description=Trade public-fund-daily (源 com.trade.public-fund-daily)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=OPS_DELIVERY_EVIDENCE_ENABLED=1
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_daily.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+# 2100s(35min) = 内层最坏和 1817s(采集300+export600+杀宽限2+nav_bucket300+等锁420+其余195) + 283s 梯度；16:20 档 → 16:55 结束(早于 17:00 档 5min)，17:00 档 → 17:35 结束(早于 17:50 全量链 15min)。见 docs/ops/pf-daily-timeout-rca-20261029.md
+TimeoutStartSec=2100
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_launchd.err
+@@@FILE:trade-public-fund-daily.timer
+[Unit]
+Description=Trade public-fund-daily 2 points (源 com.trade.public-fund-daily)
+
+[Timer]
+OnCalendar=*-*-* 16:20:00
+OnCalendar=*-*-* 17:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-public-fund-estimation.service
+[Unit]
+Description=Trade public-fund-estimation (源 com.trade.public-fund-estimation)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_estimation.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
 TimeoutStartSec=600
-@@@FILE:trade-sim-reconcile.timer
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.err
+@@@FILE:trade-public-fund-estimation.timer
 [Unit]
-Description=23:05 模拟交易账本与券商回报对账(mock)
+Description=Trade public-fund-estimation 4 points (源 com.trade.public-fund-estimation)
+
 [Timer]
-Unit=trade-sim-reconcile.service
-OnCalendar=Mon-Fri 23:05 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
+OnCalendar=*-*-* 10:00:00
+OnCalendar=*-*-* 11:00:00
+OnCalendar=*-*-* 13:30:00
+OnCalendar=*-*-* 14:30:00
+Persistent=true
+
 [Install]
 WantedBy=timers.target
-@@@FILE:trade-exec-timer-watch.service
+@@@FILE:trade-public-fund-full.service
 [Unit]
-Description=Executor 7 timer silent-stop watchdog
-After=network-online.target
+Description=Trade public-fund-full (源 com.trade.public-fund-full)
 
 [Service]
-Type=oneshot
 User=ubuntu
+Type=oneshot
 WorkingDirectory=/home/ubuntu/code/trade-data
 Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
 Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_full.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-Environment=TZ=Asia/Shanghai
-# D10: 必须与 AUTO_EXEC 同批置 1。若装 timer 时这里仍为 0, 脚本走 dry 分支: 发现异常会 exit 1,
-# 被 check_failed_units 当「单元失败」再报一次(且拿不到本脚本正文)——装 timer 与开 AUTO_EXEC 同批。
-Environment=EXEC_ALERTS_ENABLED=1
-ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_exec_timers_fresh.py --notify
-# D12 最坏路径: 7 条都异常最多 7 次告警 + 同日可能还有 7 次恢复 = 14 次发送; 单次 notify 超时 30s
-# ⇒ 14×30=420s, 加 7×systemctl 10s=70s, 约 490s < 外层 600s(留 110s 梯度)。改内层超时必须同步改外层。
-TimeoutStartSec=600
-@@@FILE:trade-exec-timer-watch.timer
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=0
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_full_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_full_launchd.err
+@@@FILE:trade-public-fund-full.timer
 [Unit]
-Description=09:58/15:15/23:15 executor timer freshness watchdog
+Description=Trade public-fund-full daily 22:00 (源 com.trade.public-fund-full)
 
 [Timer]
-Unit=trade-exec-timer-watch.service
-OnCalendar=Mon..Fri 09:58 Asia/Shanghai
-OnCalendar=Mon..Fri 15:15 Asia/Shanghai
-OnCalendar=Mon..Fri 23:15 Asia/Shanghai
-AccuracySec=1s
-Persistent=false
+OnCalendar=*-*-* 22:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-public-fund-quarterly.service
+[Unit]
+Description=Trade public-fund-quarterly (源 com.trade.public-fund-quarterly)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_quarterly.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=0
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_quarterly_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_quarterly_launchd.err
+@@@FILE:trade-public-fund-quarterly.timer
+[Unit]
+Description=Trade public-fund-quarterly 3 points (源 com.trade.public-fund-quarterly)
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+OnCalendar=*-*-* 04:00:00
+OnCalendar=*-*-* 07:00:00
+Persistent=true
 
 [Install]
 WantedBy=timers.target
@@ -1617,6 +1240,169 @@ Persistent=false
 
 [Install]
 WantedBy=timers.target
+@@@FILE:trade-r2-consistency.service
+[Unit]
+Description=Trade r2-consistency (#160 §22 三站一致性巡检)
+ConditionPathExists=/home/ubuntu/code/trade-data/scripts/check_r2_consistency.sh
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/check_r2_consistency.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=1800
+@@@FILE:trade-r2-consistency.timer
+[Unit]
+Description=Trade r2-consistency daily 23:20 (#160 §22 三站一致性)
+
+[Timer]
+OnCalendar=*-*-* 23:20:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-rzhb-backfill.service
+[Unit]
+Description=Trade rzhb-backfill (源 com.trade.rzhb-backfill)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/rzhb_backfill.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=600
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/rzhb_backfill_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/rzhb_backfill_launchd.err
+@@@FILE:trade-rzhb-backfill.timer
+[Unit]
+Description=Trade rzhb-backfill 1 point (源 com.trade.rzhb-backfill)
+
+[Timer]
+OnCalendar=*-*-* 08:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-s06-snapshot.service
+[Unit]
+Description=Trade s06-snapshot (源 com.trade.s06-snapshot)
+
+[Service]
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/s06_snapshot.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+TimeoutStartSec=7020
+@@@FILE:trade-s06-snapshot.timer
+[Unit]
+Description=Trade s06-snapshot Mon..Fri 20:35 (源 com.trade.s06-snapshot)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 20:35:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-schedule-monitor.service
+[Unit]
+Description=Trade schedule-monitor (源 com.trade.schedule-monitor)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/schedule_monitor.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+LoadCredential=ops_ingest_token:/etc/trade-ops-monitor/ingest.token
+TimeoutStartSec=600
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/schedule_monitor_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/schedule_monitor_launchd.err
+@@@FILE:trade-schedule-monitor.timer
+[Unit]
+Description=Trade schedule-monitor every 15min :00/:15/:30/:45 (源 com.trade.schedule-monitor)
+
+[Timer]
+OnCalendar=*-*-* *:00,15,30,45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-self-heal.service
+[Unit]
+Description=Trade self-heal (源 com.trade.self-heal)
+
+[Service]
+User=ubuntu
+Type=oneshot
+KillMode=process
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/self_heal.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=600
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/self_heal_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/self_heal_launchd.err
+@@@FILE:trade-self-heal.timer
+[Unit]
+Description=Trade self-heal every 15min :07/:22/:37/:52 (源 com.trade.self-heal)
+
+[Timer]
+OnCalendar=*-*-* *:07,22,37,52:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sell-due-reminder.service
+# /etc/systemd/system/trade-sell-due-reminder.service
+[Unit]
+Description=D+10 到期卖出提醒
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+# 安全期:样本为 EXEC_ALERTS_ENABLED=1(真发);本次安装按任务要求保持 0,
+# 默认不真发,只打 [alert][off] 日志;需要真实提醒时人工改 1。
+Environment=EXEC_ALERTS_ENABLED=0
+ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sell_due_reminder.py
+TimeoutStartSec=120
+@@@FILE:trade-sell-due-reminder.timer
+# /etc/systemd/system/trade-sell-due-reminder.timer
+[Unit]
+Description=14:50 到期卖出提醒
+[Timer]
+Unit=trade-sell-due-reminder.service
+OnCalendar=Mon-Fri 14:50 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
 @@@FILE:trade-sim-fill-watch.service
 [Unit]
 Description=Sim trade fill watchdog (readonly sim_trade.db, notify per new fill, silent when none)
@@ -1648,6 +1434,239 @@ Unit=trade-sim-fill-watch.service
 OnCalendar=*-*-* *:00/15:00 Asia/Shanghai
 AccuracySec=1s
 Persistent=false
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sim-reconcile.service
+# /etc/systemd/system/trade-sim-reconcile.service
+# 依据 docs/auto-trade/exec-reconcile-compliance-ops.md §一(mock 写库用法)。
+# 该脚本 --date 为必填,systemd 无「今日日期」说明符,故沿用云上既有
+# trade-sim-trade@.service 的 /bin/sh -c + $(date +%Y%m%d) 写法。
+[Unit]
+Description=Sim trade ledger reconciliation (mock, daily)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=TZ=Asia/Shanghai
+# EXEC_ALERTS_ENABLED 未设/为 0 = 告警只打日志,不真发
+Environment=EXEC_ALERTS_ENABLED=1
+ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/nextday_reconcile.py --date $(date +%%Y%%m%%d) --force'
+TimeoutStartSec=600
+@@@FILE:trade-sim-reconcile.timer
+# /etc/systemd/system/trade-sim-reconcile.timer
+[Unit]
+Description=23:05 模拟交易账本与券商回报对账(mock)
+[Timer]
+Unit=trade-sim-reconcile.service
+OnCalendar=Mon-Fri 23:05 Asia/Shanghai
+AccuracySec=1s
+Persistent=false
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sim-trade-buy-fill.timer
+[Unit]
+Description=Sim trade ledger: record real buy fills (exec day 09:50)
+Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
+
+[Timer]
+# 执行日 09:50: 开盘 20 分钟后取开盘价, 避开 09:30 集合竞价
+OnCalendar=Mon..Fri *-*-* 09:50:00
+AccuracySec=30s
+Persistent=false
+Unit=trade-sim-trade@buy_fill.service
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-simtrade-export.service
+[Unit]
+Description=Sim trade ledger: export simtrade.json + publish to R2 data/ (22:55)
+Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
+After=network-online.target trade-sim-trade@settle.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data-signal
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=CODE=/home/ubuntu/code/trade-data-signal
+# 只导出 simtrade.json 一个文件并走 upload-data-files(data/ 前缀), 不跑全量 export/deploy, 不推 main。
+ExecStart=/bin/bash /home/ubuntu/code/trade-data-signal/scripts/simtrade_export_publish.sh
+TimeoutStartSec=300
+Nice=10
+Restart=no
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/simtrade_export.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/simtrade_export.log
+@@@FILE:trade-simtrade-export.timer
+[Unit]
+Description=Sim trade ledger: daily export to admin workbench (22:55)
+
+[Timer]
+# 22:55: settle(22:50) 之后, 账本当天结算结果已写入; 不推 main, 只上传 R2 data/ 前缀。
+OnCalendar=Mon..Fri *-*-* 22:55:00
+AccuracySec=30s
+# 不补跑: 错过时点就等下一次, export 是幂等只读快照, 手动补跑用同一脚本。
+Persistent=false
+Unit=trade-simtrade-export.service
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sim-trade-sell-order.timer
+[Unit]
+Description=Sim trade ledger: record 14:55 real-time sell orders (due day)
+Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
+
+[Timer]
+# 卖出日 14:55: 尾盘 5 分钟前的实时价, 与 D+10 收盘结算分列两条成交
+OnCalendar=Mon..Fri *-*-* 14:55:00
+AccuracySec=30s
+Persistent=false
+Unit=trade-sim-trade@sell_order.service
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sim-trade@.service
+[Unit]
+Description=Sim trade ledger stage %i (A mode signal-triggered paper trading)
+Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/code/trade-data-signal
+Environment=SIM_TRADE_ENABLED=1
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUNBUFFERED=1
+# 业务日期统一取当天(北京时间)。非交易日执行 = 空跑: 无待定格信号 / 无到期持仓, 不写任何行。
+# 生产开关 SIM_TRADE_ENABLED=1 必须显式给, 缺省等于关闭写库。
+ExecStart=/bin/sh -c 'exec /home/ubuntu/code/trade-data-signal/.venv/bin/python /home/ubuntu/code/trade-data-signal/scripts/sim_trade_trigger.py --stage %i --date $(date +%%Y%%m%%d) --db /home/ubuntu/code/trade-data/data/sim_trade.db --data-dir /home/ubuntu/code/trade-data/static-site/data --etf-db /home/ubuntu/code/trade-data/data/etf_national_team.db --trade-dates /home/ubuntu/code/trade-data/data/trade_dates.txt --log-dir /home/ubuntu/code/trade-data/data/logs'
+TimeoutStartSec=600
+Nice=10
+Restart=no
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/sim_trade_systemd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/sim_trade_systemd.log
+@@@FILE:trade-sim-trade-settle.timer
+[Unit]
+Description=Sim trade ledger: confirm buy fills + settle D+10 close (22:50)
+Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
+
+[Timer]
+# 22:50: 在 signal(22:45) 之后, 避免同库并发写竞争; 仍在 23:00 安全窗口之前
+OnCalendar=Mon..Fri *-*-* 22:50:00
+AccuracySec=30s
+Persistent=false
+Unit=trade-sim-trade@settle.service
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-sim-trade-signal.timer
+[Unit]
+Description=Sim trade ledger: freeze tomorrow's buy signals (T 22:45)
+Documentation=file:/home/ubuntu/code/trade-data-signal/docs/auto-trade/sim-trade-trigger-design-20261120.md
+
+[Timer]
+# 信号日 22:45: 当天收盘数据与 nextday_plan.json 已生成(盘后任务 22:00 之后)
+OnCalendar=Mon..Fri *-*-* 22:45:00
+AccuracySec=30s
+# 故意不补跑: 补跑昨天的信号定格毫无意义, 还会让 exec_date 错位
+Persistent=false
+Unit=trade-sim-trade@signal.service
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-turnover-backfill.service
+[Unit]
+Description=Trade turnover-backfill (源 com.trade.turnover-backfill)
+
+[Service]
+User=ubuntu
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/turnover_backfill.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+TimeoutStartSec=17400
+@@@FILE:trade-turnover-backfill.timer
+[Unit]
+Description=Trade turnover-backfill Mon..Fri 21:10 (源 com.trade.turnover-backfill)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 21:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-update-all.service
+[Unit]
+Description=Trade update-all (源 com.trade.update-all)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/update_all.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=10800
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/update_all_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/update_all_launchd.err
+@@@FILE:trade-update-all.timer
+[Unit]
+Description=Trade update-all daily 17:50 (Mon..Sat) / Sun 22:30 错峰 (源 com.trade.update-all)
+
+[Timer]
+OnCalendar=Mon..Sat 17:50:00
+OnCalendar=Sun 22:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+@@@FILE:trade-us-stock-morning.service
+[Unit]
+Description=Trade us-stock-morning (源 com.trade.us-stock-morning)
+
+[Service]
+User=ubuntu
+Type=oneshot
+WorkingDirectory=/home/ubuntu/code/trade-data
+Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
+Environment=REPO=/home/ubuntu/code/trade-data
+Environment=MAIN_REPO=/home/ubuntu/code/trade-data
+ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/us_stock_morning.sh
+Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+EnvironmentFile=/home/ubuntu/code/trade-data/.env
+TimeoutStartSec=3600
+StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/us_stock_morning_launchd.log
+StandardError=append:/home/ubuntu/code/trade-data/data/logs/us_stock_morning_launchd.err
+@@@FILE:trade-us-stock-morning.timer
+[Unit]
+Description=Trade us-stock-morning daily 05:00 (源 com.trade.us-stock-morning)
+
+[Timer]
+OnCalendar=*-*-* 05:00:00
+Persistent=true
 
 [Install]
 WantedBy=timers.target

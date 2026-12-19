@@ -107,7 +107,7 @@ PURGE_SECRET 值(本机全部 plist 一致):见 `/home/ubuntu/code/trade-data/.e
 > 每个任务给出:源 plist 摘要(脚本/时点/env/超时)→ `.timer` 与 `.service` 完整内容。
 > 统一模板:`Type=oneshot` + `Persistent=true`(服务器宕机错过时点后补跑,等价于保证数据完整)。
 >
-> ⚠️ **service `TimeoutStartSec` 口径(2026-10-05,#189 对齐)**:下方各 unit 块 = 云上**当前实值**(权威 = 云上 `/etc/systemd/system/trade-*.service`,手管、`git pull` 不更新)。迁移批(2026-09-12)照搬本机 `ExitTimeOut` 的初值,已于 **2026-09-16 #36 超时收口**整体重定(慢任务→`0`=无限 / 快任务→`600`;详见 docs/deploy/timeout-caliber-20260916.md),**ini 块取值以收口后为准**;`- 脚本:… | ExitTimeOut=N` 行里的 N 是**迁移源 plist 的 ExitTimeOut**(非云上现值),仅作迁移溯源。生成器 `scripts/gen_systemd_units.py` 以本节为生成源 ⇒ 本节必须与云上实值一致;机检 `python3 scripts/systemd_timeout_gradient_audit.py --dump docs/deploy/systemd-units-cloud-snapshot.txt --check-doc`(挂 `scripts/main-merge.sh` 7.8)逐字段校验本快照,防「旧值被重跑生成器静默装回云上」。
+> ⚠️ **service `TimeoutStartSec` 口径(2026-10-05,#189 对齐)**:下方各 unit 块 = 云上**当前实值**(权威 = 云上 `/etc/systemd/system/trade-*.service`,手管、`git pull` 不更新)。迁移批(2026-09-12)照搬本机 `ExitTimeOut` 的初值,已于 **2026-09-16 #36 超时收口**整体重定(慢任务→`0`=无限 / 快任务→`600`;详见 docs/deploy/timeout-caliber-20260916.md),**ini 块取值以收口后为准**;`- 脚本:… | ExitTimeOut=N` 行里的 N 是**迁移源 plist 的 ExitTimeOut**(非云上现值),仅作迁移溯源。**2026-12-19 #401 二次收口**:「慢任务 `0`=无限」被证实会放大道义挂死(分时链 23h 僵死事故)⇒ 8 个慢任务 unit 的 `0` 按 journalctl 实测最坏路径重定为有限值(intraday-snapshot 3600 / update-all 10800 / turnover-backfill 17400 / backfill-evening 5400 / futures-backfill / lhb-backfill / us-stock-morning / lab-auto 3600),依据与 6 个仍为 `0` 的待拍板 unit 清单见 docs/ops/intraday-hang-rootfix-20261219.md。生成器 `scripts/gen_systemd_units.py` 以本节为生成源 ⇒ 本节必须与云上实值一致;机检 `python3 scripts/systemd_timeout_gradient_audit.py --dump docs/deploy/systemd-units-cloud-snapshot.txt --check-doc`(挂 `scripts/main-merge.sh` 7.8)逐字段校验本快照,防「旧值被重跑生成器静默装回云上」。
 
 ---
 
@@ -146,7 +146,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/update_all.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=10800
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/update_all_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/update_all_launchd.err
 ```
@@ -212,7 +212,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/intraday_snapshot.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/intraday_snapshot_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/intraday_snapshot_launchd.err
 ```
@@ -287,7 +287,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/backfill_metrics.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=5400
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/backfill_evening_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/backfill_evening_launchd.err
 ```
@@ -474,7 +474,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/futures_backfill.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/futures_backfill_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/futures_backfill_launchd.err
 ```
@@ -547,7 +547,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/lhb_backfill.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/lhb_backfill_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/lhb_backfill_launchd.err
 ```
@@ -619,7 +619,7 @@ Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/turnover_backfill.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-TimeoutStartSec=0
+TimeoutStartSec=17400
 ```
 
 ### 2.13 ab-direction-anchor(21:15)
@@ -1383,7 +1383,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/update_lab.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/update_lab_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/update_lab_launchd.err
 ```
@@ -1419,7 +1419,7 @@ Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/us_stock_morning.sh
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=0
+TimeoutStartSec=3600
 StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/us_stock_morning_launchd.log
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/us_stock_morning_launchd.err
 ```
