@@ -159,6 +159,32 @@ def log_collect(run_date: str, metric_id: str, status: str, message: str = "") -
     conn.close()
 
 
+def log_collect_ok_recover(conn, run_date: str, metric_id: str, message: str = "") -> bool:
+    """成功兜底后补写 ok 覆盖记录(#402,2026-12-19)。
+
+    背景:queries.collect_health 取「当天每 metric 最新一条」,此前链路成功时从不写
+    ok ⇒ 早先 error(如 R2 上传 60s 超时,后续 deploy 段 16 秒兜底传成功)无恢复路径,
+    红点常挂到次日甚至永不消(tester /tmp/statuslight-check-20261219.md)。
+
+    语义:仅当当日该 metric 已有非 ok 记录时,才写一条 ok(message 带"兜底覆盖"字样),
+    让最新一条翻转为 ok(红点消警);当日无错误时不写(避免每轮都落一行 ok 膨胀日志,
+    与 retry_failed_metrics「成功写 ok 覆盖 error」同口径)。
+
+    conn 由调用方传入(读写同库);任何异常静默返回 False,绝不阻断采集主流程。
+    """
+    try:
+        has = conn.execute(
+            "SELECT 1 FROM collect_log WHERE run_date=? AND metric_id=? AND status<>? LIMIT 1",
+            (run_date, metric_id, "ok")
+        ).fetchone()
+        if not has:
+            return False
+        log_collect(run_date, metric_id, "ok", message)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def safe_call(fn, retries: int = 2, skip_throttle: bool = False, **kwargs):
     """调用函数，失败重试。返回结果或异常对象（由调用方判断）。
 

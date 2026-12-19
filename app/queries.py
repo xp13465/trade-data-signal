@@ -1243,6 +1243,74 @@ _ROLE_DISPLAY = {
 }
 _ROLES_ORDER = ["top20", "中信期货", "国泰君安"]
 
+# 错误类型签名:取 message 里第一个异常类名(TimeoutExpired/ConnectionError/JSONDecodeError 等)。
+_ERR_CLASS_RE = re.compile(r"\b([A-Za-z_]+(?:Error|Exception|Expired|Timeout)[A-Za-z_]*)\b")
+
+
+def _err_signature(message: str) -> str:
+    """collect_log 错误 message → 稳定「错误类型」签名(#402,2026-12-19)。
+
+    优先取 message 里第一个异常类名(稳定,不含轮转文件名/数值/URL);
+    取不到再退回去掉数字后的冒号前缀(如「sentiment R上传 / 失败」);空 message 返回 ""。
+    用途:collect_health 持续故障降级判据的匹配键从「metric_id+逐字 message」改为
+    「metric_id+本签名」——R2 上传超时的 message 含 sentiment-{rng} 文件名每天轮换
+    (12-18=all / 12-17=6m / 12-16=3y),逐字匹配永凑不满 3 天降级窗口 ⇒ 红点常挂
+    永不降级(证据链见 /tmp/statuslight-check-20261219.md + docs/ops/statuslight-degrade-impl-20261219.md)。
+    """
+    msg = (message or "").strip()
+    if not msg:
+        return ""
+    m = _ERR_CLASS_RE.search(msg)
+    if m:
+        return m.group(1)
+    head = re.sub(r"\d+", "", msg.split(":", 1)[0]).strip()
+    return head[:80]
+
+
+def _degrade_collect_items(conn, hrows, n_degrade: int = 3) -> list[dict]:
+    """持续故障降级(overview.collect_health 组装链,#402 修匹配键)。
+
+    同一 metric_id+错误类型签名(_err_signature)在最近 n_degrade 个采集日都报 error,
+    降级为 warn(黄点),message 加"[持续X天 已知故障]"前缀——避免红点常亮困扰用户,
+    真新故障(<N 天)仍红点报。hrows 为「当天每 metric 最新一条非 ok 记录」(sqlite Row
+    或 dict,须含 metric_id/status/message 键)。
+
+    #402(2026-12-19)变更:窗口内匹配键从「metric_id AND message 逐字相等」改为
+    「metric_id 相同 AND _err_signature 相等」——原判据被轮转文件名打破(同源超时
+    每天文件不同 ⇒ 永凑不满),本变更保留原意图(3 天窗口内同源错误降级),只换匹配键。
+    """
+    recent_dates = [r["run_date"] for r in conn.execute(
+        "SELECT DISTINCT run_date FROM collect_log ORDER BY run_date DESC LIMIT ?",
+        (n_degrade,)
+    ).fetchall()]
+    out: list[dict] = []
+    for r in hrows:
+        msg = r["message"] or ""
+        cnt = 0
+        if recent_dates and r["metric_id"]:
+            ph = ",".join("?" * len(recent_dates))
+            sig = _err_signature(msg)
+            win_rows = conn.execute(
+                f"SELECT run_date, message FROM collect_log "
+                f"WHERE metric_id=? AND status!=? AND run_date IN ({ph})",
+                (r["metric_id"], "ok", *recent_dates)
+            ).fetchall()
+            cnt = len({w["run_date"] for w in win_rows
+                       if _err_signature(w["message"] or "") == sig})
+        if cnt >= n_degrade and r["status"] == "error":
+            out.append({
+                "metric_id": r["metric_id"],
+                "status": "warn",
+                "message": f"[持续{cnt}天 已知故障] {msg}",
+            })
+        else:
+            out.append({
+                "metric_id": r["metric_id"],
+                "status": r["status"],
+                "message": msg,
+            })
+    return out
+
 
 def overview(conn, cfg):
     """复刻 /api/overview。"""
@@ -1930,37 +1998,13 @@ def overview(conn, cfg):
                     continue  # 实际已有数据，跳过陈旧误报
             _filtered.append(_r)
         if _filtered:
-            # 持续故障降级：同一 metric_id+message 在最近 N 个采集日都报 error，
+            # 持续故障降级：同一 metric_id+错误类型签名在最近 3 个采集日都报 error，
             # 降级为 warn（黄点），message 加"[持续X天 已知故障]"前缀。
-            # 避免红点常亮困扰用户，真新故障（<N天）仍红点报。
-            _N_DEGRADE = 3
-            _recent_dates = [r["run_date"] for r in conn.execute(
-                "SELECT DISTINCT run_date FROM collect_log ORDER BY run_date DESC LIMIT ?",
-                (_N_DEGRADE,)
-            ).fetchall()]
-            _degraded_items = []
-            for r in _filtered:
-                _msg = r["message"] or ""
-                _cnt = 0
-                if _recent_dates and r["metric_id"]:
-                    _ph = ",".join("?" * len(_recent_dates))
-                    _cnt = conn.execute(
-                        f"SELECT COUNT(DISTINCT run_date) FROM collect_log "
-                        f"WHERE metric_id=? AND message=? AND status!=? AND run_date IN ({_ph})",
-                        (r["metric_id"], _msg, "ok", *_recent_dates)
-                    ).fetchone()[0]
-                if _cnt >= _N_DEGRADE and r["status"] == "error":
-                    _degraded_items.append({
-                        "metric_id": r["metric_id"],
-                        "status": "warn",
-                        "message": f"[持续{_cnt}天 已知故障] {_msg}",
-                    })
-                else:
-                    _degraded_items.append({
-                        "metric_id": r["metric_id"],
-                        "status": r["status"],
-                        "message": _msg,
-                    })
+            # 避免红点常亮困扰用户，真新故障（<3天）仍红点报。
+            # #402(2026-12-19)：匹配键由「逐字 message」改为「错误类型签名」——
+            # message 含轮转文件名(如 R2 上传超时里的 sentiment-{rng})永凑不满 3 天，
+            # 红点永不降级常挂。判据实现与口径见 _degrade_collect_items。
+            _degraded_items = _degrade_collect_items(conn, _filtered)
             collect_health["level"] = "error" if any(it["status"] == "error" for it in _degraded_items) else "warn"
             collect_health["items"] = _degraded_items
 

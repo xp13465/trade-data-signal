@@ -33,7 +33,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 from util_atomic import atomic_write_text  # noqa: E402  (原子写公共模块, 2026-09-22 非 kelly 链路统一)
 
 from ..db import get_conn
-from .base import UA, throttle, log_collect, safe_call
+from .base import UA, throttle, log_collect, log_collect_ok_recover, safe_call
 from .index_pct import PCT_CHANGE_PRESERVE_SQL
 from .industry_extras import THS_TO_SW
 
@@ -2217,6 +2217,14 @@ def _export_affected_json(is_closed: bool = False) -> None:
                 print(f"  [intraday] sentiment-{_rng}.json R2上传失败: rc={_r.returncode} "
                       f"stdout={_r.stdout[:200]} stderr={_r.stderr[:200]}", flush=True)
         print(f"  [intraday] sentiment R2上传 {_ok}/{_total}", flush=True)
+        if _total > 0 and _ok == _total:
+            # #402(2026-12-19): 成功且当日已有失败记录时补写 ok 覆盖——此前成功从不落
+            # collect_log,17:50 链 60s 超时(error)后虽由 deploy 段 16 秒兜底传成功,但
+            # collect_health 取「当天最新一条」永远停在 error,红点无恢复路径常挂。
+            # 次轮起本段成功即写 ok,红点可消(实现预期见 docs/ops/statuslight-degrade-impl-20261219.md)。
+            log_collect_ok_recover(
+                conn, datetime.now().strftime("%Y%m%d"), "sentiment_r2_upload",
+                f"sentiment R2上传 {_ok}/{_total} 成功(兜底覆盖先前失败)")
         if _ok < _total:
             log_collect(datetime.now().strftime("%Y%m%d"), "sentiment_r2_upload", "error",
                         f"sentiment R2上传 {_ok}/{_total} 失败")
