@@ -38,7 +38,9 @@ WANT_ASSIGN = {"COVERAGE_BUSINESS_TOTAL", "COVERAGE_SELF_MONITOR", "LOG_CALIBER_
                # 修2(2026-11-24): ops_monitor ACK 对账常量(复审 P1-1: 持久 journal 路线)
                "MONITOR_ACK_TASKS", "MONITOR_ACK_UNIT", "MONITOR_ACK_JOURNAL",
                "MONITOR_ACK_LOOKBACK", "MONITOR_ACK_MAX_RAW",
-               "MONITOR_ACK_FRESH_WINDOW", "MONITOR_ACK_SKEW"}
+               "MONITOR_ACK_FRESH_WINDOW", "MONITOR_ACK_SKEW",
+               # #401(2026-12-19): unit 挂死检测通道阈值常量(_unit_alert_events 引用)
+               "UNIT_HANG_DEFAULT_SEC", "UNIT_HANG_THRESHOLDS", "UNIT_HANG_EXEMPT"}
 WANT_FUNC = {
     "_unit_short_name", "_fmt_time_part", "_fmt_span", "_stat_exit_code", "_unit_channel_owns_row",
     "_migrate_unit_owned_keys",
@@ -46,6 +48,8 @@ WANT_FUNC = {
     "_unit_channel_will_register", "_stats_failure_covered",
     "_failed_stats", "_failure_name", "_failure_detail", "_coverage_text",
     "_cfu_failed_units", "_build_conclusion", "_unit_alert_events",
+    # #401(2026-12-19): 挂死交叉/聚合计数纯函数(stale 探测与 D 聚合用)
+    "_stale_hang_event", "_missed_chain_count",
     "_conclusion_is_ok", "_conclusion_digest", "_conclusion_recurrence_ok",
     "_conclusion_signature", "_conclusion_remind_due",
     "_conclusion_status_decision", "_conclusion_status_mark_recovered",

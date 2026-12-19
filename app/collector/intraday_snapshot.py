@@ -15,7 +15,6 @@
 """
 import json
 import os
-import socket
 import subprocess
 import sys
 import threading
@@ -684,19 +683,21 @@ def fetch_industry_realtime() -> list[dict]:
     - lead_stock：取该申万行业下涨跌幅最高子行业的领涨股
     返回 31 条 {sw_code, sw_name, pct_change, net_inflow, amount, lead_stock}。
     """
-    # 对于 akshare 内部 requests.get 无 timeout 的 akshare 调用，设置 socket 超时防止 TCP 锁死
-    old_timeout = socket.getdefaulttimeout()
-    try:
-        socket.setdefaulttimeout(15)
-        import akshare as ak
+    # #401(2026-12-19, intraday 23h 挂死根因修复): 原用 socket.setdefaulttimeout(15) 防卡死,
+    # 但同花顺接口内部走 requests/urllib3 Timeout 对象, setdefaulttimeout 对其无效 —— 源假死
+    # 时仍可永久阻塞。改用 _safe_call_guarded daemon 线程 + join(_THS_SUMMARY_TIMEOUT) 硬兜底
+    # (同款先例 fetchers.py:69; 2026-12-17 14:15 同花顺概念源假死挂死整条 intraday 链 23h 即此
+    # 病灶)。返回语义同 safe_call(成功 df / 失败异常对象), 超时返回 TimeoutError, 走既有失败分支。
+    # 常量模块级(测试可 monkeypatch 缩短超时, 不真等 15s)。
+    from .fetchers import _safe_call_guarded
 
-        try:
-            df = ak.stock_board_industry_summary_ths()
-        except Exception as e:  # noqa: BLE001
-            print(f"  [intraday] 同花顺行业 summary 失败: {type(e).__name__} {e}", flush=True)
-            return []
-    finally:
-        socket.setdefaulttimeout(old_timeout)
+    import akshare as ak
+
+    df = _safe_call_guarded(ak.stock_board_industry_summary_ths,
+                             timeout=_THS_SUMMARY_TIMEOUT)
+    if isinstance(df, Exception):
+        print(f"  [intraday] 同花顺行业 summary 失败: {type(df).__name__} {df}", flush=True)
+        return []
 
     if df is None or len(df) == 0:
         print("  [intraday] 同花顺行业 summary 空", flush=True)
@@ -1648,6 +1649,10 @@ def _backfill_cn10y_etf_metric(indices: list[dict]) -> int:
 
 _EM_SOCKET_TIMEOUT = 20.0  # 东财接口超时阈值(与 fetchers.py _safe_call_em 同口径,防假死永久卡锁)
 
+# #401(2026-12-19): 同花顺行业 summary 超时阈值(原 fetch_industry_realtime 内联的
+# setdefaulttimeout(15) 对 requests 无效,改 daemon 线程档)。模块级常量供测试 monkeypatch。
+_THS_SUMMARY_TIMEOUT = 15.0
+
 
 def _safe_call_em(fn, **kwargs):
     """东财接口 (akshare) 超时保护:daemon 线程执行 + join 超时,防东财假死永久占 intraday 快照锁。
@@ -1712,10 +1717,14 @@ def _collect_intraday_width_metrics() -> dict:
 
     # 1) stock_zh_a_spot -> up_count / down_count / amount（一次调用拿 3 个，~20s）
     #    spot_df 保留供 step3 跌停池失败时降级源兜底（筛 涨跌幅<=-9.8 算跌停数）
+    #    #401(2026-12-19): safe_call 无超时,源假死可永久阻塞 —— 换 _safe_call_guarded
+    #    120s 档 daemon 线程兜底(与 fetchers.py _get_spot_df 同口径,全市场 spot 合法 ~20s+,
+    #    120s 总预算含 safe_call 内部 2 次重试,fetchers.py:150 同款先例)。
     spot_df = None
     t0 = time.time()
     try:
-        df = safe_call(ak.stock_zh_a_spot)
+        from .fetchers import _safe_call_guarded
+        df = _safe_call_guarded(ak.stock_zh_a_spot, timeout=120.0)
         if isinstance(df, Exception) or df is None or len(df) == 0:
             print(f"  [intraday] stock_zh_a_spot 失败/空: "
                   f"{df if isinstance(df, Exception) else 'empty'} ({time.time()-t0:.1f}s)", flush=True)

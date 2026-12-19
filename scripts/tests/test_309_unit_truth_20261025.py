@@ -418,7 +418,11 @@ def test_parse_multi_real_systemctl_shape():
 # 任务结果; ExecMain* 只在 service 上, timer 块里没有。
 REAL_SERVICE_KEYS = {"LoadState", "Result", "ExecMainCode", "ExecMainStatus",
                      "ExecMainStartTimestamp", "ExecMainExitTimestamp",
-                     "InvocationID", "ActiveState", "SuccessExitStatus"}
+                     "InvocationID", "ActiveState", "SuccessExitStatus",
+                     # #401(2026-12-19) 新增: 挂死检测用的 active 起点属性(真实 systemctl
+                     # 有: ActiveEnterTimestamp; 云上 2026-10-25 实测快照未含是采集范围,
+                     # 非真机不存在 —— 见 docs/ops/intraday-hang-rootfix-20261219.md C 层)
+                     "ActiveEnterTimestamp"}
 REAL_TIMER_KEYS = {"LoadState", "ActiveState", "Result", "InvocationID",
                    "NextElapseUSecRealtime", "LastTriggerUSec"}
 # service 没有、只有 timer 才有的属性(漏跑检测必须从同名 timer 读)
@@ -605,7 +609,7 @@ def test_success_exit_status_is_service_only_and_read_in_same_show(monkeypatch):
     merged = ut.read_unit_states(["trade-x.service"])["trade-x.service"]
     assert len(calls) == 1
     assert calls[0].count("SuccessExitStatus") == 1
-    assert set(ut.SERVICE_PROPS) == REAL_SERVICE_KEYS and len(ut.SERVICE_PROPS) == 9
+    assert set(ut.SERVICE_PROPS) == REAL_SERVICE_KEYS and len(ut.SERVICE_PROPS) == 10
     assert merged["SuccessExitStatus"] == "5"  # Timer policy must never replace it.
     assert ut.derive_exit_code(merged) == (0, "systemd")
     without_service_policy = dict(service)

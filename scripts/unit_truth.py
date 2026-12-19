@@ -59,6 +59,11 @@ SERVICE_PROPS = (
     "InvocationID",
     "ActiveState",
     "SuccessExitStatus",
+    # #401(2026-12-19): oneshot unit 运行中 ActiveEnterTimestamp = 本次 start 生效时刻,
+    # 用于「unit 运行时长挂死检测」(schedule_monitor per-unit 阈值表): active 且
+    # now - ActiveEnterTimestamp > 阈值 ⇒ 挂死 SEVERE。ExecMainStartTimestamp 在运行中
+    # 某些 systemd 版本不刷新, ActiveEnterTimestamp 才是 active 起点权威。
+    "ActiveEnterTimestamp",
 )
 TIMER_PROPS = (
     "NextElapseUSecRealtime",
@@ -354,6 +359,8 @@ def derive_unit_state(unit: str, props: dict) -> dict:
         "exit": parse_systemd_timestamp((props or {}).get("ExecMainExitTimestamp")),
         "invocation_id": ((props or {}).get("InvocationID") or "").strip() or None,
         "active_state": ((props or {}).get("ActiveState") or "").strip() or None,
+        # #401: active 进入时刻(挂死检测用: now - active_enter > 阈值)
+        "active_enter": parse_systemd_timestamp((props or {}).get("ActiveEnterTimestamp")),
         "next_elapse": parse_systemd_timestamp((props or {}).get("NextElapseUSecRealtime")),
         "last_trigger": parse_systemd_timestamp((props or {}).get("LastTriggerUSec")),
     }

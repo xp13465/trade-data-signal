@@ -60,7 +60,7 @@
 | 13 | `kelly_intraday_gate_decider.py` | `trade-kelly-intraday-rerun.timer` 09:40 | warning | 1800 / 21600 / 86400 / 7d(按子类) | `kelly` | 首报必达 | — |
 | 14 | `kelly_intraday_rerun.sh` | `trade-kelly-intraday-rerun.timer` 09:40 | warning / critical(`--severe`,失败分支) | 1800 | `kelly` | 首报必达 | — |
 | 15 | `alert_denoise_rules.py`(R4 状态写失败) | 各调用点(备份链) | warning | 86400 | `backup` | 入聚合 | — |
-| 16 | `schedule_monitor.sh` | `trade-schedule-monitor.timer` 每 15min | warning / critical | 21600(r2-skip/恢复各自键);进程内 `alert_state` 键见 §2.3 | `monitor` | 首报必达 | 聚合域待对齐 |
+| 16 | `schedule_monitor.sh` | `trade-schedule-monitor.timer` 每 15min | warning / critical | 21600(r2-skip/恢复各自键);进程内 `alert_state` 键见 §2.3 | `monitor` | 首报必达 | 聚合域待对齐。**2026-12-19(#401 分时链 23h 僵死治本)增三通道**:①unit 挂死 `{task}\|unit_hang`(active 且运行>1800s,豁免表+覆盖表按 journalctl 实测定档)②stale 交叉挂死 `{task}\|unit_hang_stale`(日志无结束行且 unit 侧 active>6h,替代原 in-progress-stale 消音判词)③聚合升级 `{task}\|missed_chain\|{date}`(同任务当日 missed 槽位≥3)。三者同四元组: critical(--severe)/ 进程内 alert_state 自管(同任务单键,同日保持、恢复或跨日清)/ `monitor` / 首报必达;阈值表与豁免清单为活配置(schedule_monitor.sh UNIT_HANG_* 常量,实测依据见 docs/ops/intraday-hang-rootfix-20261219.md) |
 | 17 | `retry_failed_metrics.py` | schedule_monitor | warning | 21600 | `collect` | 入聚合 | — |
 | 18 | `self_heal.sh` | `trade-self-heal.timer` 每 15min | info(达上限只落盘) | **未声明** | `collect` | — | **dedup window / 聚合域未声明** |
 | 19 | `update_all.sh` | `trade-update-all.timer` 17:50 | critical(`--severe`) | 1800 | `collect` | 首报必达 | 聚合域待对齐 |

@@ -60,7 +60,9 @@ def namespace(tmp_path):
         if isinstance(n, ast.Assign) and any(getattr(t,'id','') in {
             'DUR_THRESHOLDS','DUR_CONTINUOUS_THRESHOLD','DUR_IMMEDIATE_MULTIPLE',
             'DUR_BUFFER_MAX_AGE','STALE_EXIT_THRESHOLD','IN_PROGRESS_MAX_AGE','RECOVERY_COOLDOWN',
-            'STATE_SHARED_FIELDS','STATE_ACK_FIELDS','STATE_NOTIFY_FIELDS','_IMPACT_MAP','_SUGGEST_MAP','_LOG_MAP','TASKS'} for t in n.targets):
+            'STATE_SHARED_FIELDS','STATE_ACK_FIELDS','STATE_NOTIFY_FIELDS','_IMPACT_MAP','_SUGGEST_MAP','_LOG_MAP','TASKS',
+            # #401(2026-12-19): unit 挂死检测常量(_unit_alert_events hang 分支引用, 缺则沙箱 NameError)
+            'UNIT_HANG_DEFAULT_SEC','UNIT_HANG_THRESHOLDS','UNIT_HANG_EXEMPT','_MISSED_CHAIN_THRESHOLD'} for t in n.targets):
             exec(compile(ast.Module(body=[n], type_ignores=[]), str(MONITOR),'exec'), ns)
     return ns
 

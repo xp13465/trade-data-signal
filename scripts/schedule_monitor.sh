@@ -744,6 +744,47 @@ try:
 except Exception as _e:
     print(f"[warn] is_trading_day 判断失败(按交易日处理不跳过): {_e}", file=sys.stderr)
     _is_today_trading = True  # 降级: 按交易日处理(不跳过检查), 避免漏报
+
+
+def _stale_hang_event(task, stats_row, unit_states, task_to_unit):
+    """#401(2026-12-19): stale 起点交叉 unit 真值 → 仍 active = 真挂死事件(纯函数)。
+
+    背景: `_in_progress_state` 判 "stale"(dur=null 距今 >6h 无结束行)的旧判词
+    「任务实际已结束」是**消音假设** —— 2026-12-17 intraday 23h 挂死事故形态恰好是
+    stats 侧 dur=null >6h + systemd 侧 ActiveState 恒 active, 旧分支打一行日志就放过。
+    现在交叉 unit 真值: systemd 侧仍 active/activating ⇒ 不是陈旧起点, 是真挂死。
+    返回事件 dict(含 key/line_sample) 或 None(非挂死: unit 侧已结束/读不到)。
+    key 带 task 对象标识(L60 稳定去重键)。
+    """
+    unit = (task_to_unit or {}).get(task)
+    truth = (unit_states or {}).get(unit or "") or {}
+    if truth.get("active_state") not in ("active", "activating"):
+        return None
+    return {
+        "key": f"{task}|unit_hang_stale",
+        "task": task,
+        "unit": unit,
+        "active_state": truth.get("active_state"),
+        "line_sample": (f"task={task} unit={unit} last_run={(stats_row or {}).get('last_run')} "
+                        f"active_state={truth.get('active_state')}"),
+    }
+
+
+def _missed_chain_count(task, alert_state, today_str):
+    """#401 D: 同任务当日 missed 槽位数(pending/active 均计)(纯函数)。
+
+    计数口径: alert_state 里 `missed|{task}|*|{today}` 键且状态 pending/active。
+    跨日 missed 键(昨日)不计 —— 链路挂死判定只看当日。
+    """
+    _pf = f"missed|{task}|"
+    _sf = f"|{today_str}"
+    return sum(
+        1 for _k, _v in (alert_state or {}).items()
+        if _k.startswith(_pf) and _k.endswith(_sf)
+        and (_v or {}).get("status") in ("pending", "active")
+    )
+
+
 for t in TASKS:
     # 非交易日跳过交易日任务的漏跑检查(避免周末误报)
     if t.get("trading_day_only") and not _is_today_trading:
@@ -809,6 +850,40 @@ for t in TASKS:
                     _active_escalate(_existing, missed_key,
                                      f"{t['task']} 漏跑 计划<{sch_hm}>")
 
+# #401 D 增强(2026-12-19): 同任务当日 missed 槽位 >=3 → 聚合升级一封「疑似链路挂死」。
+# 背景: 2026-12-17 intraday 23h 挂死期间, 单槽 missed 告警逐条发(每条只说「这一槽漏跑」),
+# 看不出「整条链停了」的全貌。当日累计 >=3 槽 = 疑似链路级挂死(单任务一整天没动)。
+# 阈值 3 依据: 盘中任务 intraday 每 10min 一槽, 连续 3 槽(30min)无运行已排除「单槽瞬时
+# 抖动」; 盘后任务(1-2 槽/天)当日 3 槽已 = 全天没跑。
+# key 带日期({task}|missed_chain|{YYYY-MM-DD}), 恢复循环按 missed 同款语义处理
+# (同日保持 active 不发恢复、跨日静默清理, 见恢复循环 missed| 分支)。
+_MISSED_CHAIN_THRESHOLD = 3
+_today_str_mc = NOW.strftime("%Y-%m-%d")
+for _t_mc in TASKS:
+    _tk_mc = _t_mc.get("task")
+    _mc_n = _missed_chain_count(_tk_mc, alert_state, _today_str_mc)
+    if _mc_n >= _MISSED_CHAIN_THRESHOLD:
+        _ck_mc = f"{_tk_mc}|missed_chain|{_today_str_mc}"
+        seen_keys_this_run.add(_ck_mc)
+        _cex_mc = alert_state.get(_ck_mc)
+        if _cex_mc is None or _cex_mc.get("status") != "active":
+            alerts.append(
+                f"SEVERE: {_tk_mc} 当日已 {_mc_n} 个槽位 missed(>= {_MISSED_CHAIN_THRESHOLD}), "
+                f"疑似链路级挂死 —— 2026-12-17 同款病灶(intraday 挂死 23h)即此形态, "
+                f"需人工查 journalctl 与任务日志, 而非逐条补跑"
+            )
+            alert_state[_ck_mc] = {
+                "status": "active",
+                "first_seen": NOW.strftime("%Y-%m-%d %H:%M:%S"),
+                "last_alerted": NOW.strftime("%Y-%m-%d %H:%M:%S"),
+                "keyword": f"missed_chain>={_MISSED_CHAIN_THRESHOLD}",
+                "line_sample": f"task={_tk_mc} date={_today_str_mc} missed_slots={_mc_n}",
+                "message": alerts[-1],
+                "requires_action": True,
+            }
+        else:
+            _active_escalate(_cex_mc, _ck_mc, f"{_tk_mc} 疑似链路挂死")
+
 # 2) 退出失败检查：从 schedule_stats.json 读 last_exit（非 null 且非 0 = 失败）
 #    去重(2026-07-25)：exit!=0 但 last_run 距今 >24h 的旧告警不重复 SEVERE。
 #    根因场景：etf_national_team 7/24 20:07 collector crash last_exit=143(假告警)，
@@ -853,6 +928,9 @@ except Exception as e:
 EXIT_MODE = ut.exit_source_mode() if ut else "log"
 UNIT_REGISTRY = list(gss.UNIT_REGISTRY) if gss else []
 UNIT_REGISTRY_UNITS = {r.get("unit") for r in UNIT_REGISTRY if r.get("unit")}
+# #401: task -> unit 映射(stale 分支交叉 unit 真值用; 与 gen_schedule_stats._UNIT_BY_TASK 同源)
+_TASK_TO_UNIT = {r.get("task"): r.get("unit") for r in UNIT_REGISTRY
+                 if r.get("task") and r.get("unit")}
 SYSTEMD_TRUTH_ON = bool(ut and EXIT_MODE == "systemd" and ut.systemd_available())
 UNIT_STATES = {}
 UNIT_LEDGER = ut.load_ledger(ut.default_ledger_path(REPO)) if ut else {}
@@ -1876,11 +1954,42 @@ def monitor_ack_decision(evidence, now=None):
     return _r("ack_absent_past_budget", f"chain_age={int(_chain_age)}s")
 
 
+# ── #401(2026-12-19, 分时链 23h 僵死): unit 运行时长挂死检测 ──
+# 背景: 2026-12-17 14:15 轮 intraday 链在同花顺概念源假死处永久阻塞(concepts 39/39 进度
+# 条后停摆), systemd TimeoutStartSec=0 永不杀 ⇒ ActiveState 恒 active; 九监控通道逐一
+# 盘点无一检查「unit 运行时长」⇒ 23h 断供才被发现(用户翻页面发现)。本通道补这个盲区。
+# 判定: ActiveState in (active/activating) 且 now - ActiveEnterTimestamp > 阈值 ⇒ SEVERE
+# 「疑似挂死」。只抓死不抓慢: 阈值取正常 max 的 ~1.7x+, 正常慢轮不误报。
+# per-unit 阈值表(journalctl 2026-09-01 起 165 runs 实测, 云上):
+#   intraday_snapshot: 正常轮 max=1042s(12-16 10:45) → 默认 1800s(1.7x)
+#   futures/lhb/lab-auto: 实测 max≤1034s → 默认 1800s
+# 已实测超默认档的任务显式覆盖(UNIT_HANG_THRESHOLDS)或豁免(UNIT_HANG_EXEMPT):
+#   backfill_evening: 实测 max=2604s, 对齐 DUR_THRESHOLDS 4500s → 4500s
+#   us_stock_morning: 全量 deploy 实测 17-26min(~1560s), 1.5x 裕量 → 2400s
+#   update_all(median 2033s, 周日 ~3h) / turnover_backfill(内层合计 16450s) /
+#   etf_national_team(max 4770s) / public_fund_full+quarterly(全量 5.25h, 脚本头注释一源
+#   证据待拍板) / pf_stage0_manager+risk+nav(n=0/1 证据弱) / fof_nav_backfill(backfill 类
+#   长任务嫌疑, 未实测) → 豁免, 由 systemd TimeoutStartSec 墙(B 层)+
+#   既有 dur/A1 通道管理。
+# 未实测任务按默认 1800s 起步(多数为分钟级任务), 首个误报即把该任务上调/豁免并登记。
+UNIT_HANG_DEFAULT_SEC = 1800
+UNIT_HANG_THRESHOLDS = {
+    "backfill_evening": 4500,
+    "us_stock_morning": 2400,
+}
+UNIT_HANG_EXEMPT = {
+    "update_all", "turnover_backfill", "etf_national_team",
+    "public_fund_full", "public_fund_quarterly",
+    "pf_stage0_manager", "pf_stage0_risk", "pf_stage0_nav",
+    "fof_nav_backfill",
+}
+
+
 def _unit_alert_events(unit_registry, unit_states, stats_by_task, now):
     """#309 W3 新通道①②的纯判定: unit 退出失败 + timer 漏跑 → 事件列表。
 
     返回每个事件的 dict(不改任何状态, 纯函数, 供 test_309_* 直接验证):
-      {"kind": "exit"|"missed", "key": ..., "task": ..., "unit": ...,
+      {"kind": "exit"|"missed"|"hang", "key": ..., "task": ..., "unit": ...,
        "code": ..., "source": ..., "msg": ..., "keyword": ..., "line_sample": ...,
        "escalate_label": ...}
     - `exit`: unit 真值非 0 ⇒ SEVERE。**本通道是 systemd 真值失败的唯一权威**
@@ -1888,6 +1997,9 @@ def _unit_alert_events(unit_registry, unit_states, stats_by_task, now):
       key 持久化, 不靠「交给 exit 通道」—— 旧 dedup 分支导致 stats 刷新前后同一故障
       两跳两次告警, 2026-10-25 P2-3 修正)。
     - `missed`: now > next_elapse + 10min 宽限(运行中除外) ⇒ SEVERE。
+    - `hang`(#401 2026-12-19): ActiveState=active/activating 且 now - ActiveEnterTimestamp
+      > per-unit 阈值(UNIT_HANG_* 常量) ⇒ SEVERE「疑似挂死」。只抓死不抓慢; 长任务
+      在豁免表里(由 B 层 systemd TimeoutStartSec 墙 + 既有 dur/A1 通道管理)。
 
     P1b(2026-10-25) 双盲修复(方案 b + 统计兜底):
       1. **删掉旧 `_row_unknown` 抑制**: stats 判「真值不可信」只说明 stats 那一路
@@ -1908,6 +2020,27 @@ def _unit_alert_events(unit_registry, unit_states, stats_by_task, now):
         st = (unit_states or {}).get(unit) or {}
         short = _unit_short_name(unit)
         srow = (stats_by_task or {}).get(task) or {}
+        # #401: unit 挂死检测(active 且运行超阈值)。豁免表/阈值表见 UNIT_HANG_* 常量注释。
+        # active_enter 缺失(重启后属性清空/读取失败)⇒ 不判(不猜, 交由 missed/其他通道)。
+        if task not in UNIT_HANG_EXEMPT:
+            _hang_sec = UNIT_HANG_THRESHOLDS.get(task, UNIT_HANG_DEFAULT_SEC)
+            _ae = st.get("active_enter")
+            if (st.get("active_state") in ("active", "activating")
+                    and _ae is not None
+                    and (now - _ae).total_seconds() > _hang_sec):
+                _hang_run_s = int((now - _ae).total_seconds())
+                events.append({
+                    "kind": "hang", "key": f"{task}|unit_hang", "task": task,
+                    "unit": unit,
+                    "msg": (f"SEVERE: {task} 疑似挂死 {short} "
+                            f"(ActiveState={st.get('active_state')} 已持续 {_hang_run_s}s > "
+                            f"阈值{_hang_sec}s 无结束; 2026-12-17 同款病灶曾挂死 23h, "
+                            f"需人工查日志/journalctl -u {unit})"),
+                    "keyword": f"unit_hang>{_hang_sec}s",
+                    "line_sample": (f"unit={unit} active_state={st.get('active_state')} "
+                                    f"active_enter={_ae} run_s={_hang_run_s}"),
+                    "escalate_label": f"{task} unit 疑似挂死",
+                })
         code = None
         source = None
         live_code = st.get("code")
@@ -2437,11 +2570,45 @@ if STATS_FILE.exists():
             if _ip_state == "running":
                 in_progress_tasks.add(_dur_task)
             elif _ip_state == "stale":
-                print(
-                    f"[in-progress-stale] {_dur_task} dur=null 但 last_run={s.get('last_run')} 距今 > "
-                    f"{int(IN_PROGRESS_MAX_AGE.total_seconds() // 3600)}h"
-                    f"(无结束行的陈旧起点, 任务实际已结束), 不判进行中(不 hold 其历史告警)"
-                )
+                # #401(2026-12-19, 消音器变探测器): 旧分支只打一行日志(判词「任务实际
+                # 已结束」是**消音假设**)。但 2026-12-17 intraday 23h 挂死事故形态恰好是:
+                # stats 侧 dur=null >6h 无结束行 + systemd 侧 ActiveState 恒 active —— 旧
+                # 判词把它当「已结束的陈旧起点」静默放过 23h。现在交叉 unit 真值
+                # (_stale_hang_event 纯函数): 仍 active/activating ⇒ 真挂死 SEVERE
+                # (key 含 task 对象标识, L60); 非 active ⇒ 维持旧行为(陈旧起点自愈语义不变)。
+                _sh = _stale_hang_event(_dur_task, s, UNIT_STATES, _TASK_TO_UNIT)
+                if _sh:
+                    _hk = _sh["key"]
+                    seen_keys_this_run.add(_hk)
+                    _hex = alert_state.get(_hk)
+                    if _hex is None or _hex.get("status") != "active":
+                        alerts.append(
+                            f"SEVERE: {_dur_task} 疑似挂死(stats 侧 dur=null 距今 > "
+                            f"{int(IN_PROGRESS_MAX_AGE.total_seconds() // 3600)}h 无结束行, 且 "
+                            f"systemd 侧 {_sh.get('unit') or '(unit?)'} ActiveState="
+                            f"{_sh.get('active_state')} 仍在跑) —— 2026-12-17 同款病灶曾"
+                            f"挂死 23h, 需人工查日志 / journalctl -u {_sh.get('unit')}"
+                        )
+                        alert_state[_hk] = {
+                            "status": "active",
+                            "first_seen": NOW.strftime("%Y-%m-%d %H:%M:%S"),
+                            "last_alerted": NOW.strftime("%Y-%m-%d %H:%M:%S"),
+                            "keyword": "unit_hang_stale",
+                            "line_sample": _sh["line_sample"],
+                            "message": alerts[-1],
+                            "requires_action": True,
+                        }
+                    else:
+                        _active_escalate(_hex, _hk, f"{_dur_task} unit 挂死(stale 交叉证据)")
+                else:
+                    _st_truth = (UNIT_STATES or {}).get(
+                        _TASK_TO_UNIT.get(_dur_task) or "") or {}
+                    print(
+                        f"[in-progress-stale] {_dur_task} dur=null 但 last_run={s.get('last_run')} 距今 > "
+                        f"{int(IN_PROGRESS_MAX_AGE.total_seconds() // 3600)}h"
+                        f"(无结束行的陈旧起点, unit 侧 active_state={_st_truth.get('active_state')},"
+                        f"不判进行中不告警)"
+                    )
             if _dur is not None and _dur_task in DUR_THRESHOLDS:
                 _dur_thresh = DUR_THRESHOLDS[_dur_task]
                 # P1-3(2026-09-24, r2-false-success-rootfix): intraday 盘后槽阈值分档。
@@ -3641,11 +3808,14 @@ for _key, _info in list(alert_state.items()):
         print(f"[hold] {_key} 任务仍在进行中(dur=null), 不判恢复(保持 active)")
         continue
     if _key not in seen_keys_this_run:
-        if _key.startswith("missed|"):
+        if _key.startswith("missed|") or "|missed_chain|" in _key:
             # 漏跑 key: 不发恢复邮件, 检查是否跨日静默清理
             # key 格式: missed|{task}|{sch_hm}|{YYYY-MM-DD}
-            parts = _key.split("|")
-            if len(parts) == 4 and parts[3] < NOW.strftime("%Y-%m-%d"):
+            #   或(#401 D): {task}|missed_chain|{YYYY-MM-DD} 聚合挂死键同款语义(同日保持
+            #   active 不发恢复 —— 恢复=任务又跑起来, 单槽 missed 键的恢复已足够表达;
+            #   跨日静默清理, 防聚合键跨日残留)
+            _d_part = _key.rsplit("|", 1)[-1]
+            if _d_part < NOW.strftime("%Y-%m-%d"):
                 _info["status"] = "recovered"
                 _info["last_recovered"] = NOW.strftime("%Y-%m-%d %H:%M:%S")
                 print(f"[cleanup] 漏跑 key {_key} 跨日清理(不发恢复邮件)")
