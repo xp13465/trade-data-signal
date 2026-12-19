@@ -155,7 +155,9 @@ def _run_verify(monkeypatch, capsys):
     monkeypatch.setattr(ur, "s3_head", _fake_head)
     monkeypatch.setattr(ur, "_upload_glob", _fake_upload)
     monkeypatch.setattr(ur, "_assert_no_double_upload", lambda d: True)
-    monkeypatch.setattr(ur, "_load_standalone_keys", lambda warn=True: ({}, "ok"))
+    # #397(2026-12-19): verify-r2 改调 _load_standalone_ledger(拿 per-key ts 做时窗门控),
+    # 桩同步换目标+返回 dict 形态(空台账 = 门控 fail-open 照报, 与本文件旧桩语义一致)。
+    monkeypatch.setattr(ur, "_load_standalone_ledger", lambda warn=True: ({}, "ok", False))
     ur.cmd_verify_r2()
     captured = capsys.readouterr()
     return calls, sent, captured.out, captured.err

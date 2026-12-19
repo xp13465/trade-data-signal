@@ -177,8 +177,11 @@ class Upload:
             "_LEDGER_MISSING": "missing", "_LEDGER_CORRUPT": "corrupt",
             "_STALE_ALERT_COUNT_THRESHOLD": 1, "_STALE_ALERT_BYTES_THRESHOLD": 999999,
             "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 2, "_assert_no_double_upload": lambda p: True,
-            "_load_standalone_keys": lambda **kw: (set(self.remote) if kind == "stale" else set(),
-                                                   "missing" if kind == "ledger" else "ok"),
+            # #397(2026-12-19): verify-r2 改调 _load_standalone_ledger(拿 per-key ts 做时窗门控)。
+            # 桩值 ts=None ⇒ 门控 fail-open 照报 = 旧桩(纯 keys 集合)语义不变。
+            "_load_standalone_ledger": lambda **kw: (
+                {k: None for k in (self.remote if kind == "stale" else [])},
+                "missing" if kind == "ledger" else "ok", False),
             "_compute_stale_consecutive_rounds": lambda *a: 1,
             "_reset_stale_state_if_clean": lambda: None,
             "_standalone_keys_path": lambda: sb.tmp / "ledger.json",
@@ -186,10 +189,14 @@ class Upload:
             "s3_head": self.head, "s3_request": self.put,
         }
         tree, path = source("upload_r2.py")
-        constants(tree, {"_A_CLASS", "_TRADE_FALLBACK_OK", "_PRIVATE_ONLY_CMDS", "_READ_ONLY_CMDS"}, ns)
+        constants(tree, {"_A_CLASS", "_TRADE_FALLBACK_OK", "_PRIVATE_ONLY_CMDS", "_READ_ONLY_CMDS",
+                         "_STANDALONE_GATE_ESCALATION_HOURS", "_NOW_OVERRIDE_ENV",
+                         "_STANDALONE_TS_FMT"}, ns)
         load(tree, path, {"_is_production_writer", "_is_public_bucket_write", "guard_repo_default",
                           "_verify_r2_notification_handled", "cmd_verify_r2", "_upload_glob",
                           "_file_md5", "_channel_files", "_uniform_sample", "_fmt_name_list",
+                          # #397: cmd_verify_r2 的时窗门控(生产同源实现, 沙箱必须一并载入)
+                          "_standalone_primary_uploaded_today", "_parse_standalone_ts", "_now",
                           # 2026-12-04 gzip 推广批1: cmd_verify_r2 经此 helper 判定通道存储编码
                           # (生产同源调用), 沙箱必须一并载入真实实现, 否则 NameError。
                           "_tradesim_gzip_enabled", "_channel_gzip_enabled"}, ns)

@@ -158,6 +158,9 @@ def test_independent_cache_lock_has_invalidate_before_publish_counterexample(san
         return 1, 1, [], [key]
 
     ns.update(_incremental_upload=upload, _channel_on_fail=lambda *a: None,
+              # #397(2026-12-19): data-large 尾部新增台账闭环登记(语义由
+              # test_397_verify_r2_standalone_gate_20261219.py D 段覆盖), 本沙箱给 no-op。
+              _record_standalone_gate_closure=lambda keys: None,
               purge_cache=invalidate)
     exec(functions("cmd_upload_data_large"), ns)
     assert ns["_data_cache_ttl"]("/" + key) == 3600

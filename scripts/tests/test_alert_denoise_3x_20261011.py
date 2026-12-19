@@ -299,6 +299,9 @@ def _stale_round(ns, names, nbytes):
     ns["stale_standalone_names"] = list(names)
     ns["stale_standalone_bytes"] = nbytes
     ns["repaired_total"] = len(names)
+    # #397(2026-12-19): 判定块新增「时窗错位透明段」引用 gated_standalone_names
+    # (生产在 cmd_verify_r2 初始化区定义, 沙箱在此注入; 空列表 = 无被门控压掉对象)。
+    ns["gated_standalone_names"] = list(getattr(ns, "_extra_gated", ()) or ())
     before = len(ns["_fake_notify"].sends)
     exec(ns["_stale_block"], ns)  # noqa: S102
     return len(ns["_fake_notify"].sends) - before

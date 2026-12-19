@@ -305,6 +305,9 @@ def test_stale_body_uses_actual_objects_and_rounds(sandbox):
     ns = {"sys": types.SimpleNamespace(path=[], stderr=io.StringIO()), "ROOT": sandbox.tmp,
           "datetime": __import__("datetime"), "stale_standalone_names": objects,
           "stale_standalone_bytes": 300, "repaired_total": 4,
+          # #397(2026-12-19): 判定块新增「时窗错位透明段」引用 gated_standalone_names
+          # (生产在 cmd_verify_r2 初始化区定义; 沙箱注入空列表 = 无被门控压掉对象)。
+          "gated_standalone_names": [],
           "_STALE_ALERT_COUNT_THRESHOLD": 3, "_STALE_ALERT_BYTES_THRESHOLD": 1024 * 1024,
           "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 3,
           "_compute_stale_consecutive_rounds": lambda *a: 16,
