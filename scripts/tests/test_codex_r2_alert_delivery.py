@@ -170,7 +170,8 @@ class Upload:
             "sys": fake_sys, "Path": Path, "os": os, "ROOT": Path("/home/fixture/trade"),
             "REPO_EXPLICIT": True, "BUCKET": "invalid-fixture", "PUBLIC": "https://invalid.example",
             "STATIC_DIR": self.local.parent, "hashlib": hashlib, "json": json,
-            "datetime": types.SimpleNamespace(date=types.SimpleNamespace(today=lambda: day), datetime=Clock),
+            "datetime": types.SimpleNamespace(date=types.SimpleNamespace(today=lambda: day), datetime=Clock,
+                                               timedelta=dt.timedelta),
             "_MULTIPART_THRESHOLD": 100 * 1024 * 1024,
             "_R2_CHANNELS": [{"label": "fixture", "local_dir": lambda: self.local,
                               "patterns": ["*.json"], "r2_prefix": "fixture", "state_name": None}],
@@ -179,8 +180,13 @@ class Upload:
             "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 2, "_assert_no_double_upload": lambda p: True,
             # #397(2026-12-19): verify-r2 改调 _load_standalone_ledger(拿 per-key ts 做时窗门控)。
             # 桩值 ts=None ⇒ 门控 fail-open 照报 = 旧桩(纯 keys 集合)语义不变。
+            # #397 返修 F1(2026-12-19): kind="gated" = 真实 ts 场景(ts=冻结场景前一天,
+            # 24h<72h)—— 旧桩全用 ts=None/空台账短路, 零覆盖「生产 aware now + 真实 ts」
+            # 组合(沙箱 Clock.now(tz) 恒返回 aware), 补上后由 test_standalone_gate_real_ts_no_typeerror
+            # 证明门控归一后正常判定而非 TypeError(见 #397 返修报告)。
             "_load_standalone_ledger": lambda **kw: (
-                {k: None for k in (self.remote if kind == "stale" else [])},
+                ({k: "2024-01-03 23:35:00" for k in self.remote} if kind == "gated"
+                 else {k: None for k in (self.remote if kind == "stale" else [])}),
                 "missing" if kind == "ledger" else "ok", False),
             "_compute_stale_consecutive_rounds": lambda *a: 1,
             "_reset_stale_state_if_clean": lambda: None,
@@ -338,6 +344,22 @@ def test_cloud_automatic_repair(sandbox, sunday, kind, count):
     f.verify()
     assert len(f.puts) == count
     assert all(f.remote["fixture/" + p.name] == p.read_bytes() for p in f.local.glob("*.json"))
+
+
+def test_standalone_gate_real_ts_no_typeerror(sandbox, capsys):
+    """#397 返修 F1(2026-12-19): 真实 ts + 生产形态 aware now, 门控不得 TypeError。
+
+    场景 = 沙箱 Clock.now(tz) 返回的 **aware** datetime(生产 _now() 同形态), 台账 ts =
+    冻结场景前一天(24h < 72h)的真实值。门控应压掉该 mismatch(不计数不告警), 但自动
+    补传照做(自愈链不变)—— 原实现此处直接 TypeError 打瘫整轮 verify-r2(reviewer FAIL)。
+    """
+    f = Upload(sandbox, "gated")
+    f.verify()
+    assert len(f.puts) == 1, "时窗错位(ts<今天, <72h)也必须照常自动补传"
+    assert f.sends == [], "时窗错位 mismatch 被门控压掉, 不得发任何告警"
+    out = capsys.readouterr().out
+    assert "独立链时窗错位" in out and "(#397)" in out, "透明日志必须出现"
+    assert "大量不一致" not in out, "计数被压掉 ⇒ 不得触发大量不一致告警打印"
 
 
 def test_cloud_upload_failure_is_not_success(sandbox):

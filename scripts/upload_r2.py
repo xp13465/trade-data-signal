@@ -7398,27 +7398,46 @@ def _standalone_primary_uploaded_today(key, ledger, now=None) -> bool:
       ts 距今 > 72h(阈值见上) → True(升级判据: 正主链≥72h 未成功上传, 照报防链真死被静默);
       其余(ts 日期 < 今天)   → False(时窗错位: mismatch 只补传不计数不记名);
       key 不在台账 / ts 缺失或不可解析 / ts 在未来(时钟回拨) → True(fail-open, stderr 留一行可反查)。
+
+    返修 F1(2026-12-19, reviewer FAIL 报告): 原实现无时区归一 —— 生产 _now() 返回
+    Asia/Shanghai 的 aware datetime, 而台账 ts 经 _parse_standalone_ts 恒 naive ⇒
+    `when > now` / `now - when` 直接 TypeError, 打瘫整轮 verify-r2(含自愈补传)。
+    修法 = 抄同文件 _standalone_entry_active 的既有归一写法(when/now 两侧对齐) +
+    整体 try/except→True 兜底(与 #394 前例同款 fail-open, 异常放行不阻断主流程)。
+    _parse_standalone_ts 的 epoch 分支(fromtimestamp)与 _legacy_ledger_ts 的
+    mtime→localtime 产物同为 naive, 由本函数的归一一并覆盖。
     """
-    ts = ledger.get(key)
-    if ts is None:
-        print(f"[verify-r2] {key}: 台账无该 key 上传时刻, fail-open 照报(#397)",
+    try:
+        ts = ledger.get(key)
+        if ts is None:
+            print(f"[verify-r2] {key}: 台账无该 key 上传时刻, fail-open 照报(#397)",
+                  file=sys.stderr, flush=True)
+            return True
+        when = _parse_standalone_ts(ts)
+        if when is None:
+            print(f"[verify-r2] {key}: 台账 ts 不可解析({ts!r}), fail-open 照报(#397)",
+                  file=sys.stderr, flush=True)
+            return True
+        now = now or _now()
+        # 时区归一(返修 F1, 与 _standalone_entry_active 同款): 台账 ts 恒 naive, 而
+        # _now() 生产态为 aware ⇒ 直接比较/相减会 TypeError, 统一按对侧时区解释。
+        if when.tzinfo is None and now.tzinfo is not None:
+            when = when.replace(tzinfo=now.tzinfo)
+        elif when.tzinfo is not None and now.tzinfo is None:
+            now = now.replace(tzinfo=when.tzinfo)
+        if when.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d") or when > now:
+            return True
+        age = now - when
+        if age >= datetime.timedelta(hours=_STANDALONE_GATE_ESCALATION_HOURS):
+            print(f"[verify-r2] {key}: 正主上传链已 {int(age.total_seconds() // 3600)}h 未成功上传"
+                  f"(≥{_STANDALONE_GATE_ESCALATION_HOURS}h 升级判据), 照报(#397)",
+                  file=sys.stderr, flush=True)
+            return True
+        return False
+    except Exception as exc:  # noqa: BLE001 - fail-open 兜底(#394 同款), 异常放行不吞真故障
+        print(f"[verify-r2] {key}: 时窗门控判定异常({exc!r}), fail-open 照报(#397 返修)",
               file=sys.stderr, flush=True)
         return True
-    when = _parse_standalone_ts(ts)
-    if when is None:
-        print(f"[verify-r2] {key}: 台账 ts 不可解析({ts!r}), fail-open 照报(#397)",
-              file=sys.stderr, flush=True)
-        return True
-    now = now or _now()
-    if when.strftime("%Y-%m-%d") == now.strftime("%Y-%m-%d") or when > now:
-        return True
-    age = now - when
-    if age >= datetime.timedelta(hours=_STANDALONE_GATE_ESCALATION_HOURS):
-        print(f"[verify-r2] {key}: 正主上传链已 {int(age.total_seconds() // 3600)}h 未成功上传"
-              f"(≥{_STANDALONE_GATE_ESCALATION_HOURS}h 升级判据), 照报(#397)",
-              file=sys.stderr, flush=True)
-        return True
-    return False
 
 
 def cmd_verify_r2():

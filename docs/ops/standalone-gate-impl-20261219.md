@@ -148,3 +148,49 @@ $V -m pytest -q scripts/tests/
 
 - 72h 升级窗口内的真故障(链死 <72h)本方案会延迟到 72h 才报 —— 设计代价,调研报告 §四已声明,E1/C4 用例锚定边界;若需更早可后续加「正主当日应跑却未跑」的排期表判据(超出本单,不扩面)。
 - 台账冷启动(全空)/迁移兼容(旧 list 格式)沿用既有 `migrated_legacy` 路径,未动,既有测试(test_188)覆盖。
+
+## 十一、返修段(reviewer FAIL → F1 时区归一,2026-12-19 第二轮)
+
+### 11.1 依据(reviewer FAIL 报告 + 复现)
+
+- **报告**:/tmp/review-397-20261219.md 判 **FAIL(P0 阻断)**,F1 = `_standalone_primary_uploaded_today`(原 L7414-7420)无时区归一:生产 `_now()`(L2647)返回 Asia/Shanghai **aware** datetime,台账 ts 经 `_parse_standalone_ts`(L4493,strptime)恒 **naive** ⇒ `when > now` / `now - when` 直接 TypeError。
+- **崩溃点与影响链**:崩溃发生在 L7584 门控过滤(补传 L7621 之前、分发 L8531 无 try)⇒ 连自动补传也停,层3 防漏传机检失效。触发面 = 任何「独立链 mismatch + ts<今天」= 12 月每晚时窗错位主场景(4 条误报全属此形态:门控本该压掉,原实现却先崩)。
+- **同文件先例都被绕过**:`_standalone_entry_active`(L4599-4602)有既有归一写法;#394 前例(`_fund_nav_primary_ran_today`)用纯字符串日期比对 + 整体 except→True 兜底,两样都规避了此坑——新函数两样都没抄。
+- **测试假绿机制**:原 16 用例零覆盖「aware now + ts<今天」组合(A 段显式 naive now 直传;B/C/E 段 R2_NOW_OVERRIDE 全为**无时区** ISO;既有 8 桩全 ts=None/空台账短路)。
+
+### 11.2 修复内容(scripts/upload_r2.py 一处函数体重构,语义零变更)
+
+1. **时区归一**:抄 L4599-4602 既有写法——`when` naive 且 `now` aware ⇒ `when.replace(tzinfo=now.tzinfo)`;反向同理(写进 docstring「返修 F1」段)。
+2. **整体 try/except→True 兜底**:#394 同款 fail-open——判定内部任何异常(含将来新增引用)放行照报不崩,stderr 留一行可反查;不吞真故障(异常=照报,非静默)。
+3. **epoch/mtime 分支同范畴确认**:`_parse_standalone_ts` 的 epoch 分支(fromtimestamp)与 `_legacy_ledger_ts` 的 mtime→localtime 产物同为 naive,由消费侧归一一并覆盖,无需改这两处(代码注释写明)。
+- **原 P0 语义逐条保持**:ts=今天→True / <72h→False(只补传不计数不记名)/ ≥72h→True(升级)/ 台账无 key、ts 坏、ts 未来→True(fail-open)/per-key 隔离——全部由 A 段原九态用例回归 + aware 版镜像用例双确认。
+
+### 11.3 实现预期(可观测)
+
+- 生产形态(aware now + ts<今天):从「TypeError 整轮崩」→「正常门控判定(False=只补传不计数不告警)」。
+- 其余所有形态判定结果与返修前逐条一致(naive now 路径不变)。
+
+### 11.4 证据用例(全部实测,原样断言)
+
+| 用例 | 覆盖 | 结果 |
+|---|---|---|
+| 直调脚本实测(修复后即时验证) | aware now 五场景:昨天(<72h)/79h 前(升级)/今天/垃圾 ts/不传 now 生产态 `_now()` | False/True/True/True/False,零 TypeError |
+| `test_gate_state_machine_aware_now`(A+ 新增) | aware now 九态镜像 + epoch 分支 ts(昨天)+ 整体 except 兜底(ledger=None→True 不崩) | PASS |
+| `test_b5_aware_override_no_typeerror`(B+ 新增) | reviewer 原复现路径:R2_NOW_OVERRIDE=**带 +08:00** ISO + ts=前一天 + 55 文件 mismatch → 全量补传 55/55 + 零告警 + 无 TypeError 痕迹 | PASS |
+| `test_standalone_gate_real_ts_no_typeerror`(既有桩补真实 ts,test_codex_r2_alert_delivery 新增) | 沙箱 Clock.now(tz) 恒 aware(生产同形态)+ kind="gated" 真实 ts(冻结场景前一天)→ mismatch 被压掉不告警但补传 1/1,透明日志出现 | PASS |
+| A/B/C/D/E 段全部原 16 用例 | naive 形态语义回归(返修不得改变原判定) | PASS |
+| test_codex_r2_alert_delivery 全文件 220 用例 | 既有桩回归(含 ns 补 `datetime.timedelta`——原沙箱 SimpleNamespace 缺该属性,真实 ts 场景才暴露的隐性缺口) | PASS |
+
+- **既有桩真实 ts 场景落点**:任务书要求「8 个既有桩至少补一个真实 ts 场景」→ 落在 test_codex_r2_alert_delivery(该桩沙箱 exec 生产源码且 Clock 恒 aware,最贴近生产形态);其余 7 桩(ts=None/空台账短路,不进 ts 比较路径)维持原样,由 A+ 用例补齐 aware 覆盖。
+
+### 11.5 修复链(旧假绿保留可反查)
+
+- 主体 commit `ccb61b425`(+base merge `ed431ced7`):门控本体 + 16 用例(假绿:零 aware+ts<今天 组合,reviewer 12-19 FAIL 揭穿)。
+- 返修 commit(本段):时区归一 + 整体兜底 + aware 用例 3 个 + 既有桩真实 ts 1 个;返修后全量末行见 §11.6。
+- 教训:同文件既有写法(L4599-4602)就是防此坑的先例,新函数必须先查同文件同类判定的既有形态(§23.2 排查同类的实施级教训)。
+
+### 11.6 返修全量 pytest(第三次,L56 原样末行)
+
+- **原样末行**:`6885 passed, 7 skipped, 176 subtests passed in 983.18s (0:16:23)` —— 0 failed。
+- **对账**:返修前 6882 + 新增 3 用例(aware 状态机镜像 / b5 aware override / 既有桩 gated 真实 ts)= 6885,逐位闭合;测试计数零改写(§18 L56)。
+- **同类错误面清单终检(§23.2)**:全文件 `_now()` 消费点扫描(grep `_now()` 共 5 实调用位)——做 naive/aware 比较的仅 2 处:`_standalone_entry_active`(L4599-4602 既有归一,安全)与 `_standalone_primary_uploaded_today`(本次修复);其余 3 处只做 weekday()/strftime 字符串化,无此风险形态。同类位点零残留。

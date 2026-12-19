@@ -197,6 +197,36 @@ def test_gate_failopen_and_escalation_stderr(capsys):
     assert "升级判据" in err and "72h" in err
 
 
+# ---------------- A+: aware now 形态(返修 F1, reviewer FAIL 报告) ----------------
+def test_gate_state_machine_aware_now():
+    """#397 返修 F1: 生产 _now() 返回 Asia/Shanghai 的 aware datetime, 而台账 ts 经
+    _parse_standalone_ts 恒 naive ⇒ 原实现 `when > now` / `now - when` 直接 TypeError,
+    打瘫整轮 verify-r2(含自愈补传)。本用例直传 aware now 复刻生产形态, 断言归一后
+    语义与 naive 形态(上两用例)逐条一致。"""
+    from zoneinfo import ZoneInfo
+    now = _dt.datetime(2026, 12, 19, 10, 0, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+    key = "data/etf_national_team-1m.json"
+    assert ur._standalone_primary_uploaded_today(key, {key: "2026-12-19 09:00:00"}, now=now) is True, \
+        "aware now + ts=今天 → True(语义同 naive 形态)"
+    assert ur._standalone_primary_uploaded_today(key, {key: "2026-12-18 09:00:00"}, now=now) is False, \
+        "aware now + ts=昨天(24h<72h) → False(不 TypeError)"
+    assert ur._standalone_primary_uploaded_today(key, {key: "2026-12-16 13:00:00"}, now=now) is False, \
+        "aware now + ts=69h 前 → False"
+    assert ur._standalone_primary_uploaded_today(key, {key: "2026-12-16 11:00:00"}, now=now) is False, \
+        "aware now + ts=71h 前 → False(<72h 周末空窗不升级)"
+    assert ur._standalone_primary_uploaded_today(key, {key: "2026-12-16 09:00:00"}, now=now) is True, \
+        "aware now + ts=73h 前 → True(升级判据)"
+    # epoch 分支(fromtimestamp 产 naive 本地时区)同样被归一覆盖: 24h 前的 epoch 秒
+    epoch = int(_dt.datetime(2026, 12, 18, 10, 0, 0,
+                             tzinfo=_dt.timezone(_dt.timedelta(hours=8))).timestamp())
+    assert ur._standalone_primary_uploaded_today(key, {key: str(epoch)}, now=now) is False, \
+        "aware now + epoch 分支 ts(昨天) → False(不 TypeError)"
+    # 整体 except→True 兜底(#394 同款 fail-open): 判定内部任何异常(如 ledger 非 dict)
+    # 放行照报, 不崩不吞 —— 崩溃会打瘫整轮 verify-r2, 这是 F1 的第二道防线。
+    assert ur._standalone_primary_uploaded_today(key, None, now=now) is True, \
+        "ledger 非法对象 → 整体 except 兜底 True(不崩)"
+
+
 # ---------------- B: cmd_verify_r2 集成 ----------------
 def _std_files(n, size=200):
     return [(f"std_{i:02d}.json", size) for i in range(n)]
@@ -260,6 +290,22 @@ def test_b4_per_key_isolation(tmp_path, monkeypatch, capsys):
     assert "data/a.json" in err, "A 照记名(仅日志行含 A)"
     assert "data/b.json" in out, "B 出现在时窗错位透明日志"
     assert "其中 1 个为独立链时窗错位" in out
+
+
+def test_b5_aware_override_no_typeerror(tmp_path, monkeypatch, capsys):
+    """#397 返修 F1: reviewer 复现路径 —— R2_NOW_OVERRIDE 注**带 +08:00 的 ISO**(生产
+    _now() 同为 aware)+ 台账 ts<今天 ⇒ 原实现 cmd_verify_r2 在对账后 TypeError 整轮崩
+    (连自愈补传也停)。修复后须与 b1 同判: 55 个时窗错位全量补传 + 计数归零 + 零告警。"""
+    names = _std_files(55)
+    _mk_tree(tmp_path, monkeypatch, names)
+    ledger = {f"data/{n}": "2026-12-16 01:00:00" for n, _ in names}   # 场景前一天(24h<72h)
+    calls, sent, out, err, _after = _run_verify(
+        monkeypatch, capsys, ledger, freeze_date=_dt.date(2026, 12, 17),
+        now_override="2026-12-17T01:00:00+08:00")
+    assert len(sent) == 55, f"aware 形态下时窗错位也必须全量补传(不崩), 实际 {len(sent)}"
+    assert calls == [], f"aware 形态下同样不得发任何告警, 实际发了: {calls}"
+    assert "独立链时窗错位" in out and "55 个为独立链时窗错位" in out.replace("  ", " ")
+    assert "Traceback" not in err and "TypeError" not in err, "不得出现崩溃痕迹"
 
 
 # ---------------- C: 12 月 4 条误报场景复算(§5.7 证据用例) ----------------
