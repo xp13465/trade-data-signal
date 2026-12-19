@@ -5,13 +5,15 @@
 #         push/PR 流水线, FAIL 阻断 merge 信心。
 #
 # 【挂载项(全量)】
-#   Job 1 quality-gate-static(FAIL 阻断(③b 校验3 步骤级 c-o-e 除外), 纯仓库内输入, 不依赖任何数据产物):
+#   Job 1 quality-gate-static(FAIL 阻断; ③b 校验3 曾为步骤级 c-o-e, #400 起已转正, 纯仓库内输入, 不依赖任何数据产物):
 #     ① scripts/check_fade_keys_alignment.py  AI降亏默认档键集七项跨端一致性(§22 代码内常量登记点)
 #     ② scripts/check_version_progress.py     版本串倒退哨兵 + merge 净回退校验(防再犯机制 A/B, §23.11)
 #     ③ scripts/check_version_consistency.py  部署版本一致性(§24⑤ 防孤儿快照)
 #        —— #261 选项① 拆两步: ③a `--checks 1,2`(index 版本串格式/批次 + 引用资源存在, 纯静态必跑)
 #        FAIL 阻断; ③b `--checks 3`(min 内容 == git HEAD 源重建, 需 build_min 依赖 terser/rcssmin)
-#        步骤级 c-o-e 尽力而为。拆步动机: 原整步 c-o-e 把「注释自称纯静态必跑的校验1/2」也吞掉 ⇒ 空转。
+#        FAIL 阻断(#400 转正, 2026-12-19; #261 时曾为步骤级 c-o-e 尽力而为)。拆步动机: 原整步
+#        c-o-e 把「注释自称纯静态必跑的校验1/2」也吞掉 ⇒ 空转; ③b 转正动机: 12-18 deploy 死锁
+#        16 轮事故=main 缺 app.min.js, 校验3 在 CI 实际 FAIL 却被 c-o-e 吞掉 ⇒ 三个 merge 假绿放行。
 #     ④ 前端全部源 JS node --check            语法门禁(只 check 源, 不含 .min.js 产物)
 #     ⑤ scripts/check_task_state.py           任务状态一致性对账(§23.12-1; CI 传 --skip-zombie-crons,
 #                                              因 runner 无本地 /tmp agent-progress 文件, C 维度降级跳过)
@@ -76,7 +78,7 @@
 #
 # 【后续联通】⑧ 已落进 FAIL 阻断(P0-1 产出, 2026-09-06, 任务 #47);
 #   ⑨ 数据缺口告警 --self-test 已挂 Job 1(#250-P4, 2026-10-17);
-#   ③a 校验1/2 已落进 FAIL 阻断(#261 选项①, 2026-10-17); ③b 校验3 待 build_min 依赖面补齐后转正;
+#   ③a 校验1/2 已落进 FAIL 阻断(#261 选项①, 2026-10-17); ③b 校验3 已转正 FAIL 阻断(#400, 2026-12-19);
 #   metrics/coverage 上 GitHub Actions job 徽章; ⑦ 待固化迁移前基线后可转双边真门禁。
 ---
 name: CI Quality Gate
@@ -122,20 +124,22 @@ jobs:
         #   拆步动机(#261 选项①): 原「③ 整步 continue-on-error」会把这两项也一起吸收 ⇒ 与注释自称
         #   「纯静态必跑」不符(同名空转的轻量版, #261 独立复查 §7)。
 
-      - name: ③b 部署版本一致性·校验3(min==git HEAD 源重建, 尽力而为)
-        continue-on-error: true
+      - name: ③b 部署版本一致性·校验3(min==git HEAD 源重建, FAIL 阻断)
         run: |
           # 校验3 需 build_min 依赖: JS→npx terser(首次联网下载)、CSS→rcssmin。
           # 现装 rcssmin ⇒ CSS 侧不再 ImportError 跳过(此前 CI 未装 ⇒ CSS 恒被跳过)。
           pip install rcssmin
           python3 scripts/check_version_consistency.py --site-dir "$GITHUB_WORKSPACE/static-site" --checks 3
         # note: 校验3 = min 内容 == git HEAD 源重建(B2, 防「工作区源脏 + min 旧版」内容覆盖)。
-        #   属「尽力而为」层: terser 需联网、生成失败即跳过(不 FAIL), 网络/依赖不齐时归告警级不阻断,
-        #   故保留步骤级 continue-on-error。deploy.sh 已挂本脚本(不传 --checks ⇒ 默认全跑 1,2,3)为
-        #   上线硬门禁, CI 这里作 PR 期前瞻检查。
+        #   #400(2026-12-19)转正 FAIL 阻断, 删 continue-on-error: 12-18 deploy 死锁 16 轮事故根因
+        #   = main 缺 app.min.js 而本步骤 FAIL 被吞 ⇒ 三个 merge 假绿放行(12-18 校验3 实际 FAIL)。
+        #   假绿的代价(16 轮死锁无人察觉)远大于偶发基础设施红(可重跑), 故宁可真红不假绿。
+        #   terser 首次经 npx 联网下载, npm registry 偶发故障会造成 CI 红 ⇒ 处置=重跑该 run
+        #   (与生产 deploy.sh 同一依赖面同口径: deploy 硬门禁同样每次跑 terser 重建对比)。
+        #   deploy.sh 仍挂本脚本(不传 --checks ⇒ 默认全跑 1,2,3)为上线硬门禁, 两端口径一致。
         #   #261 选项① 注明转正前提「P0-1 补 build_min pytest + pip install rcssmin」:
-        #   · pip install rcssmin —— 本步补上;
-        #   · build_min pytest —— scripts/tests/test_261_build_min_deps.py 补上(映射一致性 + CSS 压缩,
+        #   · pip install rcssmin —— 已补(本步);
+        #   · build_min pytest —— scripts/tests/test_261_build_min_deps.py 已补(映射一致性 + CSS 压缩,
         #     无网络依赖; JS/terser 侧仍靠本步联网时覆盖, 见该文件 docstring 的边界声明)。
 
       - name: ④ 前端源码 node --check 语法门禁(只 check 源, 跳过 .min.js)

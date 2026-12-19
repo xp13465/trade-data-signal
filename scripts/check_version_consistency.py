@@ -36,7 +36,8 @@ SW更新接管 + 数据同步」三处设计未闭环。
   --deploy-mode   deploy 接入(任一 FAIL 以非0退出阻断上线, 同 §24⑤ FAIL 阻断语义)
   --checks        只跑指定校验(逗号分隔, 取值 1/2/3; 默认 1,2,3)。
                  用途(#261 选项①, CI 拆步): CI 把「校验1/2」(纯静态硬项, 真阻断)与
-                 「校验3」(需 build_min 依赖 npx terser/rcssmin, 尽力而为)拆成两步分别传
+                 「校验3」(需 build_min 依赖 npx terser/rcssmin; CI ③b 步骤 #400 起同样
+                 FAIL 阻断, 仅 npm/pip 偶发基础设施故障时需人工重跑)拆成两步分别传
                  `--checks 1,2` 与 `--checks 3`, 使注释自称「纯静态必跑」名副其实。
                  deploy.sh 不传本参数 ⇒ 默认全跑, 行为不变。
 

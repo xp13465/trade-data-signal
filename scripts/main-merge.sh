@@ -327,7 +327,12 @@ elif [[ "$DRY_RUN" == "1" ]]; then
 else
   if ! $GIT merge "$MERGE_REF" --no-edit -m "$MERGE_MSG"; then
     echo "✗ merge 冲突(或失败), 已停下。绝不静默 resolve(§23.11)" >&2
-    echo "  请主控人工处理冲突后, 再重跑本脚本或手动 commit" >&2
+    echo "  处置(唯一正确收尾路径):" >&2
+    echo "  1) 主控人工解完冲突后, 用 git commit --no-edit 完成本次 merge;" >&2
+    echo "  2) 然后【必须重跑本脚本】——feat 已在 main 祖先链, 重跑时本步 merge 为 no-op" >&2
+    echo "     (Already up to date), 直接走完 build_min/bump/CI 自查链;" >&2
+    echo "  禁止把「手动 commit」当收尾: 9bc95c370 事故=手动 commit 绕过机制C(CHANGED_SRC 检测)," >&2
+    echo "  漏 build_min+bump ⇒ main 缺 app.min.js ⇒ deploy 校验3 死锁 16 轮(2026-12-18)。" >&2
     exit 4
   fi
   echo "✓ merge 成功(无冲突)"

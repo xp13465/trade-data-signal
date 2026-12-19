@@ -107,10 +107,12 @@ _deploy_record_result() {
     --stage "${DEPLOY_STAGE:-unknown}" --log "$LOG" >/dev/null 2>&1
   _trk=$?
   if [ "$_trk" -eq 10 ]; then
-    # 阈值命中: 独立告警(6h 去重, 防连续失败期间每 15min 轰炸)。告警本体失败不得再改退出码。
+    # 阈值命中: 独立告警(2h 去重, 防连续失败期间每 15min 轰炸; #400 治本 2026-12-19 由 6h 收紧为 2h——
+    # 12-18 死锁 6 小时实测: 16:52 首报后被 6h 窗压制, 后续 15 轮失败零提醒; 2h 窗 ⇒ 持续停摆期间
+    # 每 ~2h 重发一条直至恢复, 首报必达语义不变)。告警本体失败不得再改退出码。
     "$PY" "$REPO/scripts/notify.py" "[告警] deploy 连续失败(停摆)" \
-      "deploy.sh 连续失败达到阈值(默认 2 次, 本次 rc=${_rc}, 阶段=${DEPLOY_STAGE})——部署链已停摆, 线上数据/静态站不会更新。<br>状态文件: $REPO/data/deploy_fail_state.json<br>日志: $LOG<br>需立即排查最近一次失败原因, 修复后手动重跑 deploy。" \
-      --severe --from-prefix "[告警]" --dedup-key deploy_consecutive_fail --dedup-window 21600 2>&1 | tee -a "$LOG" || true
+      "deploy.sh 连续失败达到阈值(默认 2 次, 本次 rc=${_rc}, 阶段=${DEPLOY_STAGE})——部署链已停摆, 线上数据/静态站不会更新。<br>状态文件: $REPO/data/deploy_fail_state.json<br>日志: $LOG<br>需立即排查最近一次失败原因, 修复后手动重跑 deploy。停摆持续期间每 2 小时重发本告警直至恢复。" \
+      --severe --from-prefix "[告警]" --dedup-key deploy_consecutive_fail --dedup-window 7200 2>&1 | tee -a "$LOG" || true
   fi
   return 0
 }
@@ -578,7 +580,7 @@ echo "✓ AI降亏默认档键集一致性机检通过" | tee -a "$LOG"
 # B件套拆分(commit 70163b663)曾误删主文件 filtered 挂载, 致「降亏开+无K档」默认路径(app.js _ovFade)
 # 读到全信号人口而非过滤人口; 当时 parity 脚本未挂任何自动链故未拦(病灶 2026-08-24 tester 批定位)。
 # 本步常驻拦截: 主文件必须含 accuracy/overfit/filtered/generated_at(filtered 键即本病灶断言),
-# ext 含 by_k/filtered_by_k, 两文件 generated_at 对齐且 compact 序列化。
+# ext 含 by_k/filtered_by_k/ma3(ma3 自 2026-12-03 起 ext 必有, #400 polish-2 补文案), 两文件 generated_at 对齐且 compact 序列化。
 # 注意: 本地 static-site/data 两文件由 overfit_monitor.sh 打点产出(gitignore 不进 git),
 # 若打点侧还是老版本产物(主文件无 filtered)本步会拦下——merge 后先跑一次 bash scripts/overfit_monitor.sh force 再 deploy。
 # 任一 FAIL → 非0退出阻断上线。
