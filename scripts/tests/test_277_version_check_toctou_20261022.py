@@ -17,6 +17,8 @@ min 文件 md5(重建后不再读磁盘); 重建+比对后复验 HEAD; HEAD 变�
   4 真脏工作区(源脏 + min 由脏源生成) ⇒ 仍 FAIL(原语义), 消息含「工作区源脏」
   5 min 真过期(干净源 + 旧 min) ⇒ FAIL(防误判回归)
   5b 源在 / min 缺 ⇒ FAIL(改动面快照取值的 None 分支)
+  6 重建失败空转守卫(#400 A1, 2026-12-19): 源在而重建缺 JS 对(= 12-18 CI 空转形态)⇒ FAIL 不再 skip
+  7 缺源即绿守卫(#371 同族): 源缺失于工作区且不可重建 ⇒ FAIL
   + 真实并发 pull 模拟(重建过程中真提交新 HEAD 且 min 同步更新) ⇒ 重试后 PASS
   M2 快照时机钉住: 重建窗口内 min 被换新(HEAD 不动)⇒ 必须按**重建前**快照判定(PASS, 追溯行给旧 hash);
      把快照移到重建之后 ⇒ 本用例红(reviewer 变异证据盲区)
@@ -24,9 +26,10 @@ min 文件 md5(重建后不再读磁盘); 重建+比对后复验 HEAD; HEAD 变�
      重建忽略固定 sha(head=None)⇒ 本用例红(reviewer 变异证据盲区)
 
 边界声明(§10.8 七轴之「外部依赖/压缩器」): 本文件**不测**真实 terser/rcssmin 压缩路径——那属外部工具,
-由 `test_261_build_min_deps.py`(CSS 真压缩 + 映射一致性)与 CI ③b 步覆盖; 这里把
-`build_min._minify_css_content` 换成确定性桩 `b"MIN:" + 源字节`, 焦点收敛到「读源 sha 固定 + 快照时机 +
-HEAD 复验/重试」这一本次改动面。选 CSS 配对是因为它不走 terser, 换桩后测试无需网络/无需 npx。
+由 `test_261_build_min_deps.py`(CSS 真压缩 + 映射一致性)与 CI ③b 步(联网真实重建, #400 起含
+terser 前置硬检查 + 版本钉)覆盖; 这里把 `build_min._minify_css_content` 与 `_minify_js_content`
+都换成确定性桩(`b"MIN:" + 源字节` / `(b"MINJS:" + 源字节, None)`), 焦点收敛到「读源 sha 固定 +
+快照时机 + HEAD 复验/重试 + 不可校验即 FAIL」这些纯本仓逻辑, 无网络/无 npx。
 """
 from __future__ import annotations
 
@@ -51,20 +54,29 @@ def _fake_css_min(content: bytes) -> bytes:
     return b"MIN:" + content
 
 
+def _fake_js_min(content: bytes, src_name: str):
+    """确定性 JS 压缩桩(替掉外部 npx terser; #400 起夹具覆盖全部 8 对, JS 对不再「缺源 skip」)。"""
+    return b"MINJS:" + content, None
+
+
 @pytest.fixture()
 def repo_site(tmp_path, monkeypatch):
-    """临时 git 仓库 + static-site/ 目录(只有 CSS 两条配对, 其余 6 对源缺失走 skip, 语义与生产一致)。
+    """临时 git 仓库 + static-site/ 目录(**8 对配对全量**, 与生产一致; #400 A1 后不可再有「缺源 skip」)。
 
     同时清掉 GIT_REPO 环境变量(conftest 会 setdefault 成 .env 垫片目录), 否则 `_git_repo_of` 会解析到
-    真实仓库而不是本测试的临时仓库。
+    真实仓库而不是本测试的临时仓库。JS/CSS 压缩均换确定性桩(见 docstring 边界声明), 无网络/无 npx。
     """
     monkeypatch.delenv("GIT_REPO", raising=False)
     monkeypatch.setattr(build_min, "_minify_css_content", _fake_css_min)
+    monkeypatch.setattr(build_min, "_minify_js_content", _fake_js_min)
     repo = tmp_path / "repo"
     site = repo / "static-site"
     site.mkdir(parents=True)
-    (site / "style.css").write_text(".a { color: red; }\n", encoding="utf-8")
-    (site / "style.min.css").write_text("MIN:.a { color: red; }\n", encoding="utf-8")
+    for src, dst in cvc.MIN_PAIRS:
+        prefix = b"MINJS:" if src.endswith(".js") else b"MIN:"
+        content = f"/* {src} */ var x_{src.replace('.', '_')} = 1;\n".encode("utf-8")
+        (site / src).write_bytes(content)
+        (site / dst).write_bytes(prefix + content)
     _git(repo, "init", "-q")
     _git(repo, "add", "-A")
     _git(repo, *_GIT_ID, "commit", "-q", "-m", "base")
@@ -100,9 +112,16 @@ def test_case2_race_simulated_retry_once_pass(repo_site, monkeypatch):
     correct = (site / "style.min.css").read_bytes()
 
     def fake_rebuild(site_dir, _repo, head):
+        # 全量 8 对重建(#400 A1 后部分字典会被判 FAIL, 桩必须给齐其余 7 对正确产物)
+        out = {}
+        for src, dst in cvc.MIN_PAIRS:
+            prefix = b"MINJS:" if src.endswith(".js") else b"MIN:"
+            out["static-site/" + dst] = prefix + (site_dir / src).read_bytes()
         if head == sha_a:
-            return {"static-site/style.min.css": b"BUILT-FROM-OLD-HEAD"}
-        return {"static-site/style.min.css": correct}
+            out["static-site/style.min.css"] = b"BUILT-FROM-OLD-HEAD"
+        else:
+            out["static-site/style.min.css"] = correct
+        return out
 
     monkeypatch.setattr(cvc, "_git_head_sha", fake_head_sha)
     monkeypatch.setattr(cvc, "_rebuild_from_head", fake_rebuild)
@@ -163,6 +182,54 @@ def test_case5_stale_min_still_fail(repo_site):
     ok, det = cvc.check3(site)
     assert not ok, f"min 过期应 FAIL: {det}"
     assert "min 内容与 git HEAD 源重建不一致" in det, f"消息应指出内容不一致: {det}"
+
+
+def test_case6_rebuild_js_missing_fails_not_skip(repo_site, monkeypatch):
+    """证据用例 6(#400 A1, 2026-12-19): 重建结果缺 JS 对 ⇒ FAIL 不再静默 skip。
+
+    复刻 12-18 CI 空转形态: 源都在、min 都在, 但重建产物缺全部 JS 对(= CI 上 terser 失败被
+    build_min 安全网 `continue` 吞掉、不进返回 dict)。旧语义 `rebuilt_key not in rebuilt → skip`
+    ⇒ 全 PASS 空转绿; #400 A1 起必须 FAIL 且消息指出「重建失败」+ 具体 min 文件名。
+    """
+    _repo, site = repo_site
+
+    def css_only_rebuild(site_dir, _repo, head):
+        out = {}
+        for src, dst in cvc.MIN_PAIRS:
+            if src.endswith(".css"):           # 只有 CSS 重建成功; 全部 JS「terser 失败」不进 dict
+                out["static-site/" + dst] = b"MIN:" + (site_dir / src).read_bytes()
+        return out
+
+    monkeypatch.setattr(cvc, "_rebuild_from_head", css_only_rebuild)
+    ok, det = cvc.check3(site)
+    assert not ok, f"JS 重建失败必须 FAIL(不再空转绿): {det}"
+    assert "无法校验(重建失败" in det, f"消息应指出重建失败: {det}"
+    for dst in ("common.min.js", "app.min.js", "lab.min.js"):
+        assert dst in det, f"消息应列出失败的具体 min 文件: {dst}\n{det}"
+    # CSS 两对照常完成比对(不全盘 FAIL, 消息可定位到「只有 JS 重建失败」)
+    assert "无法校验(源缺失" not in det, f"源都在, 不应误报源缺失: {det}"
+
+
+def test_case7_src_unrecoverable_fails_not_skip(repo_site, monkeypatch):
+    """证据用例 7(#371 同族「缺源即绿」): 源缺失于工作区且不可重建 ⇒ FAIL。
+
+    #371(2026-11-04)登记「③b check_version 缺源即绿」; #400 A1 同步根治: 校验器语境下
+    拿不到重建产物只能是工具失败或源真缺, 一律红。
+    """
+    _repo, site = repo_site
+    (site / "common.js").unlink()              # 工作区源删掉
+    real_rebuild = cvc._rebuild_from_head
+
+    def drop_common(site_dir, repo_arg, head):
+        out = real_rebuild(site_dir, repo_arg, head)
+        out.pop("static-site/common.min.js")   # 且 HEAD 重建也拿不到(模拟新源未建/未 commit 到底)
+        return out
+
+    monkeypatch.setattr(cvc, "_rebuild_from_head", drop_common)
+    ok, det = cvc.check3(site)
+    assert not ok, f"不可校验(缺源且不可重建)应 FAIL: {det}"
+    assert "无法校验(源缺失于工作区" in det, f"消息应指出源缺失: {det}"
+    assert "common.min.js" in det
 
 
 def test_m2_snapshot_must_be_taken_before_rebuild(repo_site, monkeypatch):

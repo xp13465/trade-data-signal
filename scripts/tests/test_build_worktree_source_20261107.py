@@ -113,7 +113,7 @@ def test_checker_cli_checks_eight_and_dirty_min_really_fails(linked, monkeypatch
     monkeypatch.setattr(sys, "argv", ["checker", "--site-dir", str(site), "--checks", "3"])
     assert cvc.main() == 0
     output = capsys.readouterr().out
-    assert "映射 8 对" in output and "0 对源缺失/重建跳过" in output and head[:12] in output
+    assert "映射 8 对" in output and "0 对跳过" in output and head[:12] in output
     (site / "app.min.js").write_bytes(b"MIN:DIRTY-LINKED-SOURCE")
     assert cvc.main() == 1
     output = capsys.readouterr().out
@@ -144,15 +144,23 @@ def test_pinned_build_does_not_switch_sources_after_real_ref_moves(linked, monke
     assert len(actual) == 8 and actual == expected
 
 
-def test_non_git_data_root_keeps_legal_missing_source_skip(tmp_path, monkeypatch):
+def test_non_git_data_root_missing_source_now_fails_not_green(tmp_path, monkeypatch):
+    """#400 A1(2026-12-19)语义修正: 校验器语境「缺源即绿」不再合法(#371 同族)。
+
+    旧断言(passed + "8 对源缺失/重建跳过")正式把「源全缺 ⇒ PASS」当合法行为, 与 12-18 CI 空转
+    放行(重建拿不到 → skip → 绿)同族; #400 起校验器「不可校验一律 FAIL」。
+    语义分离: build_min.main() **安全网**语境缺源跳过不变(build_pairs_in_memory == {} 不动);
+    生产 deploy.sh 只在代码仓(--site-dir $GIT_REPO/static-site)跑本校验, 8 对源必在, 不触达本分支。
+    """
     site = tmp_path / "data-fixture/static-site"
     site.mkdir(parents=True)
     monkeypatch.delenv("GIT_REPO", raising=False)
     monkeypatch.setattr(build_min, "BASE", str(site.parent))
     assert build_min._resolve_git_repo() is None and cvc._git_repo_of(site) is None
-    assert build_min.build_pairs_in_memory(base=site.parent) == {}
+    assert build_min.build_pairs_in_memory(base=site.parent) == {}  # 安全网: 缺源跳过不变
     passed, detail = cvc.check3(site)
-    assert passed and "8 对源缺失/重建跳过" in detail
+    assert not passed, "非 git 数据根缺源: 校验器必须 FAIL(#400 起缺源即绿不再合法)"
+    assert "无法校验(源缺失于工作区" in detail and "app.min.js" in detail
 
 
 def test_non_git_existing_source_uses_correct_fallback_base(tmp_path, monkeypatch):

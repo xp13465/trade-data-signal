@@ -158,7 +158,8 @@ def test_failure_tracker_threshold_and_notification_contract(sandbox, notify_rc)
     assert calls[0][0] == "[告警] deploy 连续失败(停摆)"
     assert "--severe" in calls[0]
     assert calls[0][calls[0].index("--dedup-key") + 1] == "deploy_consecutive_fail"
-    assert calls[0][calls[0].index("--dedup-window") + 1] == "21600"
+    # #400(2026-12-19): 停摆告警去重窗 6h(21600) 收紧为 2h(7200)——持续停摆每 ~2h 重发一条
+    assert calls[0][calls[0].index("--dedup-window") + 1] == "7200"
 
 
 def test_success_and_up_to_date_keep_followup_and_reset_failures(sandbox):

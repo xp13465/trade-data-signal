@@ -5,13 +5,18 @@
 #         push/PR 流水线, FAIL 阻断 merge 信心。
 #
 # 【挂载项(全量)】
-#   Job 1 quality-gate-static(FAIL 阻断(③b 校验3 步骤级 c-o-e 除外), 纯仓库内输入, 不依赖任何数据产物):
+#   Job 1 quality-gate-static(FAIL 阻断; ③b 校验3 曾为步骤级 c-o-e, #400 起已转正, 纯仓库内输入, 不依赖任何数据产物):
 #     ① scripts/check_fade_keys_alignment.py  AI降亏默认档键集七项跨端一致性(§22 代码内常量登记点)
 #     ② scripts/check_version_progress.py     版本串倒退哨兵 + merge 净回退校验(防再犯机制 A/B, §23.11)
 #     ③ scripts/check_version_consistency.py  部署版本一致性(§24⑤ 防孤儿快照)
 #        —— #261 选项① 拆两步: ③a `--checks 1,2`(index 版本串格式/批次 + 引用资源存在, 纯静态必跑)
 #        FAIL 阻断; ③b `--checks 3`(min 内容 == git HEAD 源重建, 需 build_min 依赖 terser/rcssmin)
-#        步骤级 c-o-e 尽力而为。拆步动机: 原整步 c-o-e 把「注释自称纯静态必跑的校验1/2」也吞掉 ⇒ 空转。
+#        FAIL 阻断(#400 转正, 2026-12-19; #261 时曾为步骤级 c-o-e 尽力而为)。拆步动机: 原整步
+#        c-o-e 把「注释自称纯静态必跑的校验1/2」也吞掉 ⇒ 空转; ③b 转正动机: 12-18 deploy 死锁
+#        16 轮事故(app.js 新源带旧 app.min.js = min 过期)在 CI 端被空转放行 —— 校验3 当时在 CI
+#        根本没产生 FAIL(③b step 全 success、仅 7~13s, terser 重建没发生, SKIP 语义吞掉),
+#        转正须先修空转根因(#400 A1 返工: 校验器重建失败/缺源一律 FAIL + 前置 terser 硬检查
+#        + 版本钉, 见 ③b 步骤注释)。
 #     ④ 前端全部源 JS node --check            语法门禁(只 check 源, 不含 .min.js 产物)
 #     ⑤ scripts/check_task_state.py           任务状态一致性对账(§23.12-1; CI 传 --skip-zombie-crons,
 #                                              因 runner 无本地 /tmp agent-progress 文件, C 维度降级跳过)
@@ -76,7 +81,7 @@
 #
 # 【后续联通】⑧ 已落进 FAIL 阻断(P0-1 产出, 2026-09-06, 任务 #47);
 #   ⑨ 数据缺口告警 --self-test 已挂 Job 1(#250-P4, 2026-10-17);
-#   ③a 校验1/2 已落进 FAIL 阻断(#261 选项①, 2026-10-17); ③b 校验3 待 build_min 依赖面补齐后转正;
+#   ③a 校验1/2 已落进 FAIL 阻断(#261 选项①, 2026-10-17); ③b 校验3 已转正 FAIL 阻断(#400, 2026-12-19);
 #   metrics/coverage 上 GitHub Actions job 徽章; ⑦ 待固化迁移前基线后可转双边真门禁。
 ---
 name: CI Quality Gate
@@ -122,21 +127,35 @@ jobs:
         #   拆步动机(#261 选项①): 原「③ 整步 continue-on-error」会把这两项也一起吸收 ⇒ 与注释自称
         #   「纯静态必跑」不符(同名空转的轻量版, #261 独立复查 §7)。
 
-      - name: ③b 部署版本一致性·校验3(min==git HEAD 源重建, 尽力而为)
-        continue-on-error: true
+      - name: ③b 部署版本一致性·校验3(min==git HEAD 源重建, FAIL 阻断)
         run: |
-          # 校验3 需 build_min 依赖: JS→npx terser(首次联网下载)、CSS→rcssmin。
-          # 现装 rcssmin ⇒ CSS 侧不再 ImportError 跳过(此前 CI 未装 ⇒ CSS 恒被跳过)。
+          # 校验3 需 build_min 依赖: JS→npx terser、CSS→rcssmin(现装 ⇒ CSS 侧不再 ImportError 跳过)。
+          # #400 A1 返工(2026-12-19, reviewer 实测推翻初版依据): 旧形态「仅删 c-o-e 转正」治的是
+          #   吞 FAIL, 实测病根是**空转绿** —— 死锁期 4 merge + 最新 main 共 5 run 的 ③b step
+          #   全 success 且仅 7~13s(本地真重建 8 对需 ~2.5min), 即 CI 上 terser 重建根本没发生:
+          #   build_min 安全网「terser 失败 skip 不进 dict」+ 校验器旧「rebuilt 缺键→保守不 FAIL」
+          #   ⇒ 12-18 死锁形态(app.js 新源带旧 app.min.js)在校验器 CI 端被空转放行。
+          #   修复三件(可组合全上):
+          #   a) 校验器语境语义收紧(check_version_consistency.py): 重建失败/源缺失一律 FAIL 不再 skip;
+          #   b) 前置 terser 可用性硬检查(本步 npx --version), 不可用立即红, 不再逐对静默失败;
+          #   c) BUILD_MIN_TERSER_SPEC 钉版本 terser@5.51.4 —— 本地实测该版本重建 8 对与已提交
+          #       min 逐位一致(2026-12-19 本分支基线 PASS); 消除各环境 npx 拉不同版本→压缩输出
+          #       漂移→假红的版本漂移面。云端 deploy.sh 不设该变量(默认裸 terser, 生产行为不变);
+          #       若未来云端 npx terser 升级致输出漂移, 本步会真红 ⇒ 处置=云端重建 min 后同步更新
+          #       本行版本钉(不是无脑重跑)。
+          export BUILD_MIN_TERSER_SPEC="terser@5.51.4"
+          npx --yes "$BUILD_MIN_TERSER_SPEC" --version
           pip install rcssmin
           python3 scripts/check_version_consistency.py --site-dir "$GITHUB_WORKSPACE/static-site" --checks 3
         # note: 校验3 = min 内容 == git HEAD 源重建(B2, 防「工作区源脏 + min 旧版」内容覆盖)。
-        #   属「尽力而为」层: terser 需联网、生成失败即跳过(不 FAIL), 网络/依赖不齐时归告警级不阻断,
-        #   故保留步骤级 continue-on-error。deploy.sh 已挂本脚本(不传 --checks ⇒ 默认全跑 1,2,3)为
-        #   上线硬门禁, CI 这里作 PR 期前瞻检查。
+        #   #400(2026-12-19)转正 FAIL 阻断(删 continue-on-error)+ A1 返工修空转根因(见上 run 注释)。
+        #   npm registry 偶发故障会造成前置检查红 ⇒ 处置=重跑该 run(基础设施红与空转绿可区分:
+        #   红即有人看, 绿必为真校验过 8 对)。
+        #   deploy.sh 仍挂本脚本(不传 --checks ⇒ 默认全跑 1,2,3)为上线硬门禁, 两端口径一致。
         #   #261 选项① 注明转正前提「P0-1 补 build_min pytest + pip install rcssmin」:
-        #   · pip install rcssmin —— 本步补上;
-        #   · build_min pytest —— scripts/tests/test_261_build_min_deps.py 补上(映射一致性 + CSS 压缩,
-        #     无网络依赖; JS/terser 侧仍靠本步联网时覆盖, 见该文件 docstring 的边界声明)。
+        #   · pip install rcssmin —— 已补(本步);
+        #   · build_min pytest —— scripts/tests/test_261_build_min_deps.py 已补(映射一致性 + CSS 压缩;
+        #     JS/terser 侧真实重建由本步联网覆盖, 单测级命令构造由 test_400 的桩用例覆盖)。
 
       - name: ④ 前端源码 node --check 语法门禁(只 check 源, 跳过 .min.js)
         run: |

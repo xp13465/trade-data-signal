@@ -9,10 +9,10 @@
         filtered/recent/alerts(默认首屏渲染所需——filtered 是降亏开+无K档默认路径 bank,
         recent 是 new14 默认模式组集必需); ext 文件 = by_k/filtered_by_k(K档交互专用, 占原量 77%)
         + ma3(监控卡「MA3连3日」开关专用, 2026-12-03, 默认关时不拉取)。
-【断言】①六个数据块(accuracy/overfit/filtered/recent/by_k/filtered_by_k)canonical JSON 序列化
+【断言】①七个数据块(accuracy/overfit/filtered/recent/by_k/filtered_by_k/ma3)canonical JSON 序列化
           逐位相等(recent 缺失=老数据, 跳过并标注; 仅 --src 提供时跑——src 是拆分前一次性对照物,
           数值随每日打点变化后逐位一致必然 FAIL, 故自动链不传 src)
-        ②结构合规: 主文件含 accuracy/overfit/filtered/generated_at; ext 含 by_k/filtered_by_k
+        ②结构合规: 主文件含 accuracy/overfit/filtered/generated_at; ext 含 by_k/filtered_by_k/ma3
           (filtered 键=2026-08-24 病灶常驻拦截点: B拆分 commit 70163b663 曾误删主文件 filtered
           挂载致「降亏开+无K档」默认路径读全信号人口, 当时本脚本未挂自动链故未拦)
         ③compact 序列化: 两文件原始字节无 indent(不含 '\\n  "' 缩进模式, A件套验收点)
@@ -64,6 +64,18 @@ def split_full(src: dict):
 def make_fixtures(src_path: str, out_dir: str) -> int:
     with open(src_path, encoding="utf-8") as f:
         src = json.load(f)
+    # ext 键前置校验(#400 polish-1, 2026-12-19): 旧 src 缺键时直接 KeyError 裸崩(12-03 前旧 src 无 ma3,
+    # trace 只有 'KeyError: ma3' 一行看不出缺什么/怎么修)。此处显式列出缺失键 + 期望格式 + 修复路径,
+    # 不吞异常也不裸崩; exit 2 = 参数/输入错误(与 --make-fixtures 缺 --src 的既有用法错误码同档)。
+    missing = [k for k in EXT_KEYS if k not in src]
+    if missing:
+        print("✗ 夹具派生失败: --src 拆分前全量文件缺 ext 键: " + ", ".join(missing), file=sys.stderr)
+        print("  期望格式: 拆分前全量 overfit_monitor.json 应含 EXT_KEYS 全部键 "
+              f"({'/'.join(EXT_KEYS)}; ma3 自 2026-12-03 起必有)", file=sys.stderr)
+        print("  怎么修: ① 换用 2026-12-03 及之后的拆分前全量文件(老 src 派生出的 ext 必缺 ma3, "
+              "校验②「ext 含 ma3」断言必 FAIL); ② 确认 --src 传的是拆分前全量文件, "
+              "而非已拆分的 overfit_monitor.json/_ext.json(后者本身无这些 bank 的拆分前形态)", file=sys.stderr)
+        return 2
     main, ext = split_full(src)
     os.makedirs(out_dir, exist_ok=True)
     mp = os.path.join(out_dir, "overfit_monitor.json")
