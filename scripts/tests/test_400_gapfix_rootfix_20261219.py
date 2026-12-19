@@ -242,7 +242,9 @@ def _mk_conflict_repo(base: Path, resolve: bool) -> Path:
     """沙箱仓库: main/feat 同文件冲突; resolve=True 时解冲突并 git commit --no-edit。"""
     repo = base / ("repo-resolved" if resolve else "repo-unresolved")
     repo.mkdir(parents=True)
-    assert _git(repo, "init", "-q").returncode == 0
+    # 显式钉初始分支为 main: CI/云上 Ubuntu git 无 init.defaultBranch 配置时默认 master,
+    # 不钉会致下方 checkout main 静默失败(2026-12-19 CI 红根因, 诊断 /tmp/ci-red-diag-20261219.md)
+    assert _git(repo, "init", "-q", "-b", "main").returncode == 0
     _git(repo, "config", "user.email", "t@t")
     _git(repo, "config", "user.name", "t")
     f = repo / "a.txt"
@@ -252,7 +254,8 @@ def _mk_conflict_repo(base: Path, resolve: bool) -> Path:
     assert _git(repo, "checkout", "-q", "-b", "feat").returncode == 0
     f.write_text("feat\n", encoding="utf-8")
     _git(repo, "commit", "-qam", "feat change")
-    _git(repo, "checkout", "-q", "main")
+    r = _git(repo, "checkout", "-q", "main")
+    assert r.returncode == 0, f"沙箱应能切回 main(初始分支未钉住? stderr={r.stderr!r})"
     f.write_text("main\n", encoding="utf-8")
     _git(repo, "commit", "-qam", "main change")
     r = _git(repo, "merge", "feat", "--no-edit", "-m", "merge(feat): test")
