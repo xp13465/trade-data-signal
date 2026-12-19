@@ -171,10 +171,20 @@ def _read_source(src_rel, base=BASE, repo=None, head=None):
         return f.read(), f"worktree ({path})"
 
 
+def _terser_spec() -> str:
+    """npx 调用的 terser 包 spec。默认裸 "terser"(npx 缓存语义, 与历史行为逐字节一致)。
+
+    #400 A1 处置(c)(2026-12-19): CI 等需确定性的环境可 export BUILD_MIN_TERSER_SPEC="terser@<ver>"
+    钉死版本 —— 消除「各环境 npx 各自拉到不同 terser 版本 → 压缩输出漂移 → 校验3 假红」的版本漂移面。
+    生产 deploy.sh 不设本变量 ⇒ 默认行为完全不变(零生产行为变更)。
+    """
+    return os.environ.get("BUILD_MIN_TERSER_SPEC", "terser")
+
+
 def _check_terser():
     """确认 npx terser 可用，返回版本字符串或 None。"""
     r = subprocess.run(
-        ["npx", "--yes", "terser", "--version"],
+        ["npx", "--yes", _terser_spec(), "--version"],
         capture_output=True, text=True, timeout=120,
     )
     if r.returncode != 0:
@@ -219,14 +229,14 @@ def _minify_js_content(content: bytes, src_name: str):
         #   ⚠️ 参数必须拆成两个独立 argv 元素(subprocess list 不走 shell, 含空格合并串会被 terser 当字面 flag 误解析)。
         if src_name == "app.js":
             cmd = [
-                "npx", "--yes", "terser", src_name,
+                "npx", "--yes", _terser_spec(), src_name,
                 "--compress", "unused=false",
                 "--mangle", "keep_fnames",
                 "-o", tmp_dst_name,
             ]
         else:
             cmd = [
-                "npx", "--yes", "terser", src_name,
+                "npx", "--yes", _terser_spec(), src_name,
                 "--compress", "--mangle", "keep_fnames",
                 "-o", tmp_dst_name,
             ]

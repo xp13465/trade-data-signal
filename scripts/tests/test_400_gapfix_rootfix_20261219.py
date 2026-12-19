@@ -2,9 +2,16 @@
 """#400 gap-fix 治本三件 + #398 polish 两件 回归守卫(2026-12-19)。
 
 五项(每项「依据+预期+证据用例」三件见 docs/ops/gapfix-root-impl-20261219.md):
-  ① ci.yml ③b 校验3 转正 FAIL 阻断: 12-18 deploy 死锁 16 轮事故=校验3 在 CI 实际 FAIL
-     却被 continue-on-error 吞掉 ⇒ 三个 merge 假绿放行。转正后 CI 与 deploy.sh 硬门禁同口径。
-     守卫: ③b 步骤块内不得再有 continue-on-error, 步骤名标 FAIL 阻断。
+  ① ci.yml ③b 校验3 转正 FAIL 阻断 + A1 返工修空转根因(2026-12-19 同批):
+     初版依据「12-18 校验3 在 CI 实际 FAIL 被 c-o-e 吞掉」被 reviewer 实测推翻 —— 死锁期 4 merge
+     + 最新 main 共 5 run 的 ③b step 全 success 且仅 7~13s(本地真重建 8 对需 ~2.5min), 即 CI 上
+     terser 重建根本没发生, 是**空转绿**(build_min 安全网「terser 失败 skip 不进 dict」+ 校验器旧
+     「rebuilt 缺键→保守不 FAIL」), 12-18 形态(app.js 新源带旧 app.min.js)在 CI 端被放行。
+     A1 返工三件: a) 校验器语境重建失败/缺源一律 FAIL(check_version_consistency.py, 行为级守卫在
+     test_277 case6/7); b) ③b 前置 `npx --yes terser@<ver> --version` 硬检查; c) BUILD_MIN_TERSER_SPEC
+     版本钉 terser@5.51.4(本地实测该版本重建 8 对与已提交 min 逐位一致)。
+     守卫: ③b 步骤块内不得再有 continue-on-error 键, 步骤名标 FAIL 阻断; 前置 terser 硬检查在位;
+     版本钉经 BUILD_MIN_TERSER_SPEC 且本地默认(不设 env)仍是裸 "terser"。
   ② deploy.sh 停摆告警 dedup 密度: 12-18 停摆 6 小时, 16:52 首报后被 6h(21600) 窗压制,
      后续 15 轮失败零提醒。改 7200(2h) ⇒ 持续停摆每 ~2h 一条直至恢复。
      守卫: deploy.sh 窗口值=7200 + 告警 checker 登记表 #46 同步 7200 +
@@ -26,6 +33,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -78,6 +86,76 @@ def test_a3_ci_yml_header_declares_3b_blocking():
     src = CI_YML.read_text(encoding="utf-8")
     # 头部挂载项说明与后续联通段均已标注转正(旧「待 build_min 依赖面补齐后转正」措辞清除)
     assert "③b 校验3 已转正 FAIL 阻断(#400, 2026-12-19)" in src
+
+
+def test_a4_ci_yml_3b_terser_precheck_and_version_pin():
+    """A1 返工 b+c: ③b 前置 terser 可用性硬检查 + BUILD_MIN_TERSER_SPEC 版本钉, 二者缺一即红。"""
+    src = CI_YML.read_text(encoding="utf-8")
+    block = _step_block(src, "③b 部署版本一致性·校验3")
+    assert 'export BUILD_MIN_TERSER_SPEC="terser@' in block, "③b 应经 BUILD_MIN_TERSER_SPEC 钉版本"
+    assert 'npx --yes "$BUILD_MIN_TERSER_SPEC" --version' in block, "③b 应前置 terser 可用性硬检查"
+    # 版本钉必须带具体版本号(裸 terser@ 不算钉), 且是本地实测复现已提交 min 的 5.51.4
+    import re
+    m = re.search(r'export BUILD_MIN_TERSER_SPEC="terser@(\d+\.\d+\.\d+)"', block)
+    assert m, "版本钉应为完整 semver"
+    assert m.group(1) == "5.51.4", (
+        f"版本钉应为 5.51.4(2026-12-19 本地实测复现已提交 min; 换版本须重新实测重建 8 对一致): {m.group(1)}"
+    )
+
+
+def test_a5_build_min_terser_spec_env_default_unchanged(monkeypatch, tmp_path):
+    """A1 返工 c: BUILD_MIN_TERSER_SPEC 未设 ⇒ npx 命令仍是裸 "terser"(生产行为零变更);
+    设了 ⇒ spec 替换进命令(CI 钉版本生效)。桩掉 subprocess 不真跑 terser。"""
+    import build_min
+
+    captured = {}
+
+    def fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        captured["cwd"] = kw.get("cwd")
+        out_name = cmd[cmd.index("-o") + 1]
+        with open(os.path.join(kw["cwd"], out_name), "wb") as f:
+            f.write(b"fake-min")
+        class _R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(build_min.subprocess, "run", fake_run)
+    monkeypatch.delenv("BUILD_MIN_TERSER_SPEC", raising=False)
+    out, err = build_min._minify_js_content(b"var a=1;", "app.js")
+    assert err is None and out == b"fake-min"
+    assert captured["cmd"][0:3] == ["npx", "--yes", "terser"], (
+        f"未设 env 时命令必须逐字节等同历史行为(裸 terser): {captured['cmd'][0:3]}"
+    )
+    assert "unused=false" in captured["cmd"], "app.js 特殊 compress 参数不得被改动"
+
+    monkeypatch.setenv("BUILD_MIN_TERSER_SPEC", "terser@5.51.4")
+    build_min._minify_js_content(b"var a=1;", "app.js")
+    assert captured["cmd"][0:3] == ["npx", "--yes", "terser@5.51.4"], (
+        f"设 env 后 spec 应替换进命令: {captured['cmd'][0:3]}"
+    )
+    # _check_terser 同语义(生产 build_min.main() 前置检查也钉同一 spec)
+    def fake_run_version(cmd, **kw):
+        captured["cmd"] = cmd
+        class _R:
+            returncode = 0
+            stdout = "5.51.4"
+            stderr = ""
+        return _R()
+
+    monkeypatch.setattr(build_min.subprocess, "run", fake_run_version)
+    assert build_min._check_terser() == "5.51.4"
+    assert captured["cmd"][0:3] == ["npx", "--yes", "terser@5.51.4"]
+
+
+def test_a6_checker_docstring_declares_no_skip_semantics():
+    """A1 返工表述修正: 校验器源码不再自称「源缺失/生成失败视为跳过」(旧空转语义残留即红)。"""
+    src = (REPO / "scripts" / "check_version_consistency.py").read_text(encoding="utf-8")
+    assert "保守不 FAIL" not in src, "旧「保守不 FAIL」空转语义措辞不得残留"
+    assert "源缺失/生成失败视为跳过" not in src, "旧缺源跳过语义声明不得残留"
+    assert "不可校验」必须 FAIL" in src or "重建失败/源缺失一律 FAIL" in src, "应声明新语义(不可校验即 FAIL)"
 
 
 # ── ② deploy.sh 停摆告警密度(21600 → 7200) ──────────────────────────────

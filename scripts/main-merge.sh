@@ -332,7 +332,7 @@ else
     echo "  2) 然后【必须重跑本脚本】——feat 已在 main 祖先链, 重跑时本步 merge 为 no-op" >&2
     echo "     (Already up to date), 直接走完 build_min/bump/CI 自查链;" >&2
     echo "  禁止把「手动 commit」当收尾: 9bc95c370 事故=手动 commit 绕过机制C(CHANGED_SRC 检测)," >&2
-    echo "  漏 build_min+bump ⇒ main 缺 app.min.js ⇒ deploy 校验3 死锁 16 轮(2026-12-18)。" >&2
+    echo "  漏 build_min+bump ⇒ main 的 app.min.js 过期(app.js 新源带旧 min)⇒ deploy 校验3 死锁 16 轮(2026-12-18)。" >&2
     exit 4
   fi
   echo "✓ merge 成功(无冲突)"
