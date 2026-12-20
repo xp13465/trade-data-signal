@@ -163,3 +163,13 @@
 
 ### 5.5 覆盖面总清单(查了没问题的项)
 告警:alert_daily 当日 0 告警 / digest 三日合并正常 / r2_upload_async 锁跳过良性 / 台账 137 行无坏行 / SEVERE_PREFIX 统一。仿真:positions-trades-capital 三表核对 / fill_failed 12 月 0 条 / simtrade-export 恢复。定时:33 timer 全推进 / 216 轮漏跑 0 / daily_brief 三封+非交易日降级 / 指数行业源切换正常 / 公募净值 24475 行。部署:R2 7 文件一致 / 三站版本串一致 / app.min.js 四处一致 / Pages 正常 / 备站同步正常。资源:内存 62% / DB 无锁告警。
+
+---
+
+## 勘误(2026-12-20 P1-2 核验后补,主控)
+
+P1-2 处置结果(全文见 docs/ops/kgap-research-20261220.md + pending-index #405):**核清=无需处置**。本报告两处口径修正:
+1. §1「12-17~12-19 未再加深」不准确——12-19/20 无新归档是因为检查器 timer 周末不跑(OnCalendar=Mon..Fri 22:35),非「未加深」的观察证据;实际 12-19 17:50 update-all 已自愈。
+2. P1-2 引用的诊断文件 28d1688b… 是 12-18 22:35 的过期快照;当日最新状态以 DB/R2 实测为准(us_dji@20261216 已入账 buy_price=1.173951 持有中)。
+
+P1-1 处置结果:修复已合入 main(cb07fd0f3,CI 三工作流绿),详见 pending-index #404;观察锚点=12-21 17:50 速递恢复。
