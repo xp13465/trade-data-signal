@@ -96,5 +96,34 @@
   - `docs/deploy/systemd-units-20260912.md`(§2 ini 19 处 align + 口径登记段 #406)
   - `docs/ops/timeout-startsec-plan-20261022.md`(§4.2 模板缺陷警示,根治)
   - `docs/ops/timeout-batch-impl-20261220.md`(本报告)
+- 返修补 commit(2026-12-20,reviewer 阻断项+C1):
+  - `scripts/tests/test_r2_lock_gradient_audit_normalize_20261031.py`(变异基准字面量 1920→3000)
+  - `docs/deploy/systemd-units-20260912.md`(§2 口径登记段修正:20 个→19 生效 + 例外 1 pf-score-daily drop-in 登记)
+
+## 9. 返修补:测试形状守卫同步(2026-12-20)
+
+reviewer 阻断项:`test_r2_lock_gradient_audit_normalize_20261031.py::test_live_units_inversion_detected` 用快照 overfit 旧值字面量 `TimeoutStartSec=1920` 做变异注入,本批已改 3000 ⇒ replace 落空、断言必红(属 L52 族:改被 tests 形状守卫盯的源没扫 tests 字面量)。已修:该行 `1920`→`3000`(变异后 360 < 内层 R2 锁 1500,梯度倒置语义无损),单独跑该文件 5 passed。
+
+**同类错误面清单(§23.2,全仓 `grep -rln TimeoutStartSec scripts/tests/` 11 文件逐项判定)**:
+
+| # | 文件 | 字面量 | 判定 |
+|---|---|---|---|
+| 1 | test_246_faultb_fallback_20261010.py | nextday-gap-check=1800 | 表2 保持值,未动,绿 |
+| 2 | test_r2_capacity_guard.py | r2-capacity-guard=1200 | 表2 保持值,未动,绿 |
+| 3 | test_401_intraday_concept_timeout_guard_20261219.py | docstring 提历史 0 | 历史叙述;intraday 拍板保持 3600,绿 |
+| 4 | test_ops_schedule_contract_20261111.py | mock fixture 600 | 自构造 fixture,不引用真值,绿 |
+| 5 | test_systemd_timeout_gradient_audit_20261130.py | mock trade-a 300/90/200 | 自构造 fixture,绿 |
+| 6 | test_exec_timer_watch_install_20261204.py | exec-timer-watch=600 | 表2 保持值,未动,绿 |
+| 7 | test_401_monitor_hang_detection_20261219.py | docstring 提历史 0 | 历史叙述,无旧外层值断言,绿 |
+| 8 | test_223_overfit_monitor_timeout.py | line 7 docstring 1920 | 历史叙述;唯一真值断言在内层 1500(未动),外层字面量无断言,绿 |
+| 9 | check_ops_r2_namespace_linux.py | systemd-run `TimeoutStartSec=20` | systemd-run 一次性执行参数,与 unit 文件无关,绿 |
+| 10 | test_sim_fill_watch_install_20261214.py | sim-fill-watch=1200 | 表2 保持值,未动,绿 |
+| 11 | test_r2_lock_gradient_audit_normalize_20261031.py | 1920(已修→3000) | **本批唯一踩中项**,已修 |
+
+结论:仅 #11 踩中(已修),其余 10 项为 mock/表2 保持值/docstring 历史叙述/无关参数,全量 pytest 实测兜底见 §9.1。
+
+## 9.1 返修全量自测(scripts/tests/,L52 纪律)
+
+见 commit message 与进度文件 `/tmp/agent-progress-timeout-apply.md`(原样末行计数,不删失败)。
 
 > **给主控的移交事项**:①§2 pf-score-daily 三选一待用户拍板;②main-merge 须在 2026-12-21 08:27(cloud-unit-patrol 跑 `--check-snapshot`)前合入,否则 patrol 日志留一条漂移记录(不 notify);③重算报告 `docs/ops/timeout-rcalc-20261220.md` 表1 #15 建议值前提已被推翻(drop-in 漏读),建议下批修订时把 drop-in 纳入读取面并在 §7 实施注意登记。

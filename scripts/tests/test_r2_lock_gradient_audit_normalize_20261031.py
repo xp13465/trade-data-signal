@@ -45,7 +45,9 @@ def test_live_units_inversion_detected():
     units = mod._parse_units_file(SNAPSHOT)
     name = "trade-overfit-monitor.service"
     assert name in units, "快照缺 overfit unit, 测试前提不成立"
-    units[name] = units[name].replace("TimeoutStartSec=1920", "TimeoutStartSec=360")
+    # 2026-12-20 #406: 云上/快照 overfit 外层已由 1920 → 3000,变异基准字面量同步
+    # (变异后 360 < 内层 R2 锁 1500,梯度倒置语义不变)
+    units[name] = units[name].replace("TimeoutStartSec=3000", "TimeoutStartSec=360")
     assert "TimeoutStartSec=360" in units[name]
     _rows, errs = mod.audit(outer_units=units)
     assert any("梯度倒置" in e and "overfit_monitor" in e for e in errs), \
