@@ -148,6 +148,8 @@ systemctl show "$U" -p TimeoutStartUSec        # 应显示建议值
 `sudo systemctl show` 回来若是建议值即生效;**不要**在应用后立刻重启 timer,下一轮触发自然生效。
 回滚 = 把 `.bak-20261022` 拷回 + `daemon-reload`。
 
+> ⚠️ **模板已知缺陷(2026-12-20 #406 批实测踩中,防下批再踩)**:上面 python 的正则 `(?m)^TimeoutStartSec=.*\n` **匹配不到「文件末行且无结尾换行符」的旧行**(实例:trade-sell-due-reminder 旧 `TimeoutStartSec=120` 是 EOF 无 `\n` 的末行)→ 旧行残留,与新插入行形成**两行重复键**,systemd 取后值=旧值,生效值错。防重犯:①应用后必逐 unit `grep -c '^TimeoutStartSec='` 断言 =1(值≠预期即停);②查 drop-in:`ls /etc/systemd/system/<unit>.service.d/`——`grep '^TimeoutStartSec'` 主文件看到的"现值"可能被 drop-in 覆盖(#406 批实例:trade-pf-score-daily 主文件 600,drop-in 2026-10-26 用户拍板永久 1800 生效;且 drop-in 不入快照 dump,`--check-snapshot` 对账主文件,形成「快照==主文件≠生效值」盲区)。
+
 ### 4.2.1 回滚源:临时备份 vs 持久回滚源(2026-10-22 补)
 
 - **云上 `/tmp/timeoutsec-bak-*` 只算临时备份**:云上 `/tmp` 重启即失(不做持久化),不能当唯一回滚依据。
