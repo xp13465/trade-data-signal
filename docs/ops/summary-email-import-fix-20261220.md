@@ -134,3 +134,69 @@ _is_trading_day(:1472)函数体内自带 REPO 注入后再 import app.calendar,�
    「✓ 飞书报告群已发送:[情绪速递·T日]」。
 3. 历史断发期(12-01~12-18)是否补发:默认不补(速递是时效性内容,隔日无意义);
    是否补发由用户拍板,不自行决定。
+
+## 9. 返修段(2026-12-20 第二轮,reviewer FAIL→修复)
+
+审查报告:/tmp/review-mailfix-20261220.md(结论 FAIL,阻断 2 项均在测试文件;生产代码修复本体通过,**保留不动**)。
+
+### B1:主 checkout(双仓布局)确定性红 → 已修
+
+- 根因(采纳 reviewer 实测):旧 subprocess 用例数据造在 ROOT/static-site/data/,而主 checkout
+  data_root() 派生 = 兄弟 trade-data → subprocess 读不到 → 断言「暂停」必挂。
+- 修法:测试自洽 = **生产 pick_repo 权威入口探针**解析被测 subprocess 将派生的数据根
+  (subprocess 跑 `import pick_repo; print(data_root())`,import 真实现而非复制推导逻辑,
+  不构成第二份实现漂移),数据造在**派生根**上。派生根可能有既有真实文件(trade-data
+  部署树)→ created=False 时只跑恒判别断言,不篡改生产数据(数据语义断言由进程内
+  monkeypatch 用例覆盖)。
+- 三形态验收:
+  - ① worktree:5 passed(实测)
+  - ② 主 checkout /Users/linhuichen/code/trade(临时覆盖 feat 版生产文件+复制测试文件实测;
+    跑后 cp 备份恢复,md5 逐位一致 `b3c5430c…`,测试文件已删,trade-data 无 probe 残留;
+    trade/static-site/data/summary_history.json 系 11-06 旧部署产物 mtime 实证,非本次残留):
+    **5 passed**(实测)
+  - ③ CI 单仓形态(逻辑推演):git ls-files static-site/data=0(无既有文件)→ created=True →
+    全断言;探针派生 REPO=repo 根(单仓无兄弟 trade-data、scripts 非 symlink,候选回退
+    代码根)→ 与 worktree 已实测形态**逻辑同构**(worktree 同样是「派生根=测试树自身、
+    无既有文件、created=True」);CI 的 subprocess 直跑形态另有云上用例覆盖逻辑
+    (env 剥 REPO/GIT_REPO/PYTHONPATH 比云上 unit 的 REPO env 形态更严)。
+
+### B2:注入守卫零判别力(变异A三重掩蔽)→ 已修
+
+- 修法(判别断言三处,变异A=删模块级注入两行必须红):
+  1. subprocess 用例新增反向断言 `assert "契约校验不可用" not in combined`——删注入后
+     import 崩走兜底,兜底文案出现即红(修复三重掩蔽之①「兜底吞崩溃文案同字」);
+  2. 行为断言改**独立 subprocess 探针**(`python -c` 干净进程 import 模块后
+     `print(str(d.REPO) in sys.path)`,env 剥 REPO/GIT_REPO/MAIN_REPO/PYTHONPATH,cwd=沙箱)
+     ——不经 conftest 的 pytest 进程 sys.path(修复三重掩蔽之②「conftest 预注入」);
+  3. 形状断言改 **AST 模块级定位**(`sys.path.insert(0, str(REPO))` 必须出现在**顶层语句**,
+     函数体内(_is_trading_day)的同款注入不计——AST 只扫 tree.body 且跳过顶层函数 def,
+     修复三重掩蔽之③「字面量被函数内实现掩蔽」)。
+- 变异验证实测矩阵(两种 checkout 各跑一遍;变异后 git checkout -- / cp 备份恢复+md5 验证):
+
+| checkout | 正常代码 | 变异A(删模块级注入) | 变异C(修复前版本,无注入无兜底) |
+|---|---|---|---|
+| ① worktree | 5 passed | **2 failed**(两个守卫用例红) | **3 failed**(修前红保留) |
+| ② 主 checkout | 5 passed | **2 failed** | 未跑(修前红已由①+云上日志双实证,重复无增量) |
+
+- 变异A红的两个用例 = test_cloud_shape_direct_run_no_crash(反向断言「契约校验不可用」)+
+  test_module_level_injection_present(探针 False + AST 定位为空)——与 reviewer 指出的
+  三重掩蔽一一对应。
+
+### 测试文件改动清单(scripts/tests/test_summary_email_import_fix_20261220.py)
+
+- `_derived_data_root()`:生产 pick_repo 探针(B1)
+- `_clean_env()`:env 剥离集中(复用)
+- test_cloud_shape_direct_run_no_crash:数据根改派生根+恒判别断言 rc=0/无 ModuleNotFoundError/
+  无「契约校验不可用」(B1+B2)
+- test_module_level_injection_present:替代旧 test_repo_injected_into_syspath(独立探针+AST+兜底形状)
+- 其余三用例(不匹配暂停/匹配返回/兜底)不变(进程内,不受布局影响)
+
+### 本轮全量测试原样末行
+
+- `6940 passed, 7 skipped, 176 subtests passed in 977.26s (0:16:17)`(0 failed;2026-12-20 本机 venv 实跑,脚本 scripts/tests/ 全量,L52)
+
+### reviewer 观察项处置说明
+
+- O1(修复前告警黑洞,pre-existing)/O2(兜底可发现性,建议「连续 N 天未发」看门狗)/
+  O3(「云上单仓」措辞不准确,实为双树)/O4(backfill 调用行号 :30 实为 :31):均按审查
+  报告归主控/用户拍板,不在本返修范围(生产代码保留不动)。本段仅如实登记。
