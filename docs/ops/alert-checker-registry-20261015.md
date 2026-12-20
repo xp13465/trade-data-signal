@@ -241,3 +241,16 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
 | 50 | `r2_capacity_guard.py` | 云上 `trade-r2-capacity-guard.timer` 每日 08:07 | warn 档→`--tier warning`；crit 档 / 测量失败→`--severe` | 86400s；键 `r2_capacity_{old|new}_{warn|crit}\|{自然日}`（自管状态文件 `data/alerts/r2_capacity_guard_state.json` 同日去重 + CLI dated-key 双层）；测量失败稳定键 `r2_capacity_measure_fail\|{自然日}`（L60） | R2 免费额度（按账号：老账号 2 桶合计 / 新账号单桶，十进制 GB） | 必达（发送成功才落签，未真发 rc=4 下轮重发；`notify_sent` 判真发） |
 | 51 | `check_sim_trade_fills.py`（2026-12-14 #391 增补） | 云上 `trade-sim-fill-watch.timer` 每 15 分钟（尚未装，第二轮安装） | `--severe` 直发（成交通知走直发保即时性，替代主会话巡检；critical episode 只认白名单键，本键不产生 open 事件） | 2592000s（30 天）；键 `sim_fill_notify\|{fill_id}`（fill_id 全局唯一， 水位推进为第一层、CLI dedup 第二层）；状态文件缺/坏稳定键 `sim_fill_watch_state\|{missing\|bad_format}`、水位回退（DB 备份恢复/回滚后 max(rowid)<水位）稳定键 `sim_fill_watch_regress\|{旧水位}`、库无法判定稳定键 `sim_fill_watch_db\|unobservable`（均 6h 窗，L60 自愈重写/重置先行防吞新成交，2026-12-14 审查返修 D1） | sim_trade（模拟交易） | 必达（发送成功才推进水位，未真发 rc=4 下轮重试；`notify_sent` 判真发） |
 | 52 | `upload_r2.py` `_notify_prune_alert`（2026-12-17 #393 增补，备份桶 signal-backup2 prune 删除防护/失败告警） | 随各上传命令同轮（backup_db.sh→upload-db 尾部 `upload_r2.py:6187` 三层 prune / export 链 export-guard L5 `_prune_pre_upload` / state capture 收尾），无独立 timer | critical（`severe=True` 走 notify.send()） | 21600s（6h）；稳定键 `r2_prune_{bucket}_{layer}`（对象标识入键， L60）；reason=`delete-failed`（过期 key 删除失败）/`list-failed`（LIST 失败旧 key 堆积无人知晓）/`whitelist-intersection`（待删集与不可删底线集相交=窗口参数配错/时钟漂移/判定回归，F2 返修后底线独立构造）/`over-max-per-round`（单轮待删超按层上限中止，人工复核；#393 F1 返修：pre-upload/=6000 实测日峰值 4244×1.4，其余层缺省 500） | `r2`（R2 备份桶容量/清理） | 首报必达（同 `_notify_channel_upload_fail` 家族；幂等下轮自动重试，6h 窗防轰炸） |
+
+### 2.7 2026-12-20 每日必达清单看门狗(#407)
+
+来源:`docs/ops/mustreach-watchdog-design-20261220.md`(主速递断发 14 交易日零告警根治);分支 `feat/mustreach-watchdog-20261220`。
+**复用既有 22:35 trade-check-data-gap 挂载(甲方案),不新建 unit/timer**;告警键走 run_alerts 的 data_gap_alert_state.json 每日一发+恢复语义,**不传 notify dedup-key、不进 alert_state.json 抑制通道**(设计 §4.3,防 O1 黑洞复发)。台账不可读走独立 warn 键 `mustreach:ledger_unreadable`,不判全表缺失(L60 家族)。
+
+| # | 脚本(checker) | 挂载时点 | 默认 tier | dedup 窗口/键 | 聚合域 | 首报策略 |
+|---|---|---|---|---|---|---|
+| 53 | `check_data_gap_alerts.py` `check_mustreach_deliveries`(checker 16:A1-A5 通知类) | 复用 22:35 trade-check-data-gap | A1-A4 severe / A5 warn(条件必达:signal_daily 当日有信号行才必达) | 86400s;键 `mustreach:{daily_summary_main\|daily_summary_supplement\|daily_brief\|brief_push\|signal_email}`(run_alerts 同 key 每日一发) | data-gap | 首报必达(每自然日同 key 首条必发;恢复轮自动发恢复通知) |
+| 54 | `check_data_gap_alerts.py` `check_mustreach_files`(checker 17:B1-B4 前端产物) | 同上 | B1/B2 severe / B3/B4 warn | 86400s;键 `mustreach:{summary_history\|daily_brief_json\|news_digest\|lab_data}` | data-gap | 同上 |
+| 55 | `check_data_gap_alerts.py` `check_mustreach_db`(checker 18:C1-C5 采集 DB 族) | 同上 | severe(外部披露类 N=2) | 86400s;键 `mustreach:{us_index\|us_futures\|gold_oil\|lhb\|a_fund_margin}` | data-gap | 同上 |
+
+口径备注(实施与设计的四处出入,均已在实施报告登记):①设计 §0/§3.3 写「12 项」但枚举合计 14 键,按枚举实现 14 键;②C1 美股四指数实落 `index_daily` 表(设计 §1.2 误记 daily_metric,云上实测修正);③C5 a_fund_margin 与既有 `check_fund_freshness`(N=2 warn/5 severe)按设计拍板保留双覆盖,本键 N=2 直 severe;④B2 判据按 `_trading_days_gap(meta.date, D*)>=1` 实现(字面「== D*」会因当日超前写每日误报)。

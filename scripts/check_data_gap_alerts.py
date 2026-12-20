@@ -89,6 +89,18 @@ fund_holding_freshness
                       重算当日值; 本检查器兜底「重算整体停摆」。注: 「重算当次没生效」由
                       turnover_backfill.sh 的 2c 生效校验(MAX(date)==当日, warning)捕获。
                       (纯新增, 不改现有检查器)
+  mustreach_deliveries/files/db  每日必达清单看门狗(checker 16/17/18, #407, 2026-12-20):
+                      产物级兜底(用户拍板口径「只认最终产物在不在, 不看过程退出码」), 补主速递
+                      断发 14 交易日零告警的盲区。16: A1-A5 通知类(台账 alert_ledger.jsonl
+                      subject 行; deadline 已过的最近交易日 D* 连续缺失 ≥N → 告警, N=1);
+                      17: B1-B4 前端产物(summary_history items[0].date / daily_brief meta.date
+                      落后 N=1 severe; news mtime>6h / lab 当日 19:00 后未更新 warn);
+                      18: C1-C5 采集 DB 族(MAX(date) 落后最近交易日 ≥2 severe, 跨市场假日
+                      留 1 天裕量)。非交易日不判; 台账不可读走独立 warn 键 mustreach:ledger_
+                      unreadable 不判全表缺失(L60 家族); 告警键 mustreach:{product} 走
+                      run_alerts 每日一发+恢复, 不进 alert_state 抑制通道(设计 §4.3)。
+                      设计全文: docs/ops/mustreach-watchdog-design-20261220.md
+                      (纯新增, 不改现有检查器; 四元组: severe/86400/data-gap/首报必达)
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
@@ -1815,6 +1827,419 @@ def check_kelly_backtest_fail(repo: Path, today: datetime) -> list[Finding]:
     return out
 
 
+# ── checker 16/17/18: 每日必达清单看门狗(#407, 2026-12-20) ──
+#    设计: docs/ops/mustreach-watchdog-design-20261220.md(用户拍板口径「只认最终产物在不在,
+#    不看过程退出码」)。背景: 主速递断发 14 个交易日(12-01~12-18, import 断链)期间四通道
+#    全盲区(TASKS 漏跑绿 / 耗时绿 / 主链 rc=0 / ops 事件进 alert_state.json 同键抑制),
+#    全站此前没有一个检查器按「最终产物在不在」判 —— 本族补上产物级兜底(12 项产品
+#    A1-A5 / B1-B4 / C1-C5, 见设计 §2 表)。
+#    告警键 mustreach:{product} 走 run_alerts 每日一发+恢复语义(与 O1 黑洞正相反):
+#    **绝不传 notify.py --dedup-key、绝不走 alert_state.json 抑制通道**(设计 §4.3)。
+#    观测源三层(设计 §1.2, 云上 2026-12-18 实样核对): 台账 subject 行(通知类)/文件日期
+#    字段或 mtime(产物类)/DB MAX(date)(采集类); subject 日期格式按产品各异(见提取器注释)。
+
+MUSTREACH_LEDGER_WINDOW_DAYS = 21  # 台账只读近 21 自然日(设计 §4.1; 全量 3166 行毫秒级, 窗口防逐日全扫)
+MUSTREACH_MAX_BACK = 30           # 连续缺失回溯上限(交易日), 防日历异常时死循环
+MUSTREACH_LEDGER_KEY = "mustreach:ledger_unreadable"  # 台账不可判定独立 warn 键(L60 家族, 设计 §4.4-4)
+
+# A 组(通知类, 判据 = 台账当日有匹配 subject 行)。元组: (product_id, 显示名, subject 日期
+# 提取器(→YYYYMMDD, 不匹配返回 ""), 截止时刻(HH,MM), 级别)。
+# 截止语义(设计 §4.2 deadline 表): 检查时刻已过截止 → 断言当日 T; 未过截止(在飞) → 断言
+# T-1(前一交易日), 在飞产品零误报。日期从 subject 而非 ts 取 —— 主速递晚发时 subject 日期
+# 才是产物归属日(ts 可能跨日); 实样: A1「[情绪速递·T日盘后] 2026-12-18 周一 | …」、
+# A2「[补充速递·T日] 2026-12-18 周五 | …」、A3「📊 每日速递 20261218:…」、
+# A4「[每日速递] 20261218」、A5「[盘中实时·买卖点信号] 20261218 …」(收盘版「[买卖点信号] …」)。
+_MUSTREACH_A1_PREFIX = "[情绪速递·T日盘后] "
+_MUSTREACH_A2_PREFIX = "[补充速递·T日] "
+_MUSTREACH_A3_PREFIX = "📊 每日速递 "
+_MUSTREACH_A4_PREFIX = "[每日速递] "
+_MUSTREACH_A5_MARKER = "买卖点信号] "
+
+
+def _mrd_iso(prefix: str, s: str) -> str:
+    """前缀匹配后取 10 位 ISO 日期(YYYY-MM-DD)→ YYYYMMDD。"""
+    if not s.startswith(prefix):
+        return ""
+    d = s[len(prefix): len(prefix) + 10]
+    return d.replace("-", "") if len(d) == 10 and d[4] == "-" else ""
+
+
+def _mrd_ymd(prefix: str, s: str) -> str:
+    """前缀匹配后取 8 位 YYYYMMDD。"""
+    if not s.startswith(prefix):
+        return ""
+    d = s[len(prefix): len(prefix) + 8]
+    return d if len(d) == 8 and d.isdigit() else ""
+
+
+def _mrd_contains(marker: str, s: str) -> str:
+    """包含匹配(盘中/收盘两形态)后取 marker 之后的 8 位 YYYYMMDD。"""
+    i = s.find(marker)
+    if i < 0:
+        return ""
+    d = s[i + len(marker): i + len(marker) + 8]
+    return d if len(d) == 8 and d.isdigit() else ""
+
+
+# (product_id, 显示名, 提取器, 截止 HH:MM, 级别, 阈值 N)
+# 截止值来源(设计 §4.2 deadline 表, = schedule 时点 + 云上实测 TimeoutStartSec + 30min 缓冲):
+# A2 20:25+10min → 21:05 / A4 20:45+10min → 21:25 / A1 17:50+5h36m → 23:26 /
+# A3 20:40+29min → 23:10 / A5(check_signals 在 update_all 前段 17:50 起内嵌, 22:00 前后出) → 22:30。
+_MUSTREACH_DELIVERIES = [
+    ("daily_summary_main", "主速递[情绪速递·T日盘后]",
+     lambda s: _mrd_iso(_MUSTREACH_A1_PREFIX, s), (23, 26), "severe", 1),
+    ("daily_summary_supplement", "补充速递[补充速递·T日]",
+     lambda s: _mrd_iso(_MUSTREACH_A2_PREFIX, s), (21, 5), "severe", 1),
+    ("daily_brief", "每日速递邮件(📊 gen_daily_brief)",
+     lambda s: _mrd_ymd(_MUSTREACH_A3_PREFIX, s), (23, 10), "severe", 1),
+    ("brief_push", "brief_push 推送[每日速递]",
+     lambda s: _mrd_ymd(_MUSTREACH_A4_PREFIX, s), (21, 25), "severe", 1),
+    ("signal_email", "信号邮件[买卖点信号]",
+     lambda s: _mrd_contains(_MUSTREACH_A5_MARKER, s), (22, 30), "warn", 1),
+]
+
+# C 组(DB 采集族, 判据 = MAX(date) 落后最近交易日 ≥N 交易日)。外部披露类 N=2(跨市场
+# 假日/晚发布容错, 设计 §4.2 拍板); gold/oil 周六夜盘写周六日期 → 判据天然容差(多写不惩罚)。
+# C1 美股指数在 **index_daily 表**(index_id=us_dji/us_ixic/us_spx/us_ndx, us_stock_morning.py
+# upsert_index_rows 落表; 设计 §1.2 误记 daily_metric, 云上 2026-12-20 实测修正)+ us10y 在
+# daily_metric。C2 us_futures_* 为 LIKE 模式(39 个 metric_id, 云上实核)。
+_MUSTREACH_DB = [
+    ("us_index", "美股指数/美债",
+     [("index_daily", "index_id", "us_dji"), ("index_daily", "index_id", "us_ixic"),
+      ("index_daily", "index_id", "us_spx"), ("index_daily", "index_id", "us_ndx"),
+      ("daily_metric", "metric_id", "us10y")]),
+    ("us_futures", "外盘期货 us_futures_*",
+     [("daily_metric", "metric_id", "us_futures_es_price")]),  # 代表键, 实际按 LIKE 'us_futures_%' 整族查
+    ("gold_oil", "黄金/原油(gold/oil)",
+     [("daily_metric", "metric_id", "gold"), ("daily_metric", "metric_id", "oil")]),
+    ("lhb", "龙虎榜(lhb_count/lhb_inst_net)",
+     [("daily_metric", "metric_id", "lhb_count"), ("daily_metric", "metric_id", "lhb_inst_net")]),
+    ("a_fund_margin", "融资融券(a_fund_margin)",
+     [("daily_metric", "metric_id", "a_fund_margin")]),
+]
+MUSTREACH_DB_SEVERE_BACK = 2  # 外部披露类阈值 N=2(设计 §4.2; 美股假日连休最多撞 1 个 A 股交易日, 留 1 天裕量)
+
+
+def _load_ledger_rows(repo: Path, now: datetime) -> tuple[list[dict], int] | None:
+    """读近 21 自然日台账行。返回 None = 不可判定(缺文件/零可解析行, L60 家族)。
+
+    台账行 = notify.py 真实外发才记账(scripts/notify.py _record_ledger), 行含
+    ts("YYYY-MM-DD HH:MM:SS")/subject(空白已压缩)/channels 等字段。"""
+    p = repo / "data" / "alerts" / "alert_ledger.jsonl"
+    if not p.exists():
+        return None
+    try:
+        text = p.read_text(encoding="utf-8")
+    except Exception as e:
+        print(f"[check_data_gap] alert_ledger 读失败: {e}", file=sys.stderr)
+        return None
+    cutoff = (now - timedelta(days=MUSTREACH_LEDGER_WINDOW_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+    rows: list[dict] = []
+    bad = 0
+    for ln in text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            r = json.loads(ln)
+            ts = str(r.get("ts") or "")
+            if len(ts) < 19 or ts[:19] < cutoff:
+                bad += 1
+                continue
+            rows.append(r)
+        except Exception:
+            bad += 1
+    if not rows:
+        return None  # 有文件但窗口内零可解析行 = 无法判定(不判全表缺失)
+    return rows, bad
+
+
+def _signal_daily_has_rows(repo: Path, d: str) -> bool:
+    """A5 条件必达前置: signal_daily 当日(d)有任意信号行(有信号才必达一封信号邮件;
+    无信号日不发是设计内(check_signals 无新信号 return 0), 不告警)。"""
+    db = repo / "data" / "sentiment.db"
+    if not db.exists():
+        return False  # 主库缺失由其他 checker 报; A5 本就 warn 档, 不可判定→不告警
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM signal_daily WHERE date=?", (d,)).fetchone()
+        finally:
+            conn.close()
+        return bool(row and int(row[0] or 0) > 0)
+    except Exception:
+        return False  # 库/表异常同样不可判定, 不告警
+
+
+def check_mustreach_deliveries(repo: Path, today: datetime) -> list[Finding]:
+    """checker 16: A1-A5 通知类必达(台账 subject 行)。非交易日不判。
+
+    每产品取「deadline 已过的最近交易日 D*」从新到旧数连续缺失交易日数, ≥N 即告警
+    (detail 带连续缺失天数, run_alerts 每日一发+恢复, 设计 §4.3)。"""
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    lti = ds.index(t)
+    lt = ds[lti]
+    prev = ds[lti - 1] if lti > 0 else None
+    loaded = _load_ledger_rows(repo, today)
+    if loaded is None:
+        return [Finding(
+            MUSTREACH_LEDGER_KEY, "warn",
+            "每日必达检测不可判定: 通知台账缺失或不可解析(alert_ledger.jsonl)",
+            f"{repo / 'data' / 'alerts' / 'alert_ledger.jsonl'} 不存在, 或近 "
+            f"{MUSTREACH_LEDGER_WINDOW_DAYS} 天零可解析行。<br>"
+            f"期望格式: 每行 JSON 含 ts(\"YYYY-MM-DD HH:MM:SS\")/subject 字段(notify.py "
+            f"真实外发才记账)。<br>台账不可读时**不判全表缺失**(L60 家族: 不可判定 ≠ 全缺), "
+            f"A1-A5 五个通知类必达产物本轮无法核对; 修复台账后自动恢复。")]
+    rows, _bad = loaded
+    present: dict[str, set[str]] = {pid: set() for pid, *_ in _MUSTREACH_DELIVERIES}
+    for r in rows:
+        s = str(r.get("subject") or "")
+        for pid, _nm, ext, *_rest in _MUSTREACH_DELIVERIES:
+            d = ext(s)
+            if d:
+                present[pid].add(d)
+    now_hm = (today.hour, today.minute)
+    out: list[Finding] = []
+    for pid, name, _ext, dl, level, n_th in _MUSTREACH_DELIVERIES:
+        d_star = lt if now_hm >= dl else prev
+        if not d_star:
+            continue  # 日历首日无 T-1, 跳过不误报
+        i = ds.index(d_star)
+        miss, last_ok = 0, ""
+        while i >= 0 and miss < MUSTREACH_MAX_BACK:
+            if ds[i] in present[pid]:
+                last_ok = ds[i]
+                break
+            miss += 1
+            i -= 1
+        if miss < n_th:
+            continue
+        if pid == "signal_email" and not _signal_daily_has_rows(repo, d_star):
+            continue  # 条件必达: 当日无信号行 → 不发信号邮件是设计内
+        miss_txt = f">={MUSTREACH_MAX_BACK}" if miss >= MUSTREACH_MAX_BACK else str(miss)
+        out.append(Finding(
+            f"mustreach:{pid}", level,
+            f"必达产物【{name}】已连续 {miss_txt} 个交易日缺失",
+            f"通知台账 alert_ledger.jsonl 中, 自 {d_star} 起回溯 {miss_txt} 个交易日无该产物"
+            f"的 subject 行(最近一档在台账: {last_ok or '近 21 天窗口内无'})。<br>"
+            f"口径: 只认最终产物(用户拍板), 不看过程退出码 —— 任务 rc=0 但产物没出的形态"
+            f"(12-01~12-18 主速递 import 断链事故形态)由本检查器兜底。<br>"
+            f"判据: deadline 已过的最近交易日 D*={d_star}(截止 {dl[0]:02d}:{dl[1]:02d}, "
+            f"检查时刻 {now_hm[0]:02d}:{now_hm[1]:02d}); 阈值 N={n_th}。<br>"
+            f"建议: 查该产品生产链日志(update_all.sh / trade-daily-summary-supplement / "
+            f"trade-daily-brief / trade-brief-push / check_signals 对应段), 修复后次日自动恢复。"))
+    return out
+
+
+def check_mustreach_files(repo: Path, today: datetime) -> list[Finding]:
+    """checker 17: B1-B4 前端数据产物必达(文件日期字段 / mtime)。非交易日不判。
+
+    B1/B2 N=1 severe(确定性内链产物, 缺一天=链路断); B3/B4 低档 warn(用户可感但
+    非资金类风险, 设计 §4.2)。B1 截止 22:05 → 当日发现; B2 截止 23:10 → 次日发现。"""
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    lti = ds.index(t)
+    lt = ds[lti]
+    prev = ds[lti - 1] if lti > 0 else None
+    sdir = repo / "static-site" / "data"
+    out: list[Finding] = []
+
+    # B1 summary_history.json(intraday 20:35 轮写入): items[0].date 落后 D*(=当日) ≥1 交易日
+    p = sdir / "summary_history.json"
+    d0, why = "", ""
+    if not p.exists():
+        why = "产物文件缺失"
+    else:
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            items = doc.get("items") if isinstance(doc, dict) else doc
+            if not (isinstance(items, list) and items and items[0].get("date")):
+                raise ValueError("items 为空或缺 date 字段")
+            d0 = str(items[0].get("date"))[:8]
+        except Exception as e:
+            why = f"产物文件不可解析/无最新条目({e})"
+    if why or not d0:
+        out.append(Finding(
+            "mustreach:summary_history", "severe",
+            f"必达产物【summary_history.json 收盘速递历史】缺报({why or '无 date'})",
+            f"{p} {why or '读不到 items[0].date'}。按该产品缺报, 不级联(设计 §4.4-4)。<br>"
+            f"生产链: intraday 20:35 轮(intraday_snapshot.py 写入)。建议查 intraday_snapshot 日志。"))
+    else:
+        lag = _trading_days_gap(repo, d0, lt)
+        if lag >= 1:
+            out.append(Finding(
+                "mustreach:summary_history", "severe",
+                f"必达产物【summary_history.json】已 {lag} 个交易日未更新(最新 {d0})",
+                f"items[0].date={d0}, 落后最近交易日 {lt} 达 {lag} 交易日。<br>"
+                f"影响: 前端收盘速递历史弹窗读到旧日数据。<br>"
+                f"生产链: intraday 20:35 轮(intraday_snapshot.py 写入)。建议查当日 intraday 日志。"))
+
+    # B2 daily_brief.json(gen_daily_brief 20:40): meta.date 落后 D*(=前一交易日, 截止 23:10
+    # 在飞语义) ≥1 交易日。当日已写(meta.date=lt)则 gap 为负, 天然不误报。
+    if prev:
+        p = sdir / "daily_brief.json"
+        d0, why = "", ""
+        if not p.exists():
+            why = "产物文件缺失"
+        else:
+            try:
+                doc = json.loads(p.read_text(encoding="utf-8"))
+                d0 = str((doc.get("meta") or {}).get("date") or "")[:8]
+                if not d0:
+                    raise ValueError("meta 缺 date 字段")
+            except Exception as e:
+                why = f"产物文件不可解析({e})"
+        if why or not d0:
+            out.append(Finding(
+                "mustreach:daily_brief_json", "severe",
+                f"必达产物【daily_brief.json AI 每日速递】缺报({why or '无 meta.date'})",
+                f"{p} {why or '读不到 meta.date'}。按该产品缺报, 不级联。<br>"
+                f"生产链: trade-daily-brief 20:40(run_daily_brief.sh 非交易日不覆盖)。"
+                f"建议查 daily_brief 日志。"))
+        else:
+            lag = _trading_days_gap(repo, d0, prev)
+            if lag >= 1:
+                out.append(Finding(
+                    "mustreach:daily_brief_json", "severe",
+                    f"必达产物【daily_brief.json】已 {lag} 个交易日未产出(最新 {d0})",
+                    f"meta.date={d0}, 落后应到交易日 {prev} 达 {lag} 交易日(检查时刻在当日"
+                    f"截止 23:10 前, 按在飞口径断言 T-1)。<br>"
+                    f"生产链: trade-daily-brief 20:40。建议查 gen_daily_brief 日志。"))
+
+    # B3 news_digest.json(fetch-news 每 30 分钟): 工作日 mtime 滞后 >6h → warn(低档)
+    if today.weekday() < 5:
+        p = sdir / "news_digest.json"
+        if not p.exists():
+            out.append(Finding(
+                "mustreach:news_digest", "warn",
+                "必达产物【news_digest.json 新闻摘要】文件缺失",
+                f"{p} 不存在(fetch-news 每 30 分钟写)。按该产品缺报。"))
+        else:
+            try:
+                lag_h = (today.timestamp() - p.stat().st_mtime) / 3600.0
+            except OSError as e:
+                lag_h = None
+                out.append(Finding(
+                    "mustreach:news_digest", "warn",
+                    "必达产物【news_digest.json】mtime 读取失败",
+                    f"{p}: {e}。"))
+            if lag_h is not None and lag_h > 6:
+                out.append(Finding(
+                    "mustreach:news_digest", "warn",
+                    f"新闻摘要已 {lag_h:.1f} 小时未更新(mtime 滞后 >6h)",
+                    f"news_digest.json mtime 距今 {lag_h:.1f} 小时(fetch-news 每 30 分钟"
+                    f"应刷新; 7:30-21:00 窗口外采近期也有存量)。<br>"
+                    f"用户可感但非资金类风险, 低档 warn。建议查 fetch-news 日志。"))
+
+    # B4 lab 族(lab-auto 19:00): 交易日 mtime >= 当日 19:00, 否则 warn(低档)
+    lab_files = sorted(sdir.glob("lab_*.json")) + sorted((sdir / "lab").glob("*.json"))
+    if not lab_files:
+        out.append(Finding(
+            "mustreach:lab_data", "warn",
+            "必达产物【lab 族数据】无任何文件",
+            f"{sdir} 下无 lab_*.json 且 lab/ 目录无 json(lab-auto 19:00 生成)。按该产品缺报。"))
+    else:
+        try:
+            mx = max(f.stat().st_mtime for f in lab_files)
+        except OSError:
+            mx = 0.0
+        cutoff = today.replace(hour=19, minute=0, second=0, microsecond=0).timestamp()
+        if mx < cutoff:
+            out.append(Finding(
+                "mustreach:lab_data", "warn",
+                "lab 族数据当日 19:00 后未更新(lab-auto 疑未跑)",
+                f"lab_*.json + lab/*.json 共 {len(lab_files)} 个文件, 最新 mtime "
+                f"{datetime.fromtimestamp(mx).strftime('%m-%d %H:%M')} 早于当日 19:00"
+                f"(trade-lab-auto.timer OnCalendar=*-*-* 19:00)。<br>"
+                f"低档 warn: mtime 只能防「完全没更新」, 不追求精确归属(部署链 touch"
+                f"可能假绿, 设计 §9② 已知边界)。建议查 lab-auto 日志。"))
+    return out
+
+
+def check_mustreach_db(repo: Path, today: datetime) -> list[Finding]:
+    """checker 18: C1-C5 采集 DB 族必达(MAX(date) 落后最近交易日 ≥N=2 交易日 → severe)。
+
+    外部披露类 N=2(设计 §4.2 拍板): 跨市场假日连休最多撞 1 个 A 股交易日、东财 lhb 偶发
+    晚发布、rzhb T+1 设计内 lag=1, 留 1 天裕量零误报。gold/oil 周六夜盘写周六日期 →
+    MAX 已超前于最近交易日, 判据天然容差(多写不惩罚)。"""
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    lt = max((d for d in ds if d <= t), default="")
+    if not lt:
+        return []
+    db = repo / "data" / "sentiment.db"
+    if not db.exists():
+        return []  # 主库缺失由其他 checker 报, 这里不重复刷屏
+    conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+    try:
+        out: list[Finding] = []
+        for pid, name, items in _MUSTREACH_DB:
+            # us_futures 整族 LIKE 查询(39 个 metric_id, 单键代表条目仅作清单登记)
+            if pid == "us_futures":
+                r = conn.execute(
+                    "SELECT MAX(date) FROM daily_metric WHERE metric_id LIKE 'us_futures_%'"
+                ).fetchone()
+                mx = str(r[0] or "") if r else ""
+                if not mx:
+                    out.append(Finding(
+                        f"mustreach:{pid}", "severe",
+                        f"必达产物【{name}】无任何数据",
+                        "daily_metric 中 us_futures_* 零行: 采集从未成功或指标名变更。"
+                        "建议查 gold-night 02:40 / intraday 双源日志。"))
+                    continue
+                lag = _trading_days_gap(repo, mx, lt)
+                if lag >= MUSTREACH_DB_SEVERE_BACK:
+                    out.append(Finding(
+                        f"mustreach:{pid}", "severe",
+                        f"必达产物【{name}】已 {lag} 个交易日未更新(最新 {mx})",
+                        f"daily_metric us_futures_* MAX(date)={mx}, 落后最近交易日 {lt} 达 "
+                        f"{lag} 交易日(阈值 {MUSTREACH_DB_SEVERE_BACK}, 跨市场假日留 1 天裕量)。"
+                        f"<br>生产链: gold-night 02:40 夜盘 + intraday 双源(us_futures.py)。"))
+                continue
+            fails = []
+            no_data = []
+            for table, col, mid in items:
+                r = conn.execute(
+                    f"SELECT MAX(date) FROM {table} WHERE {col}=?", (mid,)).fetchone()
+                mx = str(r[0] or "") if r else ""
+                if not mx:
+                    no_data.append(f"{mid}: 无任何数据(采集从未成功或指标名变更)")
+                    continue
+                lag = _trading_days_gap(repo, mx, lt)
+                if lag >= MUSTREACH_DB_SEVERE_BACK:
+                    fails.append(f"{mid}: 最新 {mx} 落后 {lag} 交易日")
+            if no_data and not fails:
+                # 全部清单键零行 → 标题直接点名(采集从未成功/指标名变更, 与滞后形态区分)
+                out.append(Finding(
+                    f"mustreach:{pid}", "severe",
+                    f"必达产物【{name}】无任何数据",
+                    f"检查时点 {today.strftime('%Y-%m-%d %H:%M')}, 清单键零行: "
+                    + "; ".join(no_data)
+                    + "。<br>生产链: us-stock-morning 05:00 / gold-night 02:40 / "
+                    f"lhb-backfill 18:50 / rzhb-backfill 08:00。建议核对指标名与采集日志。"))
+                continue
+            if fails:
+                out.append(Finding(
+                    f"mustreach:{pid}", "severe",
+                    f"必达产物【{name}】落后最近交易日 ≥{MUSTREACH_DB_SEVERE_BACK} 交易日",
+                    f"检查时点 {today.strftime('%Y-%m-%d %H:%M')}, 最近交易日 {lt}:<br>"
+                    + "<br>".join(fails) +
+                    f"<br>阈值 N={MUSTREACH_DB_SEVERE_BACK}(外部披露类, 跨市场假日/"
+                    f"晚发布留 1 天裕量; gold/oil 周六夜盘多写不惩罚)。<br>"
+                    f"生产链: us-stock-morning 05:00 / gold-night 02:40 / lhb-backfill "
+                    f"18:50 / rzhb-backfill 08:00。建议查对应 backfill 日志。"))
+        return out
+    finally:
+        conn.close()
+
+
 # ── 出口: dedup + ack + notify(复用 notify.py 既有通道) ──
 
 def _load_json(p: Path, default):
@@ -2002,6 +2427,9 @@ def run(repo: Path, dry_run: bool) -> int:
     findings += check_fund_nav_freshness(repo, today)
     findings += check_fund_holding_freshness(repo, today)
     findings += check_ind_turn_freshness(repo, today)
+    findings += check_mustreach_deliveries(repo, today)
+    findings += check_mustreach_files(repo, today)
+    findings += check_mustreach_db(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "
