@@ -91,6 +91,15 @@ def _ssl_cafile() -> str | None:
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 from pick_repo import data_root  # noqa: E402  (#384 批5: 数据根唯一权威入口)
 REPO = data_root()  # #384 批5: 布局派生数据根
+# 2026-12-20 修复(P1-1 情绪速递断发 14 个交易日): 云上 systemd/update_all 以
+# `python <repo>/scripts/daily_summary_email.py` 直跑本脚本时, sys.path 只有 scripts/
+# 目录, 函数内 `from app.fx_contract import ...`(load_summary_item)崩
+# ModuleNotFoundError(12-01 起 17:50 链 main 模式连崩, 日志实锤
+# data/logs/update_all_20261218_1750.log)。同类脚本(check_signals.py:44)同款做法:
+# import app.* 前把仓库根(REPO)插进 sys.path —— 云上单仓 REPO 即含 app/;
+# 本地 trade-data/app 为 symlink 指向 trade/app, 插 REPO 亦可正常 import。
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 SUMMARY_SRC = REPO / "static-site" / "data" / "summary_history.json"
 SUBSCRIPTIONS_SRC = REPO / "config" / "subscriptions.json"
 EMAIL_CONFIG = REPO / "config" / "email.json"
@@ -134,8 +143,15 @@ def load_summary_item(date: str) -> dict | None:
     if not isinstance(items, list):
         log.warning("summary_history.json 无 items 列表")
         return None
-    from app.fx_contract import active_score_version
-    _expected_contract = active_score_version()
+    try:
+        from app.fx_contract import active_score_version
+        _expected_contract = active_score_version()
+    except Exception as e:  # noqa: BLE001
+        # 兜底(2026-12-20 P1-1 修复): 契约校验本身不可用时暂停当前摘要通知,
+        # 与下面 fx_contract 不匹配分支同语义(log warning + return None),
+        # 绝不静默放行含未验证 FX 的摘要。
+        log.warning("FX 契约校验不可用(%s),暂停当前摘要通知:%s", e, date)
+        return None
     for it in items:
         if isinstance(it, dict) and str(it.get("date", "")) == date:
             if it.get("fx_contract") != _expected_contract:
