@@ -15362,36 +15362,41 @@ function _atAllModalRender(overlay) {
   const today = _atToday();
   const byDate = _atStepsByDate(_atStepsDoc);
   const nowAct = _atNowAction(byDate);
-  const rowsHtml = days.map(function (d) {
-    return _atRowHtml(d, today, nowAct, byDate[d.date] || []);
-  }).join("");
   // #410(2026-12-22) 空计划日补行: nextday_plan 空计划时, 该买入日(next_trading_day)在 days 中无任何行
   // → 本弹窗整段缺失, 用户回看"最近为什么没买"看不到该日。补一行日期分隔+灰字原因行, 数据与文案
   // 与提醒视图同源(_atEmptyReasonText, 不另造口径)。仅当该日无任何行时补(该日若有买入/卖出行 =
-  // 非无计划日, 不加避免误导); 旧产物无 empty 字段不补(不猜)。空计划日=最新买入日, days 按 date
-  // 倒序, 故置顶插入。
-  let emptyDayHtml = "";
+  // 非无计划日, 不加避免误导); 旧产物无 empty 字段不补(不猜)。
+  // F1 修复(2026-12-22 审查): 空计划日=下一交易日, 未到期卖出行(sell_date 更晚)可以排在它前面,
+  // 置顶插入会破坏 date DESC 倒序(如线上 12-30 pending 卖出行 vs 12-22 空日)→ 按 date 找位置:
+  // 插在第一个 date < 空计划日的行之前, 保持倒序; 全部行 >= 空计划日(空日最晚)则追加尾部。
+  const rowList = days.map(function (d) {
+    return { date: String(d.date), html: _atRowHtml(d, today, nowAct, byDate[d.date] || []) };
+  });
   if (_atPlanDoc && _atPlanDoc.empty === true && _atPlanDoc.next_trading_day
-      && !days.some(function (d) { return String(d.date) === String(_atPlanDoc.next_trading_day); })) {
+      && !rowList.some(function (r) { return r.date === String(_atPlanDoc.next_trading_day); })) {
     const ed = String(_atPlanDoc.next_trading_day);
     const reason = _atEmptyReasonText(_atPlanDoc);
     const wd = _atWeekday(ed);
     const daySepStyle = 'background:rgba(128,128,128,0.10);font-weight:700;text-align:left;padding:5px 8px;color:var(--text-1);border-bottom:1px solid var(--border);';
     const actSepStyle = 'text-align:left;padding:3px 8px;color:var(--text-3);font-size:11px;border-bottom:none;';
-    emptyDayHtml = '<tr class="auto-trade-steps-daysep"><td colspan="7" style="' + daySepStyle + '">' +
+    const emptyDayHtml = '<tr class="auto-trade-steps-daysep"><td colspan="7" style="' + daySepStyle + '">' +
       _atFmtDate(ed) + (wd ? " · " + _atEsc(wd) : "") + ' · 无计划</td></tr>' +
       '<tr class="auto-trade-steps-acts"><td colspan="7" style="' + actSepStyle + '">当日无计划' + (reason ? " · " + _atEsc(reason) : "(空)") + '</td></tr>';
+    let idx = rowList.findIndex(function (r) { return r.date < ed; });
+    if (idx === -1) idx = rowList.length;
+    rowList.splice(idx, 0, { date: ed, html: emptyDayHtml });
   }
+  const rowsHtml = rowList.map(function (r) { return r.html; }).join("");
   const head = '<div class="lab-sigkelly-modal-head">' +
     '<span class="auto-trade-steps-modal-title">📋 实操步骤 · 全部计划</span>' +
     '<span class="auto-trade-steps-sub">全部历史计划(含未到期)· 卖出按卖出日独立成行 · 点行看所属日全时间线 · 点 ETF 代码看走势</span>' +
     '<span style="flex:1"></span>' +
     '<button class="lab-sigkelly-modal-close">✕</button>' +
     '</div>';
-  const body = (rowsHtml || emptyDayHtml)
+  const body = rowsHtml
     ? '<div class="lab-sigkelly-modal-tablewrap"><table class="lab-sigkelly-trades-table auto-trade-steps-modal-table">' +
       '<thead><tr><th>日期</th><th>计划动作</th><th>挂单价</th><th>金额/份数</th><th>状态</th><th>现价/成交</th><th>触发条件摘要</th></tr></thead>' +
-      '<tbody>' + emptyDayHtml + rowsHtml + '</tbody></table></div>'
+      '<tbody>' + rowsHtml + '</tbody></table></div>'
     : '<div class="auto-trade-steps-empty">暂无实操计划。</div>';
   overlay.innerHTML = '<div class="lab-sigkelly-modal auto-trade-steps-modal">' + head + body + '</div>';
   const closeBtn = overlay.querySelector(".lab-sigkelly-modal-close");
