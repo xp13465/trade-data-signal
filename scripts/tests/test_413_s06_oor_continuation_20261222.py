@@ -26,9 +26,33 @@ from pathlib import Path
 
 ROOT = Path(__file__).absolute().parent.parent.parent
 NODE_CHECK = ROOT / "scripts" / "tests" / "s06_oor_continuation_check.mjs"
+NODE_OV_CHECK = ROOT / "scripts" / "tests" / "s06_oor_overfit_layer_check.mjs"
 COMMON_JS = ROOT / "static-site" / "common.js"
 APP_JS = ROOT / "static-site" / "app.js"
 PARITY_MJS = ROOT / "scripts" / "check_posrating_parity.mjs"
+
+
+def test_f1_overfit_layer_machine_check():
+    """F1(审查返修) app.js overfit 聚合层机检: contBaseId=legacy 时不崩且按延续/bad_mode 键集过滤。
+
+    病灶: _ovBidList 纳入延续基座后 s6Sets 容器仍只初始化 {a9,new14} → legacy 时 TypeError
+    被函数尾 catch 吞成 return null → overfit 卡静默回退老 bank。判别力已实测: 还原病灶代码时
+    T1a-T2 全红(返回 null)。"""
+    r = subprocess.run(["node", str(NODE_OV_CHECK)], capture_output=True, text=True,
+                       cwd=str(ROOT), timeout=60)
+    assert r.returncode == 0, "overfit 层机检失败:\n" + r.stdout + r.stderr
+    assert "ALLPASS" in r.stdout, r.stdout
+    assert "T1a" in r.stdout and "T2" in r.stdout, "overfit 层断言未执行:\n" + r.stdout
+
+
+def test_app_js_s6sets_container_fallback_shape():
+    """F1 源码形状守卫: _ovAggregateRecent 组集循环必须有 s6Sets[bid] 容器兜底建位(防回归复发)。"""
+    src = APP_JS.read_text(encoding="utf-8")
+    m = re.search(r"function _ovAggregateRecent\([\s\S]*?\} catch \(e\) \{ return null; \}", src)
+    assert m, "app.js 找不到 _ovAggregateRecent 函数体"
+    body = m.group(0)
+    assert "s6Sets[bid] = s6Sets[bid] || {}" in body, \
+        "组集循环缺容器兜底建位(legacy 延续基座会 TypeError 被吞成 return null, F1 回归)"
 
 
 def test_node_behavior_machine_check():

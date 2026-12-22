@@ -211,7 +211,17 @@ def s06_mode_for(s06_doc: dict | None, signal_date: str) -> dict:
         r = max(rows, key=lambda x: str(x.get("date")))
         return {"mode": r.get("effective_mode"), "decision_date": r.get("decision_date"),
                 "generated_at": s06_doc.get("generated_at"), "note": None}
-    # 覆盖期外/无行: 按快照 off_base 兜底过滤(kelly_posrating 同款降级契约), 如实记 note
+    # 覆盖期外(信号日 > coverage_end, 如快照重生失败/延迟日)= 快照最新口径延续(#413 与前端/kelly_posrating
+    # 同构: current.mode → 末行 effective_mode → off_base 兜底; 12-21 病灶=前端 a9 延续 vs 后端 new14 兜底两套口径)
+    if coverage_end and signal_date > coverage_end:
+        import kelly_posrating as kp
+        _ok, _base, _reason = kp.S06Resolver(s06_doc).base_for_date(signal_date)
+        if _ok and _base:
+            note = ("s06_beyond_coverage_continuation"
+                    if _base != (s06_doc.get("off_base") or "") else "s06_beyond_coverage_off_base_fallback")
+            return {"mode": _base, "decision_date": None, "generated_at": s06_doc.get("generated_at"),
+                    "note": note}
+    # 无行/缺 coverage_end 等其余形态: 按快照 off_base 兜底过滤(kelly_posrating 同款降级契约), 如实记 note
     mode = s06_doc.get("off_base")
     return {"mode": mode, "decision_date": None, "generated_at": s06_doc.get("generated_at"),
             "note": "s06_beyond_coverage_off_base_fallback"}

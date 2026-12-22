@@ -2196,7 +2196,13 @@ function _ovAggregateRecent(recent, modeId, bullStopOn, fadeOn, k) {
       }
       for (const bid of _ovBidList) {
         const bp = _tdsFadeModeById(bid);
-        if (bp && Array.isArray(bp.keys)) for (let i = 0; i < bp.keys.length; i++) s6Sets[bid][bp.keys[i]] = true;
+        if (bp && Array.isArray(bp.keys)) {
+          // F1(#413 审查返修): 延续基座可能是 legacy(如 new15), 不在 s6Sets 初始 {a9,new14} 键里 ——
+          // 容器缺位时 s6Sets[bid][key]=true 会 TypeError 被外层 catch 吞成 return null, overfit 卡
+          // 静默回退老 bank(与「防静默 fail-open」意图相反), 故容器先兜底建位再填键
+          const _sst = (s6Sets[bid] = s6Sets[bid] || {});
+          for (let i = 0; i < bp.keys.length; i++) _sst[bp.keys[i]] = true;
+        }
       }
     } else {
       for (let i = 0; i < preset.keys.length; i++) memberSet[preset.keys[i]] = true;

@@ -358,6 +358,18 @@ class S06Resolver:
         self.off_base = (self.state or {}).get("off_base") or "new14"
         self._filters_cache = {}
 
+    def _continuation_base(self):
+        """#413(2026-12-22) 超覆盖兜底=快照最新口径延续, 与前端 common.js _tdsS06ContinuationBaseId 同构:
+        current.mode → daily 末行 effective_mode → off_base(逐级校验预设有键集才用, 末级保留旧行为防坏数据)。
+        12-21 病灶: 快照仍 12-18 版时后端 off_base(new14) 兜底与前端 a9 延续分叉 = 两套口径复发(方向=后端错)。"""
+        daily = self.state.get("daily") or []
+        cm = ((self.state.get("current") or {}) or {}).get("mode")
+        lm = daily[-1].get("effective_mode") if daily else None
+        for cand in (cm, lm):
+            if cand and cand in FADE_MODE_PRESETS:
+                return cand
+        return self.off_base
+
     def base_for_date(self, date_str):
         """返回 (ok, base, reason); ok=False = fail-open(前端真降级 no_row/not_loaded/load_err)。"""
         nd = str(date_str or "").replace("-", "").replace("/", "")
@@ -365,11 +377,13 @@ class S06Resolver:
             return (False, None, "not_loaded")
         row = self.by_date.get(nd)
         if row is None:
-            out_of_range = (self.coverage_start and nd < self.coverage_start) or (
-                self.coverage_end and nd > self.coverage_end)
-            if not out_of_range:
-                return (False, None, "no_row")
-            return (True, self.off_base, "out_of_range_fallback")
+            if self.coverage_end and nd > self.coverage_end:
+                # #413: 超覆盖(晚于快照最新按日行)=快照最新口径延续(current.mode), 不再 off_base 静态兜底
+                return (True, self._continuation_base(), "out_of_range_fallback")
+            if self.coverage_start and nd < self.coverage_start:
+                # 覆盖期之前: off_base 旧行为(历史口径不动, §23.7 冻结契约, 与前端同款)
+                return (True, self.off_base, "out_of_range_fallback")
+            return (False, None, "no_row")
         base = row.get("effective_mode")
         if base not in ("a9", "new14"):
             # bad_mode_fallback: 基座非主键集 → 前端口径=按原键集(历史合法基座)或 off_base 兜底
