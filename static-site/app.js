@@ -3208,6 +3208,8 @@ const _AI_MACRO_BACKUP_NAMES = {
 // 语义=读不到单源时跟随当前默认基座, 不再回退旧八键口径(v1.1.5 基座对齐批 2026-08-24)。
 // 键集由 mine24 权威 new_keys × scripts/loss_rules.py MINING_TO_PROD_KEY 推导(与 common.js new14
 // preset keys/check_signals.py AI_MACRO_KEYS 同一事实源), 跨端一致性机检=scripts/check_fade_keys_alignment.py。
+// v1.1.23/#414(2026-12-22): 邮件链(check_signals.py)AI 主推/徽标已切 S06 按日基座判定, 其 AI_MACRO_KEYS
+// 语义收窄为「new14 基座键集(S06 off_base)」不再作邮件判定白名单; 本表兜底语义不变(=off_base 键集)。
 // 正常路径(preset 可用)永远以 common.js preset keys 为准, 本表不参与; X1(excludeTierNone)属可选档不在此列。
 const _AI_MACRO_FALLBACK_KEYS = [
   "r10May6NonMay", "greedy15", "janMidSpecial", "k2c5HkChase", "k3ConceptBuy", "declinePhaseSpecial",

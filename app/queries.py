@@ -720,7 +720,9 @@ def stats_for(stats_all_dict: dict, index_id: str) -> dict:
 # → v1.1.2 excludeSpecialBear 升四档+备选键 → **v1.1.5(2026-08-24 用户拍板)=NEW14 十四键**
 #   (hist 键 6 + 规则键 8; 权威键集=mine24_compare.json new_keys 经 MINING_TO_PROD_KEY 映射;
 #   p8 八键保留为可手选对照档 §23.7)。默认档单源在前端 common.js _KELLY_FADE_DEFAULT_MODE,
-#   后端邮件白名单登记点=scripts/check_signals.py AI_MACRO_KEYS(机检 check_fade_keys_alignment.py)。
+#   邮件链判定=v1.1.23/#414(2026-12-22)起按日基座消费本模块 mode_votes 表决(S06 同构, 零键表复刻);
+#   scripts/check_signals.py AI_MACRO_KEYS 语义收窄为 new14 基座键集(S06 off_base),
+#   机检=check_fade_keys_alignment.py A2「邮件链 S06 基座契约」。
 # ⚠ 粒度降级(诚实标注)：凯利区基于交易级字段(含 ETF 买入价 buy_price 的
 # price_bin 五分位)，overview 信号级无价格字段 → price_bin 依赖子条件在信号级
 # **不可判定、不参与命中**(漏标不误标，宁保守不误杀)。其余字段(信号日/信号类型/
