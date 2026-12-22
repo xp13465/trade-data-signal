@@ -72,7 +72,7 @@
     data: {}, errors: {}, records: [], recordMap: new Map(), incidents: [], revisions: [],
     graphFocus: null, selectedRecord: null, edit: null, saving: false, exporting: false, trendDays: 30,
     serverOffset: 0, lastUpdated: null, hasStateError: false, toastTimer: null, exportURLs: new Set(),
-    simtrade: null, simtradeError: '',
+    simtrade: null, simtradeError: '', simtradePlan: null,
     triggerDay: 'all', triggerStatus: 'all', triggerExecutor: 'all'
   };
 
@@ -196,7 +196,7 @@
     state.records = []; state.recordMap.clear(); state.incidents = []; state.revisions = [];
     state.graphFocus = null; state.selectedRecord = null; state.edit = null; state.saving = false;
     state.hasStateError = false; state.lastUpdated = null; state.serverOffset = 0;
-    state.simtrade = null; state.simtradeError = '';
+    state.simtrade = null; state.simtradeError = ''; state.simtradePlan = null;
     for (const url of state.exportURLs) URL.revokeObjectURL(url); state.exportURLs.clear();
     document.querySelectorAll('.private-content').forEach(n => n.replaceChildren());
     for (const id of ['detail-dialog', 'edit-dialog']) if ($(id).open) $(id).close();
@@ -290,18 +290,54 @@
     }
   }
 
+  // #410(2026-12-22) 仿真交易空计划原因透出: 读公开静态产物 /data/nextday_plan.json(与主站 lab
+  // 实操步骤同一数据源同一字段)。取不到(404/网络失败)按无数据静默处理, 不进全局错误条。
+  // 空因三态文案与 lab.js _atEmptyReasonText 同源同口径——改口径两处同改(§22 一致性)。
+  async function loadSimTradePlan(signal) {
+    const requestEpoch = state.epoch;
+    try {
+      const response = await fetch('/data/nextday_plan.json', { cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', signal });
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+      const payload = await response.json();
+      if (state.epoch !== requestEpoch) return;
+      state.simtradePlan = object(payload) ? payload : null;
+    } catch (error) {
+      if (error?.name === 'AbortError' || state.epoch !== requestEpoch) return;
+      state.simtradePlan = null;
+    }
+  }
+  // 空计划原因说明行(仅空计划时返回节点, 有计划/无数据返回 null 保持现状)
+  function simTradePlanNote() {
+    const p = state.simtradePlan;
+    if (!p || p.empty !== true) return null;
+    const r = p.empty_reason;
+    let txt = '';
+    if (r === 'no_buy_signal') txt = '当日没有任何买入信号';
+    else if (r === 'not_in_universe') txt = '有买入信号但都没进入买入计划（未入样宇宙/被 AI 降亏过滤剔除）';
+    else if (r === 'no_next_trading_day') txt = '之后没有下一交易日（如长假前）';
+    else return null;
+    const d = p.next_trading_day || p.date || '';
+    const head = d ? '买入计划（' + text(d) + '）：空——' : '买入计划：空——';
+    const node1 = node('p', 'small muted', head + txt + (p.empty_detail ? '。明细：' + text(p.empty_detail) : '') +
+      '。这是按规则筛掉，不是仿真交易没跑。');
+    node1.style.margin = '6px 0 0';
+    return node1;
+  }
+
   async function refresh(forceKnowledge = false) {
     if (state.job || state.locked || state.saving) return;
     clearTimer();
     const job = { controller: new AbortController(), seq: ++state.loadSeq, epoch: state.epoch };
     state.job = job; setBusy();
     const simtradeJob = loadSimTrade(job.controller.signal);
+    const simtradePlanJob = loadSimTradePlan(job.controller.signal);
     const paths = { benefits: '/api/ops/benefits' + (state.benefitCursor ? '?study_after=' + encodeURIComponent(state.benefitCursor) : ''), state: '/api/ops/state', history: '/api/ops/history?limit=60', trend: '/api/ops/alert-daily?days=' + state.trendDays, events: '/api/ops/events?limit=100', incidents: '/api/ops/incidents' };
     if (!state.data.knowledge || forceKnowledge) paths.knowledge = '/api/ops/knowledge';
     const keys = Object.keys(paths);
     try {
       const results = await Promise.allSettled(keys.map(key => request(paths[key], {}, job.controller.signal)));
       await simtradeJob;
+      await simtradePlanJob;
       if (state.epoch !== job.epoch || state.loadSeq !== job.seq) return;
       const stateResult = results[keys.indexOf('state')];
       if (!state.authorized && stateResult.status !== 'fulfilled') {
@@ -941,6 +977,8 @@
     const meta = $('simtrade-meta');
     if (!d) {
       meta.replaceChildren(empty('账本运行中，暂无记录', state.simtradeError || '等待首次导出'));
+      const planNote0 = simTradePlanNote();
+      if (planNote0) meta.append(planNote0);
       ['positions', 'trades', 'triggers', 'summary', 'runs', 'backfill'].forEach(key => $('simtrade-' + key).replaceChildren());
       return;
     }
@@ -951,6 +989,9 @@
       node('span', 'small muted', '账本：' + text(src.db)),
       node('span', 'small muted', '流水总数 ' + text(d.trade_meta?.total) + ' 条')));
     if (src.note) meta.append(node('p', 'small muted', src.note));
+    // #410(2026-12-22): 空计划原因行(仅空计划时; 有计划保持现状显示标的, 无 plan 数据不显示)
+    const planNote = simTradePlanNote();
+    if (planNote) meta.append(planNote);
 
     const positions = list(d.positions);
     // 持仓买入口径(2026-12-11): legacy 买入的成本价=开盘价旧口径 → 标注;
