@@ -107,7 +107,34 @@ TRADES_JSON=... BT_JSON=... node scripts/check_posrating_parity.mjs   # 对账�
 
 ## 九、git 与上线状态
 
-- 本分支两 commit:`1be8ddcd4`(源码+测试)/ `e7752f438`(min 重建),已 push `origin/feat/sim-fallback-unify-20261222`;**未 push main**(机制 D,等主控 main-merge 统一 merge+bump+CI 自查)。
-- base 新鲜:origin/main@94c50cc73,`merge-base --is-ancestor` 校验 base-fresh;全程无静默吞掉事件(§23.11)。
+- 本分支 commit 链:`1be8ddcd4`(首轮源码+测试)/ `e7752f438`(首轮 min)/ `1d36fe227`(首轮报告)/ **`a50d2596b`(返修 F1+F2 源码+测试)/ `2f2b720ee`(返修 min 重建)**,全部 push `origin/feat/sim-fallback-unify-20261222`;**未 push main**(机制 D,等主控 main-merge 统一 merge+bump+CI 自查)。
+- base 新鲜:origin/main@94c50cc73,`merge-base --is-ancestor` 校验 base-fresh(首轮+返修各一次);全程无静默吞掉事件(§23.11)。
 - CI 预期:全量 pytest 0 failed(本机=CI 同形态跑法);机检新增为合成层(CI 可跑)+真实层 SKIP-REAL 可见,符合「skip 可见非假绿」。
-- 待主控:reviewer 审查 → main-merge(统一 bump 版本串+sw.js)→ §0 上线三查(main 链含 commit / 线上 app.min.js 含「快照还没更新到那天」/ 数据层无改动)。
+- 待主控:reviewer 复审 → main-merge(统一 bump 版本串+sw.js)→ §0 上线三查(main 链含 commit / 线上 app.min.js 含「快照还没更新到那天」/ 数据层无改动)。
+
+## 十、返修段(2026-12-22 审查 FAIL 两处,F1+F2)
+
+审查结论:首轮审查 FAIL,F1(新引入回归)+ F2(§23.3 同类错误面漏列),均在同分支返修,不新开分支。
+
+### F1:app.js overfit 组集容器缺位 TypeError 被吞(新引入回归)
+- **病灶**:首轮把 `_ovBidList` 扩为含 on/off/cont 三个 baseId,但 `s6Sets` 仍只初始化 `{a9:{},new14:{}}` → 延续基座为 legacy(如 new15)时 `s6Sets[bid][key]=true` 抛 TypeError,被 `_ovAggregateRecent` 函数尾 `catch(e){return null}` 吞掉 → overfit 整卡静默回退老 bank(app.js:2557/2589 调用点),与 diff 注释「防静默 fail-open」意图相反。
+- **修复**(app.js `_ovAggregateRecent` 组集循环):容器先兜底建位 `s6Sets[bid] = s6Sets[bid] || {}` 再填键,legacy 基座照用其预设键集。
+- **测试**(app.js overfit 层零覆盖正是漏网原因,本轮补齐):
+  - 新增 `scripts/tests/s06_oor_overfit_layer_check.mjs`:vm 沙箱切 app.js(_ovAggregateRecent+overfit 辅助函数 16 符号)+ common.js(S06 判定层 14 符号)真实函数体,4 场景 6 断言——T1 legacy 延续不崩(非 null)+_s6.fallback 计数+按 new15 键集过滤(win_rate 判别器 50% vs a9 的 0%)/T2 bad_mode(new15)行同样不崩且按 new15 键集/T3 标准 a9 快照不回归/T4 双源未知退化 off_base 兜底不崩。**判别力实测**:临时还原病灶代码 → T1a-T2 全红(返回 null),恢复修复 → 6/6 ALLPASS。
+  - pytest 包装 +2 用例(`test_f1_overfit_layer_machine_check` 机检 + `test_app_js_s6sets_container_fallback_shape` 源码形状守卫防回归复发)。
+
+### F2:后端仿真执行链超覆盖口径未同步(§23.3 同类错误面漏列)
+- **病灶**:首轮只改了前端,后端超覆盖仍返 off_base(new14)——快照重生失败/延迟日(12-21 即真实实例)前端 a9 延续 vs 后端 new14 兜底 = 两套口径复发,分叉方向翻转成「后端错」。属 #413「无论什么场景统一固化」目标内。
+- **修复**:
+  - `scripts/kelly_posrating.py` S06Resolver:超覆盖分支(信号日 > coverage_end)改走新方法 `_continuation_base()`——current.mode → daily 末行 effective_mode → off_base 三级退化链,与前端 `_tdsS06ContinuationBaseId` 同构(逐级校验 `FADE_MODE_PRESETS` 有键集才用,末级保留旧行为防坏数据);覆盖期之前(< coverage_start)维持 off_base(§23.7)。
+  - `scripts/sim_trade_trigger.py` `s06_mode_for`:超覆盖分支改消费 `kp.S06Resolver(...).base_for_date()`,note 区分 `s06_beyond_coverage_continuation` / 旧 `s06_beyond_coverage_off_base_fallback`(无行/缺 coverage_end 等其余形态旧行为不变)。
+  - `scripts/nextday_plan_generator.py`:经 `kp.S06Resolver` 消费,自动跟随,零改动。
+- **测试**:新增 `scripts/tests/test_413_f2_backend_continuation_20261222.py` 11 用例——S06Resolver 6(超覆盖 a9 延续=12-21 病灶复现与前端 A1 对齐 / legacy new15 / 退化链 current 缺失→末行、双源未知→off_base / 覆盖期前旧行为 / 期内正常+缺行不回归 / 外推键集==末行键集)+ s06_mode_for 5(12-21 场景 mode=a9+continuation note / legacy+fail-safe / 期内 note=None 不回归 / 快照缺失旧行为)。时敏:日期全取合成 fixture,被测代码不取 today(),确定性跨天绿(L51)。
+- **同类复扫**(§23.3):全 `scripts/` grep `out_of_range_fallback`——其余命中仅生成器(gen_kelly_mode_s06_state.py)与数据覆盖看门狗(check_s06_state.py)的注释/数据断言,不消费该分支,无需改;后端邮件链(check_signals.py)未 grep 出该分支消费,#414 范围不动。
+
+### 返修轮测试结果(实测,末行原样)
+- 返修两层 pytest:`test_413_s06_oor_continuation_20261222.py` + `test_413_f2_backend_continuation_20261222.py` = **16 passed**
+- **全量 pytest(L52):`6983 passed, 7 skipped, 176 subtests passed in 985.21s`,exit 0**(较首轮 +12 新用例,0 failed)
+- node:overfit 层 6/6 ALLPASS + 判定层 14/14 ALLPASS(真实快照层 R1-R3 含);`node --check` app.js/app.min.js + `py_compile` kelly_posrating/sim_trade_trigger OK
+- parity:`check_posrating_parity.mjs` exit 0(basePool=2529,common.js 未动零回归)
+- 返修轮边界增量(对 §五 清单):①输入域新增 legacy new15 在 overfit 聚合层的行为(T1/T2 实测);②上下游依赖新增后端三消费点(F2 测试 11 用例实测);③回退路径新增 s6Sets 容器缺位(形状守卫锁死)与后端三级退化链(6 用例锁死);并发与重入仍不适用(纯函数/只读)。
