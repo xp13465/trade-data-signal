@@ -7372,6 +7372,72 @@ def _fund_nav_primary_ran_today() -> bool:
         return True
 
 
+# #408(2026-12-22): all-data 通道里由 update_lab.sh 重写的文件(受 lab 正主门控约束的子集)。
+# 顶层 4 个 lab_*.json(lab_ablation/lab_cost_compare/lab_param_scan/lab_short_symmetry)已是
+# #397 独立链 per-key 门控对象(12-21 实发被正确拦下 4 个), 不放进来 —— 防双层门控叠加
+# 削弱 #397 的 >72h 升级判据(正主链真死时按台账照报, 不被 lab 门控压掉)。
+_LAB_GATE_ALL_DATA_FILES = frozenset({"trade_sim_indices.json"})
+
+
+def _lab_regen_done_today() -> bool:
+    """#408(2026-12-22): lab 正主重算链 update_lab.sh 当日是否已完成(时窗门控判据)。
+
+    背景(12-21 RCA, docs/ops/overfit-fail-rca-20261221.md §二): r2_upload_async 平日增量
+    verify 与 update_lab.sh 19:00 重算竞态 —— verify 比对时本地已被 update_lab 重写而 R2
+    仍旧版; lab 族(lab / trade-sim-json 通道 + all-data 的 trade_sim_indices.json)不在
+    #397 独立链登记表 ⇒ 全量计数, 12-07/12-14/12-21 三连周一实发 verify_r2_mass_mismatch
+    周频误报(12-21 实发 158>50; 补传后 R2==本地逐位一致 = 纯时窗错位噪声, 无真故障)。
+
+    判据(可观测、可反查): update_lab.sh 自身日志的收尾行。日志名
+    data/logs/update_lab_YYYYMMDD_HHMM.log(脚本启动时打 stamp, 与 verify 同机同时区同一棵
+    数据树 —— 2026-12-22 云上只读实测 /home/ubuntu/code/trade-data/data/logs/), 收尾行
+    `=== update_lab.sh 结束 ... ===`(含「结束（非交易日）」「结束（超时放弃）」变体, 均
+    代表本轮已收尾、本地文件不再变动; 12-21 实测形态 `=== update_lab.sh 结束
+    2026-12-21 19:15:24 耗时 924s（15min）===`)。取**文件名日期==今天**的最新一本判定
+    (脚本 flock 互斥保证同时只有一本在写; 当日多本 = force 手动补跑 + timer, 以最新为
+    准, 防「早跑已完成、晚跑在进行中」被误判已完成):
+      最新日志含收尾行 ⇒ 当日已完成 ⇒ 之后 mismatch = 真故障候选, 照计照报;
+      最新日志无收尾行 ⇒ 正在跑(19:00~完成窗口, 12-21 实测 19:00~19:15) ⇒ 时窗错位;
+      无今日日志       ⇒ 当日未启动(19:00 前 / 周末 19:00 前) ⇒ 时窗错位;
+      两种时窗错位均只补传不计数(自动补传/漂移防护自愈机制不变)。
+    不选其他信号的理由(2026-12-22 判据调研, 云上只读实测):
+      · .r2_lab_state.json updated_at —— 会被 r2_upload_async.sh upload-lab(17:50 链)每日
+        刷新, 无法区分「update_lab 跑过」与「async 链上传了旧文件」—— 19:04 竞态窗口内
+        该值恰好恒为今日 ⇒ 门控在最需要的时点失效;
+      · systemd unit 真值(unit_truth / trade-lab-auto.service ExecMainExitTimestamp)——
+        只见 timer 触发不见手动 force 补跑(bash scripts/update_lab.sh force), 手动补跑后
+        上传失败的真故障会被静默;
+      · lab 产物 mtime —— 只证明「写到哪个文件」, 不证明「本轮重算整体完成」。
+    update_lab 链真死(连续未完成/未启动)由监控层兜底(trade-lab-auto timer Result!=success
+    → check_failed_units / schedule_monitor), 不靠本门控; 其内部各步上传失败另有
+    update_lab_r2_upload_fail / update_lab_tradesim_r2_fail 等专属 severe 告警 —— 本门控
+    只消灭时窗噪声, 不收窄这些真故障判别维度。
+    日志目录缺失 / 最新日志读失败 ⇒ True(fail-open: 无法判定时保持旧告警行为, 宁多报
+    不弄瞎真故障判别维度, memory: alert-denoise-keep-fault-discriminator; stderr 留一行
+    可反查的判定失败原因)。
+    """
+    log_dir = STATIC_DIR.parent / "data" / "logs"
+    if not log_dir.exists():
+        print(f"[verify-r2] lab 正主(update_lab)日志目录缺失({log_dir}), "
+              f"fail-open 照常计数(#408)", file=sys.stderr, flush=True)
+        return True
+    prefix = "update_lab_" + time.strftime("%Y%m%d") + "_"
+    try:
+        logs = sorted(log_dir.glob(prefix + "*.log"))
+        if not logs:
+            return False  # 当日未启动(19:00 前): 本地未重写, mismatch 只能来自更早轮次
+        latest = logs[-1]
+        with open(latest, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("=== update_lab.sh 结束"):
+                    return True
+        return False  # 最新日志无收尾行 = 正在跑(重算中: 本地已动, R2 未跟)
+    except Exception as e:
+        print(f"[verify-r2] lab 正主(update_lab)当日完成判定失败(fail-open 照常计数): "
+              f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return True
+
+
 # #397(2026-12-19): 独立链时窗门控升级阈值 —— 台账 per-key ts 距今超过该时长仍 mismatch
 # ⇒ 照报(防「链真死被门控静默」)。依据(12-18 调研报告 §四): 周末正常空窗最长 = 周五
 # 20:35 盘后轮 → 周一 09:25 首轮 ≈ 61h(OnCalendar 定义; 节假日本地生成端同样停更 ⇒
@@ -7466,6 +7532,7 @@ def cmd_verify_r2():
     stale_standalone_names = []  # #188: 独立链产物中发现 R2 脱节的文件名(层4 外围告警用)
     stale_standalone_bytes = 0   # 2026-10-11 降噪②: 上述脱节文件合计字节(规模阈值判据用)
     gated_standalone_names = []  # #397: 独立链时窗错位对象(正主当日未跑, 只补传不计数不记名)
+    lab_regen_pending = None    # #408: update_lab 当日未完成(懒求值一次, lab 族通道首个 mismatch 时算)
     total_mismatch_found = 0  # export-guard L6: 对账发现的不一致/缺失 key 总数(跨通道累计)
     # #188 P2-1(2026-10-05): 读一次独立链产物台账(全通道同一份); 非 ok 状态收尾告警。
     # 2026-10-11 hotfix: full(周日)模式也读 —— full 下 to_check 已是全池, 台账不参与「扩覆盖面」,
@@ -7604,6 +7671,23 @@ def cmd_verify_r2():
                            and not _standalone_primary_uploaded_today(
                                f"{r2_prefix}/{n}", standalone_ledger)]
             _gated_set = set(_gate_gated)
+            # #408(2026-12-22): lab 通道正主时窗门控 —— update_lab.sh 当日未完成/正在跑
+            # (19:00~完成, 12-21 实测 19:00~19:15)时, lab 族 mismatch = 重算竞态时窗错位,
+            # 只补传不计数(自愈补传照做, 同 #394/#397 家族)。范围: lab / trade-sim-json 整通道
+            # + all-data 的 trade_sim_indices.json(顶层 4 个 lab_*.json 归 #397 独立链门控,
+            # 不重复覆盖, 防削弱其 >72h 升级判据); 已被 #397 压掉的不再重复扣(_gated_set 排除)。
+            # 正主当日已完成 ⇒ 照计照报(真故障判别维度零收窄); 判定失败 fail-open 照计
+            # (判据与理由见 _lab_regen_done_today docstring)。
+            _lab_gated = []
+            if label in ("lab", "trade-sim-json", "all-data"):
+                if lab_regen_pending is None:
+                    lab_regen_pending = not _lab_regen_done_today()
+                if lab_regen_pending:
+                    if label == "all-data":
+                        _lab_gated = [n for n in mm_rels
+                                      if n in _LAB_GATE_ALL_DATA_FILES and n not in _gated_set]
+                    else:
+                        _lab_gated = [n for n in mm_rels if n not in _gated_set]
             # #394 P2(2026-12-17): fund-nav 时窗错位门控 —— 正主上传链(18:00/21:39)当日
             # 未跑时, nav_bucket 本地已重写而 R2 仍旧版 = 结构性滞后非故障。自动补传照做
             # (漂移防护/自愈机制不变, R2 很快跟上), 但 mismatch 不计入 total_mismatch_found
@@ -7615,7 +7699,7 @@ def cmd_verify_r2():
                       f"updated_at 非今日), {len(mismatches)} 个时窗错位 mismatch 仅补传"
                       f"不计数(#394 P2)", flush=True)
             else:
-                total_mismatch_found += len(mismatches) - len(_gate_gated)
+                total_mismatch_found += len(mismatches) - len(_gate_gated) - len(_lab_gated)
             # #188(2026-10-05) 修法②: 落文件名(旧实现只打计数「发现 N 个」查不出是谁)
             print(f"[verify-r2] {label}: 发现 {len(mismatches)} 个不一致/缺失 key(共查 {ch_checked}), 自动补传: "
                   f"{_fmt_name_list(mm_rels)}")
@@ -7625,6 +7709,11 @@ def cmd_verify_r2():
                       f"(正主当日未跑, 已补传不计数不记名): {_fmt_name_list(_gate_gated)}(#397)",
                       flush=True)
                 gated_standalone_names.extend(f"{r2_prefix}/{n}" for n in _gate_gated)
+            if _lab_gated:
+                # #408 透明段(同 #397 先例): 让「为什么计数比发现数少」可反查, 不留口径疑惑
+                print(f"[verify-r2] {label}: 其中 {len(_lab_gated)} 个为 lab 正主时窗错位"
+                      f"(update_lab 当日未完成/正在跑, 已补传不计数): "
+                      f"{_fmt_name_list(_lab_gated)}(#408)", flush=True)
             # #188: 独立链产物里出现脱节 → 记名, 收尾走层4 外围告警(与链路解耦, 防「告警与链路同亡」)
             # #397: 门控 False(时窗错位)的不记名; 补传 _upload_glob(下方)不动 —— 自愈链不变
             stale_here = [n for n in mm_rels if n in _std_set and n not in _gated_set]
