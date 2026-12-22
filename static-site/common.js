@@ -1355,9 +1355,14 @@ window._TDS_FADE_TTL_MS = _TDS_FADE_TTL_MS;
 //   禁止自算因子/阈值(§23.6 同精神: 前端不自算宇宙; §22: 多展示位共用本单源)。
 // 【降级契约(可见不静默)】快照缺失/字段缺失/快照内部缺行 → _tdsS06BaseForDate 返回 ok:false(真降级),
 //   各消费点必须 fail-open(该笔不拦)+ 在界面给出可见警示(计数说明原因), 绝不静默退回其他模式(handoff §五.功能5)。
-//   【覆盖期外=默认兜底态(2026-09-02 用户拍板)】日期明确超出快照覆盖期(coverage_start/coverage_end 之外)时
-//   _tdsS06BaseForDate 返回 ok:true + base=快照 off_base 字段 + reason=out_of_range_fallback —— 按兜底基座(new14)过滤,
-//   不 fail-open 裸放行; 消费点可见轻标注(计数>0 才显示, 覆盖期前滚归零自动消失), 不静默。
+//   【覆盖期外=默认兜底态(2026-09-02 用户拍板 + 2026-12-22 #413 口径统一)】日期明确超出快照覆盖期
+//   (coverage_start/coverage_end 之外)时 _tdsS06BaseForDate 返回 ok:true + reason=out_of_range_fallback, 不 fail-open
+//   裸放行; 消费点可见轻标注(计数>0 才显示, 覆盖期前滚归零自动消失), 不静默。兜底基座分两向:
+//     · 日期晚于 coverage_end(快照最新按日行之后, 快照还没更新到的日子) = 「快照最新口径延续」——
+//       用快照 current.mode(=最新按日行 effective_mode)的键集延续过滤(#413 用户拍板「不能两套口径」:
+//       看到可买就应该可以仿真买, 超覆盖窗口内外口径一致; 旧口径=静态 off_base(new14), 12-21 病灶即该分叉);
+//     · 日期早于 coverage_start(快照覆盖之前的老日期) = 维持旧行为 off_base 兜底(与快照起始行同为防守基座,
+//       历史回测口径不动, §23.7 冻结契约)。
 // 【事件】加载完成 dispatch "tds-s06-state-ready"(消费点可监听重渲染); 失败 dispatch "tds-s06-state-error"。
 var _TDS_S06_MODE_ID = "s06";
 var _TDS_S06_STATE_URL = "./data/kelly_mode_s06_state.json";
@@ -1403,6 +1408,8 @@ function _tdsS06Status() {
   var _offId = _sn.off_base || "new14";
   var _nOn = (_tdsFadeModeById(_onId) || {}).name;
   var _nOff = (_tdsFadeModeById(_offId) || {}).name;
+  var _cbId = _tdsS06State ? _tdsS06ContinuationBaseId() : null;   // #413 超覆盖兜底延续基座(≠off_base)
+  var _nCb = _cbId ? ((_tdsFadeModeById(_cbId) || {}).name || _cbId) : null;
   return {
     modeId: _TDS_S06_MODE_ID,
     loading: !!_tdsS06Promise && !_tdsS06State && !_tdsS06LoadErr,
@@ -1414,15 +1421,37 @@ function _tdsS06Status() {
     onBaseId: _onId,       // 快照 on_base 单源 id(历史基座/换基座后自动跟随, 消费点不再硬编码 a9/new14)
     offBaseId: _offId,     // 快照 off_base 单源 id(兜底过滤建成员集用, §22)
     onBaseName: _nOn || _onId,
-    offBaseName: _nOff || _offId
+    offBaseName: _nOff || _offId,
+    contBaseId: _cbId,     // #413: 超覆盖兜底=快照最新口径延续(current.mode), 消费点展示「口径为快照延续」用
+    contBaseName: _nCb || _nOff || _offId
   };
 }
 // 核心: 日期 → 生效基座。ok:false 时 reason ∈ not_loaded/load_err/no_row(真降级, 消费点 fail-open + 可见提示)
 // ok:true 含 out_of_range_fallback / bad_mode_fallback(覆盖期外 或 快照基座未识别, 2026-09-02 §23.15):
-//   不再 fail-open 裸放行, 改按快照 off_base 字段(单源)兜底基座过滤 —— 覆盖期外/基座未知 = 默认兜底态(用户拍板)。
+//   不再 fail-open 裸放行, 改按兜底基座过滤 —— 覆盖期外/基座未知 = 默认兜底态(用户拍板)。
 //   no_row 与 out_of_range_fallback 区分: 覆盖期边界缺失(无法判定)或日期落在覆盖期内但缺行 = 快照内部异常 → no_row(fail-open);
-//   明确"日期 < coverage_start 或 > coverage_end" = out_of_range_fallback(兜底过滤, 不裸放行);
+//   明确"日期 < coverage_start 或 > coverage_end" = out_of_range_fallback(兜底过滤, 不裸放行):
+//     · > coverage_end(晚于最新按日行) = 快照最新口径延续(_tdsS06ContinuationBaseId, #413 2026-12-22 用户拍板);
+//     · < coverage_start(早于覆盖起始) = off_base 旧行为(历史口径不动, §23.7);
 //   快照某日 effective_mode 非当前主键集(a9/new14, 如历史基座 new15 或未知值) = bad_mode_fallback(兜底过滤, 不裸放行)。
+// #413 超覆盖兜底=快照最新口径延续(2026-12-22 用户拍板「不能两套口径」):
+//   12-21 病灶——18:09 快照仍 12-18 版(coverage_end=20261218), 当日信号 20261221 走旧 off_base=new14 过滤,
+//   与当晚 20:35 快照重生(基座 a9)定档分叉 =「可买」与「仿真买」两套口径。改为延续 current.mode 后,
+//   快照重生前后同一基座, 窗口内外口径一致(看到可买=可以仿真买)。三级退化链(逐级校验预设键集存在才用,
+//   快照坏数据 fail-safe 回旧行为, 绝不白屏/JS 崩):
+//     ① current.mode(生成器单源: 最新日生效基座 + 连续生效起始, 与最新按日行 effective_mode 同源一致);
+//     ② 按日行末行 effective_mode(current 缺失/坏数据时兜底);
+//     ③ off_base(快照字段, 旧行为最后防线)。
+function _tdsS06ContinuationBaseId() {
+  if (!_tdsS06State) return null;
+  var _cm = (_tdsS06State.current && _tdsS06State.current.mode) || null;
+  var _lm = (Array.isArray(_tdsS06State.daily) && _tdsS06State.daily.length)
+    ? _tdsS06State.daily[_tdsS06State.daily.length - 1].effective_mode : null;
+  var _p;
+  if (_cm && (_p = _tdsFadeModeById(_cm)) && Array.isArray(_p.keys)) return _cm;
+  if (_lm && (_p = _tdsFadeModeById(_lm)) && Array.isArray(_p.keys)) return _lm;
+  return _tdsS06State.off_base;
+}
 function _tdsS06BaseForDate(dateStr) {
   var nd = _tdsS06NormalizeDate(dateStr);
   if (!_tdsS06State) return { ok: false, reason: _tdsS06LoadErr ? "load_err" : "not_loaded" };
@@ -1431,7 +1460,8 @@ function _tdsS06BaseForDate(dateStr) {
     var cs = _tdsS06NormalizeDate(_tdsS06State.coverage_start), ce = _tdsS06NormalizeDate(_tdsS06State.coverage_end);
     var outOfRange = (cs && nd < cs) || (ce && nd > ce);
     if (!outOfRange) return { ok: false, reason: "no_row" };
-    return { ok: true, base: _tdsS06State.off_base, reason: "out_of_range_fallback" };
+    if (ce && nd > ce) return { ok: true, base: _tdsS06ContinuationBaseId(), reason: "out_of_range_fallback" };  // #413: 快照最新口径延续(见 _tdsS06ContinuationBaseId 头注)
+    return { ok: true, base: _tdsS06State.off_base, reason: "out_of_range_fallback" };  // 覆盖期之前: off_base 旧行为(历史口径不动, §23.7)
   }
   var base = row.effective_mode;
   if (base !== "a9" && base !== "new14") {
@@ -1491,6 +1521,7 @@ window._TDS_S06_STATE_URL = _TDS_S06_STATE_URL;
 window._tdsS06StateEnsure = _tdsS06StateEnsure;
 window._tdsS06Status = _tdsS06Status;
 window._tdsS06BaseForDate = _tdsS06BaseForDate;
+window._tdsS06ContinuationBaseId = _tdsS06ContinuationBaseId;
 window._tdsS06FiltersForDate = _tdsS06FiltersForDate;
 window._tdsS06KeysForDate = _tdsS06KeysForDate;
 window._tdsS06Tooltip = _tdsS06Tooltip;

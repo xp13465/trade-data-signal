@@ -99,7 +99,7 @@ const COMMON_SYMBOLS = [
   "_KELLY_FADE_LEGACY_SPECS", "_KELLY_FADE_FRONT_KEY_ORDER", "_KELLY_FADE_GATE_KEY_ORDER",
   "_KELLY_FADE_T1_KEYS", "_KELLY_FADE_ALL_KEYS",
   "_tdsFadeSpecHit", "_KELLY_FADE_MODE_PRESETS", "_tdsFadeModeById",
-  "_tdsS06NormalizeDate", "_tdsS06BaseForDate", "_tdsS06FiltersForDate",
+  "_tdsS06NormalizeDate", "_tdsS06BaseForDate", "_tdsS06ContinuationBaseId", "_tdsS06FiltersForDate",
 ];
 const LAB_SYMBOLS = [
   "_kellyIsShEtf", "_kellyBuyWeekday", "_kellyBuypriceBin", "_kellyBuildTradeDims",

@@ -2175,7 +2175,8 @@ function _ovAggregateRecent(recent, modeId, bullStopOn, fadeOn, k) {
     const preset = (typeof _tdsFadeModeById === "function") ? _tdsFadeModeById(modeId) : null;
     if (!preset) return null;
     // S06(codex-task-20260825-001): dynamic 预设无静态 keys —— 组集必须按行日期读快照生效基座(a9/new14)
-    // 取对应成员集(禁止展开成静态键组合 handoff §四); 行日期超快照覆盖期=按 off_base 兜底基座过滤, 快照未就绪/缺行 → fail-open 该行不拦,
+    // 取对应成员集(禁止展开成静态键组合 handoff §四); 行日期晚于快照最新按日行(超覆盖) = 按快照最新口径延续过滤
+    // (#413 2026-12-22 口径统一, current.mode 延续≠off_base), 早于覆盖起始 = off_base 旧行为; 快照未就绪/缺行 → fail-open 该行不拦,
     // 计入 _s6.open 由调用方给「可见降级提示」, 绝不静默退回其他模式(handoff §五 功能5)。
     // §23.15 修复(2026-09-02): bad_mode(快照基座不在 a9/new14, 如换基座前的旧快照含 new15)不再 fail-open 裸放行,
     // 改按 bad_mode_fallback: 若该 legacy 基座在预设中有 keys → 用其 keys 正常过滤(只计 s6Fallback 轻标注);
@@ -2185,7 +2186,15 @@ function _ovAggregateRecent(recent, modeId, bullStopOn, fadeOn, k) {
     const s6Sets = isS06 ? { a9: {}, new14: {} } : null;
     if (isS06) {
       if (typeof _tdsS06BaseForDate !== "function") return null;   // 单源解析层缺失(common.js 太旧)=不组集走回退链
-      for (const bid of ["a9", "new14"]) {
+      // #413: 延续基座(current.mode)可能非 a9/new14(如历史基座)——先入组集清单, 防止超覆盖行静默 fail-open
+      const _ovBidList = ["a9", "new14"];
+      if (typeof window._tdsS06Status === "function") {
+        const _st6o = window._tdsS06Status();
+        [_st6o.onBaseId, _st6o.offBaseId, _st6o.contBaseId].forEach(function (_b6) {
+          if (_b6 && _ovBidList.indexOf(_b6) < 0) _ovBidList.push(_b6);
+        });
+      }
+      for (const bid of _ovBidList) {
         const bp = _tdsFadeModeById(bid);
         if (bp && Array.isArray(bp.keys)) for (let i = 0; i < bp.keys.length; i++) s6Sets[bid][bp.keys[i]] = true;
       }
@@ -2458,7 +2467,7 @@ function _buildOverfitCard(r, snap, initState, opts) {
       '<span class="overfit-fade-label" data-tip="降亏模式(T3-2 2026-08-23, 与凯利区/模拟回测弹窗同款预设): v1.1.7 起默认=s06·大盘领先切换(动态) / v1.1.5~v1.1.6 默认=new14·NEW 14键 / p8=8键旧默认·对照(走老 filtered bank) / ⭐9键=8键+候选1 / ⭐⭐A进攻王 / ⭐B均衡卡 / C防守=叠9键口径 / ⭐⭐NEW14+1·15键 / ⭐S06+1·仅K1剔高评级(观察, 2026-08-29)。⭐=推荐星标(v20260826 用户拍板), 下拉星多靠前、无星殿后沿用原相对序（2026-11-22 起下拉分两层: 主列表固定 S06/A进攻王/NEW14/B均衡卡 四档, 其余 5 档收「更多模式(5 档·已收纳)」折叠区, 默认收起、档位不删）; NEW2 18键对照档已从下拉移除(同日拍板\"不用对照啦\", 其组成对比区卡 2026-08-26 亦删——\"18和14键差异太小了\")。切换后监控两图按所选模式的降亏成员键组集重算(recent明细逐信号键命中标注, 后端打标)。仅 AI降亏过滤开关开启时生效; 老数据无明细时自动回退p8对照bank。">降亏模式</span>' +
       (typeof _tdsFadeModeSelectHTML === "function"
         ? _tdsFadeModeSelectHTML("overfit-fade-mode-sel", _readOverfitFadeMode(), false, "sim-mode-sel ov-mode-sel",
-            "AI降亏模式(预设一键套用): 切换后准确率/风险分两图按所选模式重算。v1.1.7(2026-08-26)起默认=s06·大盘领先切换(与全站一致); v1.1.5~v1.1.6 默认=new14·NEW 14键; p8=8键旧默认·对照(走老filtered bank); ⭐9键/A进攻王⭐⭐/B均衡卡⭐/C防守=叠9键口径(含牛市×辅备买全停); ⭐⭐NEW14+1·15键; ⭐S06+1·仅K1剔高评级(观察, 2026-08-29, 在 S06 基座上仅当 K=1 时从候选池剔除高评级信号, K=2/3/4 与 S06 完全一致Δ=0, 非默认)。⭐=推荐星标(v20260826 用户拍板), 下拉星多靠前、无星殿后沿用原相对序（2026-11-22 起下拉分两层: 主列表固定 S06/A进攻王/NEW14/B均衡卡 四档, 其余 5 档收「更多模式(5 档·已收纳)」折叠区, 默认收起、档位不删）; NEW2 18键对照档已从下拉移除(同日拍板\"不用对照啦\", 其组成对比区卡 2026-08-26 亦删——\"18和14键差异太小了\")。⚠非p8口径为 v1.1.2 四档判定源(recent明细), 与老filtered bank的MA60口径存在 excludeSpecialBear 微差; price_bin/ETF相关性组件信号级不可判已降级跳过(v4f 恒不命中); 北向流出×概念类(n2NorthOutConcept)已接入打标(2026-08-23 修复后端漏列), 评级维度回测曲线同步恢复出数(FIELD 列修复)。⚠模式记忆仅保留 18 小时(TDS_FADE_TTL 单源, 滑动过期=每次切换刷新计时, 超时回默认 s06 并清记忆); 存了已下线 new18 的旧记忆会自动校验失败回默认不报错。旧独立+1开关已删(2026-08-24), 牛市×辅备买全停由 9键/A/B/C 模式一并启用。S06=大盘领先动态切换默认档⭐️⭐️⭐️(v1.1.7 起): 非固定键组合, 组集按每行信号日期读快照生效基座(a9/new14); 快照缺失=该行不拦并警示(真降级); 日期超覆盖期=按 NEW14·14键 兜底规则过滤+轻标注(2026-09-02 用户拍板), 不静默回退。")
+            "AI降亏模式(预设一键套用): 切换后准确率/风险分两图按所选模式重算。v1.1.7(2026-08-26)起默认=s06·大盘领先切换(与全站一致); v1.1.5~v1.1.6 默认=new14·NEW 14键; p8=8键旧默认·对照(走老filtered bank); ⭐9键/A进攻王⭐⭐/B均衡卡⭐/C防守=叠9键口径(含牛市×辅备买全停); ⭐⭐NEW14+1·15键; ⭐S06+1·仅K1剔高评级(观察, 2026-08-29, 在 S06 基座上仅当 K=1 时从候选池剔除高评级信号, K=2/3/4 与 S06 完全一致Δ=0, 非默认)。⭐=推荐星标(v20260826 用户拍板), 下拉星多靠前、无星殿后沿用原相对序（2026-11-22 起下拉分两层: 主列表固定 S06/A进攻王/NEW14/B均衡卡 四档, 其余 5 档收「更多模式(5 档·已收纳)」折叠区, 默认收起、档位不删）; NEW2 18键对照档已从下拉移除(同日拍板\"不用对照啦\", 其组成对比区卡 2026-08-26 亦删——\"18和14键差异太小了\")。⚠非p8口径为 v1.1.2 四档判定源(recent明细), 与老filtered bank的MA60口径存在 excludeSpecialBear 微差; price_bin/ETF相关性组件信号级不可判已降级跳过(v4f 恒不命中); 北向流出×概念类(n2NorthOutConcept)已接入打标(2026-08-23 修复后端漏列), 评级维度回测曲线同步恢复出数(FIELD 列修复)。⚠模式记忆仅保留 18 小时(TDS_FADE_TTL 单源, 滑动过期=每次切换刷新计时, 超时回默认 s06 并清记忆); 存了已下线 new18 的旧记忆会自动校验失败回默认不报错。旧独立+1开关已删(2026-08-24), 牛市×辅备买全停由 9键/A/B/C 模式一并启用。S06=大盘领先动态切换默认档⭐️⭐️⭐️(v1.1.7 起): 非固定键组合, 组集按每行信号日期读快照生效基座(a9/new14); 快照缺失=该行不拦并警示(真降级); 日期超覆盖期(晚于快照最新日)=按快照最新口径延续过滤+轻标注(2026-12-22 #413 口径统一: 超覆盖窗口内外一致, 看到可买=可以仿真买), 不静默回退。")
         : "") +
       '<span class="overfit-fade-state2" style="color:var(--text-3);font-size:11px;margin-left:6px"></span>' +
       // 2026-12-03 用户拍板: 「MA3连3日」过滤开关(与首页信号区同款, 默认关, 独立键 tds_overfit_ma3)。
@@ -2687,7 +2696,7 @@ function _buildOverfitCard(r, snap, initState, opts) {
           if (st6.err) _mtxt = "· ⚠S06 快照不可用(" + st6.err + "), 过滤暂不生效";
           else if (!st6.loaded) _mtxt = "· S06 快照加载中…";
           else if (bank && bank._s6 && bank._s6.open > 0) _mtxt += " ⚠" + bank._s6.open + "行快照缺行未拦(真降级)";
-          if (bank && bank._s6 && bank._s6.fallback > 0) _mtxt += " ·" + bank._s6.fallback + "行超出覆盖期·按NEW14·14键兜底过滤";
+          if (bank && bank._s6 && bank._s6.fallback > 0) _mtxt += " ·" + bank._s6.fallback + "行超出快照覆盖·按快照最新口径(" + (st6.contBaseName || "NEW14") + ")延续过滤";
         }
         modeStateEl.textContent = _mtxt;
       }
@@ -3649,7 +3658,7 @@ function _mountHomeS06State(_retry) {
         else {
           let _s = "";
           if ((w.open || 0) > 0) txt = "⚠ " + w.open + " 笔快照缺行未拦(真降级)";
-          if ((w.fallback || 0) > 0) _s = (w.fallback + " 笔超出覆盖期/基座未知·按" + ((st && st.offBaseName) || "NEW14") + "兜底过滤");
+          if ((w.fallback || 0) > 0) _s = (w.fallback + " 笔信号日超出快照覆盖(快照还没更新到那天)·已按快照最新一天的口径「" + ((st && st.contBaseName) || "NEW14") + "」延续过滤, 基座读不出的按" + ((st && st.offBaseName) || "NEW14") + "兜底");
           if (_s) txt += (txt ? " · " : "") + _s;
           if (!txt && st && st.loaded) txt = "· S06 过滤生效(快照自 " + (st.coverageStart || "?") + " 起)";
         }
@@ -4969,6 +4978,10 @@ async function _simRenderOnce(modal) {
       // monthMask/bullStop 均按该日基座口径同步计算(与静态路径同语义, §22 同源)
       let _openCnt = 0;   // 真降级(快照缺行/未就绪) fail-open 笔数(重警示)
       let _fbCnt = 0;     // 覆盖期外/基座未识别 兜底过滤笔数(轻标注计数源, 2026-09-02 用户拍板, 动态算)
+      // #413(2026-12-22): 超覆盖兜底=快照最新口径延续(警示文案动态取基座名, 不写死 NEW14)
+      const _stInfo6 = (typeof window._tdsS06Status === "function") ? window._tdsS06Status() : null;
+      const _contName = (_stInfo6 && _stInfo6.contBaseName) || "NEW14";
+      const _offName = (_stInfo6 && _stInfo6.offBaseName) || "NEW14";
       kept = recs.filter((t) => {
         const dS = String(t[fIdx.signal_date] || "");
         const f6 = (typeof window._tdsS06FiltersForDate === "function") ? window._tdsS06FiltersForDate(dS) : null;
@@ -4984,7 +4997,7 @@ async function _simRenderOnce(modal) {
         _s6Warn += (_s6Warn ? " " : "") + "⚠ " + _openCnt + " 笔快照缺行/未就绪, 未按 S06 过滤(fail-open)";
       }
       if (_fbCnt > 0) {
-        _s6Warn += (_s6Warn ? " " : "") + "· " + _fbCnt + " 笔超出快照覆盖期/基座未识别, 按 NEW14·14键 兜底规则过滤(覆盖期前滚自动消失)";
+        _s6Warn += (_s6Warn ? " " : "") + "· " + _fbCnt + " 笔信号日超出快照覆盖(快照还没更新到那天)/基座未识别: 超覆盖的按快照最新一天的口径「" + _contName + "」延续过滤, 基座未识别的按" + _offName + "兜底(快照更新补齐这段后自动消失)";
       }
     } else {
       kept = recs.filter((t) => _simPassesFade(t, fIdx, filters, monthMask));
@@ -6763,6 +6776,7 @@ function _renderSignalGrid(items, todayDate, title, kind, emptyText, isClosed = 
     const _bidList = ["a9", "new14"];
     if (_st6 && _st6.onBaseId && _bidList.indexOf(_st6.onBaseId) < 0) _bidList.push(_st6.onBaseId);
     if (_st6 && _st6.offBaseId && _bidList.indexOf(_st6.offBaseId) < 0) _bidList.push(_st6.offBaseId);
+    if (_st6 && _st6.contBaseId && _bidList.indexOf(_st6.contBaseId) < 0) _bidList.push(_st6.contBaseId);  // #413: 超覆盖延续基座(current.mode)也建成员集, 防止超覆盖行静默退化 fail-open
     for (const bid of _bidList) {
       const bp = _tdsFadeModeById(bid);
       if (!bp || !Array.isArray(bp.keys)) continue;
@@ -6859,8 +6873,9 @@ function _renderSignalGrid(items, todayDate, title, kind, emptyText, isClosed = 
   function _isAiFadeHit(it) {
     if (!_fadeOn) return false;
     // S06(codex-task-20260825-001): 按 it.date 读快照选 a9/new14 成员集(禁止展开静态键组合);
-    // 真降级(快照缺行/未就绪) → fail-open 该行不拦+计数(重警示); 覆盖期外(out_of_range_fallback) →
-    // 按快照 off_base 兜底基座(new14)成员集正常过滤+轻标注计数, 不 fail-open(2026-09-02 用户拍板, 不静默回退其他模式)
+    // 真降级(快照缺行/未就绪) → fail-open 该行不拦+计数(重警示); 日期晚于快照最新按日行(超覆盖 out_of_range_fallback) →
+    // 按快照最新口径延续(current.mode 的成员集)正常过滤+轻标注计数, 不 fail-open(#413 2026-12-22 口径统一:
+    // 超覆盖窗口内外一致, 看到可买=可以仿真买; 旧口径 off_base=new14 已废); 日期早于覆盖起始/基座未识别 → off_base 兜底(旧行为, §23.7)
     let _members = _aiOnMembers;
     let _s6Base = null;
     if (_homeIsS06) {
@@ -7092,7 +7107,8 @@ function _renderSignalGrid(items, todayDate, title, kind, emptyText, isClosed = 
     }
     // S06 第 8 票(统一契约 #95): base 可知(r6.ok)按当日生效基座(a9/new14)的票判; base 未知
     //   (快照未加载/加载失败/覆盖期内缺行/解析层缺失)一律 fail-open 计 1 票=保守放行;
-    //   日期超覆盖期(out_of_range_fallback)=r6.ok 且 base=off_base(new14), 按兜底基座正常表决(2026-09-02 用户拍板, 不再 fail-open),
+    //   日期超覆盖期(out_of_range_fallback)=r6.ok 且 base=快照最新口径延续(current.mode, #413 2026-12-22 口径统一),
+    //   按延续基座正常表决(2026-09-02 用户拍板不再 fail-open),
     //   与首页判定链(_isAiFadeHit)/common.js 降级契约同语义, 也与 CONS_TIP 公示句逐字一致。
     const r6 = (typeof _tdsS06BaseForDate === "function") ? _tdsS06BaseForDate(it2.date) : null;
     if (!r6 || !r6.ok || mv[r6.base]) y2++;
@@ -7136,7 +7152,7 @@ function _renderSignalGrid(items, todayDate, title, kind, emptyText, isClosed = 
     // S06 mode
     // #96(2026-08-27): base 未知(快照未就绪/加载失败/覆盖期内缺行)=该笔不拦(fail-open 进当日候选参与
     //   排序取 top1), 与 common.js 降级契约及 CONS_TIP 公示句「S06 快照不可用时该票按保留计」一致。
-    //   (2026-09-02)覆盖期外(out_of_range_fallback): r6.ok 且 base=off_base → 按兜底基座(new14)正常表决, 不再 fail-open。
+    //   (2026-09-02)覆盖期外(out_of_range_fallback): r6.ok 且 base=快照最新口径延续(#413) → 按延续基座正常表决, 不再 fail-open。
     //   旧实现硬编码 new15 键集兜底实为 fail-closed, 会把 filters∩new15 的信号错误拦掉且无提示=注释与行为不符, 已删。
     _fixedKeptMapByMode["s06"] = {};
     for (const x of items) {
@@ -8671,7 +8687,7 @@ const _WIDTH_CALIBER_TIP = "涨跌家数口径：mootdx（通达信协议）收�
     + "X 衡量的是认可广度而非下单笔数(例中分数随数据滚动会变, 以当天实际排序为准)——Y 再高也只当参考。\n"
     + "【口径】今日信号以 21:00 定稿为准(此前当日组可能变); 判定基于后端信号级可判定子集"
     + "(price_bin 五分位依赖子条件降级不参与, 宁漏勿误); S06 快照不可用时该票按保留计(fail-open); "
-    + "日期超出快照覆盖期按 NEW14·14键 兜底基座正常表决(2026-09-02 用户拍板, 不 fail-open)。";
+    + "日期超出快照覆盖期(快照还没更新到那天)按快照最新一天的口径延续正常表决(2026-12-22 #413 口径统一, 不 fail-open)。";
   // 查找触发 pop 的元素：优先 [data-tip]，回退 [title]（排除 iframe a11y title + [data-no-pop]）。
   // [title] 首次命中时一次性迁移到 data-tip 并移除原生 title，防浏览器原生 tooltip 闪现。
   // forClick=true（click 路径）：只认已迁移的 [data-tip]，不 fallback [title]，
