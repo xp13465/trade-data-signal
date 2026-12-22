@@ -417,7 +417,7 @@ def push_subscriptions(all_signals: list[dict], name_map: dict[str, str],
             log.info("订阅 %s(%s)：当日匹配 %d 信号均已推送，跳过", sub_name, sub_id, len(sub_signals))
             continue
         # #61: 对该订阅实际推送的 new_signals 单独算 AI 建议 top-K(展示范围内谁最优, 与订阅邮件对应)
-        _ai_sg = build_ai_suggest_map(new_signals, overview_markers or {}, load_signal_stats())
+        _ai_sg = build_ai_suggest_map(new_signals, overview_markers or {}, load_signal_stats(), date)
         # 构建专属邮件（复用 build_email，只含该订阅关心的信号；#61 带 AI 标记）
         subject, body = build_email(date, new_signals, name_map, intraday=intraday,
                                     overview_markers=overview_markers,
@@ -426,7 +426,7 @@ def push_subscriptions(all_signals: list[dict], name_map: dict[str, str],
         # 飞书 post 富文本（订阅推送也走 report 群，3 群差异化同全局推送；#61 带 AI 标记）
         feishu_post = build_feishu_post(subject, new_signals, name_map, intraday=intraday,
                                         overview_markers=overview_markers,
-                                        ai_suggest=_ai_sg)
+                                        ai_suggest=_ai_sg, date=date)
         email = (sub.get("email") or "").strip() or None
         chat_id = (sub.get("telegram_chat_id") or "").strip() or None
         try:
@@ -583,18 +583,36 @@ def _format_stats_line(stats_entry: dict | None) -> str | None:
 # 不自行重算宇宙; AI 建议 top-K 排序读 overview 信号 etfs.track_score + signal_stats score
 # (与首页同数据源同排序), 非凭空自算。
 
-# AI降亏默认档白名单(v1.1.5 起=NEW14 十四键生产键, 与前端单源 common.js _KELLY_FADE_DEFAULT_MODE
-# ="new14" 的 preset keys 同源 §22/§5.4⑥)。本表为代码内常量登记点(§22: 切基座必须全登记点同步),
+# NEW14 基座键集(v1.1.5 起=NEW14 十四键生产键, 与前端单源 common.js _KELLY_FADE_MODE_PRESETS
+# id="new14" 的 preset keys 同源 §22/§5.4⑥)。本表为代码内常量登记点(§22: 切基座必须全登记点同步),
 # 由 mine24 权威 new_keys(docs/kelly/analysis/scripts/sim_window_loss_mining_20260822/data/
 # mine24_compare.json)经 scripts/loss_rules.py MINING_TO_PROD_KEY 映射推导生成(6 个 hist 键直接为
 # 生产键 + 8 个挖掘代号经映射), 推导工具化过程见 audit 报告 §六复现段;
 # 跨端一致性由 scripts/check_fade_keys_alignment.py 挂 deploy 链机检 FAIL 阻断(§22 机制兜底)。
-# 消费点: L711 候选过滤 / L754 徽标过滤 / L1978 日志统计——三处行为随本表对齐 NEW14 基座。
+# ⚠v1.1.23(2026-12-22, #414 用户拍板)起: 本表不再是邮件链「AI 主推/徽标」的判定白名单——邮件链
+# 已对齐前端默认档 S06·按日基座(见下方 _s06_* 系列函数), 本表语义收窄为「new14 基座键集」=
+# S06 off_base 基座(供 _S06_BASE_PRESET_KEYS["new14"] 引用与徽标缘由键集求交), 键值本体不变。
 AI_MACRO_KEYS = {
     "r10May6NonMay", "greedy15", "janMidSpecial", "k2c5HkChase", "k3ConceptBuy",
     "declinePhaseSpecial", "n1NorthOutflow", "t1LowTurnSpecial", "d1LowDivYield",
     "q1QvixLowPct", "h1VolChgHighA", "m1MarginDownBull", "p1LowDivBackup",
     "r2bSpecialGlobal",
+}
+# S06 双基座键集登记(v1.1.23/#414): 与前端 common.js _KELLY_FADE_MODE_PRESETS id=a9/new14 两条
+# preset keys 逐位同源(§22 登记点; 机检 check_fade_keys_alignment.py A2 对账, 手改必 FAIL)。
+# ⚠本表只作徽标缘由键集求交 + mode_votes 缺失时的回退判定——**判定主源是 overview 注入层
+# ai_macro.mode_votes[base]**(app/queries.py _ai_macro_mode_votes 逐模式预计算, True=不拦, 含
+# bullAuxBackupStop 牛市·主升×辅备买特判), 不在邮件链复刻谓词/键表逻辑(§5.4⑦ 零复刻降险设计)。
+_S06_BASE_PRESET_KEYS: dict[str, set] = {
+    "a9": {
+        # A 进攻王 17 键(common.js a9 preset 逐位)
+        "excludeSpecialBear", "n2NovSpecialIndustry", "janMidRating", "janMidSpecial",
+        "k2c5HkChase", "r7MayReinforced", "excludeAuxCross", "greedy15",
+        "bullAuxBackupStop", "t1LowTurnSpecial", "q1QvixLowPct", "m1MarginDownBull",
+        "v1HighVol20", "r1VolRatioLow", "k3ConceptBuy", "r2bSpecialGlobal",
+        "r2gLowRatingQ3",
+    },
+    "new14": AI_MACRO_KEYS,   # NEW14 14 键(上方单源引用, 不抄第二份)
 }
 # 备选/可选档键中文名(仅名称展示用, 不进 AI_MACRO_KEYS 判定; 与 app.js _AI_MACRO_BACKUP_NAMES 同源 §22):
 #   legacyMa60Special=v1.1.2 默认关备选键; X1(mine29c 2026-08-24 用户拍板)=NEW14+1·15键可选档成员,
@@ -633,6 +651,12 @@ AI_MACRO_KEY_CN = {
     "r7MayReinforced": "5月强化+3稳定非5月",
     "excludeAuxCross": "辅关注×3/5月交叉",
     "legacyMa60Special": "老MA60熊×追买",
+    # ---- a9 基座独有键(v1.1.23/#414: S06 对齐后 a9 基座日徽标缘由需要; 中文名与前端
+    #      app.js _AI_MACRO_BACKUP_NAMES / lab.js toggle 展示名同源 §22, 缺失=英文裸键名直出)----
+    "v1HighVol20": "高波动>90分位",
+    "r1VolRatioLow": "量能萎缩<10分位",
+    "r2gLowRatingQ3": "7-9月+低评+低分",
+    "bullAuxBackupStop": "牛市×辅备买全停",
 }
 # 首页 AI 建议 top-K 排序的信号类型优先级(buy_backup>buy>buy_aux>buy_special, 与 app.js _sc 同)
 _AI_RANK_SIG_ORDER = {"buy_backup": 0, "buy": 1, "buy_aux": 2, "buy_special": 3, "": 9}
@@ -683,6 +707,148 @@ def load_overview_markers(date: str) -> tuple[dict, dict]:
     return exact, fallback
 
 
+# ============ S06 按日基座判定(v1.1.23/#414, 2026-12-22 用户拍板) ============
+# 邮件/飞书链 AI 主推+降亏徽标从静态 NEW14 白名单对齐前端默认档 S06(common.js
+# _KELLY_FADE_DEFAULT_MODE="s06", v1.1.7 起 1befab2b7; 12-21 病灶: 交通运输/基建工程追买
+# 「当日已满」无 AI降亏标注, 前端同日 a9 基座灰显剔除)。镜像前端消费契约:
+# ① 基座唯一事实源 = static-site/data/kelly_mode_s06_state.json(生成器 gen_kelly_mode_s06_state.py,
+#    前端同源同文件 §22; 快照内 effective_mode 由 T 日收盘判定 T+1 生效, 防前视链与前端一致);
+# ② 判定主源 = overview 注入层 ai_macro.mode_votes[base](app/queries.py _ai_macro_mode_votes 逐模式
+#    预计算, True=不拦, 含 bullAuxBackupStop 牛市·主升×辅备买特判)——邮件链零键表/谓词复刻(§5.4⑦),
+#    前端 app.js #95 表决器同构消费同一字段;
+# ③ 兜底与前端 1:1(#413 feat/sim-fallback-unify-20261222 同款语义, 两分支以同一约定实现):
+#    信号日 > coverage_end(快照未更新到的日子, 典型=17:50 邮件时当日快照 20:35 未生成)
+#      = 快照最新口径延续(current.mode → daily 末行 effective_mode → off_base 三级退化);
+#    < coverage_start = off_base 旧行为(历史口径不动 §23.7); 覆盖期内缺行/快照缺失/读失败
+#      = 真降级 fail-open(该信号不拦, 警示日志可见不静默, 同前端红字警示精神)。⚠#413 若语义再调整,
+#    两边必须同步(§23.4 冲突预防)。
+# ⚠结构性定格窗(用户拍板④: 不动调度, 语义标注): 邮件 17:50 发出后 20:35 快照若换基座, 已发邮件定格
+#    不回溯(用户拍板⑤)——即 17:50-20:35 窗内邮件用「快照最新口径延续」, 与前端同时段口径一致。
+# 徽标缘由键 = filters ∩ _S06_BASE_PRESET_KEYS[base](中文表覆盖 a9∪new14 全集); 交集空但判定拦
+#    ⇒ 纯 bullAuxBackupStop 特判(确定性推导: mode_votes=False 只有「交集命中」「bull 特判」两路径)。
+S06_STATE_PATH = REPO / "static-site" / "data" / "kelly_mode_s06_state.json"
+# 与 queries._CONSENSUS_MODE_IDS 同源的历史合法基座域(mode_votes 覆盖 7 模式; 前端合法域
+# =_KELLY_FADE_MODE_PRESETS 有 keys 的 7 条, 逐位同域 §22)
+_S06_VOTABLE_BASES = {"p8", "p9", "a9", "b9", "c9", "new14", "new15"}
+_S06_STATE_CACHE: dict = {"data": None, "tried": False, "by_date": None}
+_S06_BASE_CACHE: dict[str, tuple] = {}      # date -> (base|None, reason)
+
+
+def _s06_state() -> dict | None:
+    """懒加载 S06 快照(前端同源文件)。失败/字段缺失返回 None=真降级(调用方 fail-open)。
+
+    字段校验与前端 common.js _tdsS06StateEnsure 同口径: daily 非空 + on_base/off_base 存在。"""
+    if _S06_STATE_CACHE["tried"]:
+        return _S06_STATE_CACHE["data"]
+    _S06_STATE_CACHE["tried"] = True
+    try:
+        d = json.loads(S06_STATE_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        log.warning("#414 S06 快照不存在(邮件链 AI 主推降级为不过滤, 前端同款 fail-open)：%s", S06_STATE_PATH)
+        return None
+    except Exception as e:  # noqa: BLE001
+        log.warning("#414 S06 快照读取失败(邮件链 AI 主推降级为不过滤)：%s", e)
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("daily"), list) or not d["daily"] \
+            or not d.get("on_base") or not d.get("off_base"):
+        log.warning("#414 S06 快照字段缺失/为空(邮件链 AI 主推降级为不过滤)")
+        return None
+    _S06_STATE_CACHE["data"] = d
+    by_date: dict = {}
+    for row in d["daily"]:
+        if not isinstance(row, dict):
+            continue
+        _d = re.sub(r"\D", "", str(row.get("date") or ""))
+        if _d:
+            by_date[_d] = row
+    _S06_STATE_CACHE["by_date"] = by_date
+    return d
+
+
+def _s06_continuation_base() -> str | None:
+    """#413 同款三级退化: current.mode → daily 末行 effective_mode → off_base(逐级校验合法域)。"""
+    d = _S06_STATE_CACHE["data"]
+    if not d:
+        return None
+    _cur = d.get("current")
+    _cm = str(_cur.get("mode") or "") if isinstance(_cur, dict) else ""
+    if _cm in _S06_VOTABLE_BASES:
+        return _cm
+    _daily = d.get("daily") or []
+    _lm = str(_daily[-1].get("effective_mode") or "") if _daily else ""
+    if _lm in _S06_VOTABLE_BASES:
+        return _lm
+    return str(d.get("off_base") or "")
+
+
+def _s06_base_for_date(date: str) -> tuple[str | None, str]:
+    """日期→S06 生效基座(镜像 common.js _tdsS06BaseForDate + #413 延续语义, 含 per-date 缓存)。
+
+    返回 (base, reason): base=None=真降级(fail-open, 警示日志已记); reason ∈
+    {""(按日行命中), "out_of_range_fallback", "bad_mode_fallback", "not_loaded", "no_row", "no_date"}。"""
+    nd = re.sub(r"\D", "", str(date or ""))
+    if not nd:
+        return None, "no_date"
+    if nd in _S06_BASE_CACHE:
+        return _S06_BASE_CACHE[nd]
+    d = _s06_state()
+    if not d:
+        _S06_BASE_CACHE[nd] = (None, "not_loaded")
+        return _S06_BASE_CACHE[nd]
+    row = (_S06_STATE_CACHE["by_date"] or {}).get(nd)
+    if row:
+        base = str(row.get("effective_mode") or "")
+        if base in _S06_VOTABLE_BASES:
+            _S06_BASE_CACHE[nd] = (base, "")
+        else:   # 未知基座(设计兜底, 同前端 bad_mode_fallback: 未知→off_base)
+            _S06_BASE_CACHE[nd] = (str(d.get("off_base")), "bad_mode_fallback")
+        return _S06_BASE_CACHE[nd]
+    cs = re.sub(r"\D", "", str(d.get("coverage_start") or ""))
+    ce = re.sub(r"\D", "", str(d.get("coverage_end") or ""))
+    if (cs and nd < cs) or (ce and nd > ce):
+        if ce and nd > ce:   # #413: 晚于最新按日行 = 快照最新口径延续(非静态 off_base)
+            cb = _s06_continuation_base()
+            if cb:
+                _S06_BASE_CACHE[nd] = (cb, "out_of_range_fallback")
+                return _S06_BASE_CACHE[nd]
+        _S06_BASE_CACHE[nd] = (str(d.get("off_base")), "out_of_range_fallback")   # 早于覆盖起始: 旧行为
+        return _S06_BASE_CACHE[nd]
+    log.warning("#414 S06 快照覆盖期内缺行 date=%s(邮件链该日 AI 主推降级为不过滤, 前端同款 fail-open)", nd)
+    _S06_BASE_CACHE[nd] = (None, "no_row")
+    return _S06_BASE_CACHE[nd]
+
+
+def _s06_fade_hit(marker: dict | None, date: str) -> tuple[bool, list[str], str | None]:
+    """按 S06 当日基座判单个 overview marker: 返回 (ai_fade, ai_fade_keys, base)。
+
+    判定主源 mode_votes[base](True=不拦; 含 bull 特判); mode_votes 缺失(存量旧 overview)
+    回退键集交集(_S06_BASE_PRESET_KEYS, 不含 bull 补判, 降级日志)。真降级(fail-open)返回
+    (False, [], None)。intercepted=False 时缘由键恒空(不展示半截徽标)。"""
+    if marker is None or not date:
+        return False, [], None
+    base, _reason = _s06_base_for_date(date)
+    if base is None:
+        return False, [], None
+    _am = marker.get("ai_macro") or {}
+    _filters = _am.get("filters") or []
+    _keys_set = _S06_BASE_PRESET_KEYS.get(base)      # None=历史基座(现实仅 a9/new14, 防御)
+    _votes = _am.get("mode_votes") if isinstance(_am.get("mode_votes"), dict) else None
+    if _votes is not None and base in _votes:
+        intercepted = (_votes.get(base) is False)
+    else:
+        # mode_votes 缺失降级: 键集交集判定(无法判 bull 特判, 保守放行该特判)
+        log.warning("#414 marker mode_votes 缺失(date=%s base=%s, 旧 overview 数据), 降级为键集交集判定",
+                    date, base)
+        intercepted = bool(_keys_set and (set(_filters) & _keys_set))
+    if not intercepted:
+        return False, [], base
+    keys = [k for k in _filters if _keys_set and k in _keys_set]
+    if not keys:
+        # 交集空但判定拦 ⇒ 纯 bullAuxBackupStop 特判命中(mode_votes=False 的唯一剩余路径)
+        keys = ["bullAuxBackupStop"]
+    return True, keys, base
+
+
 def _top_etf_by_score(etfs: list) -> dict | None:
     """复刻首页 _topEtfByScore(app.js L2174): 回测冻结 _bk_top 优先, 否则 max(track_score)
     降序(平手回退 similarity 降序)。返回 ETF dict 或 None。"""
@@ -713,7 +879,8 @@ def _ai_rating_of_signal(sig: dict, stats: dict) -> str:
     return "low"
 
 
-def build_ai_suggest_map(signals: list[dict], overview_markers: dict, stats: dict) -> dict:
+def build_ai_suggest_map(signals: list[dict], overview_markers: dict, stats: dict,
+                         date: str = "") -> dict:
     """复刻首页 K=1 主推档 AI 建议 top-K, 建 (index_id, signal) -> rank 映射。
 
     首页 _posCapKeptMap(L2641-2658) 口径: 对当日信号(首页 popItems 内), 过滤
@@ -724,6 +891,10 @@ def build_ai_suggest_map(signals: list[dict], overview_markers: dict, stats: dic
       邮件为通用广播, 用全量信号人口, 去掉前端用户个人档位筛选)。
     只返回 top1(index_id, signal) -> rank=1(K=1 主推); 其余候选者为「当日已满」(调用方
       _calc_signal_markers 判定 ai_full)。rank 从 1 起。
+    v1.1.23/#414: AI 降亏命中判定改为 S06 按日基座(_s06_fade_hit, 镜像首页 _isAiFadeHit——
+      基座选错即与首页口径分叉, 12-21 病灶即旧静态 NEW14 白名单所致); 仍不能直接用
+      overview.ai_macro.hit —— 备选键/可选档键(X1 等, 默认关)命中不该让该信号从 AI 主推剔除(#74)。
+    date 为空(调用方未传)时 fail-open 不过滤(与快照真降级同口径, 保守放行)。
     """
     candidates = []
     for s in signals:
@@ -734,10 +905,9 @@ def build_ai_suggest_map(signals: list[dict], overview_markers: dict, stats: dic
         m = overview_markers.get((iid, sig))
         if m is None or m.get("_bt_in_universe") is False:
             continue
-        _am = m.get("ai_macro", {})
-        # AI 降亏命中须过默认档白名单(AI_MACRO_KEYS, v1.1.5 起=NEW14 十四键): 与 _calc_signal_markers
-        # 同口径 §22, 不能直接用 overview.ai_macro.hit —— 备选键/可选档键(X1 等, 默认关)命中不该让该信号从 AI 主推剔除(#74)
-        if any(k in AI_MACRO_KEYS for k in (_am.get("filters") or [])):
+        # AI 降亏命中须过 S06 当日基座判定(mode_votes[base] 单源, 与 _calc_signal_markers 同口径 §22)
+        _hit, _k, _b = _s06_fade_hit(m, date)
+        if _hit:
             continue
         candidates.append({"index_id": iid, "signal": sig,
                            "track_score": (_top_etf_by_score(m.get("etfs")) or {}).get("track_score"),
@@ -757,16 +927,18 @@ def build_ai_suggest_map(signals: list[dict], overview_markers: dict, stats: dic
 
 
 def _calc_signal_markers(sig: dict, overview_markers: dict, stats: dict,
-                         ai_suggest: dict) -> dict:
+                         ai_suggest: dict, date: str = "") -> dict:
     """为单个信号计算 #61 标记集合(只读 overview 注入 + signal_stats, 不自行重算宇宙)。
 
     返回 dict:
       in_universe: bool|None (None=overview 无该信号标记, 未知)
-      ai_fade: bool 命中默认档降亏键(AI 降亏层; v1.1.5 起 AI_MACRO_KEYS=NEW14 十四键)
-      ai_fade_keys: list[str] 命中键英文名(白名单过滤, 邮件/飞书徽标精简缘由用)
+      ai_fade: bool 命中 S06 当日基座降亏键(v1.1.23/#414 起=mode_votes[base] 单源判定,
+        含 bullAuxBackupStop 特判; 真降级 fail-open)
+      ai_fade_keys: list[str] 命中键英文名(基座键集求交, 邮件/飞书徽标精简缘由用)
       ai_warn: bool 入样卖出信号 → AI 警示(离场保护, 与 AI 过滤正交)
       ai_rank: int|None 首页 K=1 top-K 内的排名(AI 建议 N, 从 1 起)
       ai_full: bool 满足 AI 建议候选条件但超出 top-K → 「当日已满」
+    date 为空(调用方未传)时 fail-open 不过滤(与快照真降级同口径, 保守放行)。
     """
     marker = overview_markers.get((sig["index_id"], sig["signal"]))
     in_universe = None
@@ -774,12 +946,9 @@ def _calc_signal_markers(sig: dict, overview_markers: dict, stats: dict,
     ai_fade_keys: list = []
     if marker is not None:
         in_universe = marker.get("_bt_in_universe")
-        _am = marker.get("ai_macro", {})
-        # 命中键英文数组 → 默认档白名单过滤(AI_MACRO_KEYS=v1.1.5 NEW14 十四键, 不含备选/可选档键),
-        # 防未知/备选键混入; 顺序随 overview 注入, 不重排。首页/邮件/飞书仅默认档键命中才算「AI降亏」
-        # (备选键 legacyMa60Special/X1 等默认关, 仅凯利区手动开时命中, §22)
-        ai_fade_keys = [k for k in (_am.get("filters") or []) if k in AI_MACRO_KEYS]
-        ai_fade = bool(ai_fade_keys)
+        # v1.1.23/#414: S06 按日基座判定(镜像首页 _isAiFadeHit: mode_votes[base] 单源, 缘由键=
+        # 基座键集求交, 不含备选/可选档键——legacyMa60Special/X1 等默认关, 仅凯利区手动开时命中, §22)
+        ai_fade, ai_fade_keys, _s06b = _s06_fade_hit(marker, date)
     sig_type = sig.get("signal") or ""
     # AI 警示: 入宇宙卖出(sell/sell_stop_loss), 首页 _isSellSig + _bt_in_universe!==false 同语义
     ai_warn = (sig_type in _AI_WARN_SELL_TYPES) and (in_universe is not False)
@@ -1298,7 +1467,7 @@ def load_signal_intraday_timeline(date: str) -> list[dict]:
 
 def _build_timeline_html(timeline: list[dict], name_map: dict[str, str],
                          stats: dict, om: dict | None = None,
-                         ai_sg: dict | None = None) -> str:
+                         ai_sg: dict | None = None, date: str = "") -> str:
     """构建当日信号时间线表格 HTML（收盘全过程复现，需求2 方案A）。
 
     每个信号显示 出现时间 / 状态（持续到收盘 或 消失）：
@@ -1317,7 +1486,7 @@ def _build_timeline_html(timeline: list[dict], name_map: dict[str, str],
         emoji = _signal_emoji(t["signal"])
         reason = (t["reason"] or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         # #61(2026-08-17 用户修正): 时间线信号照常算 AI 标记(回测宇宙/AI过滤/AI警示/AI建议 top-K)
-        _mk = _calc_signal_markers(t, om, stats, ai_sg)
+        _mk = _calc_signal_markers(t, om, stats, ai_sg, date)
         _badge = _signal_marker_badge_html(_mk)
         if t["persists"]:
             status = '<span style="color:#2e8b57;"><b>持续到收盘</b></span>'
@@ -1565,7 +1734,7 @@ def build_email(date: str, signals: list[dict], name_map: dict[str, str],
     # 收盘邮件展示每个信号几点出现/几点消失。放 fade 横幅之后、信号表之前。
     # #61(2026-08-17 用户修正): 时间线信号照常带 AI 标记列(与首页/盘中一致, 去重只发时间线也带)。
     if timeline:
-        html_parts.append(_build_timeline_html(timeline, name_map, stats, om, ai_sg))
+        html_parts.append(_build_timeline_html(timeline, name_map, stats, om, ai_sg, date))
 
     if n_total == 0:
         if timeline or fade_timeline:
@@ -1611,7 +1780,7 @@ def build_email(date: str, signals: list[dict], name_map: dict[str, str],
                     kelly_color = "#c9cdd4"
                 wr_color = "#2e8b57" if (wr or 0) >= 0.6 else "#e6492e" if (wr or 0) < 0.4 else "#1d2129"
                 # #61: 算该信号标记 + 渲染徽标; 「AI建议N」行整行浅绿强化(在的强化展示), 其他正常
-                _mk = _calc_signal_markers(s, om, stats, ai_sg)
+                _mk = _calc_signal_markers(s, om, stats, ai_sg, date)
                 _badge = _signal_marker_badge_html(_mk)
                 _ai_rank = _mk["ai_rank"]
                 # 命中 AI 降亏(ai_fade)的信号行整行灰显弱化(对齐首页 .sig-ai-hit 删除线语义:
@@ -1663,7 +1832,7 @@ def build_email(date: str, signals: list[dict], name_map: dict[str, str],
 
 def _signal_post_row(s: dict, name_map: dict[str, str], stats: dict,
                      sig_type: str, om: dict | None = None,
-                     ai_sg: dict | None = None) -> list[dict]:
+                     ai_sg: dict | None = None, date: str = "") -> list[dict]:
     """单个信号 -> 飞书 post 一行（类型/品种/AI标记/触发条件摘要/凯利建议）。
 
     精简为一行：`{emoji} {类型} {品种}` + #61 AI 标记 + `| {触发条件摘要}` + 凯利建议（若有）；
@@ -1688,7 +1857,7 @@ def _signal_post_row(s: dict, name_map: dict[str, str], stats: dict,
     # #61: AI 标记文本(与邮件徽标内容一致, §23.10)。AI建议N 加 ⭐ 强化。
     _ai_fade = False
     if om is not None and ai_sg is not None:
-        _mk = _calc_signal_markers(s, om, stats, ai_sg)
+        _mk = _calc_signal_markers(s, om, stats, ai_sg, date)
         _ai_fade = _mk["ai_fade"]
         _mt = _signal_marker_badge_text(_mk)
         if _mt:
@@ -1718,7 +1887,8 @@ def build_feishu_post(subject: str, signals: list[dict], name_map: dict[str, str
                       fade_timeline: list[dict] | None = None,
                       overview_markers: dict | None = None,
                       ai_suggest: dict | None = None,
-                      dedup_timeline_only: bool = False) -> dict:
+                      dedup_timeline_only: bool = False,
+                      date: str = "") -> dict:
     """构建飞书 post 富文本（报告群版，notify.send(feishu_post=...) 用）。
 
     按 buy(买)/sell(卖)/hold(波段持有) 分组：买红/卖绿/持有灰（彩色 emoji 前缀实现，
@@ -1748,19 +1918,19 @@ def build_feishu_post(subject: str, signals: list[dict], name_map: dict[str, str
         lines.append([notify.post_md(f"🔴 **买入信号**{sub}")])
         for sig_type in FEISHU_POST_BUY_TYPES:
             for s in groups[sig_type]:
-                lines.append(_signal_post_row(s, name_map, stats, sig_type, om, ai_sg))
+                lines.append(_signal_post_row(s, name_map, stats, sig_type, om, ai_sg, date))
     # 卖出分组（🟢 A股绿=卖，与平台信号灯 sell 绿 #2e8b57 一致）
     if n_sell:
         sub = f"（卖{len(groups['sell'])} 追止损卖{len(groups['sell_stop_loss'])}）"
         lines.append([notify.post_md(f"🟢 **卖出信号**{sub}")])
         for sig_type in FEISHU_POST_SELL_TYPES:
             for s in groups[sig_type]:
-                lines.append(_signal_post_row(s, name_map, stats, sig_type, om, ai_sg))
+                lines.append(_signal_post_row(s, name_map, stats, sig_type, om, ai_sg, date))
     # 波段持有（⚪）
     if n_hold:
         lines.append([notify.post_md(f"⚪ **波段持有**（{n_hold}）")])
         for s in groups["band_hold"]:
-            lines.append(_signal_post_row(s, name_map, stats, "band_hold", om, ai_sg))
+            lines.append(_signal_post_row(s, name_map, stats, "band_hold", om, ai_sg, date))
 
     # fade 警示：概要一行 + 每条 fade 附时间线明细（§23.10 飞书与邮件内容一致，不能少内容；
     # 与邮件 _build_fade_detail_html 同数据源 load_signal_intraday_timeline，格式可不同但内容对齐；
@@ -1790,7 +1960,7 @@ def build_feishu_post(subject: str, signals: list[dict], name_map: dict[str, str
             #   AI建议 top-K, 与首页/盘中/邮件一致)。用户原话"只要推给用户的信号都要带上这个标记"。
             #   fade 的 intraday_signal 即当日信号, 用其算标记; AI建议 top-K 用 ai_rank 时加 ⭐。
             _fk = _calc_signal_markers(
-                {"index_id": a["index_id"], "signal": a["intraday_signal"]}, om, stats, ai_sg)
+                {"index_id": a["index_id"], "signal": a["intraday_signal"]}, om, stats, ai_sg, date)
             _fmt = _signal_marker_badge_text(_fk)
             _fstar = "⭐" if _fk["ai_rank"] is not None else ""
             _fmark = f" {_fstar}[{_fmt}]" if _fmt else ""
@@ -2044,13 +2214,18 @@ def main(argv: list[str] | None = None) -> int:
     #   仅当日 signals 真为空（信号全部消失）时才触发"信号均已消失"，语义正确。
     subject_signals = signals if timeline else None
     # #61: 对本邮件要展示的 signals_to_send 算 K=1 AI 建议 top-K(展示范围内谁最优, 与邮件对应)
-    _ai_suggest = build_ai_suggest_map(signals_to_send, _om, load_signal_stats())
+    # #414(2026-12-22): 邮件链 AI 主推候选过滤与降亏徽标从静态 AI_MACRO_KEYS=NEW14 白名单
+    #   切换为 S06 按日基座判定(_s06_fade_hit, 与前端 _isAiFadeHit/#95 表决器同构);
+    #   AI_MACRO_KEYS 保留为 new14 基座键集(S06 off_base), 不再作判定白名单。
+    _ai_suggest = build_ai_suggest_map(signals_to_send, _om, load_signal_stats(), date)
+    _base, _base_reason = _s06_base_for_date(date) if date else (None, "no_date_arg")
+    log.info("#414 邮件链 S06 当日基座: base=%s(%s)", _base, _base_reason)
     log.info("#61 AI 建议 top-K(展示 %d 信号): %d 条入样买入候选, top1=%s",
              len(signals_to_send), sum(1 for _s in signals_to_send
              if _s.get("signal") not in ("band_hold", "sell", "sell_stop_loss")
              and _om.get((_s["index_id"], _s["signal"]), {}).get("_bt_in_universe") is not False
-             and not any(k in AI_MACRO_KEYS for k in (
-                 _om.get((_s["index_id"], _s["signal"]), {}).get("ai_macro") or {}).get("filters") or [])),
+             and not _s06_fade_hit(_om.get((_s["index_id"], _s["signal"]), {})
+                                   or {"index_id": _s["index_id"], "signal": _s["signal"]}, date)[0]),
              next(iter(_ai_suggest), None))
     subject, body = build_email(date, signals_to_send, name_map,
                                 intraday=args.intraday, fade_alerts=fade_alerts_for_email,
@@ -2066,6 +2241,7 @@ def main(argv: list[str] | None = None) -> int:
                                     fade_alerts=fade_alerts_for_email,
                                     fade_timeline=fade_timeline,
                                     overview_markers=_om, ai_suggest=_ai_suggest,
+                                    date=date,
                                     dedup_timeline_only=(not args.full)
                                     and (not signals_to_send) and bool(timeline))
     # 始终打印邮件内容（便于日志/调试/未配置场景查看）

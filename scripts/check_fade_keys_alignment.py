@@ -13,10 +13,12 @@ check_signals.py 白名单+中文名两张表 / 后端 overfit_monitor 打标集
 七项断言(审计报告 §五 + 2026-08-26 补方向断言):
   ① 权威比对: mine24_compare.json new_keys × loss_rules.MINING_TO_PROD_KEY 映射 == common.js
      _KELLY_FADE_MODE_PRESETS 中 id==_KELLY_FADE_DEFAULT_MODE 所指预设的 keys, 逐位相等(含顺序)。
-  ② 邮件白名单: check_signals.py AI_MACRO_KEYS(set 字面量, ast 抽取) ⊇ 默认档生产键集;
-     缺失键 → FAIL; 多余键 → 提示不阻断(允许超集容对照期, 目标=相等)。
-  ③ 徽标中文名覆盖: AI_MACRO_KEY_CN ∪ AI_MACRO_BACKUP_KEY_CN ⊇ 默认档生产键全集,
-     缺失即邮件/飞书徽标英文裸键名直出 → FAIL。
+  ② 邮件链 S06 基座契约(#414, 2026-12-22 改造): check_signals.py 读同源快照 kelly_mode_s06_state.json
+     + mode_votes 表决判定 + _S06_BASE_PRESET_KEYS["a9"]==common.js a9 preset 逐位 + ["new14"]引用
+     AI_MACRO_KEYS 且 == common.js new14 preset(== 权威 new14 生产键集)。任一破坏 → FAIL
+     (人为回退邮件链到静态 NEW14 白名单判定时本断言必红=判别力)。
+  ③ 徽标中文名覆盖(#414 扩): AI_MACRO_KEY_CN ∪ AI_MACRO_BACKUP_KEY_CN ⊇ a9∪new14 并集
+     (S06 双基座都会出现在邮件链徽标), 缺失即邮件/飞书徽标英文裸键名直出 → FAIL。
   ④ 默认档单源: common.js _KELLY_FADE_DEFAULT_MODE 声明唯一且值非空; app/lab 无「兜底/默认值位置」
      的 "p8" 字面量(?? "p8" / || 'p8' / = "p8" / return "p8" 形态; preset 定义块与 === 比较为合法语境,
      已剔除后再扫)。
@@ -100,6 +102,15 @@ def extract_new_preset_keys(common_txt: str) -> tuple[list[str], int]:
     return [], len(presets)
 
 
+def extract_preset_keys_by_id(common_txt: str, pid: str) -> list[str] | None:
+    """common.js 预设表中指定 id 条目的 keys(正则抽块)。未找到返回 None。A2 用(a9 对账)。"""
+    presets = re.findall(r"\{ id:\s*\"([A-Za-z0-9]+)\".*?keys:\s*\[(.*?)\]\s*\}", common_txt, re.S)
+    for p, body in presets:
+        if p == pid:
+            return re.findall(r"\"([A-Za-z0-9]+)\"", body)
+    return None
+
+
 def strip_preset_block(txt: str) -> str:
     """剔除 common.js _KELLY_FADE_MODE_PRESETS 定义块(preset 内 id:"p8" 为合法对照档定义, 不算兜底)。"""
     return re.sub(r"_KELLY_FADE_MODE_PRESETS\s*=\s*\[.*?\n\];", "", txt, flags=re.S)
@@ -140,28 +151,86 @@ def assertion1(prod_keys: list[str], preset_keys: list[str]) -> None:
     record("A1 权威键集↔common.js new14 preset", ok, detail)
 
 
-def assertion2(default_set: set[str]) -> None:
+def _extract_cs_s06_tables() -> tuple[set[str] | None, dict | None]:
+    """ast 抽 check_signals.py: AI_MACRO_KEYS(set 字面量) + _S06_BASE_PRESET_KEYS
+    (a9 键集 + new14 引用式条目)。new14: AI_MACRO_KEYS 引用式成员以 ("REF", 名字) 占位。"""
     cs = SCRIPT_DIR / "check_signals.py"
     tree = ast.parse(cs.read_text(encoding="utf-8"))
-    macro_keys = None
+    macro_keys: set[str] | None = None
+    preset: dict | None = None
+    # 带类型注解赋值(_S06_BASE_PRESET_KEYS: dict[str, set] = {...})是 AnnAssign 不是 Assign
+    assigns: list[tuple[set[str], ast.expr]] = []
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Name) and t.id == "AI_MACRO_KEYS" for t in node.targets):
-            macro_keys = {ast.literal_eval(e) for e in node.value.elts}
+        if isinstance(node, ast.Assign):
+            assigns.append(({t.id for t in node.targets if isinstance(t, ast.Name)}, node.value))
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            assigns.append(({node.target.id}, node.value))
+    for names, value in assigns:
+        if names & {"AI_MACRO_KEYS"} and isinstance(value, (ast.Set, ast.List)):
+            macro_keys = {ast.literal_eval(e) for e in value.elts}
+        if names & {"_S06_BASE_PRESET_KEYS"} and isinstance(value, ast.Dict):
+            preset = {}
+            for k, v in zip(value.keys, value.values):
+                kk = ast.literal_eval(k)
+                if isinstance(v, (ast.Set, ast.List, ast.Tuple)):
+                    preset[kk] = frozenset(ast.literal_eval(e) for e in v.elts)
+                elif isinstance(v, ast.Name):
+                    preset[kk] = ("REF", v.id)
+    return macro_keys, preset
+
+
+def assertion2(default_set: set[str], common_txt: str) -> None:
+    """A2(#414, 2026-12-22 改造): 邮件链基座选择与 s06 消费契约同构。四项子断言:
+      ① 读同源快照: check_signals.py S06_STATE_PATH 指向 static-site/data/kelly_mode_s06_state.json
+        (前端 common.js 同一文件, 换源/改名即 FAIL);
+      ② 消费注入层: mode_votes 表决判定(`_votes.get(base) is False` 形态, 零键表复刻被破坏=FAIL);
+      ③ a9 基座键集: _S06_BASE_PRESET_KEYS["a9"] == common.js a9 preset keys 逐位(集合相等);
+      ④ new14 基座=off_base: _S06_BASE_PRESET_KEYS["new14"] 引用 AI_MACRO_KEYS, 且
+        AI_MACRO_KEYS == common.js new14 preset keys(== 权威 new14 生产键集, 由 A1/断言输入保证)。"""
+    cs_txt = (SCRIPT_DIR / "check_signals.py").read_text(encoding="utf-8")
+    macro_keys, preset = _extract_cs_s06_tables()
+    problems: list[str] = []
+    # ① 同源快照(锚定 S06_STATE_PATH 赋值行本体, 防注释提文件名即静默通过)
+    if not re.search(r'S06_STATE_PATH\s*=[^\n]*kelly_mode_s06_state\.json', cs_txt):
+        problems.append("邮件链未读 S06 同源快照(S06_STATE_PATH 未指向 kelly_mode_s06_state.json, 基座判定契约被破坏)")
+    # ② mode_votes 消费
+    if "mode_votes" not in cs_txt or "_votes.get(base) is False" not in cs_txt:
+        problems.append("邮件链未按注入层 mode_votes 表决判定(零键表复刻契约被破坏)")
+    # ③④ 基座键集对账
     if macro_keys is None:
-        record("A2 check_signals AI_MACRO_KEYS", False, "check_signals.py 未找到 AI_MACRO_KEYS set 字面量")
-        return
-    missing = sorted(default_set - macro_keys)
-    extra = sorted(macro_keys - default_set)
-    if missing:
-        detail = f"邮件白名单缺默认档键 {missing}(NEW14 命中被静默过滤=R1 病灶复发)"
+        problems.append("check_signals.py 未找到 AI_MACRO_KEYS set 字面量")
+    if not preset:
+        problems.append("check_signals.py 未找到 _S06_BASE_PRESET_KEYS dict 字面量(#414 判定被回退)")
     else:
-        detail = (f"AI_MACRO_KEYS({len(macro_keys)}) ⊇ 默认档 {len(default_set)} 键"
-                  + (f"; 多出(允许超集, 目标相等): {extra}" if extra else "; 恰好相等"))
-    record("A2 check_signals AI_MACRO_KEYS", not missing, detail)
+        a9_cs = preset.get("a9")
+        a9_js = extract_preset_keys_by_id(common_txt, "a9")
+        if not isinstance(a9_cs, frozenset):
+            problems.append(f'_S06_BASE_PRESET_KEYS["a9"] 非键集字面量: {a9_cs!r}')
+        elif a9_js is None:
+            problems.append('common.js 预设表未找到 id="a9" 条目(前端 preset 单源被破坏)')
+        elif a9_cs != frozenset(a9_js):
+            problems.append(f'a9 基座键集不一致: 邮件链={sorted(a9_cs)}; common.js={sorted(set(a9_js))}; '
+                            f'差集={sorted(a9_cs ^ frozenset(a9_js))}')
+        n14 = preset.get("new14")
+        if not (isinstance(n14, tuple) and n14 == ("REF", "AI_MACRO_KEYS")):
+            problems.append(f'_S06_BASE_PRESET_KEYS["new14"] 须引用 AI_MACRO_KEYS(off_base 单源): {n14!r}')
+        elif macro_keys != set(default_set):
+            problems.append(f'AI_MACRO_KEYS(new14 基座) != 权威 new14 生产键集: '
+                            f'差集={sorted((macro_keys or set()) ^ set(default_set))}')
+    if problems:
+        detail = "; ".join(problems)
+        ok = False
+    else:
+        a9_cs = preset["a9"]
+        detail = (f"邮件链读同源快照+mode_votes 表决; a9 基座 {len(a9_cs)} 键与 common.js a9 preset 全等; "
+                  f"new14 基座=AI_MACRO_KEYS(off_base)==common.js new14 preset {len(macro_keys)} 键全等")
+        ok = True
+    record("A2 邮件链 S06 基座契约(快照/mode_votes/a9/new14)", ok, detail)
 
 
-def assertion3(default_set: set[str]) -> None:
+def assertion3(coverage_set: set[str]) -> None:
+    """#414(2026-12-22): 覆盖集扩为 a9 ∪ new14 并集——S06 按日基座下邮件链徽标两个基座都会出现,
+    任一基座缺中文名都裸英文键名直出 → FAIL。"""
     tree = ast.parse((SCRIPT_DIR / "check_signals.py").read_text(encoding="utf-8"))
     cn_union: set[str] = set()
     found = {"AI_MACRO_KEY_CN": False, "AI_MACRO_BACKUP_KEY_CN": False}
@@ -172,12 +241,12 @@ def assertion3(default_set: set[str]) -> None:
                 found[target] = True
                 cn_union |= {k.value for k in node.value.keys}
     if not all(found.values()):
-        record("A3 徽标中文名覆盖", False, f"缺少登记表: {[k for k, v in found.items() if not v]}")
+        record("A3 徽标中文名覆盖(a9∪new14)", False, f"缺少登记表: {[k for k, v in found.items() if not v]}")
         return
-    missing = sorted(default_set - cn_union)
-    detail = (f"徽标英文裸键名风险: 默认档缺中文名 {missing}"
-              if missing else f"KEY_CN ∪ BACKUP_CN 覆盖默认档全部 {len(default_set)} 键(R2 修复到位)")
-    record("A3 徽标中文名覆盖", not missing, detail)
+    missing = sorted(coverage_set - cn_union)
+    detail = (f"徽标英文裸键名风险: a9∪new14 缺中文名 {missing}"
+              if missing else f"KEY_CN ∪ BACKUP_CN 覆盖 a9∪new14 全部 {len(coverage_set)} 键(R2+#414 修复到位)")
+    record("A3 徽标中文名覆盖(a9∪new14)", not missing, detail)
 
 
 def assertion4(app_txt: str, lab_txt: str, common_txt: str) -> None:
@@ -220,8 +289,11 @@ def assertion6(app_txt: str, default_list: list[str]) -> None:
         return
     fallback = re.findall(r"\"([A-Za-z0-9]+)\"", m.group(1))
     ok = fallback == default_list
-    detail = (f"兜底键集与默认档逐位相等({len(fallback)} 键)" if ok else
-              f"不一致: 兜底={fallback}; 默认档={default_list}")
+    # #414: S06 动态基座下 app.js 兜底键集语义 = 快照缺行/异常时的 off_base 基座键集,
+    #   而 off_base == new14(A1 保证 new14==权威生产键集), 故断言值不变, 锚定来源改写。
+    detail = (f"兜底键集与 off_base(=new14) 基座键集逐位相等({len(fallback)} 键, "
+              "#414 起锚定=快照 off_base 而非静态默认档)" if ok else
+              f"不一致: 兜底={fallback}; off_base(=new14)={default_list}")
     record("A6 app.js 兜底键集", ok, detail)
 
 
@@ -321,8 +393,10 @@ def main() -> int:
     print()
 
     assertion1(prod_keys, preset_keys)
-    assertion2(set(prod_keys))
-    assertion3(set(prod_keys))
+    assertion2(set(prod_keys), common_txt)
+    # #414: 徽标中文名覆盖集 = a9 ∪ new14(S06 双基座都可能出现在邮件链徽标)
+    a9_keys = extract_preset_keys_by_id(common_txt, "a9")
+    assertion3(set(prod_keys) | set(a9_keys or []))
     assertion4(app_txt, lab_txt, common_txt)
     assertion5(prod_keys)
     assertion6(app_txt, prod_keys)
