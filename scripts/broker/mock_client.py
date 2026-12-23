@@ -4,6 +4,11 @@
 输入 = 当日行情(OHLC/14:55 尾盘价)+ 场景脚本(``scenarios.json``)。
 输出 = 与真实客户端同一套 dataclass 的委托/成交/持仓/资金。
 
+行情模式(2026-12-23 假价根治):
+- 演示/回放:显式传 ``scenario`` → ``scenarios.json`` 固定样例价(仅供演练/测试/回放)。
+- 生产:``scenario=None`` + ``quote_map`` 按标的真实行情 → 撮合/估值锚真实价;
+  缺行情 ``market_data_missing`` fail-closed 拒编价,绝不回退场景样例价。
+
 撮合规则(与 PRD §6.6 decision A/B/C 对齐,刻意简化):
 - 限价买 ``price``:O <= price → 按 O 成交(decision A);否则 L <= price → 按 price
   成交(decision B);否则保持 submitted(等 14:57 market_buy 兜底,decision C)。
@@ -148,11 +153,20 @@ def _round_price(value: float) -> float:
 
 
 class MockBroker(BrokerClient):
-    """确定性模拟券商。单个实例代表一个账户;状态文件可跨进程复用。"""
+    """确定性模拟券商。单个实例代表一个账户;状态文件可跨进程复用。
+
+    两种行情模式(2026-12-23 假价根治,L65 执行语义契约同精神):
+    - **演示/回放模式**(显式传 ``scenario``):行情来自 ``scenarios.json`` 场景脚本
+      (固定样例价),仅供演练/测试/回放,生产链禁用(见 nextday_exec ``--scenario``)。
+    - **生产模式**(``scenario=None`` + ``quote_map``):不加载任何场景假价;撮合/估值
+      锚在调用方注入的**按标的真实行情**(quote_map,动作时点实抓价)上。缺行情的
+      标的下单/撤兜底会抛 ``market_data_missing`` **fail-closed 拒编价**(绝不回退
+      场景样例价);仅持仓估值允许成本价兜底(记账口径,不构成成交价)。
+    """
 
     def __init__(
         self,
-        scenario: str = "low_open",
+        scenario: str | None = None,
         date: str | None = None,
         *,
         state_path: str | Path | None = None,
@@ -160,15 +174,19 @@ class MockBroker(BrokerClient):
         initial_cash: float = DEFAULT_INITIAL_CASH,
         reset: bool = False,
         price_overrides: Mapping[str, float] | None = None,
+        quote_map: Mapping[str, Mapping[str, Any]] | None = None,
         io_logger: io_log.BrokerIOLogger | None = None,
         trace_id: str | None = None,
     ) -> None:
         self.scenario_name = scenario
-        self.scenario = load_scenario(scenario, scenario_path)
+        self.scenario = None if scenario is None else load_scenario(scenario, scenario_path)
         # 账本接入(批 3b G8b):触发器已抓到当日真实价时,用价格覆盖把确定性撮合锚在
         # 「同一价格」上,使 mock 回报与 09:50/14:55 实抓价一致(不改变撮合规则本身)。
         self.price_overrides = {str(k): float(v) for k, v in (price_overrides or {}).items()}
-        self.date = str(date or self.scenario.get("date") or "")
+        # 生产模式真实行情锚(2026-12-23): {etf_code: {prev_close/open/high/low/close/current}},
+        # 由调用方(nextday_exec)动作时点实抓注入;只影响本实例,不落状态文件。
+        self.quote_map = {str(k): dict(v) for k, v in (quote_map or {}).items()}
+        self.date = str(date or (self.scenario or {}).get("date") or "")
         if not self.date:
             raise BrokerError("invalid_request", "MockBroker 需要 date(YYYYMMDD)")
         self.initial_cash = float(initial_cash)
@@ -208,12 +226,15 @@ class MockBroker(BrokerClient):
                 f"mock 状态文件损坏: {self.state_path}: {exc}",
                 raw={"path": str(self.state_path)},
             ) from exc
-        if state.get("scenario") not in (None, self.scenario_name):
+        if self.scenario_name is not None and state.get("scenario") not in (None, self.scenario_name):
             raise BrokerError(
                 "scenario_mismatch",
                 f"状态文件场景={state.get('scenario')!r},本次={self.scenario_name!r};请加 --reset",
                 raw={"state_scenario": state.get("scenario"), "scenario": self.scenario_name},
             )
+        # 生产模式(scenario=None)不校验状态文件场景标签:标签只是演示模式的确定性
+        # 防串门闸,生产链逐标的锚定真实行情(quote_map),旧状态文件的演示标签不构成
+        # 拒绝理由(否则升级当日 place 全部 fail,2026-12-23 假价根治兼容性)。
         state.setdefault("positions", {})
         state.setdefault("orders", [])
         state.setdefault("fills", [])
@@ -305,10 +326,9 @@ class MockBroker(BrokerClient):
 
     @io_log.log_broker_call()
     def balance(self) -> Balance:
-        close = float(self.scenario["close"])
         market_value = 0.0
-        for position in self.state["positions"].values():
-            market_value += int(position.get("amount", 0)) * close
+        for security, position in self.state["positions"].items():
+            market_value += int(position.get("amount", 0)) * self._valuation_price(security)
         cash = float(self.state.get("cash", 0.0))
         return Balance(
             account_id=self.account_id,
@@ -320,11 +340,11 @@ class MockBroker(BrokerClient):
 
     @io_log.log_broker_call()
     def positions(self) -> list[Position]:
-        close = float(self.scenario["close"])
         out: list[Position] = []
         for security in sorted(self.state["positions"]):
             row = self.state["positions"][security]
             amount = int(row.get("amount", 0))
+            close = self._valuation_price(security)
             out.append(
                 Position(
                     security=security,
@@ -340,7 +360,7 @@ class MockBroker(BrokerClient):
 
     @io_log.log_broker_call()
     def today_entrusts(self) -> list[Entrust]:
-        report_order = self.scenario.get("report_order")
+        report_order = self.scenario.get("report_order") if self.scenario else None
         out: list[Entrust] = []
         for order in self._today_orders():
             status = str(order.get("status", STATUS_SUBMITTED))
@@ -377,11 +397,43 @@ class MockBroker(BrokerClient):
                 client_status=str(fill.get("status", STATUS_FILLED)),
             )
             out.append(item)
-            if self.scenario.get("duplicate_reports"):
+            if self.scenario and self.scenario.get("duplicate_reports"):
                 out.append(item)  # 场景⑨:同一回报重复推送,调用方按 fill_id 去重
         return out
 
     # ------------------------------------------------------------ 撮合
+    def _realtime_price(self, security: str) -> float | None:
+        """生产模式动作时点真实价(quote_map 注入);无注入/无有效价返回 None(不编价)。"""
+        quote = self.quote_map.get(str(security)) or {}
+        for key in ("current", "close", "open"):
+            try:
+                value = float(quote.get(key))
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                return value
+        return None
+
+    def _valuation_price(self, security: str) -> float:
+        """持仓估值价(仅 balance/positions 记账,不构成成交价):真实现价 > 演示收盘 > 成本价。"""
+        price = self._realtime_price(security)
+        if price is not None:
+            return price
+        if self.scenario is not None:
+            return float(self.scenario["close"])
+        position = self.state["positions"].get(str(security)) or {}
+        return float(position.get("cost_price") or 0.0)
+
+    def _require_market_data(self, security: str) -> None:
+        """生产模式缺真实行情 fail-closed(拒编价):绝不静默回退演示场景样例价。"""
+        if self.scenario is None and self._realtime_price(security) is None:
+            raise BrokerError(
+                "market_data_missing",
+                f"{security} 无动作时点真实行情(生产模式禁用演示假价,拒编价)",
+                retryable=False,
+                raw={"security": str(security)},
+            )
+
     def _validate_order(self, security: str, amount: int, price: float | None = None) -> None:
         if not (security or "").strip():
             raise BrokerError("invalid_request", "security 不能为空")
@@ -400,8 +452,12 @@ class MockBroker(BrokerClient):
                 raise BrokerError("invalid_request", f"price 必须为有限正数,收到 {price!r}")
 
     def _buy_reject_reason(self, side: str) -> str | None:
-        """返回券商业务拒绝码(=OrderResult.reject_reason),None 表示可继续。"""
-        if side == "buy" and self.scenario.get("buy_rejected") == "limit_up":
+        """返回券商业务拒绝码(=OrderResult.reject_reason),None 表示可继续。
+
+        仅演示模式场景脚本可构造涨停拒单;生产模式(scenario=None)不伪造业务拒绝,
+        真实不可成交如实落到 submitted/未成交,由执行器 tail 兜底处置。
+        """
+        if side == "buy" and self.scenario and self.scenario.get("buy_rejected") == "limit_up":
             return "limit_up_reject"
         return None
 
@@ -431,6 +487,9 @@ class MockBroker(BrokerClient):
         )
 
     def _cap_fill(self, amount: int) -> tuple[int, str]:
+        # fill_cap_shares 是演示场景专属(部分成交演练);生产模式无 cap,足额成交。
+        if self.scenario is None:
+            return int(amount), STATUS_FILLED
         cap = self.scenario.get("fill_cap_shares")
         if cap is not None and int(amount) > int(cap):
             return int(cap), STATUS_PARTIAL
@@ -558,7 +617,27 @@ class MockBroker(BrokerClient):
                 return order
         return None
 
-    def _limit_fill_price(self, side: str, price: float) -> tuple[float | None, str]:
+    def _limit_fill_price(self, side: str, price: float,
+                          security: str | None = None) -> tuple[float | None, str]:
+        # 生产模式(scenario=None):按动作时点真实价撮合(L65 quote_at_action 同精神)——
+        # 买:真实价 <= 限价 → 按真实价成交,否则 submitted(等 confirm/tail);
+        # 卖:真实价 >= 限价 → 按真实价成交,否则 submitted。缺真实价 fail-closed 拒编价。
+        if self.scenario is None:
+            if security is not None:
+                self._require_market_data(security)
+                real = self._realtime_price(security)
+                if side == "buy":
+                    if real <= price + 1e-9:
+                        return real, STATUS_FILLED
+                    return None, STATUS_SUBMITTED
+                if real >= price - 1e-9:
+                    return real, STATUS_FILLED
+                return None, STATUS_SUBMITTED
+            raise BrokerError(
+                "market_data_missing",
+                "生产模式限价撮合需要 security 以查真实行情(拒编价)",
+                retryable=False,
+            )
         if self.scenario.get("fill_disabled"):
             return None, STATUS_SUBMITTED
         open_price = float(self.scenario["open"])
@@ -610,7 +689,7 @@ class MockBroker(BrokerClient):
                 code="insufficient_funds",
                 message=f"可用资金不足: 需要 {required:.2f}, 可用 {cash:.2f}",
             )
-        fill_price, status = self._limit_fill_price("buy", float(price))
+        fill_price, status = self._limit_fill_price("buy", float(price), security=security)
         filled_amount = 0
         if fill_price is not None:
             filled_amount, status = self._cap_fill(int(amount))
@@ -651,7 +730,7 @@ class MockBroker(BrokerClient):
                 code="position_insufficient",
                 message=f"{security} 可用持仓 {available} < 卖出 {int(amount)}",
             )
-        fill_price, status = self._limit_fill_price("sell", float(price))
+        fill_price, status = self._limit_fill_price("sell", float(price), security=security)
         filled_amount = 0
         if fill_price is not None:
             filled_amount, status = self._cap_fill(int(amount))
@@ -678,6 +757,38 @@ class MockBroker(BrokerClient):
         existing = self._find_idempotent(client_order_id)
         if existing:
             return self._order_result(existing)
+        if self.scenario is None:
+            # 生产模式:市价单按动作时点真实价成交(调用方 quote_map 注入;缺价 fail-closed),
+            # 资金/持仓业务校验与演示模式同一套(不足仍按业务拒绝落单,不抛错)。
+            self._require_market_data(security)
+            tail_price = float(self._realtime_price(security))
+            if side == "buy":
+                required = tail_price * int(amount)
+                if not self._has_cash(required):
+                    cash = float(self.state.get("cash", 0.0))
+                    return self._reject(
+                        security=security, side="buy", price=tail_price,
+                        amount=int(amount), client_order_id=client_order_id,
+                        code="insufficient_funds",
+                        message=f"可用资金不足: 需要 {required:.2f}, 可用 {cash:.2f}",
+                    )
+                self._apply_buy_fill(security, tail_price, int(amount))
+            else:
+                position = self.state["positions"].get(security)
+                if not position or int(position.get("available_amount", 0)) < int(amount):
+                    available = int((position or {}).get("available_amount", 0))
+                    return self._reject(
+                        security=security, side="sell", price=tail_price,
+                        amount=int(amount), client_order_id=client_order_id,
+                        code="position_insufficient",
+                        message=f"{security} 可用持仓 {available} < 卖出 {int(amount)}",
+                    )
+                self._apply_sell_fill(security, tail_price, int(amount))
+            return self._record(
+                security=security, side=side, price=tail_price, amount=int(amount),
+                status=STATUS_FILLED, filled_amount=int(amount), filled_price=tail_price,
+                client_order_id=client_order_id, message="market order @realtime_price",
+            )
         if self.scenario.get("fill_disabled"):
             # 场景「挂单未成交」: 委托受理但当日无成交(高开未回落/流动性不足语义)。
             price_ref = self.price_overrides.get(str(security)) \

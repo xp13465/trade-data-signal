@@ -294,9 +294,23 @@ def load_prices(path: Path | None) -> dict[str, Any]:
 
 
 def prices_for(prices: Mapping[str, Any], broker: Any, etf: str) -> dict[str, Any]:
-    """取某 ETF 的行情:--prices-json 优先(支持 {prices:{etf:{...}}} / 扁平单标的 / '*' 兜底),
-    其次 MockBroker 场景(测试用),都没有返回空 dict。"""
+    """取某 ETF 的行情,分层(2026-12-23 假价根治):
+
+    ① broker 生产真实行情(quote_map 按标的,动作时点实抓;close/tail_price=最新价);
+    ② MockBroker 演示场景(仅显式传 --scenario 时存在;生产 scenario=None 不落假价);
+    ③ --prices-json 覆盖层(测试注入,支持 {prices:{etf:{...}}} / 扁平单标的 / '*' 兜底)。
+    都没有返回空 dict(风控按「无开盘价不判」诚实跳过,不编价)。
+    """
     out: dict[str, Any] = {}
+    quote_map = getattr(broker, "quote_map", None)
+    entry = quote_map.get(str(etf)) if isinstance(quote_map, Mapping) else None
+    if isinstance(entry, Mapping) and entry:
+        out.update({k: entry.get(k) for k in ("prev_close", "open", "high", "low", "current")
+                    if entry.get(k) is not None})
+        current = entry.get("current") or entry.get("close")
+        if current is not None:
+            out.setdefault("close", current)
+            out.setdefault("tail_price", current)
     scenario = getattr(broker, "scenario", None)
     if isinstance(scenario, Mapping):
         out.update({k: scenario.get(k) for k in ("prev_close", "open", "high", "low", "close", "tail_price")
@@ -310,6 +324,111 @@ def prices_for(prices: Mapping[str, Any], broker: Any, etf: str) -> dict[str, An
             out.update({k: table.get(k) for k in ("prev_close", "open", "high", "low", "close", "tail_price")
                         if table.get(k) is not None})
     return out
+
+
+# ---------------------------------------------------------------- 真实行情拉取
+def fetch_realtime_quotes(codes: list[str], expect_date: str) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """拉标的当日真实行情(腾讯主源/新浪备源,当日锚 fail-closed)。
+
+    2026-12-23 假价根治:生产链风控/撮合禁用 MockBroker 场景样例价,改用动作时点实抓。
+    与主链同源(signal_kelly_backtest._fetch_intraday_open_via_http 同款源与当日锚):
+    - 腾讯 qt.gtimg.cn: [3]最新价 [4]昨收 [5]今开 [30]时间戳(YYYYMMDDHHMMSS,前 8 位==expect_date)
+      [33]最高 [34]最低(2026-12-23 实测锚定字段布局);
+    - 新浪 hq.sinajs.cn: [1]今开 [2]昨收 [3]最新价 [4]最高 [5]最低 [30]日期(YYYY-MM-DD)。
+    任一源日期锚不成立 → 该源拒用(fail-closed,不拿无法证实当日的价);双源皆失败 →
+    该标的不在返回 dict(调用方如实降级,不编价)。返回 ({code: {prev_close/open/high/low/current}}, {code: 错误})。
+    """
+    errors: dict[str, str] = {}
+    quotes: dict[str, dict[str, Any]] = {}
+
+    def _num(value: Any) -> float | None:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 else None
+
+    def _date_ok(field: Any) -> bool:
+        if not field:
+            return False
+        norm = str(field).strip().replace("-", "")
+        return len(norm) >= 8 and norm[:8].isdigit() and norm[:8] == str(expect_date)
+
+    try:
+        import requests  # 已有依赖(signal_kelly_backtest 同用)
+    except ImportError:  # pragma: no cover - 环境缺依赖如实报
+        return {}, {str(c): "requests 不可用" for c in codes}
+
+    for code in codes:
+        code = str(code)
+        prefix = "sh" if code.startswith("5") else "sz"
+        symbol = f"{prefix}{code}"
+        quote: dict[str, Any] | None = None
+        # --- 腾讯(主) ---
+        try:
+            resp = requests.get(f"https://qt.gtimg.cn/q={symbol}", timeout=10)
+            fields = resp.content.decode("gbk", errors="replace").split("~")
+            if len(fields) > 34 and _date_ok(fields[30]):
+                quote = {
+                    "prev_close": _num(fields[4]),
+                    "open": _num(fields[5]),
+                    "high": _num(fields[33]),
+                    "low": _num(fields[34]),
+                    "current": _num(fields[3]),
+                }
+        except (requests.RequestException, ValueError, IndexError) as exc:
+            errors[code] = f"tencent: {type(exc).__name__}"
+        # --- 新浪(备;腾讯无当日锚/异常时降级) ---
+        if not quote:
+            try:
+                resp = requests.get(f"https://hq.sinajs.cn/list={symbol}",
+                                    headers={"Referer": "https://finance.sina.com.cn"}, timeout=10)
+                fields = resp.content.decode("gbk", errors="replace").split(",")
+                if len(fields) > 30 and _date_ok(fields[30]):
+                    quote = {
+                        "prev_close": _num(fields[2]),
+                        "open": _num(fields[1]),
+                        "high": _num(fields[4]),
+                        "low": _num(fields[5]),
+                        "current": _num(fields[3]),
+                    }
+            except (requests.RequestException, ValueError, IndexError) as exc:
+                errors[code] = errors.get(code, "") + f" sina: {type(exc).__name__}"
+        if quote and (quote.get("current") or quote.get("open") or quote.get("prev_close")):
+            quotes[code] = {k: v for k, v in quote.items() if v is not None}
+            errors.pop(code, None)
+        elif code not in errors:
+            errors[code] = "双源均无当日锚行情"
+    return quotes, errors
+
+
+def _quote_codes(doc: Mapping[str, Any], plan: Mapping[str, Any] | None, today: str) -> list[str]:
+    """汇总本轮全部 stage 可能消费行情的标的:计划条目 + 当日买入行为行 + 已到期卖出行。"""
+    codes: list[str] = []
+    if plan is not None and plan.get("empty") is not True:
+        for entry in plan.get("plan") or []:
+            code = str((entry or {}).get("etf_code") or "")
+            if code and code not in codes:
+                codes.append(code)
+    for st in doc.get("steps", []):
+        if not isinstance(st, dict):
+            continue
+        etf = str(st.get("etf_code") or "")
+        if not etf or etf in codes:
+            continue
+        if str(st.get("action") or "") == "sell":
+            if str(st.get("sell_date") or st.get("date") or "") <= str(today):
+                codes.append(etf)
+        elif str(st.get("date") or "") == str(today) and str(st.get("action") or "") == "buy":
+            codes.append(etf)
+    return codes
+
+
+def attach_real_quotes(broker: Any, quotes: Mapping[str, Mapping[str, Any]]) -> None:
+    """把实抓行情注入 broker(quote_map;ComplianceBroker 透传)。"""
+    quote_map = getattr(broker, "quote_map", None)
+    if isinstance(quote_map, dict):
+        quote_map.update({str(k): dict(v) for k, v in quotes.items()})
 
 
 def build_broker(args: argparse.Namespace, config: Mapping[str, Any]) -> Any:
@@ -580,7 +699,15 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
 
         notional = float(prev_close) * int(shares)
         mkt = prices_for(prices, broker, etf)
-        checks = [check_amount(amount or notional, cap), check_price_limit(float(prev_close), float(prev_close),
+        # 2026-12-23 假价根治: 风控昨收优先动作时点真实行情(quote_map 实抓),
+        # 回退 plan prev_close(etf_db 真实收盘,2026-09-17 起对陈旧 fail-closed);
+        # 绝不再落 MockBroker 演示场景样例价(scenarios.json low_open open=1.125)。
+        risk_prev_close = mkt.get("prev_close") or prev_close
+        if mkt.get("prev_close") and prev_close \
+                and abs(float(mkt["prev_close"]) - float(prev_close)) / float(prev_close) > 0.005:
+            log(f"[decision] warn: {etf} 真实昨收({mkt['prev_close']})与计划昨收({prev_close})"
+                f"分歧>0.5%,风控按真实昨收判涨停")
+        checks = [check_amount(amount or notional, cap), check_price_limit(float(prev_close), float(risk_prev_close),
                                                                           limit_pct=limit_pct)]
         balance = None
         if broker is not None:
@@ -589,7 +716,8 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
             checks.append(check_cash(balance.available_cash, notional))
             checks.append(check_no_open_position(broker.positions(), etf))
             checks.append(check_min_balance(balance.available_cash, min_balance=min_balance))
-        checks.append(check_unfillable_open(mkt.get("open"), prev_close, "buy", limit_pct=limit_pct))
+        checks.append(check_unfillable_open(mkt.get("open") or mkt.get("current"), prev_close, "buy",
+                                            limit_pct=limit_pct))
         failed = [c for c in checks if not c.ok]
         log("[decision] risk: " + "; ".join(
             f"{c.rule}={'PASS' if c.ok else 'FAIL(' + c.reason + ')'}" for c in checks))
@@ -842,7 +970,8 @@ def stage_confirm(args, config, today, doc, plan, broker, prices, *, write: bool
 
         # 审查 F3:confirm 也过按动作适用的风控(⑥ 涨停开盘不可成交 + ⑧ 最低资金)。
         # 只告警不流转状态——委托仍在途,是否撤单/兜底由 tail 阶段按完整风控决定。
-        prev_close = order_price or mkt.get("prev_close")
+        # 2026-12-23 假价根治: 昨收优先真实行情(quote_map),回退挂单价(=计划昨收)。
+        prev_close = mkt.get("prev_close") or order_price
         confirm_checks = [check_unfillable_open(open_price, prev_close, "buy",
                                                 limit_pct=float(config.get("limit_pct") or 0.10))]
         if broker is not None:
@@ -928,7 +1057,8 @@ def stage_tail(args, config, today, doc, plan, broker, prices, *, write: bool) -
             # 重复计会突破 max_orders_per_day(语义待批 3b 拍板);④ 不适用:部分是同一标的续买。
             mkt = prices_for(prices, broker, etf)
             tail_price = mkt.get("tail_price") or mkt.get("close") or active.get("order_price")
-            tail_prev_close = active.get("order_price") or mkt.get("prev_close")
+            # 2026-12-23 假价根治: 昨收优先真实行情(quote_map),回退挂单价。
+            tail_prev_close = mkt.get("prev_close") or active.get("order_price")
             try:
                 balance = broker.balance()
             except Exception as exc:
@@ -1206,7 +1336,7 @@ def stage_sell(args, config, today, doc, plan, broker, prices, *, write: bool) -
         mkt = prices_for(prices, broker, etf)
         prev_close = mkt.get("prev_close") or st.get("order_price")
         sell_price = mkt.get("tail_price") or mkt.get("close") or prev_close
-        sell_checks = [check_unfillable_open(mkt.get("open"), prev_close, "sell",
+        sell_checks = [check_unfillable_open(mkt.get("open") or mkt.get("current"), prev_close, "sell",
                                              limit_pct=float(config.get("limit_pct") or 0.10))]
         if prev_close and sell_price:
             sell_checks.append(check_price_limit(float(sell_price), float(prev_close),
@@ -1340,7 +1470,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dry-run", action="store_true", help="零写入,只打印 decision 日志")
     ap.add_argument("--prices-json", default=None, help="测试用行情 JSON(open/low/close/prev_close)")
     ap.add_argument("--executor", default=None, choices=("sim", "real"), help="执行器(sim 默认;real 本批 fail-closed)")
-    ap.add_argument("--scenario", default="low_open", help="MockBroker 场景名")
+    ap.add_argument("--scenario", default=None,
+                    help="MockBroker 演示场景名(仅演练/测试显式传入;生产 systemd 不传,"
+                         "默认 None=真实行情模式,按标的动作时点实抓撮合,缺行情 fail-closed 不编价)")
     ap.add_argument("--scenario-file", default=None,
                     help="演练/测试用自定义场景 JSON(按真实历史日行情回放;生产不传)")
     ap.add_argument("--cancel-all", action="store_true", help="撤销当日全部委托")
@@ -1483,6 +1615,21 @@ def run(args: argparse.Namespace) -> int:
         doc_snapshot = json.dumps(doc, ensure_ascii=False, sort_keys=True)
         plan = load_plan(plan_path)
         prices = load_prices(Path(args.prices_json) if args.prices_json else None)
+
+        # 2026-12-23 假价根治: 写模式 + 生产模式(未显式传 --scenario/--scenario-file/
+        # --prices-json)时,按标的动作时点实抓真实行情注入 broker.quote_map——
+        # 风控昨收/撮合价全部锚定真实行情;MockBroker 不再落 scenarios.json 演示样例价。
+        # 拉取失败逐标的告警(如实透出不编价):缺行情标的由 broker fail-closed(market_data_missing)。
+        if write and broker is not None and args.scenario is None \
+                and not getattr(args, "scenario_file", None) and not args.prices_json:
+            codes = _quote_codes(doc, plan, str(args.date))
+            if codes:
+                quotes, quote_errors = fetch_realtime_quotes(codes, str(args.date))
+                for code, err in quote_errors.items():
+                    log(f"[decision] warn: {code} 真实行情拉取失败({err})→ 该标的缺行情将不成交/风控不判,不编价")
+                if quotes:
+                    log(f"[decision] 实时行情注入: {sorted(quotes)} quote_map={len(quotes)} 标的")
+                    attach_real_quotes(broker, quotes)
 
         try:
             if args.stage == "place":

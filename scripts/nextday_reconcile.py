@@ -137,7 +137,9 @@ def build_broker(args):
             print(f"FAIL: mock 状态文件不存在, dry-run 不隐式创建(请先跑执行器/写模式): "
                   f"{state_path}", file=sys.stderr)
             raise SystemExit(2)
-        return MockBroker(scenario=getattr(args, "scenario", "low_open") or "low_open",
+        # 2026-12-23 假价根治: 对账构造与执行器同口径——不显式传场景时 scenario=None
+        # (生产真实行情模式,只读状态文件对账,不再落 scenarios.json 演示样例价)。
+        return MockBroker(scenario=getattr(args, "scenario", None),
                           date=args.date, state_path=state_path)
 
     # real:券商 today_* 只给当日 ⇒ 只允许对账当日, 防拿今天回报去核历史(静默错配)。
@@ -713,7 +715,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--log-dir", default="data/logs", help="触发器 JSONL 镜像目录")
     ap.add_argument("--executor", choices=("mock", "real"), default="mock",
                     help="mock=核对模拟客户端(账本 executor=sim)/real=真实券商(仅当日,fail-closed)")
-    ap.add_argument("--scenario", default="low_open", help="mock 场景名(与执行器一致)")
+    ap.add_argument("--scenario", default=None,
+                    help="mock 演示场景名(与执行器一致,仅演练/测试显式传入;默认 None=只读对账,不落假价)")
     ap.add_argument("--mock-state", default=None,
                     help="mock 账户状态文件(默认 <db>.mock_broker.json, 与执行器共用)")
     ap.add_argument("--notify-dry-run", action="store_true", help="告警走 notify --dry-run,不真发")
