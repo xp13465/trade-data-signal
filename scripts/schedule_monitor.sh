@@ -5260,6 +5260,32 @@ try:
 except Exception as e:
     print(f"[warn] sim-days 检查失败(不阻塞主流程): {e}", file=sys.stderr)
 
+# 仿真链「业务结果」对账（P0-1，2026-12-23）：
+# 补「缺日巡检」之外的另一半——check_sim_trade_days.py 只看 trigger_run 存在、不看 payload
+# 业务量。12-23 09:50 实测 trigger_run 的 signals/orders/fills 全 0 却 exit 0 = 计划有买入、
+# 账本零定格零成交、系统判健康。本检查器逐标的对账「期望买入(计划)→定格 signal→成交 fill」，
+# 任一环节静默缺失 → critical 直发（dedup key=sim_result_{signal|fill}_missing|date|code，6h，
+# 同一天 10:05 首报后 15:20 复查不再轰炸）。自带时间门控：D 日 10:05(buy_fill 09:50+15min)
+# 后才判，之前只跑上一次到点交易日，每 15min 轻量重判。监控层只看退出码（0/1/2）。
+try:
+    _r_sim_result = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "check_sim_trade_result.py"),
+         "--repo", str(REPO), "--notify"],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    if _r_sim_result.returncode == 0:
+        print(f"[sim-result] "
+              f"{_r_sim_result.stdout.strip().splitlines()[0] if _r_sim_result.stdout.strip() else '业务结果齐全'}")
+    elif _r_sim_result.returncode == 1:
+        print(f"[sim-result] 仿真链业务结果缺失(已 critical 直发): "
+              f"{_r_sim_result.stdout.strip()[:200]}")
+    else:
+        print(f"[warn] sim-result 无法判定 rc={_r_sim_result.returncode}: "
+              f"{(_r_sim_result.stdout + _r_sim_result.stderr).strip()[:200]}",
+              file=sys.stderr)
+except Exception as e:
+    print(f"[warn] sim-result 检查失败(不阻塞主流程): {e}", file=sys.stderr)
+
 # Heartbeat：每次完整跑完都更新时间戳（主控 Claude Code cron 读此文件，
 # 超过 30 分钟未更新 = launchd 层可能挂了，立即提示用户）。
 # 文件含时间戳 + 告警数，便于主控层判断"在跑但有告警" vs "完全没跑"。
