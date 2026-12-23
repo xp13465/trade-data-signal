@@ -239,7 +239,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=DEFAULT_DAYS, help=f"窗口交易日数(默认 {DEFAULT_DAYS})")
     ap.add_argument("--now", default=None, help="注入当前时间(ISO, 测试冻结时钟用)")
     ap.add_argument("--strict", action="store_true", help="历史欠缺(WARN)也当 FAIL")
-    ap.add_argument("--notify", action="store_true", help="FAIL 时真发(入聚合队列; 默认 dry)")
+    ap.add_argument("--notify", action="store_true",
+                    help="FAIL 时真发(默认 dry): signal/buy_fill 缺失 critical 直发; "
+                         "sell_order/settle 入聚合队列")
     ap.add_argument("--dry-run", action="store_true", help="显式 dry(= 默认, 不真发)")
     ap.add_argument("--notify-script", default=None, help="notify.py 路径(自测打桩用)")
     ap.add_argument("--dedup-window", type=int, default=DEFAULT_DEDUP_WINDOW)
