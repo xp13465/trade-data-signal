@@ -746,6 +746,35 @@ def test_bars_datalen_for_scales_with_lookback(tmp_path):
     assert trig.bars_datalen_for(str(tmp_path / "nope.txt"), "20261203") == 60  # 缺文件 → 默认
 
 
+def test_bars_datalen_for_ignores_future_calendar(tmp_path):
+    """G1(2026-12-23): span 必须锚定动作日(anchor), 与日历是否含远期年份脱钩。
+
+    背景: trade_dates.txt 12-23 补 2027 全年(#415)后日历尾=20271231; 旧口径
+    span=「日历末尾−bar_date」⇒ 任何 bar 的 datalen 恒为 cap 2160, 而新浪 5 分钟线
+    接口 datalen>~1960 返 null → RuntimeError 载荷异常(159059 实测撞, 12-24 起
+    buy_fill 必 fill_failed)。修后: bar_date=动作日 span=1 → 60; 距动作日 N 个
+    交易日 → 48×(N+1); anchor 缺省=今天; anchor 不可早于 bar_date(→保守 60)。"""
+    future = ["20270104", "20270105", "20270106", "20270107", "20270108"]  # 2027 远期段
+    dates_path = tmp_path / "trade_dates_2027.txt"
+    dates_path.write_text("\n".join(DATES + future) + "\n", encoding="utf-8")
+    p = str(dates_path)
+    anchor = "20261219"
+    # 当日 buy_fill/sell_order: bar_date == 动作日 → 60(旧口径恒 cap 2160 撞 null)
+    assert trig.bars_datalen_for(p, "20261219", anchor_date=anchor) == 60
+    # settle 漏跑补写: bar_date 距动作日 2 个交易日 → 48×3
+    assert trig.bars_datalen_for(p, "20261218", anchor_date=anchor) == 48 * 3
+    # 更远: 18 个交易日 → 48×19(旧口径 = cap 2160)
+    assert trig.bars_datalen_for(p, "20261202", anchor_date=anchor) == 48 * 19
+    # anchor 为非交易日(周末补跑) → 归到 <=anchor 的最后交易日, 同样不爆
+    assert trig.bars_datalen_for(p, "20261218", anchor_date="20261221") == 48 * 3
+    # anchor 早于 bar_date(动作日在 bar 之前, 异常输入) → 保守 60
+    assert trig.bars_datalen_for(p, "20270106", anchor_date=anchor) == 60
+    # anchor 缺省=今天(不依赖固定字面量, 只验有界不爆: 恒 <= cap 且 cap < null 阈值 ~1960)
+    dl_today = trig.bars_datalen_for(p, "20261202")
+    assert 60 <= dl_today <= trig.BARS_DATALEN_CAP
+    assert trig.BARS_DATALEN_CAP < 1960  # cap 本身不得跨进接口 null 阈值(云上实测 2026-12-23)
+
+
 def test_assemble_bars_datalen_passed_to_http(tmp_path, monkeypatch):
     """F4: assemble_bars → bars_for_codes → fetch_5min_bars_http datalen 透传(HTTP 打桩零外网)。"""
     captured = {}
@@ -757,8 +786,8 @@ def test_assemble_bars_datalen_passed_to_http(tmp_path, monkeypatch):
     data = tmp_path / "data"
     data.mkdir(parents=True)
     (data / "trade_dates.txt").write_text("\n".join(DATES) + "\n", encoding="utf-8")
-    args = Namespace(bars_json=None, trade_dates=str(data / "trade_dates.txt"))
-    bars, errors = trig.assemble_bars(args, [CODE], "20261202")   # 隔 17 个交易日
+    args = Namespace(bars_json=None, trade_dates=str(data / "trade_dates.txt"), date="20261219")
+    bars, errors = trig.assemble_bars(args, [CODE], "20261202")   # 距动作日 17 个交易日
     assert captured.get(CODE) == 48 * 19, captured
     assert bars.get(CODE) == [] and not errors, (bars, errors)
 
