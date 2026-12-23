@@ -2274,9 +2274,9 @@ def check_trade_calendar_horizon(repo: Path, today: datetime) -> list[Finding]:
             "data_gap:trade_cal_horizon_severe", "severe",
             f"交易日历仅剩 {n} 个未来交易日(D+10 外推不可算)",
             f"检查时点 {today.strftime('%Y-%m-%d %H:%M')}, 日历最晚日期 {last}, 未来交易日仅 {n} 个"
-            f"(severe 阈值 {TRADE_CAL_HORIZON_SEVERE})。sim_trade_trigger / "
-            "nextday_plan_generator 的 D+10 卖出日外推将失败(exit=1, 2026-12-22 22:45 "
-            "同型事故), 2027-01-01 起 is_trading_day 对全部日期返回 False, 采集闸门也会停摆。"
+            f"(severe 阈值 {TRADE_CAL_HORIZON_SEVERE})。nextday_plan_generator exit=3 / "
+            "sim signal exit=1 的 D+10 卖出日外推将失败(2026-12-22 22:45 同型事故), "
+            "2027-01-01 起 is_trading_day 对全部日期返回 False, 采集闸门也会停摆。"
             "<br>处置: 跑 scripts/extend_trade_calendar.py(按国办节假日安排补未来年份) 或"
             "确认 app/calendar.refresh_trade_dates 源已收录新年份。")]
     return [Finding(

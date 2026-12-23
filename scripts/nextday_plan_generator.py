@@ -57,6 +57,8 @@
     # --dry-run 只计算打印不落盘不发通知(自测); 无 --date 取今天; 无 --dry-run 会落盘两树+R2+通知
     REPO=/Users/linhuichen/code/trade-data GIT_REPO=/Users/linhuichen/code/trade python3 scripts/nextday_plan_generator.py   # launchd 同款(真跑)
     # 数据未就绪(缺当日收盘价)退出非 0(退出码 2, fail-closed 阻塞 + 告警, 不再 FORCE 用前日价)
+    # 计划非空但算不出 D+10 卖出日(交易日历截断)退出非 0(退出码 3, 不落计划/行为链、不发计划通知,
+    #   由 nextday_plan.sh rc≠0 → ops_legacy_events fail → notify critical 告警; P0-3 2026-12-23)
 """
 import argparse
 import hashlib
@@ -307,6 +309,23 @@ def _nth_trading_day_after(dates: list[str], t: str, n: int) -> str:
     return None
 
 
+def _plan_sell_dates(trade_dates: list[str], plan: list[dict]) -> list[str]:
+    """计划内每条标的的 D+10 卖出日(与 plan 顺序一一对应; 算不出返回 "")。
+
+    P0-3 fail-fast(2026-12-23): 交易日历截断(2027 日历未补齐, 2026-12-23 事故)时
+    _nth_trading_day_after 返回 None —— 主链必须据此阻塞, 不再把空卖出日写进
+    auto_trade_steps(seq5 sell_date null)并发「明日买入计划」。
+    """
+    out = []
+    for p in (plan or []):
+        sd = str(p.get("signal_date") or "")
+        # signal_date 空 = 计划条目不可执行(不得拿空串去数「第 10 个交易日」——那样会返回
+        # 日历里第 10 个日期这种看似合理的错值, 静默错比明确空更危险)
+        out.append((_nth_trading_day_after(trade_dates, sd, 10) or "")
+                   if (trade_dates and sd) else "")
+    return out
+
+
 def _today():
     return date.today().strftime("%Y%m%d")
 
@@ -387,6 +406,11 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
 
     只对 date|etf 组内有 seq1 的组补(说明该日真实生成了计划), 不丢已有 seq1 状态,
     已有 seq 不重复追加(幂等)。返回是否写入了新行。
+
+    P0-3 同类收口(2026-12-23): 算不出 D+10 卖出日的遗留组(交易日历末尾窗口/日历不足)
+    跳过该组并 log, 不写 seq5 sell_date=null —— 下游 nextday_exec 用 `sell_date or date`
+    回退会把 null 误判成当日到期。与主链计划 fail-fast 的区别: 主链不可执行=整轮非零退出,
+    历史迁移只放弃补该组, 不阻断整轮。
     """
     if not isinstance(steps, list) or not steps:
         return False
@@ -417,6 +441,11 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
         sell_date = ""
         if trade_dates:
             sell_date = _nth_trading_day_after(trade_dates, str(s1.get("date") or ""), 9)
+        # 算不出卖出日 → 跳过该组(不写 seq5 null, 见函数 docstring P0-3 收口), 历史组不阻断整轮
+        if not sell_date:
+            log(f"auto_trade_steps 迁移跳过 {s1['etf_code']} {s1.get('etf_name') or ''} "
+                f"date={s1['date']}: 交易日历算不出 D+10 卖出日(sell_date 空), 不写 seq5 null")
+            continue
         p = {
             "buy_date": s1["date"],
             "etf_code": s1["etf_code"],
@@ -1463,6 +1492,33 @@ def main():
             f"(etf_daily 当日收盘价未入库, 次日买入价会时序倒挂), 不产出误导性计划(fail-closed)")
         return 2
 
+    # ---- 卖出日 fail-fast(P0-3, 2026-12-23 事故根治): 计划非空时, 每条都必须能算出 D+10 卖出日
+    #      (信号日后第 10 个交易日)。事故态: 交易日历截断在 20261231(#415 修复前 2027 日历未补齐),
+    #      _nth_trading_day_after 返回 None, 旧实现 sell_date 置空仍照写 auto_trade_steps
+    #      (seq5 "sell_date": null / "第 10 个交易日(None)")并 22:31 发出「明日买入计划」;
+    #      15 分钟后 sim_trade_trigger 因同一原因 SystemExit 且无业务告警。
+    #      根治: 计划不可执行就 fail-closed —— 不落计划/行为链、不发计划通知、退出码非 0,
+    #      交 nextday_plan.sh(rc≠0 → ops_legacy_events fail → notify critical)在 22:30 明确报警。
+    sell_dates = _plan_sell_dates(trade_dates, plan)
+    _missing_sell = [str(p.get("etf_code") or "") for p, sd in zip(plan, sell_dates) if not sd]
+    if _missing_sell:
+        # --dry-run / --no-notify = 显式「只计算/自测不通知」契约, 不外发 severe(生产 22:30 正常入口
+        # 不带这两个开关, 告警照发); 退出码仍非 0, 让自测/包装层都能感知不可执行。
+        if not (args.dry_run or args.no_notify):
+            _severe_alert(
+                f"[告警] 次日买入计划无法确定 D+10 卖出日 {T}",
+                f"nextday_plan_generator.py: 计划内 ETF 无法从交易日历算出「信号日后第 10 个交易日」"
+                f"(卖出日): {_missing_sell}。<br>交易日历最新日={trade_dates[-1] if trade_dates else '(空)'}, "
+                f"信号日 T={T} —— 日历可能被截断(未来交易日缺失)。"
+                f"<br>已阻塞: 不产出计划/行为链(auto_trade_steps), 不发「明日买入计划」, 退出码非 0;"
+                f"防 22:45 仿真执行因 sell_date 空静默失败。"
+                f"<br>日志: {REPO}/data/logs/nextday_plan_launchd.log",
+            )
+        log(f"✗ 计划内 ETF 无法算出 D+10 卖出日: {_missing_sell} "
+            f"(交易日历最新日={trade_dates[-1] if trade_dates else '(空)'}, T={T}), "
+            f"不产出计划/行为链、不发计划通知(fail-closed, 退出码 3)")
+        return 3
+
     buy_date = plan[0]["buy_date"] if plan else (_next_trading_day(trade_dates, T) if trade_dates else "")
     # 2026-09-24 空计划日误判根因修复: 产物写交易日历元信息(today/is_trading_day/next_trading_day)。
     # 空计划文档(empty:true, 无 plan)此前前端只能靠内容反推交易日序列, 该日被吞; 现显式写元信息,
@@ -1530,9 +1586,9 @@ def main():
                 _kind = "ts 漂移" if _skip_reason in ("repair_ts_past", "drift_ts_replace") else "etf_code 漂移"
                 log(f"auto_trade_steps {_repair_tag}: 执行日 date={buy_date} 旧行 {_kind} 与本次重算 "
                     f"top1 {sorted(_new_codes)} 漂移, 删旧行 {_removed} 行重写")
-            for p in plan:
-                # 卖出日 = 信号日后第 10 交易日(A 模式 hold_days=10, 与回测 sell_date 口径一致)
-                sell_date = _nth_trading_day_after(trade_dates, str(p["signal_date"]), 10) if trade_dates else ""
+            for p, sell_date in zip(plan, sell_dates):
+                # 卖出日 = 信号日后第 10 交易日(A 模式 hold_days=10, 与回测 sell_date 口径一致);
+                # 上方 fail-fast 已保证非空, 到这里必有值(不再有 sell_date="" 照写行为链的路径)
                 for st in _build_steps_for_plan(p, now, sell_date):
                     steps_doc["steps"].append(st)
                 steps_changed = True
