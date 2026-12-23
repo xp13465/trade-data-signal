@@ -35,7 +35,8 @@ grep `len(dates) - ` / `dates.index(` / `dates[-1]` 全仓(scripts/, app/, 去�
 - **缺口(#418 审查 F1)**: `bars_datalen_for` 已锚动作日, 但补跑过去日期(`--date=过去日`, 如今天 12-23 补跑 12-18 的 settle)时 anchor=args.date=过去日 → datalen=60;而真实 HTTP 拉取发生在今天, 60 根只覆盖最近 ~1.25 个交易日 → 回看不到 bar_date → bar 拉不到, 降级 etf_daily 开盘价兜底(显式 price_kind=open 不冒充 bar, 无串价, 但成交依据退化)。
 - **依据**: `scripts/sim_fill_engine.py:213-214`(新浪 URL 只收 datalen、无 date 参数)+ `:224-232`(date 是本地过滤)⇒ datalen 必须覆盖 [bar_date, **真实拉取日**], anchor 语义=拉取日而非业务动作日。
 - **修法**: `scripts/sim_trade_trigger.py` `assemble_bars` 计算 `anchor = max(action_date, _now_compact())`;`_now_compact()` 独立成函数便于测试冻结运行日(L51)。当日正常链路 anchor=今天不变(仍 60), 只有补跑过去日才扩窗。
-- **复现/复验(零外网打桩, 模拟「接口返回最近 N 根」真实语义)**: 补跑 12-18(今天 12-23)→ 修前 datalen=60 / bars=0 根;修后 datalen=240 / bars=48 根。
+- **复现/复验(零外网打桩, 模拟「接口返回最近 N 根」真实语义)**: 补跑 12-18(今天 12-23)→ 修前 datalen=60 / bars=0 根;修后 datalen=240 / bars=48 根。注: 打桩场景 48 根为名义值, 真实该 ETF(159103)当日实得 42 根(缺 bar), 关键 09:50 bar 在位。
+- **补跑深度上限**: 39 交易日 cap(48×39=1872)对应可补跑深度约 38~39 个交易日; 超出 cap 截断 → 目标动作 bar 落到拉取窗口外 → 显式 `price_kind=open` 兜底(不冒充 bar 价, 次日 settle 自愈)。
 - **回归用例**: `scripts/tests/test_sim_exec_fidelity_20261205.py::test_assemble_bars_backfill_anchor_covers_real_fetch_day`(冻结 now=20261223, 日期全显式;判别力实测:旧 anchor 语义下必红 144≠60);同文件 `test_assemble_bars_datalen_passed_to_http` 补冻结运行日, 去隐式依赖真实今天。
 
 ## 关联
