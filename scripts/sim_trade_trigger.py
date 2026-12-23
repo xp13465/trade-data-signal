@@ -43,6 +43,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import sqlite3
@@ -680,17 +681,24 @@ def resolve_mode(args) -> str:
 
 # 单根 5 分钟 bar 数/交易日(A 股全天 48 根); datalen 默认 60 只覆盖约 1.25 个交易日
 BARS_PER_DAY = 48
-# datalen 回看上限(45 个交易日 ≈ 2 个月; 防误传极端值拉爆 HTTP 源)
-BARS_DATALEN_CAP = BARS_PER_DAY * 45
+# datalen 回看上限(39 个交易日 ≈ 2 个月; 必须保持 < 新浪接口 datalen>~1960 返 null 的
+# 阈值——云上 2026-12-23 实测, 见 G1; 旧值 2160 跨过阈值 ⇒ 拉取恒失败)
+BARS_DATALEN_CAP = BARS_PER_DAY * 39
 
 
-def bars_datalen_for(trade_dates_path: str | Path | None, bar_date: str) -> int:
-    """按交易日距离算 HTTP bar 拉取窗口(2026-12-05 返修 F4)。
+def bars_datalen_for(trade_dates_path: str | Path | None, bar_date: str,
+                      anchor_date: str | None = None) -> int:
+    """按交易日距离算 HTTP bar 拉取窗口(2026-12-05 返修 F4; 2026-12-23 G1 锚定动作日)。
 
-    默认 60 只够「当日」buy_fill/sell_order; settle 漏跑补写 bar 重放隔 >=2 个交易日时
-    拉不到旧 bar → 退化 etf_daily open 兜底。本函数按 bar_date 距最新已知交易日的
-    天数扩窗: span<=1(当日/次日)保持默认 60, 更远按 48*(span+1) 扩, 上限 45 个交易日。
-    交易日表缺失/bar_date 不在表内 → 保守默认 60(不扩窗不报错, 由 fetch_errors 兜底)。
+    datalen 表达「bar_date 到动作日(anchor=拉取时点, 生产=--date)之间的 bar 数」,
+    与交易日历总长脱钩: 日历补远期年份(如 2027 全年)后, 旧「日历末尾−bar_date」口径
+    会让任何 bar 的 datalen 恒为 cap 2160, 而新浪 5 分钟线接口 datalen>~1960 返 null
+    → RuntimeError 载荷异常(2026-12-23 159059 实测撞, 12-24 起 buy_fill 必 fill_failed)。
+    span = [bar_date, anchor] 内交易日数(含两端): span<=1(当日)保持默认 60,
+    更远按 48*(span+1) 扩, 上限 BARS_DATALEN_CAP。anchor 缺省=今天; anchor 为非
+    交易日(周末补跑)归到 <=anchor 的最后交易日; anchor 早于 bar_date → 保守 60。
+    交易日表缺失/bar_date 不在表内 → 保守默认 60(不扩窗不报错, 由 fetch_errors 兜底;
+    窗口够不到 bar_date 时 fetch 侧按 date 过滤为空列表, 同样走兜底, 不会串价)。
     """
     try:
         dates = load_trade_dates(trade_dates_path) if trade_dates_path else []
@@ -698,7 +706,8 @@ def bars_datalen_for(trade_dates_path: str | Path | None, bar_date: str) -> int:
         return 60
     if not dates or bar_date not in dates:
         return 60
-    span = len(dates) - dates.index(bar_date)   # bar_date 起(含)到最新已知交易日
+    anchor = str(anchor_date or "").strip() or datetime.now().strftime("%Y%m%d")
+    span = bisect.bisect_right(dates, anchor) - dates.index(bar_date)  # [bar_date, anchor] 内交易日数
     if span <= 1:
         return 60
     return min(BARS_PER_DAY * (span + 1), BARS_DATALEN_CAP)
@@ -708,13 +717,15 @@ def assemble_bars(args, codes: list[str], bar_date: str) -> tuple[dict, dict]:
     """bar 装配: --bars-json 注入优先, 否则新浪 5 分钟线 HTTP(生产)。
 
     返回 (bars, fetch_errors); fetch_errors 只描述 HTTP 失败(注入/无 codes 不算错)。
-    拉取窗口按 bar_date 的回看距离自适应(见 bars_datalen_for, F4)。
+    拉取窗口按 bar_date 距动作日(--date, 即拉取时点)的回看距离自适应
+    (见 bars_datalen_for, F4+G1; 与交易日历总长脱钩)。
     """
     errors: dict[str, str] = {}
     bars = engine.bars_for_codes(codes, bars_json_path=getattr(args, "bars_json", None),
                                   fetch_http=True, date=bar_date, fetch_errors=errors,
                                   datalen=bars_datalen_for(
-                                      getattr(args, "trade_dates", None), bar_date))
+                                      getattr(args, "trade_dates", None), bar_date,
+                                      anchor_date=getattr(args, "date", None)))
     return bars, errors
 
 
