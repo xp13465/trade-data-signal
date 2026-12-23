@@ -12,7 +12,7 @@
 - `scripts/sim_trade_trigger.py`:
   - `BARS_DATALEN_CAP = BARS_PER_DAY * 39`(1872;注释写死「必须保持 < 新浪 datalen>~1960 返 null 阈值」,旧值 2160 跨阈值=恒失败)。
   - `bars_datalen_for(trade_dates_path, bar_date, anchor_date=None)`:span=`bisect.bisect_right(dates, anchor) - dates.index(bar_date)` = [bar_date, anchor] 内交易日数(含两端);anchor 缺省=今天;anchor 非交易日归 <=anchor 最后交易日;anchor 早于 bar_date/表缺/bar_date 不在表 → 保守 60。
-  - `assemble_bars` 透传 `anchor_date=getattr(args, "date", None)`(buy_fill/sell_order/settle 三调用点的 `--date` 即动作日);docstring 同步。
+  - `assemble_bars` 透传 `anchor_date=getattr(args, "date", None)`(buy_fill/sell_order/settle 三调用点的 `--date` 即动作日);docstring 同步。(⚠️ 同日 #419 起改为 `anchor=max(--date, 今天)`,见下方补修段)
 - 窗口够不到 bar_date 时无串价风险:fetch 侧按 `date=` 过滤,窗口外结果为空列表 → fetch_errors/etf_daily 兜底(sim_fill_engine 既有行为,未改)。
 
 ## 复现段(证据用例, scripts/tests/test_sim_exec_fidelity_20261205.py)
@@ -29,6 +29,14 @@ grep `len(dates) - ` / `dates.index(` / `dates[-1]` 全仓(scripts/, app/, 去�
 - `gen_daily_brief.py:280` / `fx_cnh_activate.py:92` — 自身数据序列,不受影响。
 - 其余 `dates[-1]` 命中(check_fx_activation/check_r2_consistency/check_sim_trade_retention 等)均为自身数据序列末条,非交易日历。
 - `bars_datalen_for` 调用点: 仅 `assemble_bars`(:716);`datalen` 其他使用仅在 sim_fill_engine(fetch 抛错兜底,未改)。
+
+## 补修 #419(同日, 2026-12-23): anchor 改取 max(--date, 今天)
+
+- **缺口(#418 审查 F1)**: `bars_datalen_for` 已锚动作日, 但补跑过去日期(`--date=过去日`, 如今天 12-23 补跑 12-18 的 settle)时 anchor=args.date=过去日 → datalen=60;而真实 HTTP 拉取发生在今天, 60 根只覆盖最近 ~1.25 个交易日 → 回看不到 bar_date → bar 拉不到, 降级 etf_daily 开盘价兜底(显式 price_kind=open 不冒充 bar, 无串价, 但成交依据退化)。
+- **依据**: `scripts/sim_fill_engine.py:213-214`(新浪 URL 只收 datalen、无 date 参数)+ `:224-232`(date 是本地过滤)⇒ datalen 必须覆盖 [bar_date, **真实拉取日**], anchor 语义=拉取日而非业务动作日。
+- **修法**: `scripts/sim_trade_trigger.py` `assemble_bars` 计算 `anchor = max(action_date, _now_compact())`;`_now_compact()` 独立成函数便于测试冻结运行日(L51)。当日正常链路 anchor=今天不变(仍 60), 只有补跑过去日才扩窗。
+- **复现/复验(零外网打桩, 模拟「接口返回最近 N 根」真实语义)**: 补跑 12-18(今天 12-23)→ 修前 datalen=60 / bars=0 根;修后 datalen=240 / bars=48 根。
+- **回归用例**: `scripts/tests/test_sim_exec_fidelity_20261205.py::test_assemble_bars_backfill_anchor_covers_real_fetch_day`(冻结 now=20261223, 日期全显式;判别力实测:旧 anchor 语义下必红 144≠60);同文件 `test_assemble_bars_datalen_passed_to_http` 补冻结运行日, 去隐式依赖真实今天。
 
 ## 关联
 - 分支 `feat/sim-bars-datalen-fix-20261223`(base 6b6303f37)。

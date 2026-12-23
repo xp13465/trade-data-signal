@@ -686,17 +686,26 @@ BARS_PER_DAY = 48
 BARS_DATALEN_CAP = BARS_PER_DAY * 39
 
 
+def _now_compact() -> str:
+    """运行机当前日期 YYYYMMDD(独立成函数便于测试冻结运行日, L51 防时敏)。"""
+    return datetime.now().strftime("%Y%m%d")
+
+
 def bars_datalen_for(trade_dates_path: str | Path | None, bar_date: str,
                       anchor_date: str | None = None) -> int:
     """按交易日距离算 HTTP bar 拉取窗口(2026-12-05 返修 F4; 2026-12-23 G1 锚定动作日)。
 
-    datalen 表达「bar_date 到动作日(anchor=拉取时点, 生产=--date)之间的 bar 数」,
+    datalen 表达「bar_date 到 anchor(真实拉取日)之间的 bar 数」,
     与交易日历总长脱钩: 日历补远期年份(如 2027 全年)后, 旧「日历末尾−bar_date」口径
     会让任何 bar 的 datalen 恒为 cap 2160, 而新浪 5 分钟线接口 datalen>~1960 返 null
     → RuntimeError 载荷异常(2026-12-23 159059 实测撞, 12-24 起 buy_fill 必 fill_failed)。
     span = [bar_date, anchor] 内交易日数(含两端): span<=1(当日)保持默认 60,
     更远按 48*(span+1) 扩, 上限 BARS_DATALEN_CAP。anchor 缺省=今天; anchor 为非
     交易日(周末补跑)归到 <=anchor 的最后交易日; anchor 早于 bar_date → 保守 60。
+    ⚠️ anchor 语义是「真实 HTTP 拉取发生的日子」而非「业务动作日」: 补跑过去日期
+    (--date=过去日)时拉取仍在今天发生, 窗口必须覆盖 [bar_date, 今天], 否则 datalen
+    只覆盖最近 ~1.25 个交易日、回看不到 bar_date → bar 拉不到(降级 etf_daily 开盘价)。
+    生产调用方(assemble_bars)负责传 anchor = max(--date, 今天), 见 #419。
     交易日表缺失/bar_date 不在表内 → 保守默认 60(不扩窗不报错, 由 fetch_errors 兜底;
     窗口够不到 bar_date 时 fetch 侧按 date 过滤为空列表, 同样走兜底, 不会串价)。
     """
@@ -706,7 +715,7 @@ def bars_datalen_for(trade_dates_path: str | Path | None, bar_date: str,
         return 60
     if not dates or bar_date not in dates:
         return 60
-    anchor = str(anchor_date or "").strip() or datetime.now().strftime("%Y%m%d")
+    anchor = str(anchor_date or "").strip() or _now_compact()
     span = bisect.bisect_right(dates, anchor) - dates.index(bar_date)  # [bar_date, anchor] 内交易日数
     if span <= 1:
         return 60
@@ -717,15 +726,22 @@ def assemble_bars(args, codes: list[str], bar_date: str) -> tuple[dict, dict]:
     """bar 装配: --bars-json 注入优先, 否则新浪 5 分钟线 HTTP(生产)。
 
     返回 (bars, fetch_errors); fetch_errors 只描述 HTTP 失败(注入/无 codes 不算错)。
-    拉取窗口按 bar_date 距动作日(--date, 即拉取时点)的回看距离自适应
+    拉取窗口按 bar_date 距 **真实拉取日** 的回看距离自适应
     (见 bars_datalen_for, F4+G1; 与交易日历总长脱钩)。
+
+    anchor = max(--date, 今天): 正常当日 buy_fill/sell_order(--date=今天)取 60;
+    补跑过去日期(--date=过去日)时真实 HTTP 拉取发生在今天, 必须扩窗覆盖
+    [bar_date, 今天] —— 否则回看不到 bar_date, bar 拉不到只能降级开盘价兜底(#419)。
     """
+    today = _now_compact()
+    action_date = str(getattr(args, "date", None) or "").strip()
+    anchor = max(action_date, today) if action_date else today
     errors: dict[str, str] = {}
     bars = engine.bars_for_codes(codes, bars_json_path=getattr(args, "bars_json", None),
                                   fetch_http=True, date=bar_date, fetch_errors=errors,
                                   datalen=bars_datalen_for(
                                       getattr(args, "trade_dates", None), bar_date,
-                                      anchor_date=getattr(args, "date", None)))
+                                      anchor_date=anchor))
     return bars, errors
 
 

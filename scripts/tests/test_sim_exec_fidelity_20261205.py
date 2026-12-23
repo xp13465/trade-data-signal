@@ -734,9 +734,10 @@ def test_feasibility_close_settle_recheck_uses_etf_daily_close(tmp_path):
 
 
 # ---------------------------------------------------------------- ⑧ datalen 回看窗口(F4)
-def test_bars_datalen_for_scales_with_lookback(tmp_path):
+def test_bars_datalen_for_scales_with_lookback(tmp_path, monkeypatch):
     """F4: 拉取窗口按交易日距离自适应——当日(span<=1)保持默认 60;
     隔 N 个交易日按 48×(N+1) 扩; 未知日期/文件缺失保守 60 不报错。"""
+    monkeypatch.setattr(trig, "_now_compact", lambda: "20261219")  # 冻结运行日, L51 防时敏
     dates_path = tmp_path / "trade_dates.txt"
     dates_path.write_text("\n".join(DATES) + "\n", encoding="utf-8")
     assert trig.bars_datalen_for(str(dates_path), "20261219") == 60      # 最新已知交易日
@@ -783,6 +784,7 @@ def test_assemble_bars_datalen_passed_to_http(tmp_path, monkeypatch):
         captured[code] = datalen
         return []
     monkeypatch.setattr(engine, "fetch_5min_bars_http", stub)
+    monkeypatch.setattr(trig, "_now_compact", lambda: "20261219")  # 冻结运行日, L51 防时敏
     data = tmp_path / "data"
     data.mkdir(parents=True)
     (data / "trade_dates.txt").write_text("\n".join(DATES) + "\n", encoding="utf-8")
@@ -790,6 +792,42 @@ def test_assemble_bars_datalen_passed_to_http(tmp_path, monkeypatch):
     bars, errors = trig.assemble_bars(args, [CODE], "20261202")   # 距动作日 17 个交易日
     assert captured.get(CODE) == 48 * 19, captured
     assert bars.get(CODE) == [] and not errors, (bars, errors)
+
+
+def test_assemble_bars_backfill_anchor_covers_real_fetch_day(tmp_path, monkeypatch):
+    """#419: 补跑过去日期(--date=过去日)时 anchor 必须覆盖 **真实拉取日**(今天),
+    否则 datalen 只覆盖最近 ~1.25 个交易日,回看不到 bar_date → bar 拉不到只能降级
+    etf_daily 开盘价兜底(2026-12-23 补跑 12-18 settle 即此)。
+
+    判别力(修前必红): 旧实现 anchor=--date=20261218 → span=1 → 60(拉不到 12-18 bar);
+    修后 anchor=max(--date, 今天=20261223) → datalen 覆盖 [bar_date, 20261223]。
+    运行日冻结为固定值,日期全显式注入,不依赖真实今天(L51)。
+    """
+    captured = {}
+
+    def stub(code, datalen=60, date=None):
+        captured[code] = datalen
+        return []
+    monkeypatch.setattr(engine, "fetch_5min_bars_http", stub)
+    monkeypatch.setattr(trig, "_now_compact", lambda: "20261223")
+    data = tmp_path / "data"
+    data.mkdir(parents=True)
+    (data / "trade_dates.txt").write_text("\n".join(DATES) + "\n", encoding="utf-8")
+    cal = str(data / "trade_dates.txt")
+
+    # ① 今天(20261223)补跑 12-18 settle: anchor 覆盖到今天 → [12-18, 12-19(日历末)]
+    args = Namespace(bars_json=None, trade_dates=cal, date="20261218")
+    trig.assemble_bars(args, [CODE], "20261218")
+    assert captured.get(CODE) == 48 * 3, captured   # 修前 = 60(span 只到 --date)
+
+    # ② 更远的 settle 重放(exec_date=12-16, --date=12-18): anchor 仍取今天 → span 更大
+    trig.assemble_bars(args, [CODE], "20261216")
+    assert captured.get(CODE) == 48 * 5, captured   # 修前 = 48*3(仍回看不到 12-16)
+
+    # ③ 正常当日 buy_fill/sell_order(--date=今天)行为不变 → 60
+    args_today = Namespace(bars_json=None, trade_dates=cal, date="20261223")
+    trig.assemble_bars(args_today, [CODE], "20261223")
+    assert captured.get(CODE) == 60, captured
 
 
 # ------------------------------------------- P0(2026-12-05) HTTP date 过滤格式兼容
