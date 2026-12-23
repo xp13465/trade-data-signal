@@ -58,7 +58,8 @@ def calc_pct(unit_nav, prev_nav):
 def prev_trading_date(date) -> "str | None":
     """目标日(date)的**前一交易日** `YYYYMMDD`;日历不可用/日期非法 ⇒ None(保守不派生)。
 
-    · 判据 = `app/calendar.py` 的交易日历(`data/trade_dates.txt` 覆盖 1990-2026),
+    · 判据 = `app/calendar.py` 的交易日历(`data/trade_dates.txt` 覆盖 1990 起, 每年随
+      官方节假日安排补一年),
       **绝不用自然日差 1**(周末/节假日跨天但交易日相邻是正确日涨幅)。
     · 日历为空(既无缓存文件、akshare 也不可用)⇒ 返回 None 而不是退化成周末启发式:
       宁可留 NULL(与修前行为一致),也不拿自然日把跨日累计涨幅写进「日增长率」。

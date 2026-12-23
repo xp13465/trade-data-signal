@@ -2240,6 +2240,55 @@ def check_mustreach_db(repo: Path, today: datetime) -> list[Finding]:
         conn.close()
 
 
+# ── checker 19: 交易日历前瞻余量守卫(2026-12-23 交易日历断档根治配套) ──
+
+TRADE_CAL_HORIZON_WARN = 30    # 未来交易日余量 < 30 → warn(提前 ~6 周预警, 留补历时间)
+TRADE_CAL_HORIZON_SEVERE = 10  # < 10 → severe(D+10 外推兜底: sim_trade_trigger/
+                               # nextday_plan_generator 都要往前推 10 个交易日)
+
+
+def check_trade_calendar_horizon(repo: Path, today: datetime) -> list[Finding]:
+    """checker 19: 交易日历「未来可外推天数」余量守卫(2026-12-22 22:45 事故根治配套)。
+
+    病灶: data/trade_dates.txt 未来段断档没有任何告警面 —— 2026-12-22 sim-trade
+    signal 阶段因「日历只到 20261231, 无法算 D+10」exit=1 才被发现; 若无本守卫,
+    2027 年底将以同样方式再断档一次。日历「历史段」有 staleness 消费方兜底,
+    「未来段」此前零消费方。
+
+    判定: n = 日历中 > today 的交易日个数。
+      n < 30 → warn(补历窗口预警); n < 10 → severe(D+10 外推即将/已经不可算)。
+    key 分层(warn/severe 各一键): 升级 severe 当日不被早前 warn 的同日 dedup 吞掉。
+    日历整体缺失 → 不判(既有兜底覆盖, 不叠加误报); 非交易日照判(跨年断档与
+    是否交易日无关, 长假前正是余量最紧的时点)。
+    """
+    ds = _load_trade_dates(repo)
+    if not ds:
+        return []
+    t = today.strftime("%Y%m%d")
+    n = sum(1 for d in ds if d > t)
+    if n >= TRADE_CAL_HORIZON_WARN:
+        return []
+    last = max(ds)
+    if n < TRADE_CAL_HORIZON_SEVERE:
+        return [Finding(
+            "data_gap:trade_cal_horizon_severe", "severe",
+            f"交易日历仅剩 {n} 个未来交易日(D+10 外推不可算)",
+            f"检查时点 {today.strftime('%Y-%m-%d %H:%M')}, 日历最晚日期 {last}, 未来交易日仅 {n} 个"
+            f"(severe 阈值 {TRADE_CAL_HORIZON_SEVERE})。sim_trade_trigger / "
+            "nextday_plan_generator 的 D+10 卖出日外推将失败(exit=1, 2026-12-22 22:45 "
+            "同型事故), 2027-01-01 起 is_trading_day 对全部日期返回 False, 采集闸门也会停摆。"
+            "<br>处置: 跑 scripts/extend_trade_calendar.py(按国办节假日安排补未来年份) 或"
+            "确认 app/calendar.refresh_trade_dates 源已收录新年份。")]
+    return [Finding(
+        "data_gap:trade_cal_horizon", "warn",
+        f"交易日历未来余量不足: 仅剩 {n} 个交易日",
+        f"检查时点 {today.strftime('%Y-%m-%d %H:%M')}, 日历最晚日期 {last}, 未来交易日仅 {n} 个"
+        f"(warn 阈值 {TRADE_CAL_HORIZON_WARN}, severe 阈值 {TRADE_CAL_HORIZON_SEVERE})。"
+        "建议在剩余天数跌破 10 前补历: scripts/extend_trade_calendar.py(按国办节假日安排)。"
+        "<br>背景: 2026-12-22 22:45 sim-trade signal 曾因日历断档 exit=1"
+        "(docs/ops/trade-calendar-fix-20261223.md)。")]
+
+
 # ── 出口: dedup + ack + notify(复用 notify.py 既有通道) ──
 
 def _load_json(p: Path, default):
@@ -2430,6 +2479,7 @@ def run(repo: Path, dry_run: bool) -> int:
     findings += check_mustreach_deliveries(repo, today)
     findings += check_mustreach_files(repo, today)
     findings += check_mustreach_db(repo, today)
+    findings += check_trade_calendar_horizon(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "

@@ -42,6 +42,14 @@ def refresh_trade_dates() -> set[str]:
     安全刷新：先拉新数据，成功才原子覆盖旧缓存；拉取失败则保留旧缓存，
     仅清 lru_cache 重读盘。避免网络抖动丢缓存致跨年 / 跨月判断失灵
     （scheduler 每日依赖此函数，旧缓存宁可过时不可缺失）。
+
+    并集合并而非整文件覆盖(2026-12-23 交易日历断档根治, docs/ops/
+    trade-calendar-fix-20261223.md)：新浪源对**已发布年份**权威，但对下一
+    年份收录滞后(2026-12-23 实测源最晚 20261231, 而 2027 官方安排 2026-11-05
+    已发布)。若直接用源返回整文件覆盖，会把 scripts/extend_trade_calendar.py
+    按官方节假日安排补入的未来年份洗掉 → sim_trade_trigger 的 D+10 外推
+    再断档。故取「源返回 ∪ 既有缓存」：源补到的自然并入, 已补的未来日期保留
+    (交易日历是追加型事实, 历史日期源不会回撤, 并集无引入错误日期的风险)。
     """
     if ak is None:
         # 无 akshare：仅清 lru_cache 重读盘（不删盘文件）
@@ -54,6 +62,12 @@ def refresh_trade_dates() -> set[str]:
         # 拉取失败：保留旧缓存文件，仅清 lru_cache 重读
         _load_trade_dates.cache_clear()
         return _load_trade_dates()
+    if _CACHE_PATH.exists():  # 并集合并：已补的未来年份不被源滞后洗掉(见 docstring)
+        try:
+            dates |= {line.strip() for line in
+                     _CACHE_PATH.read_text(encoding="utf-8").splitlines() if line.strip()}
+        except OSError:  # 缓存读失败按无缓存处理, 退回覆盖语义
+            pass
     _CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     # 原子写：先写临时文件再 rename，避免半写文件污染缓存
     tmp = _CACHE_PATH.with_suffix(".txt.tmp")
