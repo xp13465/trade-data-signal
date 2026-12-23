@@ -406,6 +406,11 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
 
     只对 date|etf 组内有 seq1 的组补(说明该日真实生成了计划), 不丢已有 seq1 状态,
     已有 seq 不重复追加(幂等)。返回是否写入了新行。
+
+    P0-3 同类收口(2026-12-23): 算不出 D+10 卖出日的遗留组(交易日历末尾窗口/日历不足)
+    跳过该组并 log, 不写 seq5 sell_date=null —— 下游 nextday_exec 用 `sell_date or date`
+    回退会把 null 误判成当日到期。与主链计划 fail-fast 的区别: 主链不可执行=整轮非零退出,
+    历史迁移只放弃补该组, 不阻断整轮。
     """
     if not isinstance(steps, list) or not steps:
         return False
@@ -436,6 +441,11 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
         sell_date = ""
         if trade_dates:
             sell_date = _nth_trading_day_after(trade_dates, str(s1.get("date") or ""), 9)
+        # 算不出卖出日 → 跳过该组(不写 seq5 null, 见函数 docstring P0-3 收口), 历史组不阻断整轮
+        if not sell_date:
+            log(f"auto_trade_steps 迁移跳过 {s1['etf_code']} {s1.get('etf_name') or ''} "
+                f"date={s1['date']}: 交易日历算不出 D+10 卖出日(sell_date 空), 不写 seq5 null")
+            continue
         p = {
             "buy_date": s1["date"],
             "etf_code": s1["etf_code"],

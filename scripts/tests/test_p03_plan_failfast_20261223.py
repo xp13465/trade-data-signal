@@ -11,6 +11,8 @@ SystemExit 且无业务告警。
      「明日买入计划」通知未发、nextday_plan.json 不被覆盖;
   ② 正常 2027 日历: rc=0、plan/steps 完整且 seq5 sell_date 非空(== 20270106);
   ③ 空计划日(20261231 无信号): rc=0 不误伤(空计划文档 + 空计划通知), 无 steps 写入。
+  ④ 迁移遗留不完整组 + 截断日历: 算不出卖出日的组整组跳过不写 null, 其余组正常补齐
+     (审查 PASS 后同类收口; 下游 nextday_exec 用 `sell_date or date` 回退会把 null 误判到期)。
 
 零时敏(L51): --date 显式注入 + 日历文件显式注入(REPO/ROOT/GIT_REPO 全部 monkeypatch 到 tmp);
   notify / R2 / 计划构建 / 回填全部打桩, 零真实外发、零真实 DB 读。
@@ -132,6 +134,35 @@ def test_plan_sell_dates_helper_truncated_and_full():
     assert m._plan_sell_dates([T_SIGNAL] + after[:9], _plan_fixture()) == [""]
     # 输入域: plan 条目缺 signal_date(防御) → 算不出, 不得静默当成可算
     assert m._plan_sell_dates(FULL_2027, [{"etf_code": "X"}]) == [""]
+
+
+def test_migration_skips_group_when_sell_date_uncomputable(monkeypatch):
+    """迁移(遗留不完整组): 日历末尾窗口算不出卖出日 → 跳过该组不写 null; 其余组正常补齐。
+
+    判别力: 若改回「写 seq5 sell_date=null」, A 组行数断言与 null 断言都会红。
+    """
+    logs = []
+    monkeypatch.setattr(m, "log", lambda msg: logs.append(str(msg)))
+    steps = [
+        # A 组: buy_date=20261231 在日历末尾, 第 9 个交易日不存在 → 算不出 → 应整组跳过
+        {"date": "20261231", "seq": 1, "etf_code": "AAA", "etf_name": "末组", "order_price": 1.0,
+         "amount": 10000, "signal": "buy", "track_score": 80.0},
+        # B 组: buy_date=20261214, 第 9 个交易日 = 20261225 → 正常补齐 seq2/3/5
+        {"date": "20261214", "seq": 1, "etf_code": "BBB", "etf_name": "前组", "order_price": 2.0,
+         "amount": 10000, "signal": "buy", "track_score": 70.0},
+    ]
+    changed = m._backfill_missing_seqs(steps, TRUNCATED_2026, "2026-12-23 22:30:00")
+
+    assert changed is True
+    aaa = [s for s in steps if s.get("etf_code") == "AAA"]
+    assert len(aaa) == 1, "A 组算不出卖出日必须整组跳过, 不得补任何行"
+    assert not any(s.get("sell_date", "absent") is None for s in steps), "任何行都不得出现 null sell_date"
+    seq5 = [s for s in steps if s.get("seq") == 5]
+    assert seq5 and all(str(s.get("sell_date") or "") for s in seq5)
+    bbb = [s for s in steps if s.get("etf_code") == "BBB"]
+    assert sorted(s["seq"] for s in bbb) == [1, 2, 3, 5]
+    assert [s["sell_date"] for s in bbb if s["seq"] == 5] == ["20261225"]
+    assert any("迁移跳过 AAA" in x for x in logs)
 
 
 def test_truncated_calendar_fail_fast_no_plan_no_notify(monkeypatch, tmp_path):
