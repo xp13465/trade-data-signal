@@ -9,6 +9,8 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS = Path(__file__).resolve().parents[1]
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
@@ -171,3 +173,116 @@ def test_schedule_monitor_invokes_strict():
     tail = src[idx: idx + 400]
     assert "--strict" in tail, f"schedule_monitor 调用缺 --strict: {tail!r}"
     assert "--notify" in tail
+
+
+# ── P0-2(2026-12-23): signal/buy_fill 缺日 critical 直发, sell_order/settle 保持 warning ──
+D_1222 = "20261222"
+NOW_1222_2305 = "2026-12-22T23:05:00+08:00"   # signal(22:45+15=23:00) 已到点
+NOW_1222_1006 = "2026-12-22T10:06:00+08:00"   # buy_fill(09:50+15=10:05) 已到点
+
+STUB_CRITICAL_SENT = (
+    "[notify][tier=critical] 路由完成：{'tier': 'critical', 'email': True, "
+    "'telegram': False, 'feishu': True}\n")
+
+
+def _stub(tmp_path: Path) -> tuple[Path, Path]:
+    """记录每次 notify 调用的 argv; 输出 critical 成功行(notify_sent=True, 不进 defer)。"""
+    stub = tmp_path / "stub_notify.py"
+    log = tmp_path / "notify_calls.txt"
+    stub.write_text(
+        "import sys\n"
+        f"open({str(log)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"sys.stderr.write({STUB_CRITICAL_SENT!r})\n",
+        encoding="utf-8")
+    return stub, log
+
+
+def _calls(log: Path) -> list[list[str]]:
+    return [ln.split(" ") for ln in log.read_text(encoding="utf-8").strip().splitlines()]
+
+
+def _flag(call: list[str], name: str) -> str | None:
+    return call[call.index(name) + 1] if name in call else None
+
+
+def test_missing_signal_2305_is_critical_direct(tmp_path):
+    """① 缺 signal(--now 23:05) → --tier critical + --severe, 走直发不走 warning buffer。"""
+    runs = _full([D_1222])
+    runs.remove(("signal", D_1222))
+    d = _db(tmp_path, runs)
+    cal = _calendar(tmp_path, dates=(D_1222,))
+    stub, log = _stub(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D_1222, "--now", NOW_1222_2305,
+              "--notify", "--notify-script", str(stub))
+    assert rc == 1
+    calls = _calls(log)
+    assert len(calls) == 1, calls
+    assert _flag(calls[0], "--tier") == "critical", calls[0]
+    assert "--severe" in calls[0], calls[0]
+    assert "sim_missing_signal_20261222" in calls[0]
+
+
+def test_missing_buy_fill_1006_is_critical_direct(tmp_path):
+    """② 缺 buy_fill(--now 10:06) → critical 直发。"""
+    runs = _full([D_1222])
+    runs.remove(("buy_fill", D_1222))
+    d = _db(tmp_path, runs)
+    cal = _calendar(tmp_path, dates=(D_1222,))
+    stub, log = _stub(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D_1222, "--now", NOW_1222_1006,
+              "--notify", "--notify-script", str(stub))
+    assert rc == 1
+    calls = _calls(log)
+    assert len(calls) == 1, calls
+    assert _flag(calls[0], "--tier") == "critical", calls[0]
+    assert "--severe" in calls[0], calls[0]
+    assert "sim_missing_buy_fill_20261222" in calls[0]
+
+
+def test_missing_sell_order_settle_stay_warning(tmp_path):
+    """③ 缺 sell_order/settle → 仍 --tier warning(无 --severe), 不扩大告警面。"""
+    runs = _full([D_1222])
+    runs.remove(("sell_order", D_1222))
+    runs.remove(("settle", D_1222))
+    d = _db(tmp_path, runs)
+    cal = _calendar(tmp_path, dates=(D_1222,))
+    stub, log = _stub(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D_1222, "--now", NOW_1222_2305,
+              "--notify", "--notify-script", str(stub))
+    assert rc == 1
+    calls = _calls(log)
+    assert len(calls) == 2, calls
+    for call in calls:
+        assert _flag(call, "--tier") == "warning", call
+        assert "--severe" not in call, call
+    keys = " ".join(" ".join(c) for c in calls)
+    assert "sim_missing_sell_order_20261222" in keys
+    assert "sim_missing_settle_20261222" in keys
+
+
+def test_critical_tier_not_absorbed_by_digest_gate():
+    """时点校验(结构守卫): notify.py 摘要吸收闸门要求 `not severe` ⇒ 23:00 触发的
+    critical 直发在结构上不可能被 23:25 摘要队列吞掉(不是在时序上赌先后)。"""
+    src = (SCRIPTS / "notify.py").read_text(encoding="utf-8")
+    gate = next(ln for ln in src.splitlines()
+                if ln.strip().startswith("if _digest_only and"))
+    assert "not severe" in gate, f"摘要闸门不再排除 severe: {gate!r}"
+
+
+def test_notify_critical_tier_bypasses_defer_warning(monkeypatch):
+    """④ notify.send_tiered(critical) 行为级验证: 走 send(severe=True), 绝不调 defer_warning。
+    dry_run=True 保证零外发/零落盘。"""
+    import notify
+    seen = {}
+
+    def fake_send(subject, body, severe=False, dry_run=False, **kw):
+        seen.update(severe=severe, dry_run=dry_run)
+        return {"email": True, "telegram": False, "feishu": True, "suppressed": False}
+
+    monkeypatch.setattr(notify, "send", fake_send)
+    monkeypatch.setattr(notify, "defer_warning",
+                        lambda *a, **k: pytest.fail("critical 不得入 warning buffer"))
+    res = notify.send_tiered("s", "b", tier="critical", dry_run=True,
+                             ledger_key="sim_missing_signal_20261222", dedup_window=21600)
+    assert seen == {"severe": True, "dry_run": True}, seen
+    assert res["tier"] == "critical"

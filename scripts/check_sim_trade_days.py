@@ -25,10 +25,17 @@
     (自动写账本属批次外, 见 task-impl-sim-batch1 报告)。
 
 【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md)】
-  · 默认 tier = warning(入 schedule_monitor 尾部 `--flush-warnings` 聚合批发);
-  · dedup window = 21600s(6h), dedup key = `sim_missing_{stage}_{date}`(逐项独立去重);
-  · 聚合域 = `plan`(次日计划/模拟交易运行面);
-  · 首报策略 = 入聚合(与 check_preupload_backup.py 同款, 不抢首报必达通道)。
+  · tier 按 stage 分档(2026-12-23 P0-2, RCA=12-22 23:00 实测):
+      - `signal` / `buy_fill` 缺日 → **critical**(`--tier critical` + `--severe`)立即直发。
+        依据: 这两个阶段缺了直接等于「次日没有买入计划 / 成交没落账」, 而 warning 默认并入
+        23:25 日摘要(buffer → `last_sent_day` 每日一次), 12-22 的 signal 缺日正是在时序上
+        错过当日窗口, 直到用户 17:31 人工补跑才恢复(摘要未外发 = 真故障静默 18h+)。
+        critical 在 notify.py 的摘要吸收闸门(L2097 `… and not severe …`)结构性不可达,
+        23:00 触发也会立即送达, 不会被 23:25 队列吞掉。
+      - `sell_order` / `settle` 缺日 → warning(保持原样, 不扩大告警面; 仍入聚合批)。
+  · dedup window = 21600s(6h), dedup key = `sim_missing_{stage}_{date}`(逐项独立去重, 两档同键);
+  · 聚合域 = `plan`(次日计划/模拟交易运行面; critical 直发仍按 severe 落 alert 群);
+  · 首报策略 = signal/buy_fill 首报必达(critical 直发) / sell_order/settle 入聚合(warning)。
   **默认 dry 只打印, `--notify` 才真发**(§18 L48: 真发链路先打桩; 自测用 --notify-script 指桩)。
   落签判据 = `notify_sent.py`(真实路由结果, 不看 rc); 未真发出则下轮重试。
   不发「恢复邮件」(告警消失即自然不再发, 与 check_preupload_backup.py 同口径)。
@@ -38,7 +45,7 @@
 【输出】stdout 判定行 + exit 0=OK/WARN(仅历史欠缺且非 strict) / 1=FAIL / 2=无法判定。
 【用法】
   python3 scripts/check_sim_trade_days.py                      # dry, 最近 5 个交易日
-  python3 scripts/check_sim_trade_days.py --notify             # 真发(入聚合队列)
+  python3 scripts/check_sim_trade_days.py --notify             # 真发(signal/buy_fill 直发, 其余入聚合)
   python3 scripts/check_sim_trade_days.py --date 20261202 --strict
   python3 scripts/check_sim_trade_days.py --days 10 --now 2026-12-03T09:55:00+08:00
 """
@@ -66,6 +73,11 @@ STAGE_ORDER = {s: i for i, s in enumerate(STAGES)}
 GRACE_MINUTES = 15
 DEFAULT_DAYS = 5
 DEFAULT_DEDUP_WINDOW = 21600  # 6h, 防 15min 轮询轰炸(与 check_preupload_backup.py 同款)
+TIER_CRITICAL = "critical"
+TIER_WARNING = "warning"
+# 2026-12-23 P0-2(RCA 12-22): signal/buy_fill 缺日 = 次日没有买入计划 / 成交没落账,
+# 必须 critical 直发; sell_order/settle 保持 warning 入聚合批, 不扩大告警面。
+CRITICAL_STAGES = ("signal", "buy_fill")
 TZ_NAME = "Asia/Shanghai"
 
 
@@ -181,18 +193,31 @@ def evaluate(runs: set[tuple[str, str]], calendar: list[str], now: datetime,
     }
 
 
+def stage_tier(stage: str) -> str:
+    """stage 缺日的告警档位: signal/buy_fill → critical(直发), 其余 → warning(聚合)。"""
+    return TIER_CRITICAL if stage in CRITICAL_STAGES else TIER_WARNING
+
+
 def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
-              dedup_window: int = DEFAULT_DEDUP_WINDOW) -> bool:
-    """真发(--notify); 落签判据 = notify_sent(真实路由结果, 不看 rc)。异常一律 False。"""
+              dedup_window: int = DEFAULT_DEDUP_WINDOW,
+              tier: str = TIER_WARNING) -> bool:
+    """真发(--notify); 落签判据 = notify_sent(真实路由结果, 不看 rc)。异常一律 False。
+
+    tier=critical 时同时给 `--tier critical` + `--severe`: 前者走 notify.py 分级入口
+    (立即 send, 摘要吸收闸门对 severe 结构性豁免), 后者保留 severe 语义标记(飞书 alert
+    群路由/fail-critical 兜底), 双写防单一参数被误改回聚合。
+    """
     try:
         from notify_sent import notify_sent  # noqa: E402
-        proc = subprocess.run(
-            [sys.executable, str(notify_script), subject,
-             detail.replace("\n", "<br>"),
-             "--tier", "warning", "--from-prefix", "[告警·聚合]",
-             "--dedup-key", dedup_key, "--dedup-window", str(dedup_window)],
-            capture_output=True, text=True, timeout=60, check=False,
-        )
+        cmd = [sys.executable, str(notify_script), subject,
+               detail.replace("\n", "<br>"),
+               "--tier", tier,
+               "--dedup-key", dedup_key, "--dedup-window", str(dedup_window)]
+        if tier == TIER_CRITICAL:
+            cmd += ["--severe", "--from-prefix", "[告警]"]
+        else:
+            cmd += ["--from-prefix", "[告警·聚合]"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
         out = (proc.stdout or "") + (proc.stderr or "")
         sent = notify_sent(out)
         if not sent:
@@ -214,7 +239,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=DEFAULT_DAYS, help=f"窗口交易日数(默认 {DEFAULT_DAYS})")
     ap.add_argument("--now", default=None, help="注入当前时间(ISO, 测试冻结时钟用)")
     ap.add_argument("--strict", action="store_true", help="历史欠缺(WARN)也当 FAIL")
-    ap.add_argument("--notify", action="store_true", help="FAIL 时真发(入聚合队列; 默认 dry)")
+    ap.add_argument("--notify", action="store_true",
+                    help="FAIL 时真发(默认 dry): signal/buy_fill 缺失 critical 直发; "
+                         "sell_order/settle 入聚合队列")
     ap.add_argument("--dry-run", action="store_true", help="显式 dry(= 默认, 不真发)")
     ap.add_argument("--notify-script", default=None, help="notify.py 路径(自测打桩用)")
     ap.add_argument("--dedup-window", type=int, default=DEFAULT_DEDUP_WINDOW)
@@ -271,18 +298,22 @@ def main(argv: list[str] | None = None) -> int:
           f" latest={len(result['failures'])} history={len(result['warnings'])}")
     if args.notify and not args.dry_run:
         for item in to_alert:
+            tier = stage_tier(item["stage"])
             subject = f"[告警] 模拟交易缺日: {item['stage']} {item['date']} 未运行"
             detail = (
                 f"业务日 {item['date']} 的 {item['stage']} 阶段(计划时点 "
                 f"{STAGE_INTENDED[item['stage']]})在账本 sim_trade_event 中没有 trigger_run 记录。\n"
                 f"timer Persistent=false, 漏跑不会自动补; 请查 systemctl status "
                 f"trade-sim-trade@{item['stage']}.service 与 data/logs/sim_trade_systemd.log。\n"
-                f"dedup_key={item['key']}"
+                + ("signal/buy_fill 缺日 = 次日无买入计划或成交未落账, 本告警 critical 直发。\n"
+                   if tier == TIER_CRITICAL else "")
+                + f"dedup_key={item['key']}"
             )
-            do_notify(notify_script, subject, detail, item["key"], args.dedup_window)
+            do_notify(notify_script, subject, detail, item["key"], args.dedup_window, tier)
     else:
         for item in to_alert:
-            print(f"WOULD_NOTIFY key={item['key']} (dry: 加 --notify 才真发)")
+            print(f"WOULD_NOTIFY key={item['key']} tier={stage_tier(item['stage'])}"
+                  f" (dry: 加 --notify 才真发)")
     return 1
 
 
