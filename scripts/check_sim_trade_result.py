@@ -42,7 +42,8 @@
     填补「上午漏拍/成交晚到」的窗口。默认 D = 最近的「已过 10:05」交易日;`--date` 显式指定。
   · **边界诚实**: 本检查器只判「计划→定格→成交」这一条买入链的**业务量**, 不判价格是否真实
     可成交(归 L65/execution-semantics-contract)、不判卖链、不自动补跑。计划源自身失败
-    (22:30 nextday_plan 生成失败)由其自身通道告警; 本检查器在两头都读不到时 rc=2。
+    (22:30 nextday_plan 生成失败)由其自身通道告警; 本检查器在「步骤表缺失/为空 且
+    nextday_plan 非当日」时 rc=2(见【输出】), 不把读不到/写坏当空计划。
 
 【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md)】
   · 默认 tier = critical(`notify.py --severe` 直发; 业务结果缺失是用户能直接感知的事故);
@@ -59,6 +60,8 @@
   + `<repo>/data/trade_dates.txt` + `<repo>/static-site/data/auto_trade_steps.json`
   + `<repo>/static-site/data/nextday_plan.json`。
 【输出】stdout 判定行; exit 0=健康/空计划/未到点 / 1=业务异常(已告警) / 2=无法判定。
+  期望源「步骤表缺失或为空 且 nextday_plan 非当日」→ rc=2(不把读不到/写坏当空计划);
+  检查器自身未捕获异常也收成 rc=2(不让 traceback 逃逸成 exit=1 被调度链误判「已告警」)。
 【用法】
   python3 scripts/check_sim_trade_result.py                     # dry, 最近已到点交易日
   python3 scripts/check_sim_trade_result.py --notify            # 真发(critical 直发)
@@ -75,6 +78,7 @@ os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))  # #245 批2 
 import sqlite3
 import subprocess
 import sys
+import traceback
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -397,7 +401,7 @@ def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
         return False
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="仿真链业务结果对账看门狗(期望→定格→成交)")
     repo_default = data_root()
     ap.add_argument("--repo", default=str(repo_default), help="数据仓根(含 data/ 与 static-site/data/)")
@@ -451,13 +455,16 @@ def main(argv: list[str] | None = None) -> int:
 
     steps = steps_expected(steps_path, date, as_of)
     plan_codes, plan_meta = plan_expected(plan_path, date)
-    # 期望源可用性: 步骤表缺失时, 只有「当日的 nextday_plan」(date==前一交易日)才能顶上;
-    # 否则期望为空 ≠ 空计划, 会把「读不到计划」误判健康 ⇒ 一律 rc=2 无法判定(宁可卡住不上报绿)。
+    # 期望源可用性: 步骤表缺失**或为空**时, 只有「当日的 nextday_plan」(date==前一交易日)
+    # 才能顶上; 否则期望为空 ≠ 空计划, 会把「读不到/写坏的计划」误判健康 ⇒ 一律 rc=2
+    # 无法判定(宁可卡住不上报绿)。空计划日的合法形态是 plan 当日且 empty:true / 或 steps
+    # 至少一条 buy, 二者具备其一才允许判 rc=0。
     plan_is_current = (plan_meta.get("available")
                        and plan_meta.get("plan_date") == (prev_trading_day(calendar, date) or ""))
-    if steps is None and not plan_is_current:
-        print(f"SIM_RESULT_UNKNOWN 无法判定: 期望源不可用(steps={steps_path} 缺失/坏, "
-              f"nextday_plan 也不是 {date} 的当日计划)")
+    if not plan_is_current and not steps:
+        step_state = "缺失/坏" if steps is None else "为空"
+        print(f"SIM_RESULT_UNKNOWN 无法判定: 期望源不可用(auto_trade_steps {step_state}"
+              f"(steps={steps_path}), nextday_plan 也不是 {date} 的当日计划)")
         return 2
     if steps is None:
         print(f"[sim-result] auto_trade_steps 缺失/不可读, 用当日 nextday_plan 作期望兜底: "
@@ -506,6 +513,25 @@ def main(argv: list[str] | None = None) -> int:
         for item in result["alerts"]:
             print(f"WOULD_NOTIFY key={item['key']} (dry: 加 --notify 才真发)")
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口兜底: 检查器自身未捕获异常一律收成 rc=2(无法判定)。
+
+    为什么(B6, 2026-12-23 审查):异常若逃逸 → 进程 exit=1,`schedule_monitor.sh` 会把它
+    当成「业务异常(已 critical 直发)」打印,而真正原因(traceback)在 stderr 被截断丢弃 ⇒
+    既误报「已告警」又失去排查线索。rc=2 走「无法判定」分支(stderr 原文可见),符合三类
+    退出码契约(0=健康/1=业务异常/2=不可判定)。
+    """
+    try:
+        return _main(argv)
+    except SystemExit:  # argparse --help/坏参数: 保持原语义, 不当内部异常
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何内部异常都不许逃逸成 exit=1
+        print(f"SIM_RESULT_UNKNOWN 无法判定: 检查器内部异常 {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

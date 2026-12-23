@@ -327,12 +327,13 @@ def test_default_date_gate_before_1005_uses_prev(capsys):
     with tempfile.TemporaryDirectory() as td:
         t = Path(td)
         _steps(t, [])
-        _plan(t, [], empty=True)
+        _plan(t, [], empty=True, date=D_OLD)   # D_PREV 的当日计划(calendar 中 D_PREV 的前一交易日)
         d = _db(t)
         cal = _calendar(t)
         rc = _run(t, d, cal, "--now", "2026-12-23T10:04:00+08:00")
         assert rc == 0
         assert f"date={D_PREV}" in capsys.readouterr().out
+        _plan(t, [], empty=True, date=D_PREV)  # D 的当日计划
         rc = _run(t, d, cal, "--now", "2026-12-23T10:06:00+08:00")
         assert rc == 0
         assert f"date={D}" in capsys.readouterr().out
@@ -401,6 +402,34 @@ def test_steps_missing_stale_plan_unknown(tmp_path):
     d = _db(tmp_path)
     cal = _calendar(tmp_path)
     assert _run(tmp_path, d, cal, "--date", D, "--as-of", NOW_AM) == 2
+
+
+# ── 审查返修 F2/B6(2026-12-23) ───────────────────────────────────────────
+def test_empty_steps_and_missing_plan_unknown(tmp_path, capsys):
+    """F2: steps 文件合法但为空 + plan 缺失 → rc=2(不把「读不到计划」当空计划假绿)。"""
+    _steps(tmp_path, [])                      # 合法空 steps
+    d = _db(tmp_path)
+    cal = _calendar(tmp_path)                 # _run 指到一个不存在的 plan 文件
+    assert _run(tmp_path, d, cal, "--date", D, "--as-of", NOW_AM) == 2
+    out = capsys.readouterr().out
+    assert "SIM_RESULT_UNKNOWN" in out and "为空" in out
+
+
+def test_internal_exception_returns_unknown_rc2(tmp_path, monkeypatch, capsys):
+    """B6: 检查器自身抛异常 → rc=2 且 stderr 可见, 不逃逸成 exit=1 被调度链误标「已告警」。"""
+    _steps(tmp_path, [_step(D, CODE)])
+    _plan(tmp_path, [], empty=True)
+    d = _db(tmp_path)
+    cal = _calendar(tmp_path)
+
+    def boom(*_a, **_k):
+        raise RuntimeError("boom-for-test")
+
+    monkeypatch.setattr(chk, "collect_signals", boom)
+    assert _run(tmp_path, d, cal, "--date", D, "--as-of", NOW_AM) == 2
+    err = capsys.readouterr().err
+    assert "检查器内部异常" in err
+    assert "RuntimeError" in err and "boom-for-test" in err
 
 
 # ── 挂载: schedule_monitor 尾部调用 ────────────────────────────────────────
