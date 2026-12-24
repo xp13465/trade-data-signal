@@ -224,3 +224,21 @@ def test_trading_chain_notification_unreadable_clause(tmp_path):
         tmp_path, ["trade-sim-trade@signal.service"])
     assert "计划数据不可读" in clause
     assert "计划数据不可读" in lines[0]
+
+
+def test_business_line_sell_settle_exec(tmp_path):
+    """卖出/结算/真实链 stage 的业务影响文案(边界维度:「时序」各 stage 必给业务后果)。"""
+    so = cfu_mod._business_impact_line(tmp_path, "trade-sim-trade@sell_order.service", None)
+    assert "sell_order" in so and "卖出" in so
+    st = cfu_mod._business_impact_line(tmp_path, "trade-sim-trade@settle.service", None)
+    assert "settle" in st and "结算" in st
+    ex = cfu_mod._business_impact_line(tmp_path, "trade-nextday-exec@place.service", None)
+    assert "真实交易链" in ex and "place" in ex
+
+
+def test_exec_stage_subject_clause(tmp_path):
+    """真实链 exec unit 失败 → 交易链主题, 主语点明真实交易链(非仿真)。"""
+    clause, lines = cfu_mod._trading_chain_notification(
+        tmp_path, ["trade-nextday-exec@place.service"])
+    assert "真实交易链" in clause and "place" in clause
+    assert "真实交易链" in lines[0]
