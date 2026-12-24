@@ -2315,7 +2315,7 @@ VOLUME_FLOOR_MED_MULT = 0.90  # 「近20日中位数 × 0.9」比例下限: 30�
 VOLUME_FLOOR_MED_N = 20       # 中位数窗口(近20个完整交易日, 排除当日 T 的盘在飞)
 ETF_DAILY_FLOOR_ABS = 1500    # 云30d: etf_daily 完整日 1569-1671 / med20 1663 → floor=max(1500,0.9×med); D*=T-1(完整 T 日数据 T+1 20:07 才齐)
 INDEX_DAILY_FLOOR_ABS = 150   # 云30d: index_daily distinct 150-158 / med20 157 → floor=max(150,0.9×med); D*=T(21:00 回补后)
-DAILY_METRIC_FLOOR_ABS = 190  # 云30d: daily_metric distinct 正常 199(21:10 turnover 后); 20:59 在飞 158-160
+DAILY_METRIC_FLOOR_ABS = 190  # 云30d: daily_metric distinct 正常约 196-199(21:10 turnover 后, 实测有日 196); 20:59 在飞 158-160
 IND_TURN_EXPECT = 31          # 申万一级 31 行业换手率(精确); 云30d 完整日恒 31
 SIGNAL_DAILY_FLOOR = 3        # 云30d: signal_daily rows 5-104 / med20 9 → ≥3; 1-2 行 warn, 0 行 severe
 SCORE_DAILY_FLOOR = 9         # 云30d: score_daily 恒 11 → ≥9
@@ -2337,6 +2337,25 @@ def _median_counts(counts: dict, trade_days: list[str], upto: str, n: int | None
     if not vals:
         return None
     return int(statistics.median(vals))
+
+
+def _patrol_db_state(db: Path) -> str:
+    """只读探测库可判定性: 'ok' / 'missing'(文件不存在) / 'unreadable'(存在但打不开/查询失败)。
+
+    「判不了 ≠ 健康」(inventory §4.0 原则 5): 量级下限 checker 在库不可判定时必须告警,
+    不能静默跳过(否则 public_fund.db 独缺时本脚本 + 4 个既有公募 checker 全部静默 = 盲区)。
+    """
+    if not db.exists():
+        return "missing"
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10.0)
+        try:
+            conn.execute("SELECT 1").fetchone()
+        finally:
+            conn.close()
+        return "ok"
+    except sqlite3.Error:
+        return "unreadable"
 
 
 def _patrol_query_counts(db: Path, sql: str, params: tuple = ()) -> dict | None:
@@ -2384,6 +2403,19 @@ def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
     fund = repo / "data" / "public_fund.db"
     out: list[Finding] = []
 
+    # 库不可判定 → warn(判不了≠健康, F2): 量级下限无法判定不得静默跳过; 具体数据完整性由对应既有 checker 兜底
+    for _dbname, _dbp, _owner in (
+            ("sentiment", sent, "check_mustreach_db / check_width"),
+            ("etf_national_team", etf, "check_etf_accum_nav / check_kelly_*"),
+            ("public_fund", fund, "check_fund_nav_accnav / allnull / freshness")):
+        _st = _patrol_db_state(_dbp)
+        if _st != "ok":
+            out.append(Finding(
+                f"data_gap:volume_floor:unreadable:{_dbname}", "warn",
+                f"{_dbname}.db {_st}: 量级下限未校验(判不了≠健康)",
+                f"库 <code>{_dbp}</code> 状态={_st}, 本表每日量级下限无法判定, 已跳过(不等于健康)。"
+                f"该库数据完整性由 {_owner} 兜底; 若整库缺失属环境/部署故障, 请核采集链。"))
+
     def floor_of(counts: dict, dstar: str, abs_floor: int) -> int:
         med = _median_counts(counts, ds, dstar)
         return max(abs_floor, int(round(VOLUME_FLOOR_MED_MULT * (med or 0))))
@@ -2429,7 +2461,8 @@ def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
                 "data_gap:volume_floor:index_daily", "warn",
                 f"index_daily 当日回补未完成: {t} 仅 {idx.get(t, 0)} 个 index(<下限 {fl})",
                 f"index_daily date={t} distinct index_id={idx.get(t, 0)}, 低于 {fl}(云30d 完整日 150-158)。"
-                f"21:00 回补可能未完成(02:00 还有兜底槽)——若次日仍缺将升 severe。"
+                f"多为 21:00 回补未完成(02:00 还有兜底槽, 届时可能补齐)。"
+                f"若 index_daily 连 MAX(date) 都未推进到 {t}, 由本 checker 的『未推进』severe 分支报。"
                 f"<br>建议核 update_all core 指数段 + 21:00 回补日志。"))
 
     # daily_metric distinct(D*=T, severe)
@@ -2443,7 +2476,7 @@ def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
                 "data_gap:volume_floor:daily_metric", "severe",
                 f"daily_metric 当日 {t} 仅 {n} 个 metric(<下限 {DAILY_METRIC_FLOOR_ABS})",
                 f"daily_metric date={t} distinct metric_id={n}, 低于 {DAILY_METRIC_FLOOR_ABS}"
-                f"(云30d 正常 199, 20:59 在飞 158-160, 21:10 turnover 后应到 199)。<br>"
+                f"(云30d 正常约 196-199, 20:59 在飞 158-160, 21:10 turnover 后应到 ~196+)。<br>"
                 f"影响: 宽度/资金面/换手率等成族指标缺失。建议查 17:50 core 采集 + 21:10 turnover_backfill 日志。"))
 
     # ind_turn_sw_* 当日覆盖(D*=T; 仅当总量正常但子集不全时报, 0行/停更交 checker 15 不重复)
@@ -3698,7 +3731,7 @@ def self_test() -> int:
 
     def _patrol_defaults():
         return dict(
-            idx={d: 157 for d in _tdays}, dm_total={d: 199 for d in _tdays},
+            idx={d: 150 for d in _tdays}, dm_total={d: 199 for d in _tdays},
             dm_itturn={d: 31 for d in _tdays}, sig={d: 13 for d in _tdays},
             sc={d: 11 for d in _tdays}, etf_rows={d: 1665 for d in _tdays},
             etf_nn={d: 1660 for d in _tdays}, fund_rows={d: 26000 for d in _tdays[:-1]},
@@ -3778,6 +3811,16 @@ def self_test() -> int:
         if lv.get("data_gap:volume_floor:ind_turn") != {"warn"}:
             fails.append(f"case V2h ind_turn 30/31 应 warn, 实得 {lv.get('data_gap:volume_floor:ind_turn')}")
 
+    # case V2f(库不可判定→warn; 判不了≠健康, F2 审查建议: public_fund 独缺不再静默)
+    with tempfile.TemporaryDirectory(prefix="patrol_unread_") as td:
+        b = Path(td); _patrol_build(b, _tdays, **_patrol_defaults())
+        (b / "data" / "public_fund.db").unlink()
+        lv = _levels(_patrol_run(b, which="vol"))
+        if lv.get("data_gap:volume_floor:unreadable:public_fund") != {"warn"}:
+            fails.append(f"case V2f 公募库缺失应 unreadable warn, 实得 {lv.get('data_gap:volume_floor:unreadable:public_fund')}")
+        if any(k.startswith("data_gap:volume_floor:fund_daily_nav") and "severe" in s for k, s in lv.items()):
+            fails.append(f"case V2f 公募库缺失不应产生 fund 伪 severe: {[k for k in lv if k.startswith('data_gap:volume_floor:fund')]}")
+
     # case W(homepage 核心字段空→severe)
     with tempfile.TemporaryDirectory(prefix="patrol_home_") as td:
         b = Path(td); kw = _patrol_defaults()
@@ -3844,7 +3887,7 @@ def self_test() -> int:
           " / Q1 应到Q3实际Q2→季报severe / Q2 已到季末零命中 / Q3 披露窗口未过零命中"
           " / Q4 表缺失→warn / Q5 滞后<=15交易日仅info"
           " / V1 巡逻正常态零命中 / V2 量级塌陷多表severe / V2b index当日短warn / V2c index未推进severe"
-          " / V2h ind_turn 30/31 warn / W 首页核心空severe / X1 signal日期落后severe"
+          " / V2h ind_turn 30/31 warn / V2f 公募库缺失unreadable warn / W 首页核心空severe / X1 signal日期落后severe"
           " / X2 nextday_plan停更severe / X3 kelly快照停更severe / X4 22:35在飞不报 vs 23:00硬窗severe)")
     return 0
 
