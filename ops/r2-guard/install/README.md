@@ -27,8 +27,22 @@ sudo systemctl start trade-r2-capacity-guard.service && journalctl -u trade-r2-c
 
 ## 2026-12-24 变更(#429 D2):timer 增第二时点 20:55
 
-本目录 timer 现为 `OnCalendar=*-*-* 08:07:00` + `*-*-* 20:55:00` 两个时点(20:55 = 21:00
-备份换轮前测日内峰值)。**云上必须重装一次**(照上面 1)~3) 流程;重装后核对
-`systemctl list-timers | grep r2-capacity` 出现两个 NEXT 时点,`systemctl show -p
-OnCalendar trade-r2-capacity-guard.timer` 含两行。D1 保留期收紧(代码侧 pre-upload 2→1 /
-state 14→7)随云上 `git pull` 后既有备份 timer 自动生效,**无 unit 改动**。
+本目录 timer 现为 `OnCalendar=*-*-* 08:07:00` + `*-*-* 20:55:00` 两个时点(20:55 = 当日
+备份 21:00 换轮前测日内峰值)。**云上必须重装一次**(照上面 1)~3) 流程),且装完必须
+`sudo systemctl restart trade-r2-capacity-guard.timer` —— 对已激活的 timer,`enable --now`
+不会重启,**新日程靠 restart 才会立即武装**(否则旧日程一直跑到下次重启/重载)。
+
+核对命令(systemd 249 实测口径;**别用 `systemctl list-timers` 数时点**——它每个 timer 只显示
+一个 NEXT;也别用 `systemctl show -p OnCalendar`——249 下输出空):
+
+```bash
+# ① timer 的日历表达式数 = 2(每个 OnCalendar 一行)
+systemctl cat trade-r2-capacity-guard.timer | grep -c '^OnCalendar='
+# ② 生效日历逐行展示(期望 08:07:00 与 20:55:00 两行)
+systemctl show -p TimersCalendar trade-r2-capacity-guard.timer
+# ③ 仅确认 timer active 与下次触发(单个 NEXT, 不用于数时点)
+systemctl list-timers trade-r2-capacity-guard.timer
+```
+
+D1 保留期收紧(代码侧 pre-upload 2→1 / state 14→7)随云上 `git pull` 后既有备份 timer
+自动生效,**无 unit 改动**。
