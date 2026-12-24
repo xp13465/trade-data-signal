@@ -259,3 +259,18 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
 | 56 | `check_data_gap_alerts.py` `check_trade_calendar_horizon`(checker 19:交易日历前瞻余量守卫, 2026-12-23 交易日历断档根治配套, `docs/ops/trade-calendar-fix-20261223.md`) | 复用 22:35 trade-check-data-gap | 未来交易日 <30 → warn / <10 → severe(D+10 外推兜底) | 86400s;键 `data_gap:trade_cal_horizon`(warn)与 `data_gap:trade_cal_horizon_severe`(severe, 分层键防当日 warn dedup 吞掉升级) | data-gap | 同上(每自然日同 key 首条必发;补历后恢复轮自动发恢复通知) |
 
 口径备注(实施与设计的四处出入,均已在实施报告登记):①设计 §0/§3.3 写「12 项」但枚举合计 14 键,按枚举实现 14 键;②C1 美股四指数实落 `index_daily` 表(设计 §1.2 误记 daily_metric,云上实测修正);③C5 a_fund_margin 与既有 `check_fund_freshness`(N=2 warn/5 severe)按设计拍板保留双覆盖,本键 N=2 直 severe;④B2 判据按 `_trading_days_gap(meta.date, D*)>=1` 实现(字面「== D*」会因当日超前写每日误报)。
+
+### 2.8 2026-12-24 业务数据巡逻 P0(checker 20/21/22)
+
+来源:`docs/ops/data-patrol-inventory-20261224.md` §4.1(P0-1/2/3);分支 `feat/data-patrol-p0-20261224`。
+**复用既有 22:35 trade-check-data-gap 挂载(run()/run_alerts),不新建 unit/timer**;三条纯确定性只读巡逻(不写生产数据、不调 AI),阈值全部来自**云上权威库 30 交易日实测(2026-12-24 只读核验)**。
+告警键走 `data_gap_alert_state.json` 每日一发 + 恢复语义,**不传 notify dedup-key、不进 alert_state.json 抑制通道**(§2.7 同口径,防 O1 黑洞)。
+**key 不带日期**(与既有 18 个 checker 一致):带日期会导致「每天 D\* 前移 ⇒ 昨日 key 本轮不活跃 ⇒ 持续故障期每天多一条伪『恢复』邮件」;被检查日期 D\*/T 写进标题/正文做追溯。**这是对 inventory §4.1 字面 key(`...|{D}`)的刻意偏离(降噪优先),已在实施报告登记。**
+
+| # | 脚本(checker) | 挂载时点 | 默认 tier | dedup 窗口/键 | 聚合域 | 首报策略 |
+|---|---|---|---|---|---|---|
+| 60 | `check_data_gap_alerts.py` `check_volume_floors`(checker 20:P0-1 每日量级下限) | 复用 22:35 trade-check-data-gap | 表级 severe(etf_daily 行/accum_nav 非空、daily_metric、signal_daily=0行、score_daily、fund_daily_nav 行/unit_nav 非空);**index_daily 当日短→warn(可能在飞, MAX 未推进→severe)**;signal_daily 1-2 行→warn;ind_turn 当日 30/31→warn | 86400s;键 `data_gap:volume_floor:{etf_daily_rows\|etf_daily_accum_nav\|index_daily\|daily_metric\|ind_turn\|signal_daily\|score_daily\|fund_daily_nav_rows\|fund_daily_nav_unit_nav}`(run_alerts 每日一发) | data-gap | 首报必达(每自然日同 key 首条必发;恢复轮自动发恢复通知) |
+| 61 | `check_data_gap_alerts.py` `check_homepage_core`(checker 21:P0-2 首页核心字段非空) | 同上 | severe(overview 缺失/不可解析、date!=T、len(scores)<9、today.scores<9、signals_today 非 list) | 86400s;键 `data_gap:homepage_core` | data-gap | 同上 |
+| 62 | `check_data_gap_alerts.py` `check_cross_product_dates`(checker 22:P0-3 跨产物日期一致) | 同上 | severe(overview/signal_daily/score_daily/board_etf_map/industry_meta/fund_score 日期 != T;nextday_plan & kelly 快照 >1 交易日滞后或在 22:50 后仍非 T) | 86400s;键 `data_gap:cross_date:{overview\|signal_daily\|score_daily\|board_etf_map\|industry_meta\|fund_score\|nextday_plan\|kelly_snapshot}` | data-gap | 同上 |
+
+口径备注(实施与 inventory §4.1 字面的两处刻意出入,均已在实施报告登记):①**key 不带日期**(降噪优先,理由见本节正文);②**ind_turn_sw_\* 只补「当日有数据但<31」的 partial warn**,0 行/整体停更仍由既有 checker 15 `check_ind_turn_freshness` 负责(避免同轴双报);daily_metric 总量已 severe 时不再重复报 ind_turn 子集;**③ 库不可判定告警(F2 审查建议)**:`sentiment.db`/`etf_national_team.db`/`public_fund.db` 任一缺失或查询失败 → warn 键 `data_gap:volume_floor:unreadable:{dbname}`(判不了≠健康;该库数据完整性由对应既有 checker 兜底,不静默跳过),同 86400s 每日一发+恢复。
