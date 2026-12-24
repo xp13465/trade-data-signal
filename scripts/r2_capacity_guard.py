@@ -9,7 +9,9 @@
 【硬红线:只读】对 R2 只做 LIST(测量复用 scripts/r2_capacity_measure.py 子进程, 其本身
 零写:仅 GET bucket?list-type=2);禁 PUT/DELETE/COPY;禁改任何桶/对象/凭据。
 本脚本自身只写本地运行产物:
-  - data/logs/r2_capacity_guard_YYYYMM.json(月文件, 每日一条, 原子写)
+  - data/logs/r2_capacity_guard_YYYYMM.json(月文件, 每日一条, 原子写;
+    2026-12-24 #429 D2 起日内多时点: 当日**首点**(08:07)为基准行, 其余时点(20:55)
+    进该行 `samples` 列表; 每行另存前缀级字节 `prefixes` 供逐前缀归因)
   - data/logs/r2_capacity_guard_YYYYMM.log(追加)
   - data/alerts/r2_capacity_guard_state.json(去重状态; dry-run 零副作用不写)
 
@@ -42,7 +44,9 @@
 【用法】
   .venv/bin/python scripts/r2_capacity_guard.py [--dry-run] [--warn-gb 8.5] [--crit-gb 9.0]
       [--repo PATH] [--state-file PATH]
-  云上 unit: trade-r2-capacity-guard.service/.timer(每日 08:07, 避开交易时点)。
+  云上 unit: trade-r2-capacity-guard.service/.timer(每日 08:07 盘后低点 + 20:55 盘后备份
+  21:00 前, 测日内峰值; 均避开交易时点)。20:55 时点 = 2026-12-24 #429 D2
+  (依据 docs/ops/r2-capacity-review-20261224.md: 只看 08:07 会漏掉日内峰值)。
 
 溯源: 2026-12-10 用户拍板 + 任务书 /tmp/task-r2-capacity-guard-20261210.md。"""
 from __future__ import annotations
@@ -74,6 +78,9 @@ CRIT_GB = 9.0   # 严重阈值(十进制 GB)
 MEASURE_TIMEOUT_S = 300   # 单桶 LIST 子进程超时(内层看门狗; 外层 systemd 1200s, 留梯度)
 NOTIFY_TIMEOUT_S = 120    # 单次 notify 子进程超时(check_data_gap_alerts 同款)
 STATE_PRUNE_DAYS = 7      # 去重状态保留天数(有界, 同 failed_units alerted_sigs ≤ 先例)
+# 每自然日 samples 最多存 12 个时点(正常 08:07/20:55 两点; 防手动重跑把月 JSON 撑爆;
+# 保留最近 12 个, 当日基准行仍是首点)。
+MAX_SAMPLES_PER_DAY = 12
 
 DEFAULT_STATE_REL = Path("data") / "alerts" / "r2_capacity_guard_state.json"
 LOGS_DIR_REL = Path("data") / "logs"
@@ -87,7 +94,10 @@ def measure_bucket(bucket: str, out_dir: Path, repo: Path) -> dict:
     """子进程跑 scripts/r2_capacity_measure.py <bucket> <out.json>, 解析 out.json 汇总数。
 
     硬红线: 只 LIST。子进程 stdout 只作日志, 解析以 out.json 为准(任务书要点 3)。
-    失败/超时/字段缺失 → 抛异常(上层走 measure_fail 分支, fail-visible, L60 家族)。"""
+    失败/超时/字段缺失 → 抛异常(上层走 measure_fail 分支, fail-visible, L60 家族)。
+
+    2026-12-24 #429 D2: 同时解析 measure 输出的 `prefixes`(前缀级聚合, 形如
+    {"backup/": {"objs": n, "bytes": m, ...}}), 供月 JSON 存前缀级字节、逐前缀归因。"""
     measure_py = Path(__file__).resolve().parent / "r2_capacity_measure.py"
     if not measure_py.is_file():
         raise RuntimeError(f"测量脚本缺失: {measure_py}")
@@ -114,9 +124,22 @@ def measure_bucket(bucket: str, out_dir: Path, repo: Path) -> dict:
         total_objs = int(data["total_objs"])
         if total_bytes < 0 or total_objs < 0:
             raise ValueError("负值")
+        raw_prefixes = data["prefixes"]
+        if not isinstance(raw_prefixes, dict):
+            raise ValueError("prefixes 非 dict")
+        prefixes = {}
+        for name, v in raw_prefixes.items():
+            if not isinstance(v, dict):
+                raise ValueError(f"prefixes[{name}] 非 dict")
+            objs, nbytes = int(v["objs"]), int(v["bytes"])
+            if objs < 0 or nbytes < 0:
+                raise ValueError(f"prefixes[{name}] 负值")
+            prefixes[str(name)] = {"objs": objs, "bytes": nbytes}
     except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"测量 {bucket} 输出格式不符(缺 total_bytes/total_objs): {e}") from e
-    return {"bucket": bucket, "objs": total_objs, "bytes": total_bytes}
+        raise RuntimeError(
+            f"测量 {bucket} 输出格式不符(缺 total_bytes/total_objs/prefixes): {e}") from e
+    return {"bucket": bucket, "objs": total_objs, "bytes": total_bytes,
+            "prefixes": prefixes}
 
 
 # ── 判定(纯函数, 单测注入假数据) ─────────────────────────────────────────────
@@ -193,6 +216,24 @@ def _fmt_row(r: dict) -> str:
             f" → {r['level'].upper()}")
 
 
+def _sample_from_entry(e: dict) -> dict:
+    """把旧版「每日一条」行降级成 samples 首点(2026-12-24 #429 D2 兼容升级)。
+
+    旧行没有前缀级数据 ⇒ prefixes 置空(该时点不可逐前缀归因, 不伪造)。"""
+    ts = str(e.get("taken_at") or "")
+    return {
+        "slot": ts[11:16] if len(ts) >= 16 else "",
+        "taken_at": ts,
+        "warn_gb": e.get("warn_gb"), "crit_gb": e.get("crit_gb"),
+        "dry_run": e.get("dry_run"),
+        "buckets": e.get("buckets") or {},
+        "prefixes": e.get("prefixes") or {},
+        "accounts": e.get("accounts") or {},
+        "alerts": e.get("alerts") or [],
+        "exit_code": e.get("exit_code"),
+    }
+
+
 def _alerts_for(rows: list[dict], warn_gb: float, crit_gb: float, today: str) -> list[dict]:
     """把超阈值账号转成待发告警(每账号一条, 取最高档位; 不达阈值不发)。"""
     alerts = []
@@ -220,7 +261,9 @@ def _alerts_for(rows: list[dict], warn_gb: float, crit_gb: float, today: str) ->
             f"桶明细:<br>{bucket_lines}"
             f"处置: 按 docs/backup-restore.md「R2 免费额度护栏」清理过期前缀"
             f"(老桶 lifecycle 只覆盖 backup/weekly/monthly/pre-upload 等, "
-            f"新桶日备保留 2→1 天已定, 见同文档); 超免费额度将按量计费, 需尽快释放。"
+            f"新桶代码侧 pre-upload 1 天、state 集合 7 天, lifecycle 兜底已收紧(2026-12-24), "
+            f"见同文档); "
+            f"超免费额度将按量计费, 需尽快释放。"
         )
         alerts.append({"account": r["account"], "level": r["level"], "key": key,
                        "subject": subject, "body": body})
@@ -301,21 +344,42 @@ def run(repo: Path, dry_run: bool, warn_gb: float, crit_gb: float,
         exit_code = 4
 
     # 5) 结果 JSON(月文件, 每日一条, 原子写)
+    # 2026-12-24 #429 D2: 日内多时点(08:07 盘后低点 + 20:55 备份前峰值)。当日**首点**为
+    # 基准行(与旧版「每日一条」读取口径兼容), 其余时点追加进 `samples`; 每点都带前缀级
+    # 字节 prefixes({桶: {前缀: 字节}}), 供逐前缀归因。
     out_json = logs_dir / f"r2_capacity_guard_{month}.json"
-    entry = {
+    sample = {
+        "slot": now.strftime("%H:%M"),
         "taken_at": now.strftime("%Y-%m-%dT%H:%M:%S"),
         "warn_gb": warn_gb, "crit_gb": crit_gb, "dry_run": dry_run,
-        "buckets": {b["bucket"]: {"objs": b["objs"], "bytes": b["bytes"]} for b in bucket_rows},
+        "buckets": {b["bucket"]: {"objs": b["objs"], "bytes": b["bytes"],
+                                  "prefixes": b["prefixes"]} for b in bucket_rows},
+        "prefixes": {b["bucket"]: {p: v["bytes"] for p, v in b["prefixes"].items()}
+                     for b in bucket_rows},
         "accounts": {r["account"]: {k: r[k] for k in
                                     ("bytes", "objs", "gb", "gib", "headroom_gb",
                                      "quota_gb", "level")} for r in rows},
         "alerts": [{"key": a["key"], "subject": a["subject"]} for a in alerts],
         "exit_code": exit_code,
     }
+    entry = dict(sample)
+    entry["samples"] = [sample]
     try:
         merged = _load_state(out_json)
         if not isinstance(merged, dict):
             merged = {}
+        prev = merged.get(today)
+        if isinstance(prev, dict):
+            samples = prev.get("samples")
+            if not isinstance(samples, list):
+                # 旧格式(每日一条无 samples): 把原行降级为首点, 本次点追加
+                samples = [_sample_from_entry(prev)] if prev.get("taken_at") else []
+            samples = [s for s in samples
+                       if not (isinstance(s, dict) and s.get("slot") == sample["slot"])]
+            samples.append(sample)
+            prev["samples"] = sorted(
+                samples, key=lambda s: str(s.get("slot") or ""))[-MAX_SAMPLES_PER_DAY:]
+            entry = prev  # 保留当日基准行(首点)与既有 samples
         merged[today] = entry
         atomic_write_json(out_json, merged, ensure_ascii=False, indent=1)
     except Exception as e:  # noqa: BLE001

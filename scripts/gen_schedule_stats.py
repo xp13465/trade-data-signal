@@ -393,7 +393,7 @@ CLOUD_MANAGED_UNITS = [
     "trade-exec-timer-watch.service",
     "trade-exec-timer-watch.timer",
     # 2026-12-10 R2 免费额度护栏(用户拍板:老账号 2 桶合计 + 新账号单桶判 10GB 免费额度):
-    # 云上专属巡检型 unit(每日 08:07 只读 LIST), 无「固定业务时点→任务统计」映射,
+    # 云上专属巡检型 unit(每日 08:07 + 20:55 只读 LIST), 无「固定业务时点→任务统计」映射,
     # 同 exec-timer-watch 口径不入 UNIT_REGISTRY(防污染执行统计/覆盖数), 但必须与
     # 文档生成源 + 云上快照同批登记(docs/deploy/systemd-units-20260912.md §2.47)。
     "trade-r2-capacity-guard.service",

@@ -3,7 +3,8 @@
 
 背景(审计 /tmp/r2-backup-bucket-audit-20261207.md): 备份桶 signal-backup2 51.01GB,
 protected-versions 18.0GiB 里 99.7% 是 nav_bucket 逐日旧版快照(无 prune 无 lifecycle)。
-用户拍板: 严格压到 10G / nav_bucket 保护窗口 1 天 / DB 激进档 / pre-upload 2 天。
+用户拍板: 严格压到 10G / nav_bucket 保护窗口 1 天 / DB 激进档 / pre-upload 2 天
+(2026-12-24 #429 D1 再收紧为 1 天, 见 §① 断言)。
 
 覆盖:
   ① 常量即拍板: pre-upload 7→2 / 小库 14/28/365→4/7/90 / public_fund 7/28/180→2/7/30
@@ -55,7 +56,8 @@ def _nav_key(fname, sha):
 
 # ── ① 常量即拍板(新窗口逐字断言) ────────────────────────────────────────────
 def test_constants_new_windows():
-    assert ur._PREUPLOAD_RETENTION_DAYS == 2, "pre-upload 保留期应为 2 天(2026-12-07 拍板)"
+    assert ur._PREUPLOAD_RETENTION_DAYS == 1, \
+        "pre-upload 保留期应为 1 天(2026-12-24 #429 D1 由 2 收紧)"
     assert ur._PUBLIC_FUND_RETENTION_DAYS == {
         "backup/": {"public_fund": 1},
         "weekly/": {"public_fund": 7},

@@ -29,11 +29,16 @@ NOW = datetime(2026, 12, 10, 8, 7, 0)
 
 def _fake_measure(gb_map: dict):
     """假测量桩: {'signal-backup': 3.9, 'signal-data': 1.61, 'signal-backup2': 7.889}。
-    单位十进制 GB → bytes。缺桶 = 模拟测量失败(抛异常走 measure_fail 分支)。"""
+    单位十进制 GB → bytes。缺桶 = 模拟测量失败(抛异常走 measure_fail 分支)。
+    前缀拆分(#429 D2): backup/ 60% + pre-upload/ 40%(仅用于前缀级字节断言)。"""
     def fn(bucket):
         if bucket not in gb_map:
             raise RuntimeError(f"测量 {bucket} 失败 rc=2: ERROR list status=403")
-        return {"bucket": bucket, "objs": 1000, "bytes": int(gb_map[bucket] * 1e9)}
+        nbytes = int(gb_map[bucket] * 1e9)
+        head = int(nbytes * 0.6)
+        return {"bucket": bucket, "objs": 1000, "bytes": nbytes,
+                "prefixes": {"backup/": {"objs": 600, "bytes": head},
+                             "pre-upload/": {"objs": 400, "bytes": nbytes - head}}}
     return fn
 
 
@@ -70,6 +75,106 @@ def test_all_normal_no_alert(tmp_path, monkeypatch):
     assert abs(entry["accounts"]["old"]["gb"] - 5.51) < 0.001
     assert entry["accounts"]["new"]["level"] == "ok"
     assert (tmp_path / "data/logs/r2_capacity_guard_202612.log").is_file()
+
+
+def test_measure_bucket_parses_prefixes_and_fails_loudly(tmp_path, monkeypatch):
+    """measure_bucket: 正常解析 prefixes; 输出缺 prefixes / 负值 ⇒ RuntimeError(fail-visible)。"""
+    import json as _json
+
+    class _R:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run_factory(payload):
+        def _run(cmd, **kw):
+            out = Path(cmd[3])
+            out.write_text(_json.dumps(payload), encoding="utf-8")
+            return _R()
+        return _run
+
+    # 正常: prefixes 落 {前缀: {objs, bytes}}(只保留这两键, 不夹带 mmin/mmax)
+    monkeypatch.setattr(rcg.subprocess, "run", fake_run_factory({
+        "total_bytes": 1000, "total_objs": 3,
+        "prefixes": {"backup/": {"objs": 2, "bytes": 900, "mmin": "x", "mmax": "y"},
+                     "pre-upload/": {"objs": 1, "bytes": 100}}}))
+    row = rcg.measure_bucket("signal-backup2", tmp_path, tmp_path)
+    assert row["bytes"] == 1000 and row["objs"] == 3
+    assert row["prefixes"] == {"backup/": {"objs": 2, "bytes": 900},
+                               "pre-upload/": {"objs": 1, "bytes": 100}}
+
+    # 缺 prefixes ⇒ 抛错(不能静默降级成空前缀)
+    monkeypatch.setattr(rcg.subprocess, "run", fake_run_factory(
+        {"total_bytes": 10, "total_objs": 1}))
+    try:
+        rcg.measure_bucket("signal-backup2", tmp_path, tmp_path)
+    except RuntimeError as e:
+        assert "prefixes" in str(e)
+    else:
+        raise AssertionError("缺 prefixes 必须抛 RuntimeError(fail-visible)")
+
+    # 前缀负值 ⇒ 抛错
+    monkeypatch.setattr(rcg.subprocess, "run", fake_run_factory({
+        "total_bytes": 10, "total_objs": 1,
+        "prefixes": {"backup/": {"objs": 1, "bytes": -1}}}))
+    try:
+        rcg.measure_bucket("signal-backup2", tmp_path, tmp_path)
+    except RuntimeError as e:
+        assert "负值" in str(e)
+    else:
+        raise AssertionError("前缀负值必须抛 RuntimeError")
+
+
+def test_json_prefixes_and_samples_multi_slot(tmp_path, monkeypatch):
+    """#429 D2: 月 JSON 存前缀级字节(>0), 同日 08:07/20:55 两点进 samples(基准行=首点)。"""
+    import json as _json
+    gb_day = {"signal-backup": 3.9, "signal-data": 1.61, "signal-backup2": 7.889}
+    rc1, _ = _run(tmp_path, gb_day, monkeypatch=monkeypatch)
+    assert rc1 == 0
+    j = tmp_path / "data/logs/r2_capacity_guard_202612.json"
+    entry = _json.loads(j.read_text())["2026-12-10"]
+    # ① 前缀级字节: 顶层 {桶: {前缀: 字节}} + 桶行内 {前缀: {objs, bytes}}
+    assert entry["prefixes"]["signal-backup2"]["backup/"] > 0
+    assert entry["prefixes"]["signal-backup2"]["pre-upload/"] > 0
+    assert entry["buckets"]["signal-backup2"]["prefixes"]["backup/"]["bytes"] > 0
+    assert sum(v for v in entry["prefixes"]["signal-backup2"].values()) \
+        == entry["buckets"]["signal-backup2"]["bytes"], "前缀和必须等于桶总量"
+    # ② 同日 20:55 第二点: 仍只一条日期键, samples 按时刻存两点, 基准行保持首点
+    gb_eve = {"signal-backup": 3.9, "signal-data": 1.61, "signal-backup2": 8.05}
+    rc2, _ = _run(tmp_path, gb_eve, monkeypatch=monkeypatch,
+                  now=datetime(2026, 12, 10, 20, 55, 0))
+    assert rc2 == 0
+    month = _json.loads(j.read_text())
+    assert set(month) == {"2026-12-10"}, "同日多时点只占一条日期键"
+    entry = month["2026-12-10"]
+    assert [s["slot"] for s in entry["samples"]] == ["08:07", "20:55"]
+    assert entry["taken_at"].endswith("08:07:00"), "基准行 = 当日首点(08:07)"
+    assert abs(entry["accounts"]["new"]["gb"] - 7.889) < 0.001
+    assert abs(entry["samples"][1]["accounts"]["new"]["gb"] - 8.05) < 0.001
+    assert entry["samples"][1]["prefixes"]["signal-backup2"]["backup/"] > 0
+
+
+def test_json_legacy_day_entry_upgraded(tmp_path, monkeypatch):
+    """旧格式(每日一条无 samples)当天升级: 原行降级为首点保留, 新时点带 prefixes 追加。"""
+    import json as _json
+    j = tmp_path / "data/logs/r2_capacity_guard_202612.json"
+    j.parent.mkdir(parents=True)
+    j.write_text(_json.dumps({"2026-12-10": {
+        "taken_at": "2026-12-10T08:07:03", "warn_gb": 8.5, "crit_gb": 9.0,
+        "dry_run": False,
+        "buckets": {"signal-backup2": {"objs": 1, "bytes": int(8.0e9)}},
+        "accounts": {"old": {"gb": 1.0, "level": "ok"},
+                     "new": {"gb": 8.0, "level": "ok"}},
+        "alerts": [], "exit_code": 0}}, ensure_ascii=False), encoding="utf-8")
+    gb = {"signal-backup": 3.9, "signal-data": 1.61, "signal-backup2": 8.05}
+    rc, _ = _run(tmp_path, gb, monkeypatch=monkeypatch,
+                 now=datetime(2026, 12, 10, 20, 55, 0))
+    assert rc == 0
+    entry = _json.loads(j.read_text())["2026-12-10"]
+    assert [s["slot"] for s in entry["samples"]] == ["08:07", "20:55"]
+    assert entry["taken_at"] == "2026-12-10T08:07:03", "旧基准行(首点)必须保留"
+    assert entry["samples"][0]["prefixes"] == {}, "旧行无前缀数据 ⇒ 置空, 不伪造"
+    assert entry["samples"][1]["prefixes"]["signal-backup2"]["backup/"] > 0
 
 
 def test_old_account_sum_crit_each_bucket_under(tmp_path, monkeypatch):
@@ -208,7 +313,7 @@ def test_unit_byte_parity_doc_snapshot_install():
 
 
 def test_unit_registry_and_key_fields():
-    """CLOUD_MANAGED_UNITS 含本对 unit;timer 08:07/Asia/Shanghai;service 关键值。"""
+    """CLOUD_MANAGED_UNITS 含本对 unit;timer 08:07 + 20:55/Asia/Shanghai;service 关键值。"""
     import gen_schedule_stats as gss
     assert GUARD_SERVICE in gss.CLOUD_MANAGED_UNITS
     assert GUARD_TIMER in gss.CLOUD_MANAGED_UNITS
@@ -221,6 +326,8 @@ def test_unit_registry_and_key_fields():
     assert "SuccessExitStatus=0 1 2" in svc, "数据档位 warn/crit 不算单元失败"
     tmr = (INSTALL_DIR / GUARD_TIMER).read_text(encoding="utf-8")
     assert "OnCalendar=*-*-* 08:07:00 Asia/Shanghai" in tmr
+    # #429 D2: 20:55 = 盘后备份(21:00)前测日内峰值, 与 08:07 盘后低点成对
+    assert "OnCalendar=*-*-* 20:55:00 Asia/Shanghai" in tmr
     assert f"Unit={GUARD_SERVICE}" in tmr
 
 
