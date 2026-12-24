@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """exec_alerts.py — 自动/模拟执行链路告警(批 3b G11)。
 
-统一走 ``scripts/notify.py --severe``,不在本模块自建发送通道。7 类事件:
+统一走 ``scripts/notify.py --severe``,不在本模块自建发送通道。8 类事件:
 ``order_failed``(挂单失败) / ``tail_failed``(尾盘兜底失败) / ``breaker``(熔断) /
 ``insufficient_funds``(资金不足) / ``reconcile_mismatch``(对账不一致) /
-``price_unavailable``(实时价失败) / ``compliance_stop``(合规撤单率超限停买)。
+``price_unavailable``(实时价失败) / ``compliance_stop``(合规撤单率超限停买) /
+``day_unfilled``(当日买入计划零成交/未全部成交,#426 P2-2)。
 
 四元组声明(#264 包3 件F强约束;登记见 docs/ops/alert-checker-registry-20261015.md):
 - **默认 tier**: critical(``--severe``,立即外发)。
@@ -16,6 +17,13 @@
 安全约定(本批红线): **默认不真发**——调用方必须显式 ``EXEC_ALERTS_ENABLED=1``(或测试
 加 ``--notify-dry-run``)才触达 notify.py;否则只打一条 ``[alert][off]`` 日志。测试可
 monkeypatch ``subprocess.run`` 或直接断言 ``build_command()`` 的参数(含 dedup key/窗口)。
+
+**例外——业务结果告警 ``day_unfilled`` 必须直达(不走开关)**:该事件由执行器 15:05 summary
+在「当日有买入计划但未全部成交」时触发。云上 unit 未设 ``EXEC_ALERTS_ENABLED`` ⇒ 若仍受开关
+约束就又是一条哑告警(#426 要求)。故调用方显式传 ``bypass_switch=True``,以 notify.py 主通道
+(critical 直发,仍保留 24h dedup)触达;``--notify-dry-run`` 依旧生效(演练/测试不真发)。
+四元组同其它事件:critical / 86400(键 ``exec_day_unfilled_{date}_all``,每日一封) /
+``exec`` / 首报必达。
 """
 from __future__ import annotations
 
@@ -41,6 +49,7 @@ ALERT_EVENTS: dict[str, str] = {
     "reconcile_mismatch": "执行对账不一致",
     "price_unavailable": "模拟交易实时价失败",
     "compliance_stop": "合规撤单率超限停买",
+    "day_unfilled": "当日买入未成交",
 }
 
 
@@ -105,16 +114,21 @@ def send_event(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     timeout: int = 30,
+    bypass_switch: bool = False,
 ) -> dict:
     """发送一条执行告警;**永不抛异常**(告警失败不能阻断交易主链)。
 
     返回 ``{"kind","dedup_key","dry_run","rc","skipped"}``;``skipped=True`` 表示按开关
     未触达 notify.py(EXEC_ALERTS_ENABLED 未开且非 dry-run)。
+
+    ``bypass_switch=True`` 仅用于业务结果告警 ``day_unfilled``(#426):忽略
+    EXEC_ALERTS_ENABLED 开关直接走 notify.py 主通道,避免云上未设开关时成为哑告警。
+    ``dry_run`` 仍优先生效(--notify-dry-run/演练不真发)。
     """
     source = os.environ if env is None else env
     key = dedup_key(kind, date, etf)
     enabled = str(source.get("EXEC_ALERTS_ENABLED") or "") == "1"
-    if not enabled and not dry_run:
+    if not enabled and not dry_run and not bypass_switch:
         print(f"[alert][off] {key}: EXEC_ALERTS_ENABLED!=1,未发送(本批默认关闭真实通知)",
               file=sys.stderr)
         return {"kind": kind, "dedup_key": key, "dry_run": False, "rc": None, "skipped": True}

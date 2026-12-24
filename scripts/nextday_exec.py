@@ -128,10 +128,16 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-def _alert(args, kind: str, *, etf: str | None = None, detail: str = "") -> dict:
-    """执行告警(默认不真发;--notify-dry-run 打桩输出,EXEC_ALERTS_ENABLED=1 才真发)。"""
+def _alert(args, kind: str, *, etf: str | None = None, detail: str = "",
+           force: bool = False) -> dict:
+    """执行告警(默认不真发;--notify-dry-run 打桩输出,EXEC_ALERTS_ENABLED=1 才真发)。
+
+    ``force=True`` 仅用于业务结果告警 ``day_unfilled``:绕过 EXEC_ALERTS_ENABLED 开关走
+    notify.py 主通道(否则云上 unit 未设开关即哑告警,#426)。
+    """
     res = exec_alerts.send_event(kind, date=args.date, etf=etf, detail=detail,
-                                 dry_run=bool(getattr(args, "notify_dry_run", False)))
+                                 dry_run=bool(getattr(args, "notify_dry_run", False)),
+                                 bypass_switch=force)
     if not res.get("skipped"):
         log(f"[alert] {exec_alerts.summarize(res)}")
     return res
@@ -1219,6 +1225,61 @@ def detect_reconcile_mismatch(doc: dict[str, Any], today: str, broker: Any) -> l
     return mismatches
 
 
+def _step_reason(step: Mapping[str, Any]) -> str:
+    """取行为行「未完成原因」:优先 remark(终态备注),再退 _history 末条 note。"""
+    remark = str(step.get("remark") or "").strip()
+    if remark:
+        return remark
+    history = step.get("_history")
+    if isinstance(history, list) and history:
+        note = str(history[-1].get("note") or "").strip()
+        if note:
+            return note
+    return ""
+
+
+def _build_day_unfilled_detail(doc: Mapping[str, Any], today: str,
+                               etfs: list[str], done: int) -> str:
+    """构造 day_unfilled 告警正文:列出每个标的及其 3 个买入 seq 的状态+原因。
+
+    - 只列买入 seq1/2/3(卖出失败另有 sell 类 order_failed 告警,不在这里重复同一事实)。
+    - 与仿真侧 #420 检查器形成双链对账:本告警只报真实执行链账本(auto_trade_steps),
+      仿真侧报 sim_trade 账本,两条链各自独立、不重复同一事实。
+    """
+    total = len(etfs)
+    if done == 0:
+        header = f"当日有买入计划但零成交:{total} 只标的全部未完成。"
+    else:
+        header = f"当日买入计划未全部成交:{total} 只中 {total - done} 只未完成。"
+    lines = [header, ""]
+    for etf in etfs:
+        rows = [s for s in (_seq_step(doc, today, etf, 1), _seq_step(doc, today, etf, 2),
+                            _seq_step(doc, today, etf, 3)) if s is not None]
+        if not rows:
+            lines.append(f"- {etf}: 无买入行为行")
+            continue
+        name = str(rows[0].get("etf_name") or "").strip()
+        statuses = ",".join(sorted({str(s.get("status") or "") for s in rows}))
+        label = f"{etf} {name}".strip()
+        lines.append(f"- {label}(status={statuses or '空'}):")
+        for step in sorted(rows, key=lambda x: int(x.get("seq") or 0)):
+            reason = _step_reason(step)
+            seq = step.get("seq")
+            status = str(step.get("status") or "")
+            line = f"  - seq{seq} {status}"
+            if reason:
+                line += f": {reason}"
+            lines.append(line)
+    lines += [
+        "",
+        "双链对账:本告警来自真实执行链(账本 auto_trade_steps);仿真侧零成交由 "
+        "check_sim_trade_result(#420)独立报告,两条链各自统计,不重复同一事实。",
+        "建议:核对券商当日委托/成交回报与风控拒单原因;若为行情或风控口径误判,需人工确认"
+        "是否补单;本告警 24h 内同键不重复。",
+    ]
+    return "\n".join(lines)
+
+
 def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool,
                   breaker: dict[str, Any], breaker_path: Path,
                   trading_days: list[str] | None = None) -> int:
@@ -1228,11 +1289,19 @@ def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool
     if not etfs:
         log("[summary] 无当日行为行 → 跳过")
         return 0
+    # #426:在 summary 改写状态之前快照买入行原始状态 —— 用于区分「place 从未执行(全 pending)」
+    # 与「真实执行过但零成交(skipped/failed/submitted...)」,避免关闭/漏跑时误发 day_unfilled。
+    pre_buy_statuses = [str(s.get("status") or "") for etf in etfs
+                        for s in (_seq_step(doc, today, etf, 1), _seq_step(doc, today, etf, 2),
+                                  _seq_step(doc, today, etf, 3))
+                        if s is not None]
     for etf in etfs:
         rows = [s for s in (_seq_step(doc, today, etf, 1), _seq_step(doc, today, etf, 2),
                             _seq_step(doc, today, etf, 3)) if s is not None]
         statuses = {str(s.get("status")) for s in rows}
-        if statuses & {"filled", "tailback"}:
+        # "done" 也视为买入闭环完成:summary 重跑(unit 重启/重试)时不再把已完成的 ETF
+        # 误判 failed,否则会误发 day_unfilled(#426 幂等边界)。
+        if statuses & {"filled", "tailback", "done"}:
             log(f"[decision] summary: {etf} 买入闭环完成 → done")
             if write:
                 for s in rows:
@@ -1251,6 +1320,18 @@ def stage_summary(args, config, today, doc, plan, broker, prices, *, write: bool
                     _mark_step(doc, s, "failed", note="15:05 汇总: 当日未完成", stage="summary")
                 elif s.get("status") == "pending":
                     _mark_step(doc, s, "skipped", note="15:05 汇总: 未执行", stage="summary")
+
+    # #426 P2-2:当日有买入计划但未全部成交 → day_unfilled(业务结果告警,直达主通道)。
+    # 只在真写模式(执行器已启用且非 --dry-run)发,避免 AUTO_EXEC 关闭时每天误报。
+    # 全部行仍为 pending = place 阶段从未真正执行 → 由 unit/漏跑告警覆盖,这里不重复发。
+    if write and any_failed and etfs:
+        if any(st != "pending" for st in pre_buy_statuses):
+            detail = _build_day_unfilled_detail(doc, today, etfs, done)
+            log(f"[decision] summary: 当日买入未全部成交(done={done}/{len(etfs)}) → day_unfilled 告警")
+            _alert(args, "day_unfilled", detail=detail, force=True)
+        else:
+            log("[decision] summary: 当日买入行全部 pending(place 未执行) → "
+                "零成交由 unit/漏跑告警覆盖,不发 day_unfilled")
 
     mismatches = detect_reconcile_mismatch(doc, today, broker)
     if mismatches:
