@@ -92,14 +92,54 @@ def _add_sell_fill(db_path: Path, signal_id: str, code: str = CODE, *,
 
 def _add_sell_event(db_path: Path, event_type: str, signal_id: str, *,
                     event_at: str = "2026-12-23T14:56:00+08:00", reason: str = "broker_rejected",
-                    code: str = CODE) -> None:
+                    code: str = CODE, stage: str = "sell_order",
+                    order_id: str | None = None) -> None:
     con = db.connect(db_path)
-    db.record_event(con, event_type, signal_id=signal_id,
-                    payload={"stage": "sell_order", "date": D, "reason": reason,
+    db.record_event(con, event_type, signal_id=signal_id, order_id=order_id,
+                    payload={"stage": stage, "date": D, "reason": reason,
                              "etf_code": code},
                     source="test", event_at=event_at)
     con.commit()
     con.close()
+
+
+def _add_sell_order(db_path: Path, signal_id: str, code: str = CODE, *,
+                    created_at: str = "2026-12-23T14:55:00+08:00") -> str:
+    """只建卖单(不建成交): 真实 settle 失败事件都挂在卖单上(no_etf_daily_close 等)。"""
+    order_id = db.stable_id("ord", signal_id, "sell")
+    con = db.connect(db_path)
+    db.insert_or_ignore(con, "sim_trade_order", {
+        "order_id": order_id, "signal_id": signal_id, "side": "sell", "action": "close",
+        "etf_code": code, "etf_name": f"ETF{code}", "qty_plan": 10000,
+        "intended_at": "14:55", "triggered_at": created_at,
+        "trigger_source": "sim_trade_trigger.sell_order", "created_at": created_at,
+    })
+    con.commit()
+    con.close()
+    return order_id
+
+
+def _add_buy_fill(db_path: Path, signal_id: str, code: str = CODE, *,
+                  fill_date: str = D_SIGNAL,
+                  created_at: str = "2026-12-09T09:50:20+08:00") -> str:
+    """有效买入成交(供「持仓卡开」判定: 有买入且到期后仍未真实卖出)。"""
+    order_id = db.stable_id("ord", signal_id, "buy")
+    fill_id = db.stable_id("fill", order_id, fill_date)
+    con = db.connect(db_path)
+    db.insert_or_ignore(con, "sim_trade_order", {
+        "order_id": order_id, "signal_id": signal_id, "side": "buy", "action": "open",
+        "etf_code": code, "etf_name": f"ETF{code}", "amount": 10000,
+        "intended_at": "09:30", "triggered_at": created_at,
+        "trigger_source": "sim_trade_trigger.buy_fill", "created_at": created_at,
+    })
+    db.insert_or_ignore(con, "sim_trade_fill", {
+        "fill_id": fill_id, "order_id": order_id, "side": "buy", "fill_date": fill_date,
+        "price_kind": "open", "price_raw": 1.0, "shares_real": 10000,
+        "source": "realtime", "status": "confirmed", "created_at": created_at,
+    })
+    con.commit()
+    con.close()
+    return fill_id
 
 
 def _add_sell_trigger(db_path: Path, signal_id: str, *, status: str = "error",
@@ -299,12 +339,12 @@ def test_steps_sell_row_in_ledger_universe_alerts(tmp_path, capsys):
     _buy_sources_quiet(tmp_path)
     (tmp_path / "auto_trade_steps.json").write_text(json.dumps({
         "schema_version": "v1",
-        "steps": [{"date": "20261208", "etf_code": CODE, "etf_name": f"ETF{CODE}",
+        "steps": [{"date": D_SIGNAL, "etf_code": CODE, "etf_name": f"ETF{CODE}",
                    "action": "sell", "sell_date": D, "status": "pending",
                    "updated_at": "2026-12-22 22:30:05"}],
     }, ensure_ascii=False), encoding="utf-8")
     d = _db(tmp_path)
-    _add_signal(d, sell_due_date="20270108")     # 账本有该标的 footprint, 但到期日不同
+    _add_signal(d, sell_due_date="20270108")     # 同一笔买入(exec_date 匹配), 到期日不同
     cal = _calendar(tmp_path)
     rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
     assert rc == 1
@@ -345,6 +385,168 @@ def test_sell_notify_stub_critical_dedup(tmp_path, capsys):
     assert "--severe" in calls[0]
     assert f"sim_result_sell_missing|{D}|{CODE}" in calls[0]
     assert "--dedup-window 21600" in calls[0]
+
+
+# ── F1 返修(2026-12-24 审查): settle 终态失败 → 持仓卡开必须报 ─────────────
+def test_settle_terminal_failure_open_position_stuck(tmp_path, capsys):
+    """有有效买入、settle 失败(no_etf_daily_close)且仍 closed=0 → sell_stuck critical。
+
+    审查实测的假绿: settle fill_failed 曾被当「已解释」, 而 run_settle 无 _alert、云上
+    unit 未开 EXEC_ALERTS_ENABLED、过期持仓无重试 ⇒ 持仓永久卡开仍判健康。
+    """
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    _add_buy_fill(d, sid)
+    sell_oid = _add_sell_order(d, sid)
+    _add_sell_event(d, "fill_failed", sid, order_id=sell_oid, stage="settle",
+                    reason="no_etf_daily_close", event_at="2026-12-23T22:50:10+08:00")
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "kind=sell_stuck" in out
+    assert f"sim_result_sell_stuck|{D}|{CODE}" in out
+    assert f"sim_result_sell_missing|{D}|{CODE}" not in out
+
+
+def test_settle_failure_without_open_position_no_alert(tmp_path):
+    """settle 失败但该笔没有有效买入(无持仓可卡)→ 不报(无卡开对象)。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    sell_oid = _add_sell_order(d, sid)
+    _add_sell_event(d, "fill_failed", sid, order_id=sell_oid, stage="settle",
+                    reason="no_etf_daily_close", event_at="2026-12-23T22:50:10+08:00")
+    cal = _calendar(tmp_path)
+    assert _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE) == 0
+
+
+def test_cross_round_buy_settle_failure_does_not_explain_sell(tmp_path, capsys):
+    """同 code 另一轮持仓的「买入 settle 失败」不得被当成卖链已解释(跨轮 payload 陷阱)。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid_due = _add_signal(d, sell_due_date=D, exec_date=D_SIGNAL)  # 到期这笔: 无买入成交
+    sid_other = _add_signal(d, sell_due_date="20270105", exec_date=D)
+    _add_buy_fill(d, sid_other, fill_date=D, created_at="2026-12-23T09:50:20+08:00")
+    buy_oid = db.stable_id("ord", sid_other, "buy")
+    _add_sell_event(d, "fill_failed", sid_other, order_id=buy_oid, stage="settle",
+                    reason="no_etf_daily_close", event_at="2026-12-23T22:50:10+08:00")
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert f"sim_result_sell_missing|{D}|{CODE}" in out
+    assert f"sim_result_sell_stuck|{D}|{CODE}" not in out
+
+
+def test_open_position_without_any_record_stuck(tmp_path, capsys):
+    """有有效买入、到期无成交也无任何记录 → sell_stuck(持仓卡开), 不是「零成交静默」。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    _add_buy_fill(d, sid)
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert f"sim_result_sell_stuck|{D}|{CODE}" in out
+    assert f"sim_result_sell_missing|{D}|{CODE}" not in out
+
+
+def test_same_code_one_sold_one_open_still_stuck(tmp_path, capsys):
+    """同 code 两笔到期持仓: 一笔已卖、一笔仍开 → 已成交不得吞掉卡开告警。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid_sold = _add_signal(d, sell_due_date=D, exec_date=D_SIGNAL)
+    _add_buy_fill(d, sid_sold)
+    _add_sell_fill(d, sid_sold)
+    sid_open = _add_signal(d, sell_due_date=D, exec_date=D_PREV)
+    _add_buy_fill(d, sid_open, fill_date=D_PREV, created_at="2026-12-22T09:50:20+08:00")
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
+    assert rc == 1
+    assert f"sim_result_sell_stuck|{D}|{CODE}" in capsys.readouterr().out
+
+
+def test_limit_pending_with_open_position_not_stuck(tmp_path):
+    """在途类(limit_pending)即使持仓仍开也不报(可自愈, 等后续成交)。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    _add_buy_fill(d, sid)
+    _add_sell_event(d, "limit_pending", sid, stage="sell_order", reason="limit_pending")
+    cal = _calendar(tmp_path)
+    assert _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE) == 0
+
+
+def test_sell_filled_after_due_not_stuck(tmp_path):
+    """到期后次日补卖(fill_date=D+1)也算已卖, settle 失败不再报卡开。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    _add_buy_fill(d, sid)
+    sell_oid = _add_sell_order(d, sid)
+    _add_sell_fill(d, sid, fill_date="20261224", created_at="2026-12-24T14:56:00+08:00",
+                   status="confirmed")
+    _add_sell_event(d, "fill_failed", sid, order_id=sell_oid, stage="settle",
+                    reason="no_etf_daily_close", event_at="2026-12-23T22:50:10+08:00")
+    cal = _calendar(tmp_path)
+    cal.write_text("\n".join(sorted({D_SIGNAL, D_PREV, D, "20261224"})) + "\n",
+                   encoding="utf-8")
+    assert _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE) == 0
+
+
+# ── F2 返修: 买入期望源 rc=2 时卖出侧仍判 ─────────────────────────────────
+def test_sell_still_judged_when_buy_source_unknown(tmp_path, capsys):
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    _add_signal(d)                      # 到期卖出, 零成交无记录
+    cal = _calendar(tmp_path)
+    # 破坏买入期望源: steps 与 plan 都读不到
+    (tmp_path / "auto_trade_steps.json").unlink()
+    (tmp_path / "nextday_plan.json").unlink()
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
+    assert rc == 2                      # 买入侧无法判定
+    out = capsys.readouterr().out
+    assert "SIM_RESULT_UNKNOWN" in out
+    assert f"sim_result_sell_missing|{D}|{CODE}" in out   # 卖出侧照常判出
+    assert "SIM_RESULT_SELL" in out
+
+
+# ── F4 返修: steps 卖出行宇宙按 exec_date 严格匹配 ────────────────────────
+def test_steps_sell_row_cross_round_not_included(tmp_path, capsys):
+    """同 code 但步骤行 date != 账本 exec_date(跨轮持仓)→ 不纳入期望, 不误报。"""
+    _buy_sources_quiet(tmp_path)
+    (tmp_path / "auto_trade_steps.json").write_text(json.dumps({
+        "schema_version": "v1",
+        "steps": [{"date": "20261201", "etf_code": CODE, "etf_name": f"ETF{CODE}",
+                   "action": "sell", "sell_date": D, "status": "pending",
+                   "updated_at": "2026-12-22 22:30:05"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    d = _db(tmp_path)
+    _add_signal(d, sell_due_date="20270108", exec_date=D_SIGNAL)  # 实际持仓是另一轮
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
+    assert rc == 0
+    assert "sell_missing" not in capsys.readouterr().out
+
+
+def test_steps_sell_row_as_of_excluded_from_universe(tmp_path):
+    """账本 signal 在观测时点后才入账 → 该 code 不进 steps 宇宙, 不误报。"""
+    _buy_sources_quiet(tmp_path)
+    (tmp_path / "auto_trade_steps.json").write_text(json.dumps({
+        "schema_version": "v1",
+        "steps": [{"date": D_SIGNAL, "etf_code": CODE, "etf_name": f"ETF{CODE}",
+                   "action": "sell", "sell_date": D, "status": "pending",
+                   "updated_at": "2026-12-22 22:30:05"}],
+    }, ensure_ascii=False), encoding="utf-8")
+    d = _db(tmp_path)
+    _add_signal(d, sell_due_date="20270108",
+                frozen_at="2026-12-23T17:31:00+08:00")   # as_of 之后才定格
+    cal = _calendar(tmp_path)
+    assert _run(tmp_path, d, cal, "--date", D,
+                "--as-of", "2026-12-23T15:10:00+08:00") == 0
 
 
 def test_sell_multiple_codes_only_missing_alerted(tmp_path, capsys):

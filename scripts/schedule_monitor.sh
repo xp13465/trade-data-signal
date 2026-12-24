@@ -5270,9 +5270,12 @@ except Exception as e:
 # 任一环节静默缺失 → critical 直发（dedup key=sim_result_{signal|fill}_missing|date|code，6h，
 # 同一天 10:05 首报后 15:20 复查不再轰炸）。自带时间门控：D 日 10:05(buy_fill 09:50+15min)
 # 后才判，之前只跑上一次到点交易日，每 15min 轻量重判。监控层只看退出码（0/1/2）。
-# 卖出侧（#427）：同一脚本内对账「到期卖出(sell_due_date/卖出行)→实际卖出成交→合法失败
-# 事件」，零成交且无失败记录 → critical（key=sim_result_sell_missing|date|code，6h）；门控
-# 15:05(sell_order 14:55+10min)，15:05 前判上一交易日、之后判当日，不与买入侧日期绑定。
+# 卖出侧（#427）：同一脚本内对账「到期卖出(sell_due_date/卖出行)→实际卖出成交→记录分类」。
+# 在途(limit_pending/price_unavailable/sell_partial)与 sell_order 阶段失败(自身有告警)、
+# sell_skipped_no_fill 不报；非持仓卡开且零记录 → sim_result_sell_missing；有有效买入且到期
+# 后仍 closed=0（settle 失败或完全无记录）→ sim_result_sell_stuck（均 6h dedup per code）。门控
+# 15:05(sell_order 14:55+10min)，之前判上一交易日、之后判当日，不与买入侧日期绑定；买入
+# 期望源不可用时买入侧 rc=2，卖出侧照常判并告警。
 try:
     _r_sim_result = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "check_sim_trade_result.py"),

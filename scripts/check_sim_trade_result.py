@@ -57,39 +57,51 @@
       - **权威源 `sim_trade_signal`**: `sell_due_date==S` 的有效 signal(未被 supersede);
         `--as-of` 时 `frozen_at<=as_of`(观测时点后定格的行不算当时应有)。
       - **补充源 `auto_trade_steps.json`**: `action=="sell" 且 sell_date==S` 且状态仍是
-        未落定(pending/submitted/partial/partial_filled)的行; **仅当该 etf 在 sim 账本里
-        出现过**(任何 signal)才纳入——真实执行链(nextday_exec)与仿真账本是两套账, 只属于
-        真实链的卖出行由 nextday_exec 自身通道负责, 不在此重复报假警。steps 的 status 无
-        sim 侧回写(Phase1 人工), 因此它只作「计划侧补充期望」, 不作为「已卖出」证据。
+        未落定(pending/submitted/partial/partial_filled)的行; **仅当同 code 且该行的
+        `date`(买入执行日)== 账本有效 signal 的 `exec_date`** 才纳入(F4 返修: 只按 code
+        会把跨轮同标的的卖出行误并进来, 实测 513650 跨轮误报); `exec_date` 索引也按
+        `--as-of` 过滤(frozen_at 晚于观测时点的 signal 不算当时宇宙)。纯真实链的卖出行
+        由 nextday_exec 自身通道负责, 不在此重复报假警。steps 的 status 无 sim 侧回写
+        (Phase1 人工), 因此它只作「计划侧补充期望」, 不作为「已卖出」证据。
   · **实际卖出成交 fills_sell**: `v_sim_fill_effective` 等价口径——`sim_trade_fill` JOIN
     `sim_trade_order` 且 `order.side=='sell'`、`fill.fill_date==S`、
     `status IN ('confirmed','provisional')`, 未被 supersede; `created_at<=as_of`。
-  · **合法失败/在途事件(不重复告警)**: 经 order→signal 归到 `sell_due_date==S` 的标的,
-    `event_at<=as_of`, 事件类型 = `fill_failed`(含 broker_rejected/broker_unfilled/
-    broker_error/no_etf_daily_close 与 position_insufficient 类拒单)、`price_unavailable`
-    (14:55 引擎不成交等待 22:50 settle)、`limit_pending`(限价在途)、`sell_skipped_no_fill`
-    (无有效买入 = 持仓不足前提)、`sell_partial`; 以及 `sim_trade_trigger` 中
-    `business_date==S 且 action IN ('sell','sell_settle') 且 status IN
-    ('skipped','rejected','error')` 的触发行(`finished_at<=as_of`)。这些说明「账本已记下
-    失败原因或仍在途」, 卖链不是静默, 由对应阶段自身通道负责。
-  · **判定(逐标的)**: 到期卖出期望里有该 etf, 但 S 日无有效卖出成交, 且当天**没有任何**
-    上述失败/在途事件 ⇒ critical `sim_result_sell_missing|S|code`(「计划卖出、零成交、系统
-    判健康」)。有成交 / 有合法失败事件 ⇒ 不报。S 早于账本起始日 `SIM_LEDGER_FIRST_EXEC_DATE`
-    ⇒ 跳过(账本未开始记账, 强判会刷历史假警)。
-  · **与买入侧关系**: 两侧各自独立判定、共用一次 DB 读与一次 notify 链路; 输出同时给
-    `date=`(买入业务日)与 `sell_date=`(到期日)。买入侧「期望源不可用」(steps 空/坏且
-    nextday_plan 非当日)时整轮 rc=2 不判任何一侧(宁可卡住不报绿; 计划源自身失败由其通道
-    告警, 不会长期持续)。卖出侧本身不依赖计划源, 账本即权威; 其唯一补充源 steps 缺失只降级
-    为「无补充期望」, 不影响判定。
-  · **边界诚实(卖出侧)**: 只判「到期日有没有成交/有没有失败记录」, 不判成交价是否可成交
+  · **卖出侧记录必须分三类(F1 返修, 2026-12-24; 不能一律当「已解释」)**:
+      - **在途(可自愈, 不报)**: `limit_pending`(限价在途)、`price_unavailable`(14:55 引擎
+        不成交, 等 22:50 settle)、`sell_partial`(部分成交)。
+      - **sell_order 阶段终态失败(不重复报)**: 该阶段 `fill_failed`(broker_rejected/
+        broker_unfilled/broker_error 与 position_insufficient 类拒单)或触发行
+        skipped/rejected/error —— 阶段自身有 `_alert` 通道。
+      - **settle 阶段终态失败(必须报, 不能被当「已解释」)**: 实测 `sim_trade_trigger.run_settle`
+        全函数无任何 `_alert` 调用, 云上 sim 单元也无 `EXEC_ALERTS_ENABLED`/EnvironmentFile,
+        且过期持仓次日不会重试(sell_order/settle 只扫 `sell_due_date==当日`)⇒ 只把 settle
+        失败当「已解释」会让持仓永久 closed=0 卡开却判健康。判据 = `fill_failed` 且 payload
+        stage=settle(如 no_etf_daily_close), 或 sell_settle 触发行 error。
+      - **无有效买入(合法终态, 不报)**: `sell_skipped_no_fill`(持仓不足前提)/ 触发行
+        reason=no_valid_buy_fill。
+  · **判定(逐标的)**:
+      1) 有有效卖出成交 ⇒ 不报;
+      2) 有「在途 / sell_order 终态失败 / 无有效买入」记录 ⇒ 不报(各由自己的通道/前提负责);
+      3) 该笔**有有效买入成交、到期后仍未被真实卖出**(closed=0, 次日补卖也算已卖), 且
+         没有在途/无有效买入/sell_order 阶段失败等合理解释(settle 终态失败算「无解释」)
+         ⇒ critical `sim_result_sell_stuck|S|code`(「settle 失败无告警通道、持仓卡开」);
+         该判定在 code 级成交检查之前, 同一标的另有一笔已卖出时不吞这笔卡开;
+      4) 非持仓卡开且以上都没有(零成交、无任何记录) ⇒ critical
+         `sim_result_sell_missing|S|code`(「计划卖出、零成交、系统判健康」)。
+      S 早于账本起始日 `SIM_LEDGER_FIRST_EXEC_DATE` ⇒ 跳过(账本未开始记账)。
+  · **与买入侧关系(F2 返修)**: 两侧各自独立判定、共用一次 DB 读与一次 notify 链路; 输出
+    同时给 `date=`(买入业务日)与 `sell_date=`(到期日)。**买入侧期望源不可用时只影响买入侧**
+    (整轮 rc=2 表示「买入无法判定」), 卖出侧照常判定/告警并另打 `SIM_RESULT_SELL` 汇总行 ——
+    卖出侧以账本为权威, 不依赖计划源; 其唯一补充源 steps 缺失只降级为「无补充期望」。
+  · **边界诚实(卖出侧)**: 只判「到期日有没有成交/有没有可解释记录」, 不判成交价是否可成交
     (归 L65)、不判卖后持仓/费用对不对、不自动补卖; steps 里的 `done` 不当作 sim 已成交;
     真实执行链(nextday_exec)的卖单状态不在本检查器范围。
 
 【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md)】
   · 默认 tier = critical(`notify.py --severe` 直发; 业务结果缺失是用户能直接感知的事故);
   · dedup window = 21600s(6h), dedup key = `sim_result_signal_missing|{date}|{code}` /
-    `sim_result_fill_missing|{date}|{code}` / `sim_result_sell_missing|{date}|{code}`
-    (逐标的独立; 同一天首报后复查不再轰炸);
+    `sim_result_fill_missing|{date}|{code}` / `sim_result_sell_missing|{date}|{code}` /
+    `sim_result_sell_stuck|{date}|{code}`(逐标的独立; 同一天首报后复查不再轰炸);
   · 聚合域 = `plan`(次日计划/模拟交易运行面);
   · 首报策略 = 首报必达(新 key 直发; 发送成功才由 notify.py 落去重窗, 未真发出下轮重试).
   **默认 dry 只打印, `--notify` 才真发**(§18 L48: 真发链路先打桩; 自测用 --notify-script 指桩)。
@@ -104,7 +116,8 @@
   + `<repo>/data/trade_dates.txt` + `<repo>/static-site/data/auto_trade_steps.json`
   + `<repo>/static-site/data/nextday_plan.json`。
 【输出】stdout 判定行; exit 0=健康/空计划/未到点 / 1=业务异常(已告警) / 2=无法判定。
-  期望源「步骤表缺失或为空 且 nextday_plan 非当日」→ rc=2(不把读不到/写坏当空计划);
+  买入期望源「步骤表缺失或为空 且 nextday_plan 非当日」→ rc=2(不把读不到/写坏当空计划);
+  此时卖出侧仍照常判并输出 `SIM_RESULT_SELL` 汇总行(有异常照发 critical 告警, F2);
   检查器自身未捕获异常也收成 rc=2(不让 traceback 逃逸成 exit=1 被调度链误判「已告警」)。
 【用法】
   python3 scripts/check_sim_trade_result.py                     # dry, 最近已到点交易日(买入+卖出)
@@ -143,9 +156,17 @@ CHECK_AFTER = "10:05"          # buy_fill 09:50 + GRACE 15min
 SELL_CHECK_AFTER = "15:05"     # sell_order 14:55 + GRACE 10min(#427; 14:58 后判, 留余量防阶段未提交)
 DEFAULT_DEDUP_WINDOW = 21600   # 6h: 同一天 10:05 首报后 15:20 复查不再轰炸
 FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending")
-# 卖出侧「合法失败/在途」事件: 命中即说明卖链已记录原因, 本检查器不重复告警(#427)
-SELL_EVENT_TYPES = ("fill_failed", "limit_pending", "price_unavailable",
-                    "sell_skipped_no_fill", "sell_partial")
+# 卖出侧事件分类(2026-12-24 审查 F1 返修: 「在途」与「终态失败」必须分开):
+#  · 在途(可自愈, 不报) = 14:55 引擎不成交等 settle、限价在途、部分成交;
+#  · sell_order 阶段终态失败(拒单/未成交/异常) = 阶段自身有 _alert 通道, 不重复报;
+#  · settle 阶段终态失败 = **无告警通道**(sim_trade_trigger.run_settle 无 _alert、云上 unit 无
+#    EXEC_ALERTS_ENABLED、过期持仓无重试), 持仓会永久卡开 ⇒ 必须报 `sim_result_sell_stuck`;
+#  · 无有效买入(持仓不足前提) = 合法终态, 不报。
+SELL_INFLIGHT_EVENT_TYPES = ("limit_pending", "price_unavailable", "sell_partial")
+SELL_TERMINAL_EVENT_TYPES = ("fill_failed",)
+SELL_NO_FILL_EVENT_TYPES = ("sell_skipped_no_fill",)
+SELL_EVENT_TYPES = (SELL_INFLIGHT_EVENT_TYPES + SELL_TERMINAL_EVENT_TYPES
+                    + SELL_NO_FILL_EVENT_TYPES)
 SELL_EXPLAINED_TRIGGER_STATUSES = ("skipped", "rejected", "error")
 SELL_OPEN_STATUSES = ("pending", "submitted", "partial", "partial_filled")
 
@@ -440,10 +461,32 @@ def collect_sell_positions(con: sqlite3.Connection, date: str,
     return out
 
 
-def collect_ledger_codes(con: sqlite3.Connection) -> set[str]:
-    """账本里出现过的全部 etf_code(用于把 auto_trade_steps 卖出行限定在仿真宇宙内)。"""
-    rows = con.execute("SELECT DISTINCT etf_code FROM sim_trade_signal").fetchall()
-    return {str(r[0]) for r in rows if r[0]}
+def collect_ledger_exec_dates(con: sqlite3.Connection,
+                              as_of: datetime | None) -> dict[str, set[str]]:
+    """账本有效 signal 的 `code → {exec_date}` 索引(把 steps 卖出行限定在同一笔持仓上)。
+
+    F4(2026-12-24 审查): 只看 code 会把跨轮的同 code 卖出行误并进来(实测 513650 在
+    20261230 的卖出行对应的是另一轮持仓)。判据收紧为「同 code 且 exec_date==步骤行 date」。
+    `--as-of` 时 frozen_at 晚于 as_of 的 signal 不参与(观测时点后才入账的不算当时宇宙),
+    且 supersede 口径与 collect_signals 一致。
+    """
+    rows = con.execute(
+        "SELECT etf_code, exec_date, signal_id, frozen_at, supersedes_signal_id "
+        "FROM sim_trade_signal").fetchall()
+    visible = []
+    for code, exec_date, signal_id, frozen_at, supersedes in rows:
+        if as_of is not None:
+            frozen = parse_dt(frozen_at)
+            if frozen is not None and frozen > as_of:
+                continue
+        visible.append((str(code or ""), str(exec_date or ""), str(signal_id), supersedes))
+    superseded_ids = {s for _c, _d, _sid, s in visible if s}
+    out: dict[str, set[str]] = {}
+    for code, exec_date, signal_id, _sup in visible:
+        if not code or not exec_date or signal_id in superseded_ids:
+            continue
+        out.setdefault(code, set()).add(exec_date)
+    return out
 
 
 def steps_sell_expected(path: Path, date: str,
@@ -453,6 +496,8 @@ def steps_sell_expected(path: Path, date: str,
     文件缺失/坏 → {} (卖出侧以账本为权威, 缺步骤表不影响判定)。
     `--as-of` 时 updated_at 晚于 as_of 的行排除(事后回填不改变当时期望);
     status 缺省视为未落定; done/filled/failed 等终态不纳入。
+    每行带 `exec_dates={步骤行 date}` —— 步骤行 date 就是该笔买入执行日, 供 evaluate_sell
+    按「同 code 且 exec_date 匹配」限定宇宙(F4)。
     """
     doc = _read_json(path)
     if doc is None or not isinstance(doc.get("steps"), list):
@@ -474,7 +519,12 @@ def steps_sell_expected(path: Path, date: str,
             upd = parse_dt(st.get("updated_at"))
             if upd is not None and upd > as_of:
                 continue
-        out.setdefault(code, {"name": str(st.get("etf_name") or ""), "status": status})
+        rec = out.setdefault(code, {"name": str(st.get("etf_name") or ""),
+                                    "status": status, "exec_dates": set()})
+        if str(st.get("date") or ""):
+            rec["exec_dates"].add(str(st.get("date")))
+        if not rec["name"]:
+            rec["name"] = str(st.get("etf_name") or "")
     return out
 
 
@@ -512,18 +562,33 @@ def collect_sell_fills(con: sqlite3.Connection, date: str,
 
 
 def collect_sell_explanations(con: sqlite3.Connection, date: str,
-                              as_of: datetime | None) -> dict[str, list[str]]:
-    """S 日卖出侧失败/在途记录(按 etf_code) → {code: [event/trigger,...]}。
+                              as_of: datetime | None) -> dict[str, dict]:
+    """S 日卖出侧记录(按 etf_code) → {code: {inflight, order_terminal, settle_terminal, no_fill}}。
 
+    分类(F1 返修, 2026-12-24):
+      · inflight = limit_pending / price_unavailable / sell_partial → 可自愈, 不报;
+      · order_terminal = sell_order 阶段的 fill_failed / 触发行 error/rejected/skipped
+        → 该阶段自身有 _alert 通道, 不重复报;
+      · settle_terminal = settle 阶段的 fill_failed / sell_settle 触发行失败
+        → **无告警通道**(run_settle 无 _alert、云上 unit 无 EXEC_ALERTS_ENABLED、过期持仓无
+        重试) ⇒ 不能当「已解释」, 有有效买入且仍 closed=0 时由 evaluate_sell 报 sell_stuck;
+      · no_fill = sell_skipped_no_fill(无有效买入的持仓不足前提) → 合法终态, 不报。
     事件经 order→signal 归到 sell_due_date==S 的标的; payload 里带 sell 阶段与当日 date
     的行也认(无 order 关联的兜底)。触发行按 business_date==S + sell action 归集。
     """
-    out: dict[str, list[str]] = {}
+    out: dict[str, dict] = {}
+
+    def _bucket(code: str) -> dict:
+        return out.setdefault(code, {"inflight": [], "order_terminal": [],
+                                     "settle_terminal": [], "no_fill": []})
+
     placeholders = ",".join("?" for _ in SELL_EVENT_TYPES)
-    # ⚠️ 必须把事件限定在「卖单」上: 买入的 fill_failed(buy_fill 阶段)也会经 order→signal
-    # 关联到 sell_due_date==S 的同一 signal, 若只按 sell_due_date 关联, 10 天前的买入失败
-    # 会被误当成卖出侧「已记录原因」而掩盖真静默。判据 = 卖单(order.side='sell') 或 payload
-    # 明确是 sell 阶段事件; 无 order 的卖出事件(sell_skipped_no_fill)走 payload 兜底。
+    # ⚠️ 必须把事件限定在「卖单」上: 买入的 fill_failed(含 settle 阶段买入复核失败)也会经
+    # order→signal 或同 code 的 payload 关联到 sell_due_date==S 的标的; 若按 code+payload
+    # 兜底, 同 code 另一轮持仓的买入失败会被误当成卖出侧「已记录原因」而掩盖真静默(F4 同族
+    # 跨轮陷阱)。判据 = ①order.side='sell' 且该 signal 到期日==S(settle 卖出失败真实形状
+    # 都带卖单 order_id); ②无 order 的卖出阶段事件(order_id IS NULL 且 payload stage 以
+    # sell 开头, 如 sell_order 的 sell_skipped_no_fill)走 payload 兜底。
     rows = con.execute(
         "SELECT COALESCE(o.etf_code, ''), e.event_type, e.event_at, e.payload "
         "FROM sim_trade_event e "
@@ -531,7 +596,7 @@ def collect_sell_explanations(con: sqlite3.Connection, date: str,
         "LEFT JOIN sim_trade_signal s ON s.signal_id=COALESCE(o.signal_id, e.signal_id) "
         f"WHERE e.event_type IN ({placeholders}) "
         "AND ((o.side='sell' AND s.sell_due_date=?) "
-        "     OR (e.payload LIKE ? AND e.payload LIKE ?))",
+        "     OR (e.order_id IS NULL AND e.payload LIKE ? AND e.payload LIKE ?))",
         (*SELL_EVENT_TYPES, date, f'%"date": "{date}"%', '%"stage": "sell%')).fetchall()
     for etf_code, event_type, event_at, payload in rows:
         if as_of is not None:
@@ -539,64 +604,173 @@ def collect_sell_explanations(con: sqlite3.Connection, date: str,
             if at is not None and at > as_of:
                 continue
         code = str(etf_code or "")
-        if not code and payload:
+        stage = ""
+        if payload:
             try:
-                code = str(json.loads(payload).get("etf_code") or "")
+                body = json.loads(payload)
+                code = code or str(body.get("etf_code") or "")
+                stage = str(body.get("stage") or "")
             except ValueError:
-                code = ""
-        if code:
-            out.setdefault(code, []).append(str(event_type))
+                pass
+        if not code:
+            continue
+        b = _bucket(code)
+        et = str(event_type)
+        if et in SELL_INFLIGHT_EVENT_TYPES:
+            b["inflight"].append(et)
+        elif et in SELL_NO_FILL_EVENT_TYPES:
+            b["no_fill"].append(et)
+        elif stage == "settle":
+            # settle 阶段终态失败: 无告警通道, 不得当「已解释」
+            b["settle_terminal"].append(f"{et}@{stage}")
+        else:
+            b["order_terminal"].append(f"{et}@{stage or 'sell_order'}")
     tstatus = ",".join("?" for _ in SELL_EXPLAINED_TRIGGER_STATUSES)
     trows = con.execute(
-        "SELECT etf_code, status, finished_at FROM sim_trade_trigger "
+        "SELECT etf_code, status, finished_at, stage, action, reason "
+        "FROM sim_trade_trigger "
         "WHERE business_date=? AND action IN ('sell','sell_settle') "
         f"AND status IN ({tstatus})",
         (date, *SELL_EXPLAINED_TRIGGER_STATUSES)).fetchall()
-    for etf_code, status, finished_at in trows:
+    for etf_code, status, finished_at, stage, action, reason in trows:
         if as_of is not None:
             at = parse_dt(finished_at)
             if at is not None and at > as_of:
                 continue
         code = str(etf_code or "")
-        if code:
-            out.setdefault(code, []).append(f"trigger_{status}")
+        if not code:
+            continue
+        b = _bucket(code)
+        if str(reason or "") == "no_valid_buy_fill":
+            b["no_fill"].append(f"trigger_{status}@no_valid_buy_fill")
+        elif str(stage or "") == "settle" or str(action or "") == "sell_settle":
+            b["settle_terminal"].append(f"trigger_{status}@settle")
+        else:
+            b["order_terminal"].append(f"trigger_{status}@sell_order")
+    return out
+
+
+def collect_open_due_signals(con: sqlite3.Connection, date: str,
+                             as_of: datetime | None) -> dict[str, set[str]]:
+    """S 日到期、有有效买入成交、但仍未被真实卖出(closed=0)的 signal。
+
+    返回 {code: {signal_id}}。用于 F1「settle 失败无告警通道 → 持仓永久卡开」判定。
+    「真实卖出」与 collect_sell_fills 同口径: side=sell、status confirmed/provisional、
+    未被 supersede、排除 price_kind='mark'; 但这里不限 fill_date(次日补卖也算已卖, 不再卡开)。
+    as_of: buy/sell fill 的 created_at 与 signal.frozen_at 都只看观测时点前写入的行。
+    """
+    positions = collect_sell_positions(con, date, as_of)
+    if not positions:
+        return {}
+    bought: set[str] = set()
+    sold: set[str] = set()
+    sig_rows = con.execute(
+        "SELECT o.signal_id, o.side, f.fill_id, f.created_at, f.status, f.price_kind, "
+        "       f.shares_real, f.supersedes_fill_id "
+        "FROM sim_trade_fill f JOIN sim_trade_order o ON o.order_id=f.order_id "
+        "WHERE o.side IN ('buy','sell') AND f.status IN ('confirmed','provisional')"
+    ).fetchall()
+    visible = []
+    for signal_id, side, fill_id, created_at, _status, price_kind, shares, supersedes in sig_rows:
+        if not signal_id:
+            continue
+        if as_of is not None:
+            created = parse_dt(created_at)
+            if created is not None and created > as_of:
+                continue
+        visible.append((str(signal_id), str(side), str(fill_id),
+                        str(price_kind or ""), float(shares or 0), supersedes))
+    superseded_ids = {s for _sid, _side, _fid, _pk, _sh, s in visible if s}
+    for signal_id, side, fill_id, price_kind, shares, _sup in visible:
+        if fill_id in superseded_ids:
+            continue
+        if side == "buy" and shares > 0:
+            bought.add(signal_id)
+        elif side == "sell" and price_kind != "mark":
+            sold.add(signal_id)
+    out: dict[str, set[str]] = {}
+    for code, rec in positions.items():
+        open_ids = {sid for sid in rec["signal_ids"] if sid in bought and sid not in sold}
+        if open_ids:
+            out[code] = open_ids
     return out
 
 
 def evaluate_sell(ledger_expected: dict[str, dict], steps_expected: dict[str, dict],
-                  ledger_codes: set[str], fills: dict[str, dict],
-                  explanations: dict[str, list[str]], date: str) -> dict:
-    """纯判定(无 IO): 卖出侧到期日对账。返回 {alerts, expected, fills, ok...}。"""
+                  ledger_exec_dates: dict[str, set[str]], fills: dict[str, dict],
+                  explanations: dict[str, dict], open_signals: dict[str, set[str]],
+                  date: str) -> dict:
+    """纯判定(无 IO): 卖出侧到期日对账。返回 {alerts, expected, fills, ok...}。
+
+    steps 补充期望的宇宙判据(F4): 同 code **且** 步骤行 date(买入执行日)出现在账本有效
+    signal 的 exec_date 集合里才算本笔; 纯真实链的卖出行(账本从未买过该笔)不在此报假警。
+    """
     codes = set(ledger_expected)
-    # steps 卖出行只纳入「sim 账本里出现过的标的」: 纯真实链(steps)的卖单由 nextday_exec
-    # 自身通道负责, 拿 sim 账本判它必报假警(两套账不同源)。
-    for code in steps_expected:
-        if code in ledger_codes:
+    steps_used: set[str] = set()
+    for code, rec in steps_expected.items():
+        if rec.get("exec_dates") and (rec["exec_dates"] & ledger_exec_dates.get(code, set())):
             codes.add(code)
+            steps_used.add(code)
     alerts = []
     for code in sorted(codes):
-        if code in fills:
-            continue
-        if explanations.get(code):
-            continue  # 合法失败/在途(拒单/持仓不足/限价在途/等结算) → 由对应阶段通道负责
-        key = f"sim_result_sell_missing|{date}|{code}"
+        exp = explanations.get(code) or {}
         name = ((ledger_expected.get(code) or {}).get("name")
                 or (steps_expected.get(code) or {}).get("name") or "")
         name_txt = f" {name}" if name else ""
         src = "sim 账本 sell_due_date" if code in ledger_expected else "auto_trade_steps 卖出行"
         step_note = ""
-        if code in steps_expected and code not in ledger_expected:
+        if code in steps_used and code not in ledger_expected:
             step_note = (f"\n计划步骤表 auto_trade_steps 该卖出行状态="
                          f"{steps_expected[code].get('status') or '未标'}(未落定)。")
+        is_open = bool(open_signals.get(code))
+        if is_open:
+            # 「有有效买入成交、到期后仍 closed=0」是比「零成交」更强的信号: 即使同 code
+            # 另有已成交持仓(code 级 fills 非空), 这笔未平仓也必须报, 不能被 code 级 fills 吞。
+            if exp.get("inflight") or exp.get("no_fill") or exp.get("order_terminal"):
+                continue  # 在途可自愈 / 无有效买入 / sell_order 阶段自身有告警通道
+            settle_txt = (", ".join(exp["settle_terminal"]) if exp.get("settle_terminal")
+                          else "无任何卖出失败记录")
+            key = f"sim_result_sell_stuck|{date}|{code}"
+            alerts.append({
+                "kind": "sell_stuck", "code": code, "key": key,
+                "subject": (f"[告警] 仿真链卖出卡开: {date} {code}{name_txt} "
+                            f"到期卖出后持仓仍未平"),
+                "detail": (
+                    f"到期日 {date} 的 {code}{name_txt} 应卖出(来源: {src}), 但该笔已有"
+                    f"有效买入成交、到期后仍未被真实卖出(v_sim_trade_position closed=0, "
+                    f"次日补卖也算已卖); 该日卖出记录: {settle_txt}。\n"
+                    f"**settle 阶段没有任何告警通道**(sim_trade_trigger.run_settle 无 _alert、"
+                    f"云上 sim 单元未开 EXEC_ALERTS_ENABLED), 且到期持仓次日不会自动重试 "
+                    f"(sell_order/settle 只扫 sell_due_date==当日) ⇒ 该持仓会永久 closed=0 "
+                    f"卡在账本里, 页面/收益统计都会带着这笔未平仓位。{step_note}\n"
+                    f"请人工处置: 核对 data/logs/sim_trade_systemd.log 的 settle 段, "
+                    f"补齐当日 etf_daily 收盘价后重跑 `trade-sim-trade@settle`(--date {date}), "
+                    f"或确认该持仓应人工平仓。\n"
+                    f"dedup_key={key}"),
+            })
+            continue
+        if code in fills:
+            continue
+        # 非持仓卡开的情况(例如只有 steps 计划、账本无有效买入): settle 终态失败已由
+        # sell_stuck 覆盖(需有持仓), 这里不再单独报, 避免无持仓对象时刷告警。
+        if exp.get("settle_terminal"):
+            continue
+        if exp.get("inflight"):
+            continue  # 限价在途 / 14:55 不成交等 settle / 部分成交 → 可自愈
+        if exp.get("no_fill"):
+            continue  # 无有效买入(持仓不足前提) → 合法终态
+        if exp.get("order_terminal"):
+            continue  # sell_order 阶段自身有告警通道(拒单/未成交/异常)
+        key = f"sim_result_sell_missing|{date}|{code}"
         alerts.append({
             "kind": "sell_missing", "code": code, "key": key,
             "subject": f"[告警] 仿真链卖链零成交: {date} {code}{name_txt} 到期卖出未成交",
             "detail": (
                 f"到期日 {date} 的 {code}{name_txt} 应卖出(来源: {src}), 但仿真账本没有"
                 f"该日有效卖出成交(sim_trade_fill fill_date={date}, side=sell), 且当天"
-                f"没有任何失败/在途记录(fill_failed/price_unavailable/limit_pending/"
-                f"sell_skipped_no_fill/sell_partial 事件, 或 sell/sell_settle 触发行"
-                f" skipped/rejected/error)⇒ 卖出链静默未完成。{step_note}\n"
+                f"没有任何失败/在途记录(limit_pending/price_unavailable/sell_partial; "
+                f"sell_order 阶段失败记录; sell_skipped_no_fill)⇒ 卖出链静默未完成。"
+                f"{step_note}\n"
                 f"请查 systemctl status 'trade-sim-trade@sell_order.service' / "
                 f"'trade-sim-trade@settle.service' 与 data/logs/sim_trade_systemd.log, "
                 f"核对 v_sim_trade_position 该持仓是否 closed=0 卡住。\n"
@@ -724,11 +898,14 @@ def _main(argv: list[str] | None = None) -> int:
     # 至少一条 buy, 二者具备其一才允许判 rc=0。
     plan_is_current = (plan_meta.get("available")
                        and plan_meta.get("plan_date") == (prev_trading_day(calendar, date) or ""))
-    if not plan_is_current and not steps:
+    # F2(2026-12-24 审查): 买入期望源不可用**只影响买入侧**, 不能连坐卖出侧。
+    # 先记下不可用状态, 等卖出侧判完再决定退出码; 卖出侧账本即权威, 不依赖计划源。
+    buy_source_ok = plan_is_current or bool(steps)
+    buy_source_msg = ""
+    if not buy_source_ok:
         step_state = "缺失/坏" if steps is None else "为空"
-        print(f"SIM_RESULT_UNKNOWN 无法判定: 期望源不可用(auto_trade_steps {step_state}"
-              f"(steps={steps_path}), nextday_plan 也不是 {date} 的当日计划)")
-        return 2
+        buy_source_msg = (f"买入期望源不可用(auto_trade_steps {step_state}"
+                          f"(steps={steps_path}), nextday_plan 也不是 {date} 的当日计划)")
     if steps is None:
         print(f"[sim-result] auto_trade_steps 缺失/不可读, 用当日 nextday_plan 作期望兜底: "
               f"{steps_path}", file=sys.stderr)
@@ -746,8 +923,9 @@ def _main(argv: list[str] | None = None) -> int:
     sell_ledger: dict[str, dict] = {}
     sell_steps: dict[str, dict] = {}
     sell_fills: dict[str, dict] = {}
-    sell_expl: dict[str, list[str]] = {}
-    ledger_codes: set[str] = set()
+    sell_expl: dict[str, dict] = {}
+    sell_open: dict[str, set[str]] = {}
+    ledger_exec_dates: dict[str, set[str]] = {}
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
         try:
@@ -758,25 +936,45 @@ def _main(argv: list[str] | None = None) -> int:
                 sell_ledger = collect_sell_positions(con, sell_date, as_of)
                 sell_fills = collect_sell_fills(con, sell_date, as_of)
                 sell_expl = collect_sell_explanations(con, sell_date, as_of)
-                ledger_codes = collect_ledger_codes(con)
+                sell_open = collect_open_due_signals(con, sell_date, as_of)
+                ledger_exec_dates = collect_ledger_exec_dates(con, as_of)
         finally:
             con.close()
     except sqlite3.Error as exc:
         print(f"SIM_RESULT_UNKNOWN 无法判定: 读账本失败 {exc}")
         return 2
 
-    result = evaluate(expected, signals, fills, failures, date,
-                      backfilled_only=backfilled_only)
     sell_result = {"alerts": [], "expected": 0, "fills": 0, "explained": 0, "ok": True}
     if sell_date is not None:
         sell_steps = steps_sell_expected(steps_path, sell_date, as_of)
-        sell_result = evaluate_sell(sell_ledger, sell_steps, ledger_codes,
-                                    sell_fills, sell_expl, sell_date)
-    all_alerts = result["alerts"] + sell_result["alerts"]
+        sell_result = evaluate_sell(sell_ledger, sell_steps, ledger_exec_dates,
+                                    sell_fills, sell_expl, sell_open, sell_date)
     as_of_txt = as_of.isoformat(timespec="seconds") if as_of else "live"
     sell_txt = (f"sell_date={sell_date} sells_expected={sell_result['expected']} "
                 f"sells_fills={sell_result['fills']}"
                 if sell_date is not None else "sell_date=- sells=skipped")
+
+    if not buy_source_ok:
+        # 买入侧无法判定(rc=2), 但卖出侧照常输出/告警 —— 卖出侧不依赖计划源(F2)。
+        print(f"SIM_RESULT_UNKNOWN 无法判定: {buy_source_msg}")
+        for item in sell_result["alerts"]:
+            print(f"MISSING kind={item['kind']} date={sell_date} code={item['code']} "
+                  f"level=CRITICAL key={item['key']}")
+        if sell_result["alerts"]:
+            if args.notify and not args.dry_run:
+                for item in sell_result["alerts"]:
+                    do_notify(notify_script, item["subject"], item["detail"], item["key"],
+                              args.dedup_window)
+            else:
+                for item in sell_result["alerts"]:
+                    print(f"WOULD_NOTIFY key={item['key']} (dry: 加 --notify 才真发)")
+        print(f"SIM_RESULT_SELL {sell_txt} missing={len(sell_result['alerts'])} "
+              f"as_of={as_of_txt}")
+        return 2
+
+    result = evaluate(expected, signals, fills, failures, date,
+                      backfilled_only=backfilled_only)
+    all_alerts = result["alerts"] + sell_result["alerts"]
     if not all_alerts:
         print(f"SIM_RESULT_OK date={date} expected={result['expected']} "
               f"signals={result['signals']} fills={result['fills']} {sell_txt} "
