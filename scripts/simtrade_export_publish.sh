@@ -34,6 +34,18 @@ if ! "$PY" "$CODE/scripts/export_sim_trade.py" \
   exit 1
 fi
 
+# 成交可行性闸门(P0-5c, 2026-12-24; 来源 docs/ops/data-patrol-inventory-20261224.md):
+# 已落账成交价必须在「成交依据 bar 区间」内且时点语义自洽(159103 案 0.600 越界即这一类)。
+# FAIL ⇒ 不发 export(R2 保留上一份可信 JSON), exit 1 → trade-simtrade-export.service failed
+# → schedule_monitor 退出失败通道 critical 告警。
+# 历史遗留(WARN: same_source/legacy 形态)不阻断 —— 脚本已区分, 2026-12-05 契约: 历史行保留不重算。
+# 放 trigger consistency 之前: 价格可行性不过, 再对一致性没有意义。
+if ! "$PY" "$CODE/scripts/check_sim_fill_feasibility.py" \
+    --db "$REPO/data/sim_trade.db" --etf-db "$REPO/data/etf_national_team.db" >> "$LOG" 2>&1; then
+  echo "[$(date '+%F %T')] fill feasibility FAILED (simtrade.json 未上传)" >> "$LOG"
+  exit 1
+fi
+
 # 触发器日志一致性闸门(2026-11-30): DB 权威 ↔ 按日 JSONL 镜像 ↔ 成交双向关联。
 # FAIL ⇒ 不上传(R2 保留上一份可信 JSON), 由 systemd 记 failed 告警。
 if ! "$PY" "$CODE/scripts/check_sim_trade_trigger_consistency.py" \

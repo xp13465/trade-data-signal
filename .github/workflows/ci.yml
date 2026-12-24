@@ -215,6 +215,15 @@ jobs:
           pip install pytest pyyaml certifi numpy==2.4.6 pandas==3.0.5 pyarrow==25.0.1
           python3 -m pytest -q scripts/tests/
 
+      - name: ⑭ 仿真账本 append-only 闸门(P0-5b, FAIL 阻断)
+        run: python3 scripts/check_sim_trade_append_only.py
+        # 依据 docs/ops/data-patrol-inventory-20261224.md P0-5b: 脚本 2026-11 已实现三层检查
+        #   (静态扫 scripts/sim_trade_*.py 的 UPDATE / DELETE / INSERT OR REPLACE / REPLACE INTO
+        #    + 临时库实测 5 表 UPDATE/DELETE/REPLACE 全部 ABORT), 但此前只被 ⑧ pytest 的
+        #   test_sim_trade_append_only.py 间接调用, 没有独立 CI 步骤。本步显式跑 main()
+        #   (默认 --scripts-dir=scripts/ 扫生产脚本), 源码写出对账本的改写即 CI 红。
+        #   零网络、零生产库读写(动态层用 tempfile 临时库); 与 ⑧ 源码形状守卫同处 Job1。
+
       - name: ⑫ L51 运行日平移复验(测试文件变更时; 首期只报不拦)
         # 教训 L51(2026-10-15 爆): 时敏用例把「出生当天」写死成日期字面量 ⇒ 引入当天 CI 绿、**次日必红**。
         #   本步把整仓测试挂到「未来日」(+45d)再跑一遍 —— 任何在**被测代码内部**取真实今天/现在的

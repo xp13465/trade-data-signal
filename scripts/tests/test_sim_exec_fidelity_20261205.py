@@ -13,7 +13,9 @@
 零外网: bar 全部走 --bars-json 注入, HTTP 源一律打桩, 不碰真实行情。
 """
 import json
+import os
 import sqlite3
+import subprocess
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -745,6 +747,62 @@ def test_bars_datalen_for_scales_with_lookback(tmp_path, monkeypatch):
     assert trig.bars_datalen_for(str(dates_path), "20261202") == 48 * 19  # span=18 → 912
     assert trig.bars_datalen_for(str(dates_path), "20260101") == 60      # 非交易日 → 默认
     assert trig.bars_datalen_for(str(tmp_path / "nope.txt"), "20261203") == 60  # 缺文件 → 默认
+
+
+# ------------------------------------------------- 挂载: 导出链可行性闸门(P0-5c)
+PUBLISH = SCRIPTS / "simtrade_export_publish.sh"
+
+
+def test_export_publish_gates_feasibility_before_consistency():
+    """可行性闸门必须在 trigger consistency 之前, FAIL 分支 exit 1 且不上传。"""
+    src = PUBLISH.read_text(encoding="utf-8")
+    feas_i = src.index("check_sim_fill_feasibility.py")
+    cons_i = src.index("check_sim_trade_trigger_consistency.py")
+    assert feas_i < cons_i, "可行性闸门必须先于一致性闸门"
+    blk = src[feas_i - 600: feas_i + 500]
+    assert "fill feasibility FAILED" in src[feas_i: cons_i]
+    assert "exit 1" in src[feas_i: cons_i]
+    assert "--db" in blk and "--etf-db" in blk
+
+
+def _write_violating_ledger(base: Path) -> None:
+    """建一个「新口径成交但无 bar 快照」的账本(R1 必 FAIL)。"""
+    (base / "data" / "logs").mkdir(parents=True, exist_ok=True)
+    con = db.init_db(base / "data" / "sim_trade.db")
+    now = db.now_iso()
+    con.execute(
+        "INSERT INTO sim_trade_signal (signal_id, signal_date, exec_date, sell_due_date, index_id,"
+        " etf_code, source, frozen_at, trigger_source, created_at)"
+        " VALUES ('sig_ev','20261201','20261202','20261215','IDX','510300','log',?, 'test', ?)",
+        (now, now))
+    con.execute(
+        "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, intended_at,"
+        " triggered_at, trigger_source, created_at)"
+        " VALUES ('ord_ev','sig_ev','buy','open','510300','09:50',?,'test',?)", (now, now))
+    con.execute(
+        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time, price_kind,"
+        " price_raw, execution_mode, price_source, price_time, bar_time, fill_rule,"
+        " feasibility_status, source, status, created_at)"
+        " VALUES ('fill_ev','ord_ev','buy','20261202','09:50','intraday',4.0,"
+        " 'quote_at_action','sina_5m_bar','09:50','09:50','quote_at_action',NULL,'realtime',"
+        " 'confirmed',?)", (now,))
+    con.commit()
+    con.close()
+
+
+def test_export_publish_blocks_when_feasibility_fails(tmp_path):
+    """端到端(离线): 可行性 FAIL ⇒ 脚本 exit 1, 不跑一致性、不传 R2, JSON 保留在本地。"""
+    base = tmp_path / "repo"
+    _write_violating_ledger(base)
+    env = dict(os.environ)
+    env.update({"REPO": str(base), "GIT_REPO": str(SCRIPTS.parent), "PY": sys.executable})
+    r = subprocess.run(["bash", str(PUBLISH)], capture_output=True, text=True,
+                       timeout=120, check=False, env=env)
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    log = (base / "data" / "logs" / "simtrade_export.log").read_text(encoding="utf-8")
+    assert "fill feasibility FAILED" in log, log
+    assert "trigger consistency" not in log, log    # 没走到一致性闸门
+    assert "R2 upload" not in log and "done" not in log   # 没上传
 
 
 def test_bars_datalen_for_ignores_future_calendar(tmp_path):
