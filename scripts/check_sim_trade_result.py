@@ -34,6 +34,11 @@
       3) expected==0 且无任何 signal ⇒ 空计划, 不告警(rc=0);
       4) 有合法失败事件(如取不到价)→ 本检查器不重复告警(由 triggers 自身 price_unavailable
          通道负责), 避免双报。
+      5) **回填链标注(P1-1, #423, 2026-12-24)**: 期望只来自 `auto_trade_steps` 的
+         `backfilled=true` 历史回填行(且当日 nextday_plan 里没有该标的)时, 标题加
+         `[回填链]` 前缀。两链分叉仍是真事实(必须报), 但**不是当日新故障**——历史回填
+         不会补 simulator 信号, 收到告警先核对 nextday_plan 是否本就没有该笔计划。
+         非回填(当日真实计划)保持原标题不变。
   · **`--as-of <ISO>`**: 只看该时点前写入的记录(signal.frozen_at / fill.created_at /
     event.event_at / steps.updated_at 全 <= as_of), 并作为 now 判定是否到点——
     防「人工补跑把历史修绿」掩盖事故(事故回放用例 ⑤)。缺省不截断(=实时视图)。
@@ -314,12 +319,17 @@ def evaluate(expected: set[str], signals: dict[str, dict], fills: dict[str, dict
         in_expected = code in expected
         if in_expected and code not in signal_codes:
             key = f"sim_result_signal_missing|{date}|{code}"
+            is_backfilled = code in backfilled_only
+            # P1-1(#423, 2026-12-24): 历史回填链的期望缺 signal 不是当日新故障, 标题加
+            # [回填链] 标注, 让人一眼分清「回填链两链分叉」与「当日计划真漏定格」。
+            tag = "[告警][回填链]" if is_backfilled else "[告警]"
             bf_note = ("\n注意: 该期望只来自历史回填链(backfilled=true), 不是当日实时生成的计划;"
                        " 若确认当日并无实时买入计划, 请核对 nextday_plan.json。"
-                       if code in backfilled_only else "")
+                       if is_backfilled else "")
             alerts.append({
                 "kind": "signal_missing", "code": code, "key": key,
-                "subject": f"[告警] 仿真链零定格: {date} 计划买入 {code} 无 signal",
+                "backfilled": is_backfilled,
+                "subject": f"{tag} 仿真链零定格: {date} 计划买入 {code} 无 signal",
                 "detail": (
                     f"业务日 {date} 的计划(auto_trade_steps/nextday_plan)要求买入 {code}, "
                     f"但仿真账本 sim_trade_signal 没有该日有效定格(exec_date={date})。\n"
@@ -501,7 +511,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     for item in result["alerts"]:
-        print(f"MISSING kind={item['kind']} date={date} code={item['code']} level=CRITICAL "
+        bf = " backfilled=1" if item.get("backfilled") else ""
+        print(f"MISSING kind={item['kind']} date={date} code={item['code']} level=CRITICAL{bf} "
               f"key={item['key']}")
     print(f"SIM_RESULT_FAIL date={date} expected={result['expected']} signals={result['signals']} "
           f"fills={result['fills']} missing={len(result['alerts'])} as_of={as_of_txt}")
