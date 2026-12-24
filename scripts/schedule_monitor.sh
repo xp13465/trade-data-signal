@@ -5263,13 +5263,16 @@ try:
 except Exception as e:
     print(f"[warn] sim-days 检查失败(不阻塞主流程): {e}", file=sys.stderr)
 
-# 仿真链「业务结果」对账（P0-1，2026-12-23）：
+# 仿真链「业务结果」对账（P0-1，2026-12-23；#427 2026-12-24 补卖出侧）：
 # 补「缺日巡检」之外的另一半——check_sim_trade_days.py 只看 trigger_run 存在、不看 payload
 # 业务量。12-23 09:50 实测 trigger_run 的 signals/orders/fills 全 0 却 exit 0 = 计划有买入、
 # 账本零定格零成交、系统判健康。本检查器逐标的对账「期望买入(计划)→定格 signal→成交 fill」，
 # 任一环节静默缺失 → critical 直发（dedup key=sim_result_{signal|fill}_missing|date|code，6h，
 # 同一天 10:05 首报后 15:20 复查不再轰炸）。自带时间门控：D 日 10:05(buy_fill 09:50+15min)
 # 后才判，之前只跑上一次到点交易日，每 15min 轻量重判。监控层只看退出码（0/1/2）。
+# 卖出侧（#427）：同一脚本内对账「到期卖出(sell_due_date/卖出行)→实际卖出成交→合法失败
+# 事件」，零成交且无失败记录 → critical（key=sim_result_sell_missing|date|code，6h）；门控
+# 15:05(sell_order 14:55+10min)，15:05 前判上一交易日、之后判当日，不与买入侧日期绑定。
 try:
     _r_sim_result = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "check_sim_trade_result.py"),
