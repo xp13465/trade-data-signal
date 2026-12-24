@@ -127,7 +127,8 @@ def send_event(
     未触达 notify.py(EXEC_ALERTS_ENABLED 未开且非 dry-run)。
 
     ``bypass_switch=True`` 仅用于业务结果告警 ``day_unfilled``(#426):忽略
-    EXEC_ALERTS_ENABLED 开关直接走 notify.py 主通道,避免云上未设开关时成为哑告警。
+    EXEC_ALERTS_ENABLED 开关直接走 notify.py 主通道,作为「业务结果直达」的显式例外
+    ——防未来开关变化/换环境未设时成为哑告警;云上 summary 现置 ``EXEC_ALERTS_ENABLED=1``。
     ``dry_run`` 仍优先生效(--notify-dry-run/演练不真发)。
     """
     source = os.environ if env is None else env

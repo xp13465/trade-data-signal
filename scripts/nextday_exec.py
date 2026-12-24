@@ -1252,6 +1252,9 @@ def _row_counts_as_executed(step: Mapping[str, Any]) -> bool:
         return False
     if step.get("summary_skipped_no_exec"):
         return False
+    # 旧数据兜底:早期 summary 只写 remark「15:05 汇总: 未执行」、未带标记/_history。
+    if str(step.get("remark") or "").strip() == "15:05 汇总: 未执行":
+        return False
     history = step.get("_history")
     if isinstance(history, list) and history:
         note = str(history[-1].get("note") or "")
@@ -1290,7 +1293,7 @@ def _build_day_unfilled_detail(doc: Mapping[str, Any], today: str,
         lines.append(f"- {label}(status={statuses or '空'}):")
         for step in sorted(rows, key=lambda x: int(x.get("seq") or 0)):
             seq = int(step.get("seq") or 0)
-            reason = reasons[(etf, seq)] if (etf, seq) in reasons else _step_reason(step)
+            reason = reasons.get((etf, seq)) or _step_reason(step)
             status = str(step.get("status") or "")
             line = f"  - seq{seq} {status}"
             if reason:

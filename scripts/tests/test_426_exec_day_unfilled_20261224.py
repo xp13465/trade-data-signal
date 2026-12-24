@@ -239,3 +239,43 @@ def test_summary_rerun_after_done_sends_no_day_unfilled(tmp_path, capsys, monkey
     out = capsys.readouterr().out
     assert "done=1" in out
     assert not [a for a in calls if "当日买入未成交" in a[2]], _subjects(calls)
+
+
+def test_mixed_executed_and_pending_rows_reason_not_blank(tmp_path, capsys, monkeypatch):
+    """混合日(seq1 real skipped + seq2/3 pending):已执行行显示真实原因,
+    pending 行被 summary 标「未执行」后也应显示原因而非空白(评审建议项 3)。"""
+    base = {"date": DATE, "etf_code": ETF, "etf_name": "电力ETF大成", "amount": 10000,
+            "shares_planned": 8900, "order_price": 0.985}
+    rows = [
+        dict(base, seq=1, time_slot="09:15", action="buy", status="skipped",
+             status_text="已跳过", remark="风控拒单: unfillable_open"),
+        dict(base, seq=2, time_slot="09:25", action="buy", status="pending",
+             status_text="待执行"),
+        dict(base, seq=3, time_slot="14:57", action="buy", status="pending",
+             status_text="待执行"),
+    ]
+    env = Env(tmp_path, enabled=True, scenario="low_open", step_rows=rows)
+    calls = _capture_alert_calls(monkeypatch)
+    assert env.run("summary", extra=["--notify-dry-run"]) == 0
+    capsys.readouterr()
+    hits = [a for a in calls if "当日买入未成交" in a[2]]
+    assert len(hits) == 1
+    body = hits[0][3]
+    assert "seq1 skipped: 风控拒单: unfillable_open" in body
+    # pending 行原因不空白(回退到 summary 写入的「未执行」说明)
+    assert "seq2 skipped" in body and "15:05 汇总: 未执行" in body
+    assert "seq3 skipped" in body
+
+
+def test_row_counts_as_executed_legacy_remark_fallback():
+    """旧数据兜底:只有 remark「15:05 汇总: 未执行」、无标记/无 _history 的 skipped 行不算执行。"""
+    legacy = {"status": "skipped", "remark": "15:05 汇总: 未执行"}
+    marked = {"status": "skipped", "summary_skipped_no_exec": True}
+    pending = {"status": "pending"}
+    real_skip = {"status": "skipped", "remark": "风控拒单: unfillable_open"}
+    done = {"status": "done"}
+    assert nex._row_counts_as_executed(legacy) is False
+    assert nex._row_counts_as_executed(marked) is False
+    assert nex._row_counts_as_executed(pending) is False
+    assert nex._row_counts_as_executed(real_skip) is True
+    assert nex._row_counts_as_executed(done) is True

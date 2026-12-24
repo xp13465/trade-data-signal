@@ -86,7 +86,7 @@
    按输出把 `sell_cutoff` 写入 `data/auto_exec.json`(基线报告会给出建议);
    该参数只作一次性覆盖,日常不要依赖命令行传。
 4. 首次接真实券商前:`--executor real` 需配置 `EXECUTOR_BROKER_URL/TOKEN/ACCOUNT`,未配置会 fail-closed(exit 2)。
-5. 通知默认关闭:需要真实告警时显式 `EXEC_ALERTS_ENABLED=1`(见 `scripts/exec_alerts.py`)。
+5. 通知默认关闭:需要真实告警时显式 `EXEC_ALERTS_ENABLED=1`(`day_unfilled` 例外,见第 8 项;见 `scripts/exec_alerts.py`)。
 6. 装 timer 前核对与盘后任务时点不撞(§14:15:35/16:00/17:50/20:35/22:00 等),并跑
    `systemd-analyze verify` 逐单元校验。
 
@@ -314,6 +314,7 @@ sudo systemctl daemon-reload
 - 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),**其余 7 类**告警退化为 `[alert][off]` 日志。
 - **例外:`day_unfilled`(#426 当日买入未成交)走业务结果直达,不受 `EXEC_ALERTS_ENABLED` 约束**。云上 summary 现置 1;要静音它必须停 `trade-nextday-exec@summary.timer` 或关 AUTO_EXEC(关 AUTO_EXEC 后 summary 非写模式不发)。
 - 历史日期手动重跑 `--stage summary` 会按该日期发 `day_unfilled`(dedup 键带日期);不该外发时加 `--notify-dry-run`。
+- **不要在 09:15 买阶段(place)前手动跑 `--stage summary`**:summary 会把当日 pending 买入行标成「15:05 汇总: 未执行」(带 `summary_skipped_no_exec` 标记),后续 place 会按幂等跳过该标的、当天就不再买;该动作只应在 15:05 之后跑。
 - 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。
 
 ## 6. 静默停止看门狗(2026-12-04 设计;**2026-12-05 01:46 已装云上并启用**,12-07 09:58 首跑)
