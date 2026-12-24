@@ -27,6 +27,9 @@
 #        根表窗口锚点已归档。纯仓库内输入(只读 CLAUDE.md + docs/archive/CLAUDE-errors-2026-08.md),
 #        不依赖任何数据产物; 脚本内置 `--selftest` 变异自测防「假绿空转」(§18 L49/L52)。
 #        背景: 账已实际漂移(归档实 50 条 vs 声称 49) —— 全文 docs/ops/sugas-eval-20261018.md §5-P1。
+#     ⑭ scripts/check_sim_trade_append_only.py  仿真账本 append-only 闸门(P0-5b, 2026-12-24):
+#        显式跑 main() 扫 scripts/sim_trade_*.py 的 UPDATE/DELETE/INSERT OR REPLACE + 临时库实测
+#        5 表全 ABORT(原先只靠 ⑧ pytest 间接 import, 无独立步骤)
 #     ⑧ 算法核心 pytest(FAIL 阻断, P0-1 产出, 2026-09-06): loss_rules 20 键 / S06 状态机 /
 #       凯利三件套, 固定输入→断言输出, 样本硬编码自线上产物冻结快照, 零外部数据依赖
 #       (#213 方案 A2 起依赖面 = pytest + pyyaml + numpy/pandas/pyarrow 5 件真数值库,
@@ -214,6 +217,15 @@ jobs:
           #           本行 pin 与 requirements.txt 的一致性由 ⑬ 步机检(改这里必须同批改 requirements.txt)。
           pip install pytest pyyaml certifi numpy==2.4.6 pandas==3.0.5 pyarrow==25.0.1
           python3 -m pytest -q scripts/tests/
+
+      - name: ⑭ 仿真账本 append-only 闸门(P0-5b, FAIL 阻断)
+        run: python3 scripts/check_sim_trade_append_only.py
+        # 依据 docs/ops/data-patrol-inventory-20261224.md P0-5b: 脚本 2026-11 已实现三层检查
+        #   (静态扫 scripts/sim_trade_*.py 的 UPDATE / DELETE / INSERT OR REPLACE / REPLACE INTO
+        #    + 临时库实测 5 表 UPDATE/DELETE/REPLACE 全部 ABORT), 但此前只被 ⑧ pytest 的
+        #   test_sim_trade_append_only.py 间接调用, 没有独立 CI 步骤。本步显式跑 main()
+        #   (默认 --scripts-dir=scripts/ 扫生产脚本), 源码写出对账本的改写即 CI 红。
+        #   零网络、零生产库读写(动态层用 tempfile 临时库); 与 ⑧ 源码形状守卫同处 Job1。
 
       - name: ⑫ L51 运行日平移复验(测试文件变更时; 首期只报不拦)
         # 教训 L51(2026-10-15 爆): 时敏用例把「出生当天」写死成日期字面量 ⇒ 引入当天 CI 绿、**次日必红**。

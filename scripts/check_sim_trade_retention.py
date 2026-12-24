@@ -24,15 +24,22 @@
      语义边界: 只证明「自最近一次热备以来没有变少」, 不是跨全历史的单调证明(历史单调由
      月度归档 + append-only 触发器共同保证, 见 sim_trade_db.py TRIGGER 定义)。
 
-【输出/退出码】stdout 判定行; 0=三层全 PASS; 1=任一 FAIL; 2=无法判定(DB/日历/R2 缺失)。
-【告警】本脚本**不发通知**(新增告警面需先登记四元组); 由调用方按退出码处置,
-  建议并入 schedule_monitor 或独立 23:05 timer(安装命令见 docs, 批次1 验收后统一做)。
+【输出/退出码】stdout 判定行; 0=三层全 PASS; 1=任一 FAIL; 2=无法判定(DB/日历/R2 缺失,
+  以及**检查器内部异常** —— 顶层兜底收成 rc=2 + unobservable 告警, 绝不让 traceback 逃逸成 rc=1)。
+【告警/四元组(2026-12-24 P0-5a 挂生产时声明, 登记 docs/ops/alert-checker-registry-20261015.md)】
+  默认 tier=critical(`--severe` 直发; 备份/留存断档与「判不了」都是要人处理的事故);
+  dedup window=86400s(键 `sim_retention_fail|{today}` / `sim_retention_unobservable|{today}`,
+  按自然日一次, 发送成功才由 notify.py 落窗, 未真发出下轮重试);
+  聚合域=`backup`; 首报策略=首报必达。
+  调用方 = `schedule_monitor.sh` 尾部: 21:30 后(备份链 21:00 热备之后)每日至多跑一次,
+  rc=1/rc=2 都 critical 直发(判不了≠健康)。不带 `--notify` 时只打印 WOULD_NOTIFY(dry)。
 【dry/离线单测】--dump <json> 直接喂证据(不读 R2/DB), 判定纯函数可测:
   {"db_present": true, "live_counts": {...}, "backup_counts": {...},
    "backup_file": "...", "log_dates": ["20261101", ...], "r2_keys": ["backup/sim_trade_20261202.db.gz", ...],
    "today": "20261203", "r2_error": null}
 【用法】
   python3 scripts/check_sim_trade_retention.py --repo /home/ubuntu/code/trade-data
+  python3 scripts/check_sim_trade_retention.py --repo ... --notify   # rc!=0 时 critical 直发
   python3 scripts/check_sim_trade_retention.py --skip-r2          # 离线: R2 层记「未验证」→ rc2
   python3 scripts/check_sim_trade_retention.py --dump /tmp/evidence.json
 """
@@ -44,7 +51,9 @@ import os
 os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))
 import re
 import sqlite3
+import subprocess
 import sys
+import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -59,6 +68,7 @@ TZ = ZoneInfo("Asia/Shanghai")
 TABLES = ("sim_trade_signal", "sim_trade_order", "sim_trade_fill",
           "sim_trade_event", "sim_trade_trigger")
 DEFAULT_MAX_AGE_DAYS = 2
+DEFAULT_DEDUP_WINDOW = 86400  # 每日一次(四元组见 docstring)
 DATE_RE = re.compile(r"(\d{8})")
 # 券商 IO 日志是**月粒度** `exec_broker_io_YYYYMM.jsonl`(broker/io_log.py:path_for 用 %Y%m),
 # 必须用 6 位月份正则单独解析;用 DATE_RE(\d{8}) 会一个都匹配不到 ⇒ 覆盖恒空(批7返修)。
@@ -276,13 +286,45 @@ def collect_evidence(repo: Path, *, skip_r2: bool, max_age_days: int, today: str
     return ev
 
 
-def main(argv: list[str] | None = None) -> int:
+def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
+              dedup_window: int) -> bool:
+    """真发(--notify); 判据 = notify_sent(真实路由结果, 不看 rc)。异常一律 False。
+
+    与 check_sim_trade_result.py 同款(同一事实源不复制判定逻辑): 发送成功才由 notify.py
+    落去重窗, 失败 ⇒ 调用方下轮重试(首报必达)。
+    """
+    try:
+        from notify_sent import notify_sent  # noqa: E402
+        proc = subprocess.run(
+            [sys.executable, str(notify_script), subject,
+             detail.replace("\n", "<br>"),
+             "--severe", "--from-prefix", "[告警]",
+             "--dedup-key", dedup_key, "--dedup-window", str(dedup_window)],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        out = (proc.stdout or "") + (proc.stderr or "")
+        sent = notify_sent(out)
+        if not sent:
+            print(f"[sim-retention] notify.py 未真发出(rc={proc.returncode}), 下轮重试: "
+                  f"{out.strip()[-200:]}", file=sys.stderr)
+        return sent
+    except Exception as e:  # noqa: BLE001
+        print(f"[sim-retention] notify 异常(下轮重试): {e}", file=sys.stderr)
+        return False
+
+
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="模拟交易账本备份+留存完整性巡检(G4)")
     ap.add_argument("--repo", default=str(data_root()), help="数据仓根(含 data/)")
     ap.add_argument("--skip-r2", action="store_true", help="不查 R2(离线); R2 层判无法判定 rc2")
     ap.add_argument("--max-backup-age-days", type=int, default=DEFAULT_MAX_AGE_DAYS)
     ap.add_argument("--today", default=None, help="注入今天 YYYYMMDD(测试冻结时钟)")
     ap.add_argument("--dump", default=None, help="证据 JSON 路径(离线单测; 不读真实源)")
+    ap.add_argument("--notify", action="store_true",
+                    help="rc=1/rc=2 时 critical 直发(schedule_monitor 21:30 后调用)")
+    ap.add_argument("--notify-script", default=None, help="notify.py 路径(自测打桩用)")
+    ap.add_argument("--dedup-window", type=int, default=DEFAULT_DEDUP_WINDOW,
+                    help="告警去重窗秒(默认 86400=每日一条)")
     args = ap.parse_args(argv)
 
     today = args.today or datetime.now(TZ).strftime("%Y%m%d")
@@ -301,11 +343,89 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  [FAIL] {line}")
     if rc == 0:
         print(f"SIM_RETENTION_OK today={today}")
-    elif rc == 2:
-        print(f"SIM_RETENTION_UNKNOWN today={today}")
+        return 0
+    unknown = rc == 2
+    label = "无法判定" if unknown else "异常"
+    key = f"sim_retention_{'unobservable' if unknown else 'fail'}|{today}"
+    print(f"SIM_RETENTION_{'UNKNOWN' if unknown else 'FAIL'} today={today} failures={len(fails)}")
+    subject = f"[告警] 模拟交易账本备份/留存{label}"
+    body = (
+        f"check_sim_trade_retention 判定模拟交易账本备份/留存{label}(today={today}):\n"
+        + "\n".join(f"- {f}" for f in fails)
+        + "\n判不了 ≠ 健康: R2 备份是否≤2天 / JSONL 月份是否连续 / 活库行数是否≥最新热备, "
+          "任一层读不到都按事故处理。\n"
+          "请核实 data/sim_trade.db、data/backups/sim_trade_*.db、data/logs/sim_trade_*.jsonl "
+          "与 R2 backup/ 前缀是否可读,修复后重跑 "
+          "python3 scripts/check_sim_trade_retention.py --repo <数据仓> --notify。\n"
+        f"dedup_key={key}"
+    )
+    if args.notify:
+        notify_script = (Path(args.notify_script) if args.notify_script
+                         else SCRIPT_DIR / "notify.py")
+        if do_notify(notify_script, subject, body, key, args.dedup_window):
+            print(f"SIM_RETENTION_NOTIFY_SENT key={key}")
+        else:
+            print(f"SIM_RETENTION_NOTIFY_FAILED key={key}(下轮重试)")
     else:
-        print(f"SIM_RETENTION_FAIL today={today} failures={len(fails)}")
+        print(f"WOULD_NOTIFY key={key} tier=critical (dry: 加 --notify 才真发)")
     return rc
+
+
+def _argv_notify_options(argv: list[str]) -> tuple[bool, Path]:
+    """从原始 argv 取 --notify / --notify-script(供 main 兜底分支用:
+    内部异常发生在 argparse 之后, 拿不到 args 对象)。"""
+    notify_on = "--notify" in argv
+    script = SCRIPT_DIR / "notify.py"
+    if "--notify-script" in argv:
+        i = argv.index("--notify-script")
+        if i + 1 < len(argv):
+            script = Path(argv[i + 1])
+    return notify_on, script
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口兜底: 检查器自身未捕获异常一律收成 rc=2(无法判定)。
+
+    为什么(F1, 2026-12-24 审查): 备份库损坏(垃圾字节/非 sqlite)时 _counts 抛 DatabaseError,
+    异常若逃逸 → 进程 exit=1, schedule_monitor 会把它当成「业务异常(已 critical 直发)」打印,
+    实际既没 notify 也没落签; 真正原因(traceback)也在 stderr 被截断丢弃。改 rc=2 走「无法判定」
+    分支 + unobservable 键 critical 直发(判不了≠健康), 与 check_sim_trade_result.py B6 同款。
+    """
+    try:
+        return _main(argv)
+    except SystemExit:  # argparse --help/坏参数: 保持原语义
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何内部异常都不许逃逸成 exit=1
+        args = sys.argv[1:] if argv is None else argv
+        # --today 显式给了就用(测试冻结时钟, L51); 否则取真实今天
+        today = None
+        if "--today" in args:
+            i = args.index("--today")
+            if i + 1 < len(args):
+                today = args[i + 1]
+        today = today or datetime.now(TZ).strftime("%Y%m%d")
+        key = f"sim_retention_unobservable|{today}"
+        print(f"SIM_RETENTION_UNKNOWN 无法判定: 检查器内部异常 {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        notify_on, script = _argv_notify_options(args)
+        body = (
+            f"check_sim_trade_retention 内部异常,判不了备份/留存(R2 备份是否≤2天 / JSONL 月份是否"
+            f"连续 / 活库行数是否≥最新热备): {type(exc).__name__}: {exc}\n"
+            "判不了 ≠ 健康: 常见原因是 data/backups/sim_trade_*.db 损坏或 data/sim_trade.db 读不了。\n"
+            "请检查上述文件完整性,修复后重跑 "
+            "python3 scripts/check_sim_trade_retention.py --repo <数据仓> --notify。\n"
+            f"dedup_key={key}"
+        )
+        if notify_on:
+            if do_notify(script, "[告警] 模拟交易账本备份/留存无法判定", body, key,
+                         DEFAULT_DEDUP_WINDOW):
+                print(f"SIM_RETENTION_NOTIFY_SENT key={key}")
+            else:
+                print(f"SIM_RETENTION_NOTIFY_FAILED key={key}(下轮重试)")
+        else:
+            print(f"WOULD_NOTIFY key={key} tier=critical (dry: 加 --notify 才真发)")
+        return 2
 
 
 if __name__ == "__main__":

@@ -89,3 +89,9 @@ def test_commit_runs_no_rollback():
     assert out["trigger_count"] == 10
     assert out["pass"] is True
     assert all(v == "ABORT" for v in out["aborts"].values()), out["aborts"]
+
+
+def test_ci_workflow_runs_gate_directly():
+    """P0-5b: CI Job1 必须有独立步骤跑 main()(不能只靠 pytest 间接 import)。"""
+    yml = (SCRIPTS.parent / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "python3 scripts/check_sim_trade_append_only.py" in yml

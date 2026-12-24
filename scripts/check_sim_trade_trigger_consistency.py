@@ -10,7 +10,8 @@
 
 退出码: 0=全 PASS, 1=任一层 FAIL(打印 failures)。
 用法: python3 scripts/check_sim_trade_trigger_consistency.py --db data/sim_trade.db --log-dir data/logs
-挂点: scripts/simtrade_export_publish.sh(export 成功后、R2 上传前); FAIL 不上传, 保留上一份可信 JSON。
+挂点: scripts/simtrade_export_publish.sh(export 写 staging 成功后、原子发布与 R2 上传前);
+FAIL ⇒ staging 丢弃、正式 simtrade.json 保持上一份可信版、不上传(2026-12-24 P0-5c 方案A)。
 """
 from __future__ import annotations
 

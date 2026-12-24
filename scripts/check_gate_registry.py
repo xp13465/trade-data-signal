@@ -53,9 +53,17 @@ _RE_NONANCHOR = re.compile(r"无锚点|无对应锚点")
 
 
 # ── 解析 ─────────────────────────────────────────────────────────────────────
+_RE_CELL_SPLIT = re.compile(r"(?<!\\)\|")
+
+
 def _split_row(line: str):
-    cells = [c.strip() for c in line.strip().strip("|").split("|")]
-    return cells
+    """按**未转义**的 `|` 切单元格; `\\|` 是单元格内的字面竖线(如代码里的告警键)。"""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith("\\|"):
+        s = s[:-1]
+    return [c.strip().replace("\\|", "|") for c in _RE_CELL_SPLIT.split(s)]
 
 
 def parse_tables(text: str):

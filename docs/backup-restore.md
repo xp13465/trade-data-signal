@@ -88,13 +88,9 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 ### 模拟交易账本与 5 年日志留存（2026-12-03 G4）
 
 - **账本备份**：`sim_trade.db` 与其它库同链（本地热备 → `backup/` 日 4 天 + `weekly/` 7 天 + `monthly/` 30 天（2026-12-17 #395 由 90 缩短；public_fund 为 1/7/30）→ 每日恢复演练逐表行数对比）。验收：`bash scripts/backup_db.sh --dry-run --only sim_trade`（只打印计划、零副作用）；R2 侧 `.venv/bin/python scripts/upload_r2.py list "backup/sim_trade_" signal-backup2`。
-- **留存巡检**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续且**最新日志月 ≥ 上一自然月** / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、**日志停写（最新月过旧）**、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。本批次未装云上 timer，建议批次1验收后并入 `trade-schedule-monitor` 或独立 23:05 timer：
+- **留存巡检（生产已挂，2026-12-24 P0-5a）**：`scripts/check_sim_trade_retention.py` 三层断言（R2 最新备份存在且 ≤2 天 / JSONL 月份连续且**最新日志月 ≥ 上一自然月** / 活库行数 ≥ 最新热备）。无备份、无日志、缺月、**日志停写（最新月过旧）**、行数回退都判 FAIL，**不会假绿**；R2 不可达判「无法判定」rc=2。**挂载 = `scripts/schedule_monitor.sh` 尾部：21:30 后（备份链 21:00 热备之后）每日至多一次，rc=1/rc=2 都 critical 直发（dedup key `sim_retention_fail|{today}` / `sim_retention_unobservable|{today}`，86400s）**。不再需要独立 timer；手工重跑：
   ```bash
-  # 独立 timer 样例(未安装; 安装前先登记 unit 台账/机检)
-  # /etc/systemd/system/trade-sim-retention-check.timer
-  # [Timer] OnCalendar=*-*-* 23:05:00  Persistent=true
-  # /etc/systemd/system/trade-sim-retention-check.service
-  # ExecStart=/home/ubuntu/code/trade-data-signal/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sim_trade_retention.py --repo /home/ubuntu/code/trade-data
+  python3 scripts/check_sim_trade_retention.py --repo /home/ubuntu/code/trade-data --notify
   ```
 - **日志 5 年留存（只归档不删本地）**：`scripts/archive_sim_trade_logs.py` 把已结束整月的 `data/logs/sim_trade_*.jsonl` 打成 `sim_trade_logs/YYYYMM/sim_trade_logs_YYYYMM.tar.gz`（含 MANIFEST.txt：文件名 + sha256 + 大小）上传私有桶 signal-backup2；幂等（已有对象默认跳过，`--force` 覆盖）、上传后 HEAD 核对大小、**绝不删除本地日志**。默认只归档上一个自然月（当月还在写）；历史补档用 `--month YYYYMM`。**空月（该月无日志）返回 rc=1**（2026-12-03 F4：空月 = 留存断档，必须让调用方告警，不再静默当成功）。本批次**未接生产定时**，建议每月 1 日 23:10 跑一次：
   ```bash

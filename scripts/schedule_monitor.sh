@@ -5332,6 +5332,48 @@ try:
 except Exception as e:
     print(f"[warn] sim-plan-streak 检查失败(不阻塞主流程): {e}", file=sys.stderr)
 
+# 模拟交易账本「备份+留存」巡检（P0-5a，2026-12-24；来源 docs/ops/data-patrol-inventory-20261224.md）：
+# check_sim_trade_retention.py 早已实现三层判定（R2 备份存在且 ≤2 天 / JSONL 月份连续且最新月
+# 未停写 / 活库行数 ≥ 最新本地热备），但从未挂生产。备份链 21:00 才做本地热备，
+# 之前判没有意义 ⇒ 本块 21:30 后才跑；每日至多一次（alert_state 键 sim_retention|daily 记当日已跑：
+# 健康 rc=0 或告警已确认送达才落「已跑」，未送达则下轮重试，不让一次性门控吞掉推送失败）。
+# rc=1 留存/备份异常、rc=2 无法判定 都 critical 直发（判不了≠健康），
+# 检查器内 dedup key=sim_retention_{fail|unobservable}|{today} 86400（每日最多一条）。
+# 超时梯度（L55）：检查器内 notify 子进程上限 60s → 本层 180s，外层 unit TimeoutStartSec=600。
+try:
+    _rt_gate = "sim_retention|daily"
+    _rt_today = NOW.strftime("%Y%m%d")
+    _rt_prev = alert_state.get(_rt_gate)
+    _rt_done = isinstance(_rt_prev, dict) and _rt_prev.get("date") == _rt_today
+    if not _rt_done and (NOW.hour, NOW.minute) >= (21, 30):
+        _r_rt = subprocess.run(
+            [sys.executable, str(REPO / "scripts" / "check_sim_trade_retention.py"),
+             "--repo", str(REPO), "--notify"],
+            capture_output=True, text=True, timeout=180, check=False,
+        )
+        _rt_out = (_r_rt.stdout or "").strip()
+        _rt_last = _rt_out.splitlines()[-1] if _rt_out else f"rc={_r_rt.returncode}"
+        _rt_err = (_r_rt.stderr or "").strip()
+        if _r_rt.returncode == 0:
+            print(f"[sim-retention] {_rt_last}")
+        else:
+            # 不谎报「已直发」: 告警是否真发出以检查器 stdout 的 NOTIFY_SENT/FAILED 行为准,
+            # 这里只报 rc + 末行 + stderr 尾部(traceback 等排查线索不被吞)。
+            print(f"[sim-retention] 留存/备份异常或无法判定(rc={_r_rt.returncode}): {_rt_last}")
+            if _rt_err:
+                print(f"[sim-retention] stderr 尾部: {_rt_err.splitlines()[-1][:300]}",
+                      file=sys.stderr)
+        # 落「今日已跑」: 健康, 或告警确已送达(检查器打 SIM_RETENTION_NOTIFY_SENT 标记)
+        if _r_rt.returncode == 0 or "SIM_RETENTION_NOTIFY_SENT" in _rt_out:
+            alert_state[_rt_gate] = {"date": _rt_today, "rc": _r_rt.returncode,
+                                     "at": NOW.strftime("%Y-%m-%d %H:%M:%S")}
+            save_alert_state(alert_state)
+        else:
+            print(f"[warn] sim-retention 告警未确认送达(rc={_r_rt.returncode}), 下轮重试",
+                  file=sys.stderr)
+except Exception as e:
+    print(f"[warn] sim-retention 检查失败(不阻塞主流程): {e}", file=sys.stderr)
+
 # Heartbeat：每次完整跑完都更新时间戳（主控 Claude Code cron 读此文件，
 # 超过 30 分钟未更新 = launchd 层可能挂了，立即提示用户）。
 # 文件含时间戳 + 告警数，便于主控层判断"在跑但有告警" vs "完全没跑"。

@@ -84,6 +84,13 @@
 python3 -m pytest -q scripts/tests/test_sim_exec_fidelity_20261205.py
 
 # 2) 账本可行性机检(只读对账; FAIL 非零退出; --etf-db 供 R2b close_settle 同源复核, 缺省同 sim_trade_trigger)
+#    生产挂点(2026-12-24 P0-5c): scripts/simtrade_export_publish.sh 在 trigger consistency 之前调用,
+#    FAIL ⇒ exit 1 不发 simtrade.json + unit failed ⇒ schedule_monitor 退出失败 critical。
+#    发布方式=staging: export 先写 data/.simtrade.json.staging, 双闸门都过才原子 mv 到正式
+#    static-site/data/simtrade.json → 再上传; FAIL 时正式文件保持上一份可信版, staticdata 全量
+#    rsync 也只拿到可信版。
+#    simtrade.json 已退出 verify-r2 覆盖面(upload_r2._is_all_data_excluded 永久排除, 单一 owner=
+#    data-files 导出链); R2 新鲜度由导出链每日 PUT + trade-simtrade-export.service 失败告警保证。
 python3 scripts/check_sim_fill_feasibility.py --db data/sim_trade.db --etf-db data/etf_national_team.db --since 20261201
 
 # 3) 三模式端到端冒烟(159103 真实 bar, /tmp)

@@ -208,6 +208,99 @@ def test_cli_real_db_without_backups(tmp_path):
     assert rc in (1, 2)  # 无本地备份 ⇒ FAIL; R2 未验证 ⇒ 至少 2, 绝不当 0
 
 
+# ------------------------------------------------- 挂载: schedule_monitor 尾部(P0-5a)
+def test_schedule_monitor_invokes_retention_daily_after_2130():
+    src = (SCRIPTS / "schedule_monitor.sh").read_text(encoding="utf-8")
+    assert "check_sim_trade_retention.py" in src
+    # 取真实调用行(注释里也提到文件名, 不能按首次出现定位)
+    idx = src.index('"check_sim_trade_retention.py"),')
+    tail = src[idx: idx + 400]
+    assert "--repo" in tail and "--notify" in tail
+    # 外层 timeout 必须 > 检查器内 notify 子进程 60s, 留梯度(L55)
+    assert "timeout=180" in tail, tail
+    # 21:30 后才跑(备份链 21:00 热备之后) + 每日一次门控键
+    blk = src[idx - 900: idx + 1200]
+    assert "sim_retention|daily" in blk
+    assert "(21, 30)" in blk
+    # rc!=0 不得当健康, 且未送达要重试
+    assert "SIM_RETENTION_NOTIFY_SENT" in blk
+
+
+def test_cli_notify_fail_sends_critical_with_date_key(tmp_path, capsys):
+    """rc=1 ⇒ critical 直发, 稳定键 sim_retention_fail|{today}(86400 每日一条)。"""
+    ev = tmp_path / "ev.json"
+    ev.write_text(json.dumps(_ev(r2_keys=[])), encoding="utf-8")
+    stub = tmp_path / "notify.py"
+    stub.write_text("import sys\nprint('[notify] 汇总：已发出 email/feishu', file=sys.stderr)\n",
+                    encoding="utf-8")
+    rc = ret.main(["--dump", str(ev), "--today", TODAY, "--notify",
+                   "--notify-script", str(stub)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert f"SIM_RETENTION_NOTIFY_SENT key=sim_retention_fail|{TODAY}" in out, out
+
+
+def test_cli_notify_unknown_uses_unobservable_key(tmp_path, capsys):
+    ev = tmp_path / "ev.json"
+    ev.write_text(json.dumps(_ev(r2_keys=None)), encoding="utf-8")
+    stub = tmp_path / "notify.py"
+    stub.write_text("import sys\nprint('[notify] 汇总：已发出 email/feishu', file=sys.stderr)\n",
+                    encoding="utf-8")
+    rc = ret.main(["--dump", str(ev), "--today", TODAY, "--notify",
+                   "--notify-script", str(stub)])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert f"SIM_RETENTION_NOTIFY_SENT key=sim_retention_unobservable|{TODAY}" in out, out
+
+
+def test_cli_notify_not_sent_reports_retry_not_silent(tmp_path, capsys):
+    """通知全渠道失败 ⇒ 必须打 NOTIFY_FAILED(下轮重试), 不许伪装成已送达。"""
+    ev = tmp_path / "ev.json"
+    ev.write_text(json.dumps(_ev(r2_keys=[])), encoding="utf-8")
+    stub = tmp_path / "notify.py"
+    stub.write_text("import sys\nprint('[notify] 汇总：全部渠道未发出（email: x）',"
+                    " file=sys.stderr)\n", encoding="utf-8")
+    rc = ret.main(["--dump", str(ev), "--today", TODAY, "--notify",
+                   "--notify-script", str(stub)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "SIM_RETENTION_NOTIFY_FAILED" in out and "NOTIFY_SENT" not in out, out
+
+
+def test_cli_dry_without_notify_prints_would_notify(tmp_path, capsys):
+    ev = tmp_path / "ev.json"
+    ev.write_text(json.dumps(_ev(r2_keys=None)), encoding="utf-8")
+    rc = ret.main(["--dump", str(ev), "--today", TODAY])
+    out = capsys.readouterr().out
+    assert rc == 2
+    assert f"WOULD_NOTIFY key=sim_retention_unobservable|{TODAY} tier=critical" in out, out
+
+
+def test_corrupt_backup_db_is_unobservable_not_crash(tmp_path, capsys):
+    """F1(2026-12-24 审查): 备份库损坏 → rc=2 + unobservable 告警, 不许 traceback 逃逸成 rc=1
+    (逃逸成 1 时 schedule_monitor 会谎报「已 critical 直发」而实际什么都没发)。"""
+    import sqlite3 as _sq
+    (tmp_path / "data" / "logs").mkdir(parents=True)
+    (tmp_path / "data" / "backups").mkdir(parents=True)
+    con = _sq.connect(tmp_path / "data" / "sim_trade.db")
+    for t in ret.TABLES:
+        con.execute(f'CREATE TABLE "{t}" (id INTEGER)')
+    con.commit()
+    con.close()
+    (tmp_path / "data" / "logs" / "sim_trade_run_20261202.jsonl").write_text("{}\n")
+    # 垃圾字节冒充备份库: 首条 SELECT 必抛 DatabaseError(file is not a database)
+    (tmp_path / "data" / "backups" / "sim_trade_20261202_2100.db").write_bytes(b"not a sqlite db")
+    stub = tmp_path / "notify.py"
+    stub.write_text("import sys\nprint('[notify] 汇总：已发出 email/feishu', file=sys.stderr)\n",
+                    encoding="utf-8")
+    rc = ret.main(["--repo", str(tmp_path), "--skip-r2", "--today", TODAY,
+                   "--notify", "--notify-script", str(stub)])
+    out = capsys.readouterr()
+    assert rc == 2, out
+    assert "SIM_RETENTION_UNKNOWN 无法判定" in out.err, out.err
+    assert f"SIM_RETENTION_NOTIFY_SENT key=sim_retention_unobservable|{TODAY}" in out.out, out.out
+
+
 # ---------------------------------------------------------------- archive
 def _logs(log_dir: Path, dates):
     log_dir.mkdir(parents=True, exist_ok=True)
