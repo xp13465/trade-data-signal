@@ -18,8 +18,10 @@
           判定逻辑见 `nextday_plan_generator.py:843-871`)。
       ② 买入类信号 > 0: `sentiment.db` 的 `signal_daily` 当日 `signal ∈ {buy, buy_aux,
          buy_special, buy_backup}` 计数 > 0(与 signal_kelly_backtest.BUY_SIGNALS 同集口径)。
-  · 从 T 往前数最近 3 个交易日; 3 天**都**满足 ①② ⇒ 发一条 notice。少于 3 天不触发;
-    「空计划但当天没有买信号」不触发(那是正常空计划, 已由每日计划邮件说明原因)。
+  · 从 T 往前数最近 `STREAK_WINDOW_DAYS`(10)个交易日, 取末尾「连续满足 ①②」的链:
+    链长 >= 3 才发一条 notice(正文按真实链长写「连续 N 日」, 不把 5 日压成 3 日)。
+    不足 3 日不触发;「空计划但当天没有买信号」不触发(那是正常空计划, 已由每日计划邮件
+    说明原因)。窗口取 10 日只多读 7 个快照 key + 1 条 SQL, 成本可忽略。
   · 时间门控(生产缺省): 只在计划生成时点(22:30, 见 nextday_plan_generator 定时)之后、
     且计划文件 date == 今天 时判 —— 同一份计划不在次日早晨再提醒一次。
     `--date` 显式指定时跳过门控(事故回放/自测用, 但仍要求计划文件 date == --date)。
@@ -78,7 +80,8 @@ from check_sim_trade_result import (  # noqa: E402
     TZ, load_trading_dates, parse_now, _pick_existing, _read_json,
 )
 
-STREAK_DAYS = 3                 # 连续多少天算「天天有信号、天天不买」
+STREAK_DAYS = 3                 # 连续多少天算「天天有信号、天天不买」(触发阈值)
+STREAK_WINDOW_DAYS = 10         # 回溯窗口: 用于报告真实连续天数(>=STREAK_DAYS 才发)
 PLAN_READY_TIME = time(22, 30)  # nextday_plan_generator 计划生成时点(生产 22:30)
 DEFAULT_DEDUP_WINDOW = 21600    # 6h
 BUY_SIGNALS = ("buy", "buy_aux", "buy_special", "buy_backup")  # 与 signal_kelly_backtest.BUY_SIGNALS 同集
@@ -269,7 +272,7 @@ def _main(argv: list[str] | None = None) -> int:
             print(f"SIM_PLAN_STREAK_SKIP 未到计划生成时点({PLAN_READY_TIME.strftime('%H:%M')}), 不判")
             return 0
 
-    days = [d for d in calendar if d <= target][-STREAK_DAYS:]
+    days = [d for d in calendar if d <= target][-STREAK_WINDOW_DAYS:]
     if len(days) < STREAK_DAYS:
         print(f"SIM_PLAN_STREAK_UNKNOWN 无法判定: 交易日历在 {target} 之前不足 {STREAK_DAYS} 个交易日")
         return 2

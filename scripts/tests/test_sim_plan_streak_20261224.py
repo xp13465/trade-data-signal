@@ -235,6 +235,26 @@ def test_previous_day_plan_skipped(tmp_path, capsys):
     assert "计划未生成" in capsys.readouterr().out
 
 
+# ── 真实链长: 连续 5 日空计划报告 5 日, 不压成 3 日 ────────────────────────
+def test_longer_streak_reports_full_count(tmp_path, capsys):
+    d5 = ("20261216", "20261217", "20261218", D_PREV, D_MID, D)
+    _calendar(tmp_path, dates=d5)
+    _plan(tmp_path, date=D, empty=True, reason="not_in_universe")
+    # 1216 非空(断点), 其余 5 日空
+    _snapshot(tmp_path, {"20261216": [{"etf_code": "510300"}],
+                         "20261217": [], "20261218": [], D_PREV: [], D_MID: []})
+    _senti(tmp_path, _buys("20261217", 1) + _buys("20261218", 1) + _buys(D_PREV, 1)
+           + _buys(D_MID, 1) + _buys(D, 4))
+    stub, log = _stub(tmp_path)
+    rc = _run(tmp_path, "--now", NOW_EVENING, "--notify", "--notify-script", str(stub))
+    assert rc == 1
+    assert "streak=5" in capsys.readouterr().out
+    call = log.read_text(encoding="utf-8").strip()
+    assert "连续5日空计划" in call
+    # 只带当日细分, 历史日注明未留存
+    assert "细分未留存" in call
+
+
 # ── 纯判定单测: 连续链断点原因 ──────────────────────────────────────────────
 def test_evaluate_streak_pure():
     days = [D_PREV, D_MID, D]
@@ -258,6 +278,25 @@ def test_evaluate_streak_pure():
     states[D_MID]["empty"] = None
     r4 = chk.evaluate_streak(days, states)
     assert r4["trigger"] is False and "不可确认" in r4["stopped_at"]
+
+
+# ── 边界单测: 计划/快照状态读取的降级形态 ──────────────────────────────────
+def test_plan_state_fallbacks():
+    # 旧格式无 empty 字段: 用 plan 列表是否为空兜底
+    assert chk.plan_state({"date": D}, D)["empty"] is True
+    assert chk.plan_state({"date": D, "plan": [{"etf_code": "1"}]}, D)["empty"] is False
+    # date 不符 / 非 dict → None(未知, 不猜)
+    assert chk.plan_state({"date": D_MID, "empty": True}, D) is None
+    assert chk.plan_state(None, D) is None
+
+
+def test_snapshot_empty_edge_cases():
+    snap = {"schema_version": 1, "days": {D_MID: [], D_PREV: [{"etf_code": "1"}]}}
+    assert chk.snapshot_empty(snap, D_MID) is True
+    assert chk.snapshot_empty(snap, D_PREV) is False
+    assert chk.snapshot_empty(snap, D) is None          # 缺该日 key
+    assert chk.snapshot_empty(None, D_MID) is None      # 文件缺失
+    assert chk.snapshot_empty({"days": {D_MID: "bad"}}, D_MID) is None  # 结构不符
 
 
 # ── 挂载: schedule_monitor 尾部调用 ────────────────────────────────────────
