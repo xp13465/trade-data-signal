@@ -5289,6 +5289,31 @@ try:
 except Exception as e:
     print(f"[warn] sim-result 检查失败(不阻塞主流程): {e}", file=sys.stderr)
 
+# 仿真链「连续空计划」可解释提醒（P1-1, 2026-12-24 #423）：
+# 补「计划→定格→成交」对账之外的第三类：天天有买入信号、计划却天天为空（用户只能自己发现）。
+# 判据 = 最近 3 个交易日「nextday_plan.empty=true 且 signal_daily 当日买入类信号>0」全部成立，
+# 正文带当日 empty_reason/empty_detail（未入样 X / 降亏剔除 Y）。**notice 级（非 critical）**：
+# 主题 [提示]，feishu alert 群 + 邮件双通道，dedup `sim_plan_empty_streak|{T}` 21600s。
+# 脚本自门控：只在计划生成时点 22:30 后且计划 date==今天 时判（不会次日早晨重复提醒）。
+# 退出码 0=无提醒/未到点 / 1=命中已提醒 / 2=无法判定（只打印不告警）。
+try:
+    _r_plan_streak = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "check_sim_plan_streak.py"),
+         "--repo", str(REPO), "--notify"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    _ps_out = _r_plan_streak.stdout.strip()
+    if _r_plan_streak.returncode == 0:
+        print(f"[sim-plan-streak] {_ps_out.splitlines()[0] if _ps_out else '无连续空计划'}")
+    elif _r_plan_streak.returncode == 1:
+        print(f"[sim-plan-streak] 连续空计划提醒已发(notice, 非 critical): {_ps_out[:200]}")
+    else:
+        print(f"[warn] sim-plan-streak 无法判定 rc={_r_plan_streak.returncode}: "
+              f"{(_r_plan_streak.stdout + _r_plan_streak.stderr).strip()[:200]}",
+              file=sys.stderr)
+except Exception as e:
+    print(f"[warn] sim-plan-streak 检查失败(不阻塞主流程): {e}", file=sys.stderr)
+
 # Heartbeat：每次完整跑完都更新时间戳（主控 Claude Code cron 读此文件，
 # 超过 30 分钟未更新 = launchd 层可能挂了，立即提示用户）。
 # 文件含时间戳 + 告警数，便于主控层判断"在跑但有告警" vs "完全没跑"。
