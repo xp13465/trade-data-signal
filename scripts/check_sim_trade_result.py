@@ -79,15 +79,19 @@
         stage=settle(如 no_etf_daily_close), 或 sell_settle 触发行 error。
       - **无有效买入(合法终态, 不报)**: `sell_skipped_no_fill`(持仓不足前提)/ 触发行
         reason=no_valid_buy_fill。
-  · **判定(逐标的)**:
+  · **判定(逐标的, 按「settle 是否已完成」分阶段——2026-12-24 二次返修)**:
+      0) settle 完成时点 = S 日 23:00(22:50 settle + 10min);默认日期在次一交易日 15:05 前
+         仍判 S(见门控), 所以 15:05 前会补判上一交易日的终态。
       1) 有有效卖出成交 ⇒ 不报;
-      2) 有「在途 / sell_order 终态失败 / 无有效买入」记录 ⇒ 不报(各由自己的通道/前提负责);
-      3) 该笔**有有效买入成交、到期后仍未被真实卖出**(closed=0, 次日补卖也算已卖), 且
-         没有在途/无有效买入/sell_order 阶段失败等合理解释(settle 终态失败算「无解释」)
-         ⇒ critical `sim_result_sell_stuck|S|code`(「settle 失败无告警通道、持仓卡开」);
+      2) **settle 未完成(S 日 23:00 前)**: 在途、sell_order 阶段终态失败、无有效买入记录
+         都可解释 ⇒ 不报; 有有效买入且完全无记录 ⇒ `sim_result_sell_missing`(早报);
+      3) **settle 完成后(>=S 23:00 或次日)**: 该笔有有效买入、到期后仍未被真实卖出
+         (closed=0, 次日补卖也算已卖), 且没有「无有效买入」终态 ⇒ critical
+         `sim_result_sell_stuck|S|code` —— **此时在途/卖单阶段失败不再解释**(真实主流程
+         14:55 失败必写事件、22:50 settle 失败(无 _alert)叠加其后, 若仍 open 就是没人兜底);
          该判定在 code 级成交检查之前, 同一标的另有一笔已卖出时不吞这笔卡开;
-      4) 非持仓卡开且以上都没有(零成交、无任何记录) ⇒ critical
-         `sim_result_sell_missing|S|code`(「计划卖出、零成交、系统判健康」)。
+      4) 非持仓卡开: 有在途/卖单阶段失败/无有效买入 ⇒ 不报; 其余零成交零记录 ⇒
+         `sim_result_sell_missing`。
       S 早于账本起始日 `SIM_LEDGER_FIRST_EXEC_DATE` ⇒ 跳过(账本未开始记账)。
   · **与买入侧关系(F2 返修)**: 两侧各自独立判定、共用一次 DB 读与一次 notify 链路; 输出
     同时给 `date=`(买入业务日)与 `sell_date=`(到期日)。**买入侧期望源不可用时只影响买入侧**
@@ -96,6 +100,9 @@
   · **边界诚实(卖出侧)**: 只判「到期日有没有成交/有没有可解释记录」, 不判成交价是否可成交
     (归 L65)、不判卖后持仓/费用对不对、不自动补卖; steps 里的 `done` 不当作 sim 已成交;
     真实执行链(nextday_exec)的卖单状态不在本检查器范围。
+  · **已知窗口限制(登记 #428)**: 默认只判「最近一个已过 15:05 的交易日」, 次一交易日
+    15:05 后日期前进, 旧 S 不再自动复查(补判用 `--date S`)。即 sell_stuck 的自动兜底窗口
+    = S 15:05 → 次一交易日 15:05; 更久的卡开需手工 `--date` 或并入 #428 的长期复查。
 
 【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md)】
   · 默认 tier = critical(`notify.py --severe` 直发; 业务结果缺失是用户能直接感知的事故);
@@ -154,6 +161,7 @@ TZ_NAME = "Asia/Shanghai"
 SIM_LEDGER_FIRST_EXEC_DATE = "20261201"
 CHECK_AFTER = "10:05"          # buy_fill 09:50 + GRACE 15min
 SELL_CHECK_AFTER = "15:05"     # sell_order 14:55 + GRACE 10min(#427; 14:58 后判, 留余量防阶段未提交)
+SETTLE_DONE_AFTER = "23:00"    # settle 22:50 + GRACE 10min(#427 二次返修: 之后仍 open 报卡开)
 DEFAULT_DEDUP_WINDOW = 21600   # 6h: 同一天 10:05 首报后 15:20 复查不再轰炸
 FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending")
 # 卖出侧事件分类(2026-12-24 审查 F1 返修: 「在途」与「终态失败」必须分开):
@@ -589,8 +597,11 @@ def collect_sell_explanations(con: sqlite3.Connection, date: str,
     # 跨轮陷阱)。判据 = ①order.side='sell' 且该 signal 到期日==S(settle 卖出失败真实形状
     # 都带卖单 order_id); ②无 order 的卖出阶段事件(order_id IS NULL 且 payload stage 以
     # sell 开头, 如 sell_order 的 sell_skipped_no_fill)走 payload 兜底。
+    # etf_code 兜底链: order.etf_code → signal.etf_code → payload.etf_code。真实主流程的
+    # sell_skipped_no_fill 是 **orderless + payload 不带 etf_code**(sim_trade_trigger.py:1362
+    # 只传 signal_id), 旧实现会因取不到 code 而丢弃 → 无有效买入的合法终态被误判静默。
     rows = con.execute(
-        "SELECT COALESCE(o.etf_code, ''), e.event_type, e.event_at, e.payload "
+        "SELECT COALESCE(o.etf_code, s.etf_code, ''), e.event_type, e.event_at, e.payload "
         "FROM sim_trade_event e "
         "LEFT JOIN sim_trade_order o ON o.order_id=e.order_id "
         "LEFT JOIN sim_trade_signal s ON s.signal_id=COALESCE(o.signal_id, e.signal_id) "
@@ -696,12 +707,29 @@ def collect_open_due_signals(con: sqlite3.Connection, date: str,
     return out
 
 
+def settle_completed(date: str, now: datetime) -> bool:
+    """S 日 settle 是否已完成(= S 日 23:00 之后; 22:50 settle + 10min 余量)。
+
+    date 解析失败时保守按「已完成」(会多报卡开, 不漏报)。
+    """
+    try:
+        day = datetime.strptime(date, "%Y%m%d").date()
+    except ValueError:
+        return True
+    hh, mm = (int(x) for x in SETTLE_DONE_AFTER.split(":"))
+    return now >= datetime.combine(day, time(hh, mm), tzinfo=TZ)
+
+
 def evaluate_sell(ledger_expected: dict[str, dict], steps_expected: dict[str, dict],
                   ledger_exec_dates: dict[str, set[str]], fills: dict[str, dict],
                   explanations: dict[str, dict], open_signals: dict[str, set[str]],
-                  date: str) -> dict:
+                  date: str, settled: bool) -> dict:
     """纯判定(无 IO): 卖出侧到期日对账。返回 {alerts, expected, fills, ok...}。
 
+    settled=False(S 日 23:00 前): 在途/卖单阶段失败可解释(settle 还没跑完);
+    settled=True(>=S 23:00 或次日补判): 只要还有有效买入且未被真实卖出, 就报 sell_stuck
+    ——真实主流程 14:55 失败必写事件、22:50 settle 失败(无 _alert)叠加其后, 仍 open
+    就是没人兜底, 在途/卖单阶段失败不再解释。
     steps 补充期望的宇宙判据(F4): 同 code **且** 步骤行 date(买入执行日)出现在账本有效
     signal 的 exec_date 集合里才算本笔; 纯真实链的卖出行(账本从未买过该笔)不在此报假警。
     """
@@ -726,10 +754,29 @@ def evaluate_sell(ledger_expected: dict[str, dict], steps_expected: dict[str, di
         if is_open:
             # 「有有效买入成交、到期后仍 closed=0」是比「零成交」更强的信号: 即使同 code
             # 另有已成交持仓(code 级 fills 非空), 这笔未平仓也必须报, 不能被 code 级 fills 吞。
-            if exp.get("inflight") or exp.get("no_fill") or exp.get("order_terminal"):
-                continue  # 在途可自愈 / 无有效买入 / sell_order 阶段自身有告警通道
-            settle_txt = (", ".join(exp["settle_terminal"]) if exp.get("settle_terminal")
-                          else "无任何卖出失败记录")
+            if exp.get("no_fill"):
+                continue  # 无有效买入(持仓不足前提) → 合法终态
+            if not settled:
+                # settle 未完成: 在途/卖单阶段失败仍可解释(22:50 还没跑, 还有兜底机会)
+                if exp.get("inflight") or exp.get("order_terminal"):
+                    continue
+                key = f"sim_result_sell_missing|{date}|{code}"
+                alerts.append({
+                    "kind": "sell_missing", "code": code, "key": key,
+                    "subject": f"[告警] 仿真链卖链零成交: {date} {code}{name_txt} 到期卖出未成交",
+                    "detail": (
+                        f"到期日 {date} 的 {code}{name_txt} 应卖出(来源: {src}), 已有有效买入"
+                        f"成交但 14:55 卖出阶段零成交且没有任何记录(settle 22:50 尚未完成)。\n"
+                        f"请查 systemctl status 'trade-sim-trade@sell_order.service' 与 "
+                        f"data/logs/sim_trade_systemd.log; 22:50 settle 仍不成交将升级为"
+                        f"「持仓卡开」。\n"
+                        f"dedup_key={key}"),
+                })
+                continue
+            # settle 已完成: 有买入、到期后仍未真实卖出 ⇒ 卡开(在途/前序失败不再解释)
+            records = (exp.get("settle_terminal") or []) + (exp.get("inflight") or []) \
+                + (exp.get("order_terminal") or [])
+            record_txt = ", ".join(records) if records else "无任何卖出失败记录"
             key = f"sim_result_sell_stuck|{date}|{code}"
             alerts.append({
                 "kind": "sell_stuck", "code": code, "key": key,
@@ -737,11 +784,11 @@ def evaluate_sell(ledger_expected: dict[str, dict], steps_expected: dict[str, di
                             f"到期卖出后持仓仍未平"),
                 "detail": (
                     f"到期日 {date} 的 {code}{name_txt} 应卖出(来源: {src}), 但该笔已有"
-                    f"有效买入成交、到期后仍未被真实卖出(v_sim_trade_position closed=0, "
-                    f"次日补卖也算已卖); 该日卖出记录: {settle_txt}。\n"
-                    f"**settle 阶段没有任何告警通道**(sim_trade_trigger.run_settle 无 _alert、"
-                    f"云上 sim 单元未开 EXEC_ALERTS_ENABLED), 且到期持仓次日不会自动重试 "
-                    f"(sell_order/settle 只扫 sell_due_date==当日) ⇒ 该持仓会永久 closed=0 "
+                    f"有效买入成交、settle(22:50)完成后仍未被真实卖出(v_sim_trade_position "
+                    f"closed=0, 次日补卖也算已卖); 该日卖出记录: {record_txt}。\n"
+                    f"14:55 失败事件与 22:50 settle 失败都没有可用告警通道(run_settle 无 "
+                    f"_alert、云上 sim 单元未开 EXEC_ALERTS_ENABLED), 且到期持仓次日不会自动"
+                    f"重试(sell_order/settle 只扫 sell_due_date==当日) ⇒ 该持仓会永久 closed=0 "
                     f"卡在账本里, 页面/收益统计都会带着这笔未平仓位。{step_note}\n"
                     f"请人工处置: 核对 data/logs/sim_trade_systemd.log 的 settle 段, "
                     f"补齐当日 etf_daily 收盘价后重跑 `trade-sim-trade@settle`(--date {date}), "
@@ -948,7 +995,8 @@ def _main(argv: list[str] | None = None) -> int:
     if sell_date is not None:
         sell_steps = steps_sell_expected(steps_path, sell_date, as_of)
         sell_result = evaluate_sell(sell_ledger, sell_steps, ledger_exec_dates,
-                                    sell_fills, sell_expl, sell_open, sell_date)
+                                    sell_fills, sell_expl, sell_open, sell_date,
+                                    settle_completed(sell_date, now))
     as_of_txt = as_of.isoformat(timespec="seconds") if as_of else "live"
     sell_txt = (f"sell_date={sell_date} sells_expected={sell_result['expected']} "
                 f"sells_fills={sell_result['fills']}"

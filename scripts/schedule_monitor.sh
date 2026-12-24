@@ -5272,8 +5272,9 @@ except Exception as e:
 # 后才判，之前只跑上一次到点交易日，每 15min 轻量重判。监控层只看退出码（0/1/2）。
 # 卖出侧（#427）：同一脚本内对账「到期卖出(sell_due_date/卖出行)→实际卖出成交→记录分类」。
 # 在途(limit_pending/price_unavailable/sell_partial)与 sell_order 阶段失败(自身有告警)、
-# sell_skipped_no_fill 不报；非持仓卡开且零记录 → sim_result_sell_missing；有有效买入且到期
-# 后仍 closed=0（settle 失败或完全无记录）→ sim_result_sell_stuck（均 6h dedup per code）。门控
+# sell_skipped_no_fill 不报；按 settle 时点分阶段：S 日 23:00 前在途/卖单阶段失败可解释，
+# settle 完成后仍有有效买入且到期后 closed=0 → sim_result_sell_stuck（在途/前序失败不再
+# 解释）；非持仓卡开且零记录 → sim_result_sell_missing（均 6h dedup per code）。门控
 # 15:05(sell_order 14:55+10min)，之前判上一交易日、之后判当日，不与买入侧日期绑定；买入
 # 期望源不可用时买入侧 rc=2，卖出侧照常判并告警。
 try:
@@ -5289,7 +5290,11 @@ try:
         print(f"[sim-result] 仿真链业务结果缺失(已 critical 直发): "
               f"{_r_sim_result.stdout.strip()[:200]}")
     else:
-        print(f"[warn] sim-result 无法判定 rc={_r_sim_result.returncode}: "
+        # 注意: rc=2 只表示「买入侧期望源不可用」; 同一轮 --notify 里卖出侧可能已按账本
+        # 直发了 sell critical(输出见 MISSING/SIM_RESULT_SELL 行)。本行「无法判定」不代表
+        # 卖侧没有告警, 排查时先看上面的 MISSING 行与 notify 日志。
+        print(f"[warn] sim-result 买入侧无法判定 rc={_r_sim_result.returncode}"
+              f"(卖出侧可能已单独告警): "
               f"{(_r_sim_result.stdout + _r_sim_result.stderr).strip()[:200]}",
               file=sys.stderr)
 except Exception as e:

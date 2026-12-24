@@ -440,14 +440,28 @@ def test_cross_round_buy_settle_failure_does_not_explain_sell(tmp_path, capsys):
     assert f"sim_result_sell_stuck|{D}|{CODE}" not in out
 
 
-def test_open_position_without_any_record_stuck(tmp_path, capsys):
-    """有有效买入、到期无成交也无任何记录 → sell_stuck(持仓卡开), 不是「零成交静默」。"""
+def test_open_position_without_record_before_settle_missing(tmp_path, capsys):
+    """settle 未完成(15:06)且零记录 → 早报 sell_missing(此时还有 22:50 兜底机会)。"""
     _buy_sources_quiet(tmp_path)
     d = _db(tmp_path)
     sid = _add_signal(d)
     _add_buy_fill(d, sid)
     cal = _calendar(tmp_path)
     rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert f"sim_result_sell_missing|{D}|{CODE}" in out
+    assert f"sim_result_sell_stuck|{D}|{CODE}" not in out
+
+
+def test_open_position_without_any_record_after_settle_stuck(tmp_path, capsys):
+    """settle 完成后(23:00)仍 open 且零记录 → sell_stuck(持仓卡开)。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    _add_buy_fill(d, sid)
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE)
     assert rc == 1
     out = capsys.readouterr().out
     assert f"sim_result_sell_stuck|{D}|{CODE}" in out
@@ -464,9 +478,79 @@ def test_same_code_one_sold_one_open_still_stuck(tmp_path, capsys):
     sid_open = _add_signal(d, sell_due_date=D, exec_date=D_PREV)
     _add_buy_fill(d, sid_open, fill_date=D_PREV, created_at="2026-12-22T09:50:20+08:00")
     cal = _calendar(tmp_path)
-    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_GATE)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE)
     assert rc == 1
     assert f"sim_result_sell_stuck|{D}|{CODE}" in capsys.readouterr().out
+
+
+# ── F1 二次返修(2026-12-24): 真实主流程「在途+settle失败」按时点判定 ──────
+def _real_failure_shape(tmp_path, event_type="price_unavailable",
+                        reason="engine_limit_board") -> Path:
+    """真实主流程形状: 14:55 失败事件(orderless/order 均可)+ 22:50 settle 失败, 持仓 open。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    _add_buy_fill(d, sid)
+    sell_oid = _add_sell_order(d, sid)
+    _add_sell_event(d, event_type, sid, order_id=sell_oid, stage="sell_order",
+                    reason=reason, event_at="2026-12-23T14:56:00+08:00")
+    _add_sell_event(d, "fill_failed", sid, order_id=sell_oid, stage="settle",
+                    reason="no_etf_daily_close", event_at="2026-12-23T22:50:10+08:00")
+    return d
+
+
+def test_inflight_before_settle_not_stuck(tmp_path):
+    """S 日 15:15(settle 未跑): price_unavailable 在途 → 不报(还有 22:50 兜底)。"""
+    d = _real_failure_shape(tmp_path)
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--as-of", "2026-12-23T15:15:00+08:00")
+    assert rc == 0
+
+
+def test_inflight_after_settle_stuck(tmp_path, capsys):
+    """同一形状到 S 日 23:30(settle 已跑仍 open)→ sell_stuck。"""
+    d = _real_failure_shape(tmp_path)
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", "2026-12-23T23:30:00+08:00")
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert f"sim_result_sell_stuck|{D}|{CODE}" in out
+
+
+def test_broker_rejected_after_settle_stuck(tmp_path, capsys):
+    """sell_order broker_rejected + settle 失败 + open, settle 后 → 同样报卡开。"""
+    d = _real_failure_shape(tmp_path, event_type="fill_failed", reason="broker_rejected")
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE)
+    assert rc == 1
+    assert f"sim_result_sell_stuck|{D}|{CODE}" in capsys.readouterr().out
+
+
+def test_stuck_rechecked_next_morning(tmp_path, capsys):
+    """次日 09:30 默认日期仍指回 S(15:05 前判上一交易日) → 仍报 sell_stuck。"""
+    d = _real_failure_shape(tmp_path)
+    cal = _calendar(tmp_path)
+    cal.write_text("\n".join(sorted({D_SIGNAL, D_PREV, D, "20261224"})) + "\n",
+                   encoding="utf-8")
+    rc = _run(tmp_path, d, cal, "--now", "2026-12-24T09:30:00+08:00")
+    assert rc == 1
+    assert f"sim_result_sell_stuck|{D}|{CODE}" in capsys.readouterr().out
+
+
+def test_orderless_no_fill_event_without_etf_code_explained(tmp_path):
+    """真实形状: sell_skipped_no_fill 无 order、payload 不带 etf_code → 靠 signal 兜底不误报。"""
+    _buy_sources_quiet(tmp_path)
+    d = _db(tmp_path)
+    sid = _add_signal(d)
+    con = db.connect(d)
+    db.record_event(con, "sell_skipped_no_fill", signal_id=sid,
+                    payload={"stage": "sell_order", "date": D, "reason": "no_valid_buy_fill",
+                             "buy_fill_id": None, "buy_shares_real": None},
+                    source="test", event_at="2026-12-23T14:56:00+08:00")
+    con.commit()
+    con.close()
+    cal = _calendar(tmp_path)
+    assert _run(tmp_path, d, cal, "--date", D, "--now", NOW_AFTER_SETTLE) == 0
 
 
 def test_limit_pending_with_open_position_not_stuck(tmp_path):
