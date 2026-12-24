@@ -210,6 +210,26 @@ def test_unknown_retention_floor_not_triggered(tmp_path, capsys):
     assert not log.exists()
 
 
+# ── 证据用例 ④b 空 steps 账本(合法 []) → 历史日一律未知, 造假警必须红 ──────
+def test_empty_steps_ledger_no_false_alert(tmp_path, capsys):
+    """判别力: 合法 steps=[] ⇒ floor="" ⇒ 历史日全未知、链在第一天历史日断掉。
+
+    反例(修复前): 空账本被当成「历史全空计划」⇒ 6 个交易日全命中 ⇒ 假 notice(rc=1)。
+    修复后: streak=1(只有当日计划可判)⇒ rc=0、零通知。若把「floor 为空即未知」改回
+    「空账本照判空」, 本用例必红(判别力锚点)。
+    """
+    _plan(tmp_path, date=D, empty=True, reason="not_in_universe")
+    _steps(tmp_path, [])                       # 合法空账本
+    _senti(tmp_path, _buys(D6, 1) + _buys(D5, 1) + _buys(D4, 1) + _buys(D_PREV, 1)
+           + _buys(D_MID, 1) + _buys(D, 1))
+    stub, log = _stub(tmp_path)
+    rc = _run(tmp_path, "--now", NOW_EVENING, "--notify", "--notify-script", str(stub))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "SIM_PLAN_STREAK_OK" in out and "streak=1" in out and "不可确认" in out
+    assert not log.exists()
+
+
 # ── 证据用例 ⑤ 缺口径输入 → rc=2 ───────────────────────────────────────────
 def test_unknown_inputs_exit_2(tmp_path, capsys):
     _senti(tmp_path, _buys(D, 1))
@@ -377,7 +397,9 @@ def test_steps_plan_empty_rules():
     assert chk.steps_plan_empty(doc, "20261219", floor) is True
     assert chk.steps_plan_empty(doc, "20261218", floor) is True
     assert chk.steps_plan_empty(doc, "20261217", floor) is None   # 早于留存下界
-    assert chk.steps_plan_empty(None, "20261223", "") is True     # 空账本 → 空(缺文件由调用方 rc2)
+    # 空账本(floor 为空) ⇒ 未知, 不得当成「历史空计划」(否则全新部署/账本被清会造假警)
+    assert chk.steps_plan_empty({"steps": []}, "20261223", "") is None
+    assert chk.steps_plan_empty(None, "20261223", "") is None
 
 
 # ── 挂载: schedule_monitor 尾部调用 ────────────────────────────────────────
