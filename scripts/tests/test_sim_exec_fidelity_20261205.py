@@ -765,8 +765,9 @@ def test_export_publish_gates_feasibility_before_consistency():
     assert "--db" in blk and "--etf-db" in blk
 
 
-def _write_violating_ledger(base: Path) -> None:
-    """建一个「新口径成交但无 bar 快照」的账本(R1 必 FAIL)。"""
+def _write_violating_ledger(base: Path, fill_kind: str = "violate") -> None:
+    """建账本样本: fill_kind=violate「新口径成交但无 bar 快照」(R1 必 FAIL);
+    legacy=合法 legacy 开盘价行(可行性零 FAIL);none=无成交。"""
     (base / "data" / "logs").mkdir(parents=True, exist_ok=True)
     con = db.init_db(base / "data" / "sim_trade.db")
     now = db.now_iso()
@@ -779,31 +780,29 @@ def _write_violating_ledger(base: Path) -> None:
         "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, intended_at,"
         " triggered_at, trigger_source, created_at)"
         " VALUES ('ord_ev','sig_ev','buy','open','510300','09:50',?,'test',?)", (now, now))
-    con.execute(
-        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time, price_kind,"
-        " price_raw, execution_mode, price_source, price_time, bar_time, fill_rule,"
-        " feasibility_status, source, status, created_at)"
-        " VALUES ('fill_ev','ord_ev','buy','20261202','09:50','intraday',4.0,"
-        " 'quote_at_action','sina_5m_bar','09:50','09:50','quote_at_action',NULL,'realtime',"
-        " 'confirmed',?)", (now,))
+    if fill_kind == "violate":
+        con.execute(
+            "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time, price_kind,"
+            " price_raw, execution_mode, price_source, price_time, bar_time, fill_rule,"
+            " feasibility_status, source, status, created_at)"
+            " VALUES ('fill_ev','ord_ev','buy','20261202','09:50','intraday',4.0,"
+            " 'quote_at_action','sina_5m_bar','09:50','09:50','quote_at_action',NULL,'realtime',"
+            " 'confirmed',?)", (now,))
+    elif fill_kind == "legacy":
+        con.execute(
+            "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, fill_time, price_kind,"
+            " price_raw, price_source, shares_real, gross, source, status, created_at)"
+            " VALUES ('fill_ev','ord_ev','buy','20261202','09:30','open',4.0,'etf_daily_open',"
+            " 100,400.0,'etf_daily','confirmed',?)", (now,))
     con.commit()
     con.close()
 
 
-def test_export_publish_blocks_when_feasibility_fails(tmp_path):
-    """端到端(离线): 可行性 FAIL ⇒ 脚本 exit 1, 不跑一致性、不传 R2, JSON 保留在本地。
-
-    ⚠️ F3(2026-12-24 审查): 子进程必须注入**假 R2 凭据/端点**(upload_r2 会按优先级 fallback
-    读 /Users/linhuichen/code/trade/.env 真凭据)。不隔离时, 本用例一开始就跑在「真上传可达」
-    的配置上 —— 一旦 feasibility 未来误放行, 本机跑全量 pytest 会真覆盖生产 simtrade.json。
-    假凭据下即使误走到上传, 也只会打 `R2 upload FAILED`(哨兵断言禁止出现)。
-    """
-    base = tmp_path / "repo"
-    _write_violating_ledger(base)
+def _fake_r2_env(base: Path) -> dict:
+    """子进程 env: 本地仓指向 + 假 R2 凭据(防回退 .env 真凭据, F3)。"""
     env = dict(os.environ)
     env.update({
         "REPO": str(base), "GIT_REPO": str(SCRIPTS.parent), "PY": sys.executable,
-        # R2 隔离: 全部指向不存在的桶/无效端点/假凭据(env 优先于 .env 的 setdefault 加载)
         "R2_BUCKET": "demo-nowhere", "R2_BACKUP_BUCKET": "demo-nowhere",
         "R2_BACKUP2_BUCKET": "demo-nowhere",
         "R2_S3_ENDPOINT": "https://invalid.example",
@@ -813,8 +812,31 @@ def test_export_publish_blocks_when_feasibility_fails(tmp_path):
     })
     for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL"):
         env.pop(k, None)
+    return env
+
+
+TRUSTED = b'{"trusted": "previous-good-version"}'
+
+
+def _seed_trusted_official(base: Path) -> Path:
+    """正式 simtrade.json 放一份「上一份可信版」, 供闸门 FAIL 时逐字节比对。"""
+    official = base / "static-site" / "data" / "simtrade.json"
+    official.parent.mkdir(parents=True, exist_ok=True)
+    official.write_bytes(TRUSTED)
+    return official
+
+
+def test_export_publish_blocks_when_feasibility_fails(tmp_path):
+    """端到端(离线·方案A): 可行性 FAIL ⇒ exit 1, 不跑一致性/不上传, 正式 simtrade.json 逐字节未变。
+
+    ⚠️ F3: 子进程注入假 R2 凭据(否则 upload_r2 会回退 /Users/linhuichen/code/trade/.env 真凭据,
+    一旦 feasibility 误放行本机全量 pytest 会真覆盖生产 simtrade.json)。
+    """
+    base = tmp_path / "repo"
+    _write_violating_ledger(base)
+    official = _seed_trusted_official(base)
     r = subprocess.run(["bash", str(PUBLISH)], capture_output=True, text=True,
-                       timeout=120, check=False, env=env)
+                       timeout=120, check=False, env=_fake_r2_env(base))
     assert r.returncode == 1, (r.stdout, r.stderr)
     log = (base / "data" / "logs" / "simtrade_export.log").read_text(encoding="utf-8")
     assert "fill feasibility FAILED" in log, log
@@ -822,6 +844,50 @@ def test_export_publish_blocks_when_feasibility_fails(tmp_path):
     # 哨兵: 上传通道根本没有被调用(不是「上传失败」, 而是压根没走到)
     assert "R2 upload" not in log and "done" not in log, log
     assert "upload_r2.py" not in log, log
+    # 方案A 核心: 正式文件 = 旧可信版(逐字节), staging 已清理
+    assert official.read_bytes() == TRUSTED
+    assert not (base / "data" / ".simtrade.json.staging").exists()
+
+
+def test_export_publish_blocks_when_consistency_fails(tmp_path):
+    """方案A: 一致性闸门 FAIL 同样不发布(staging 丢弃, 正式文件逐字节未变, 不上传)。"""
+    base = tmp_path / "repo"
+    _write_violating_ledger(base, fill_kind="legacy")  # 可行性零 FAIL
+    # 加一条「无 JSONL 镜像」的 trigger 让一致性 ③ 层 FAIL
+    import sqlite3 as _sq
+    con = _sq.connect(base / "data" / "sim_trade.db")
+    now = db.now_iso()
+    con.execute(
+        "INSERT INTO sim_trade_trigger (trigger_id, business_date, stage, action, intended_at,"
+        " triggered_at, finished_at, status, reason, created_at)"
+        " VALUES ('trg_ev','20261202','buy_fill','buy',?,?,?,'filled','buy_fill_ok',?)",
+        (now, now, now, now))
+    con.commit()
+    con.close()
+    official = _seed_trusted_official(base)
+    r = subprocess.run(["bash", str(PUBLISH)], capture_output=True, text=True,
+                       timeout=120, check=False, env=_fake_r2_env(base))
+    assert r.returncode == 1, (r.stdout, r.stderr)
+    log = (base / "data" / "logs" / "simtrade_export.log").read_text(encoding="utf-8")
+    assert "trigger consistency FAILED" in log, log
+    assert "R2 upload" not in log, log
+    assert official.read_bytes() == TRUSTED
+    assert not (base / "data" / ".simtrade.json.staging").exists()
+
+
+def test_export_publish_atomically_publishes_after_gates(tmp_path):
+    """双闸门通过才 mv: 正式文件被替换成新导出版(即便后续 fake R2 上传失败)。"""
+    base = tmp_path / "repo"
+    _write_violating_ledger(base, fill_kind="none")  # 无成交 ⇒ 可行性零 FAIL
+    official = _seed_trusted_official(base)
+    r = subprocess.run(["bash", str(PUBLISH)], capture_output=True, text=True,
+                       timeout=120, check=False, env=_fake_r2_env(base))
+    log = (base / "data" / "logs" / "simtrade_export.log").read_text(encoding="utf-8")
+    # 闸门都过 ⇒ 已发布新内容(不再等于旧可信版), 之后 fake R2 上传失败才让 rc=1
+    assert official.read_bytes() != TRUSTED, log
+    assert "fill feasibility FAILED" not in log and "trigger consistency FAILED" not in log, log
+    assert "R2 upload FAILED" in log, log
+    assert not (base / "data" / ".simtrade.json.staging").exists()
 
 
 def test_all_data_excludes_simtrade_json_single_owner():
