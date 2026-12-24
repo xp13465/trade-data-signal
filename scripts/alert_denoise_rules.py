@@ -138,6 +138,20 @@ WATCHMAN_UNITS = (
     # #258 云上批(2026-10-22): 孤儿冻结清理调度器(每日 21:50, dry-run)。同属巡检/清理类,
     # 不产出数据 —— 停跑后孤儿只在冻结表缓慢累积, 没有任何数据会变旧 ⇒ 纳入本清单看 timer 活性。
     ("trade-freeze-orphan-cleanup.timer", "timer"),
+    # P1-2(2026-12-24, RCA alert-gap-rca-20261223 §7 P1-2): 两个「看门狗的看门狗」。
+    # 同属收录原则「无数据产物可反证其存活」: sim-fill-watch 只发成交通知、无新成交零输出;
+    # exec-timer-watch 只判 timer 活性 —— 两者死了都不会让任何数据变旧, 只能靠本清单看 timer。
+    ("trade-sim-fill-watch.timer", "timer"),
+    ("trade-exec-timer-watch.timer", "timer"),
+    # P1-2 同日: 4 个 sim stage timer。它们虽有 trigger_run 数据产物, 但「单元被停/被删」
+    # 需要 ≤15min 叫(RCA §7 P1-2 验收: timer 停/删 15min 内 critical), 本清单每轮巡检
+    # 正好承担**单元级存活**; 「到点没触发/时钟异常」由 check_exec_timers_fresh 3 档判,
+    # 该层已过滤这 4 个的 missing/inactive(见 check_exec_timers_fresh.LIVENESS_DELEGATED_UNITS)
+    # ⇒ 同一停摆只在责任层叫一次, 不重复告警。
+    ("trade-sim-trade-signal.timer", "timer"),
+    ("trade-sim-trade-buy-fill.timer", "timer"),
+    ("trade-sim-trade-sell-order.timer", "timer"),
+    ("trade-sim-trade-settle.timer", "timer"),
 )
 
 
@@ -504,7 +518,7 @@ def judge_watchman_units(rows):
 def extract_script_paths(exec_start_entries):
     """从 `systemctl show -p ExecStart` 行提取「脚本文件绝对路径」(纯解析, 无 I/O)。
 
-    实测云上 systemd 249 格式(9 个守护 unit 全部同形):
+    实测云上 systemd 249 格式(守护 unit 全部同形):
       `ExecStart={ path=/bin/bash ; argv[]=/bin/bash /home/ubuntu/.../x.sh ; ... }`
       `ExecStart={ path=/home/.../python ; argv[]=/home/.../python /home/.../x.py ; ... }`
     ⇒ 取 argv[] 里「以 / 开头且以 .sh/.py 结尾」的 token = 被执行的脚本本体。

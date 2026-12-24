@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""check_exec_timers_fresh.py —— 执行器 7 个 timer「静默停止」数据级看门狗(2026-12-04)。
+"""check_exec_timers_fresh.py —— 执行器 11 个 timer「静默停止」数据级看门狗(2026-12-04)。
 
 【为什么需要它(病灶)】
-  云上 2026-12-04 00:00 已装 7 个执行器相关 timer:
+  云上 2026-12-04 00:00 已装 7 个执行器相关 timer(+2026-12-24 补 4 个 sim stage):
     trade-nextday-exec@{place,confirm,tail,sell,summary}.timer(09:15/09:45/14:57/14:58/15:05)
     trade-sell-due-reminder.timer(14:50) / trade-sim-reconcile.timer(23:05)
+  2026-12-24 P1-2(RCA alert-gap-rca-20261223 §7)再补 4 个 sim stage timer:
+    trade-sim-trade-{signal,buy-fill,sell-order,settle}.timer(22:45/09:50/14:55/22:50)
   但现有监控各有盲区,都对「timer 静默停止(非 failed)」无数据级兜底:
     · ops_monitor 只比「已登记 unit 集合」与 timer 调度态(NextElapse 有没有), 不判「计划点
-      到了但根本没触发」; schedule_monitor 的 47 个任务清单不含这 7 个;
+      到了但根本没触发」; schedule_monitor 的任务清单不含这些 timer;
     · 全部 timer `Persistent=false` ⇒ 漏跑不自动补, 漏一次就是永久少一次。
-  AUTO_EXEC 一旦打开, 漏跑 = 不挂单 / 不撤单 / 不卖, 必须有独立告警。
+  AUTO_EXEC 一旦打开, 漏跑 = 不挂单 / 不撤单 / 不卖; sim stage timer 漏跑 = 仿真当日
+  定格/成交/结算缺失(业务结果缺失另由 check_sim_trade_result 兜底), 必须有独立告警。
 
 【判定口径(只读 systemd 真值)】
   · 对每条 timer 读 `systemctl show <unit> -p LoadState -p ActiveState -p SubState
@@ -18,7 +21,7 @@
   · 交易日(源 = `data/trade_dates.txt`, 与 app/calendar、check_sim_trade_days 同源)才判;
     非交易日/周末/节假日直接 exit 0, 不告警、不写状态。
   · 每条 timer 的「最近应触发时点」= 过去 5 个交易日内、`日期+计划时点+宽限` 已 <= now 的
-    最大者(跨日回看: 例如周一 09:55 回看上周五 23:05 的 reconcile)。
+    最大者(跨日回看: 例如周一 09:55 回看上周五 23:05 的 reconcile / 22:50 的 sim settle)。
   · 判定:
       - timer 不存在/未加载(LoadState != loaded) → 告警「unit 不存在/未加载」;
       - timer 被停(ActiveState 非 active/activating/reloading, 含 failed) → 告警「timer 已停止」;
@@ -60,7 +63,7 @@
   · 只判「有没有触发」, 不判「跑得对不对」(业务正确性归 nextday_exec 自身告警/对账)。
   · LastTriggerUSec 是「timer 触发」时刻(systemd 墙钟, 云上 TZ=Asia/Shanghai), 不是 service
     完成时刻; 本检查不判耗时, 耗时/超时由 service 的 systemd 失败态与 check_failed_units 兜底。
-  · systemctl 读不到(权限/二进制缺失/全部 7 条都空 / 单条读不到但有其它 findings) → rc=2,
+  · systemctl 读不到(权限/二进制缺失/全部 timer 都空 / 单条读不到但有其它 findings) → rc=2,
     不猜、不误报; 单条读不到的 unit 不当健康(不发假恢复)。
   · 交易日历最新日期 < 今天(日历陈旧/取不到) → rc=2 无法判定, 不把「无今日日历」当休市。
   · 非交易日跳过意味着「周五漏跑」要等下周一 09:58 才被回看告警(见上「跨日回看」)。
@@ -108,7 +111,9 @@ _STATE_MAX_AGE_DAYS = 30  # 状态文件里长期无恢复的键兜底清理(防
 ALERT_DOMAIN = "exec"
 FUTURE_TOLERANCE = timedelta(minutes=5)      # D6: LastTrigger 超前 > 5 分钟 = 时钟/数据异常
 FIRST_RUN_EXEMPT_WINDOW = timedelta(hours=24)  # D5: 新装 timer 24h 内未触发 = 首轮豁免
-_SEND_TIMEOUT = 30          # D12: 单次 notify 超时; 最坏 14 次发送 ×30s + 7×systemctl 10s < 600s 外层
+_SEND_TIMEOUT = 20          # D12/P1-2: 单次 notify 超时; 11 条 timer 保守上界 22 次发送 ×20s
+                            # + 11×systemctl 10s = 550s < 600s 外层(2026-12-24 加入 4 个 sim stage
+                            # timer 后重算; 实测 notify 单次 max ~5s, 20s 留 4 倍梯度)
 GENERATIONS_STATE_KEY = "_generations"
 
 
@@ -144,7 +149,47 @@ DEFAULT_TIMERS: tuple[TimerSpec, ...] = (
     TimerSpec("trade-nextday-exec@sell.timer", "14:58", 10, "到期卖出"),
     TimerSpec("trade-nextday-exec@summary.timer", "15:05", 10, "当日汇总"),
     TimerSpec("trade-sim-reconcile.timer", "23:05", 10, "模拟账本对账"),
+    # ── P1-2(2026-12-24, RCA alert-gap-rca-20261223 §7 P1-2): 4 个 sim stage timer 纳入 ──
+    # 此前只含 sim-reconcile; 这 4 个 timer 被停/删时, 仿真链只能等 check_sim_trade_days
+    # 的 warning(再进 23:25 摘要)= 等于没有及时告警。
+    # 职责分工(避免同一停摆重复告警): 它们的**单元级存活**(missing/inactive/disabled)由
+    # WATCHMAN_UNITS(check_failed_units, 每 15min)负责 —— 15 分钟内叫; 本层只判
+    # 「到点没触发(stale)/时钟异常」并能发恢复, missing/inactive 见 LIVENESS_DELEGATED_UNITS
+    # 被过滤掉(不在两层各叫一遍)。
+    # 时点源 = docs/ops/systemd/trade-sim-trade-{signal,buy-fill,sell-order,settle}.timer
+    # (OnCalendar Mon..Fri; 改时点须与本处同步, 同 DEFAULT_TIMERS 顶部注释纪律)。
+    TimerSpec("trade-sim-trade-signal.timer", "22:45", 10, "仿真信号定格"),
+    TimerSpec("trade-sim-trade-buy-fill.timer", "09:50", 10, "仿真买入成交落账"),
+    TimerSpec("trade-sim-trade-sell-order.timer", "14:55", 10, "仿真到期卖出"),
+    TimerSpec("trade-sim-trade-settle.timer", "22:50", 10, "仿真结算确认"),
 )
+
+# P1-2(2026-12-24): 这 4 个 sim stage timer 的「单元级存活」(missing/inactive)由
+# alert_denoise_rules.WATCHMAN_UNITS(check_failed_units, 每 15min)判; 本层负责
+# 「到点没触发(stale)/clock_skew」与恢复。同一停摆只在责任层叫一次(避免重复告警)。
+LIVENESS_DELEGATED_UNITS = frozenset({
+    "trade-sim-trade-signal.timer",
+    "trade-sim-trade-buy-fill.timer",
+    "trade-sim-trade-sell-order.timer",
+    "trade-sim-trade-settle.timer",
+})
+DELEGATED_FINDING_KINDS = frozenset({"missing", "inactive"})
+
+
+def filter_delegated_findings(findings: list[dict]) -> tuple[list[dict], list[dict]]:
+    """把「存活已委托给 WATCHMAN 层」的 findings 分出来: 返回 (本层负责, 已委托)。
+
+    只过滤 LIVENESS_DELEGATED_UNITS 的 missing/inactive; stale/clock_skew 仍由本层负责
+    (WATCHMAN 只判 ActiveState/UnitFileState, 看不到「active 但计划点没触发」)。
+    """
+    kept, delegated = [], []
+    for f in findings:
+        if f.get("unit") in LIVENESS_DELEGATED_UNITS \
+                and f.get("kind") in DELEGATED_FINDING_KINDS:
+            delegated.append(f)
+        else:
+            kept.append(f)
+    return kept, delegated
 
 _SHOW_PROPS = ("LoadState", "ActiveState", "SubState", "LastTriggerUSec", "ActiveEnterTimestamp")
 _TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
@@ -421,9 +466,26 @@ def _send(notify_py: Path, subject: str, body: str, dedup_key: str,
     return status
 
 
+def _service_for(unit: str) -> str:
+    """timer → 它所触发的 service 名(处置指引用)。
+
+    4 个 sim stage timer 指向**模板实例** `trade-sim-trade@{signal,buy_fill,sell_order,settle}.service`
+    (timer 文件名用连字符、实例名用下划线), 不能简单 `.timer → .service`。
+    """
+    m = re.match(r"trade-sim-trade-(signal|buy-fill|sell-order|settle)\.timer$", unit)
+    if m:
+        return "trade-sim-trade@" + m.group(1).replace("-", "_") + ".service"
+    return unit.replace(".timer", ".service")
+
+
 def _alert_subject_body(finding: dict, now: datetime) -> tuple[str, str]:
     label, unit = finding["label"], finding["unit"]
     subject = f"[告警][执行器] {label} timer 异常({finding['kind']}) {now:%m-%d %H:%M}"
+    if unit.startswith("trade-sim-trade-"):
+        impact = ("仿真 stage timer 漏跑 = 当日仿真定格/成交/结算缺失"
+                  "(业务结果另有 check_sim_trade_result 对账兜底)")
+    else:
+        impact = "AUTO_EXEC 开启后漏跑 = 漏挂单/漏撤单/漏卖"
     body = (
         f"timer: {unit}<br>"
         f"计划时点: {finding['planned']} Asia/Shanghai(宽限 {finding['grace_minutes']} 分钟)<br>"
@@ -432,9 +494,8 @@ def _alert_subject_body(finding: dict, now: datetime) -> tuple[str, str]:
         f"ActiveEnterTimestamp: {finding.get('active_enter') or 'n/a'}<br>"
         f"LoadState={finding['load_state']} / ActiveState={finding['active_state']}<br>"
         f"判定: {finding['detail']}<br>"
-        "影响: 该 timer Persistent=false(漏跑不自动补); AUTO_EXEC 开启后漏跑 = "
-        "漏挂单/漏撤单/漏卖, 请立即核实。<br>"
-        f"处置: ① systemctl status {unit} ② journalctl -u {unit.replace('.timer', '.service')} "
+        f"影响: 该 timer Persistent=false(漏跑不自动补); {impact}, 请立即核实。<br>"
+        f"处置: ① systemctl status {unit} ② journalctl -u {_service_for(unit)} "
         f"--since today ③ 确认 active/enabled 后, 必要时手工补跑对应 service。<br>"
         f"临时静音: EXEC_TIMER_WATCH_MUTE=1 或 --mute(恢复后记得删除)。<br>"
         f"聚合域: {ALERT_DOMAIN} / dedup_key={finding['key']}"
@@ -498,7 +559,7 @@ def main(argv: list[str] | None = None) -> int:
     - 1 = 仅 dry 模式且发现异常(人工/CI 手跑要看得到);
     - 2 = 无法判定(systemctl/日历读不到)或告警未确认发出(需人工介入, 下轮重试)。
     """
-    ap = argparse.ArgumentParser(description="执行器 7 个 timer 静默停止看门狗(默认 dry)")
+    ap = argparse.ArgumentParser(description="执行器 11 个 timer 静默停止看门狗(默认 dry)")
     ap.add_argument("--repo", default=None, help="数据根(默认 pick_repo.data_root())")
     ap.add_argument("--trade-dates", default=None, help="交易日历(默认 <repo>/data/trade_dates.txt)")
     ap.add_argument("--state", default=None,
@@ -558,10 +619,10 @@ def main(argv: list[str] | None = None) -> int:
 
     props_by_unit = {spec.unit: read_timer_state(spec.unit, runner) for spec in DEFAULT_TIMERS}
     if not any(props_by_unit.values()):
-        # 全部 7 条都读不到 ≠ 7 条都被删(被删会返回 LoadState=not-found), 而是 systemctl 失败:
-        # 按「无法判定」响亮退出, 不用 7 条假「不存在」轰炸用户。
-        print("EXEC_TIMER_UNKNOWN 无法判定: 7 条 timer 的 systemctl 读取结果全为空"
-              "(权限/二进制/systemd 异常)")
+        # 全部读不到 ≠ 全部被删(被删会返回 LoadState=not-found), 而是 systemctl 失败:
+        # 按「无法判定」响亮退出, 不用假「不存在」轰炸用户。
+        print(f"EXEC_TIMER_UNKNOWN 无法判定: {len(DEFAULT_TIMERS)} 条 timer 的 systemctl "
+              "读取结果全为空(权限/二进制/systemd 异常)")
         return 2
 
     real_send = (args.notify and not args.dry_run
@@ -578,6 +639,12 @@ def main(argv: list[str] | None = None) -> int:
     for v in result["results"]:
         print(f"{v['kind'].upper():8s} {v['unit']:40s} {v['detail']}")
     findings = result["findings"]
+    if result["trading_day"]:
+        findings, delegated = filter_delegated_findings(findings)
+        if delegated:
+            print("[exec-timer-watch] 以下单元级存活异常已委托 WATCHMAN(check_failed_units, "
+                  "每 15min)告警, 本层不重复发: "
+                  + ", ".join(f"{f['unit']}({f['kind']})" for f in delegated), file=sys.stderr)
     if result["unreadable_units"]:
         print(f"[exec-timer-watch] {len(result['unreadable_units'])} 条 timer 读取失败/全空"
               "(本轮无法判定): " + ", ".join(sorted(result["unreadable_units"])), file=sys.stderr)

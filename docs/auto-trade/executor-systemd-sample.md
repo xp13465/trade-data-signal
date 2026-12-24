@@ -316,9 +316,12 @@ sudo systemctl daemon-reload
 
 ## 6. 静默停止看门狗(2026-12-04 设计;**2026-12-05 01:46 已装云上并启用**,12-07 09:58 首跑)
 
-> 病灶:上面 7 个 timer 全部 `Persistent=false`,漏跑不自动补;而 ops_monitor 只比「unit 集合
+病灶:上面 7 个 timer 全部 `Persistent=false`,漏跑不自动补;而 ops_monitor 只比「unit 集合
 > + 调度态」、schedule_monitor 的 47 个任务清单不含它们 ⇒ **timer 被停/计划点没触发**只有人
 > 肉发现。AUTO_EXEC 打开后漏跑 = 漏挂单/漏撤单/漏卖,必须有独立数据级告警。
+> **2026-12-24(#424 P1-2)扩围**:监控范围 7→11 timer,新增 4 个 sim stage timer
+> (`trade-sim-trade-{signal,buy-fill,sell-order,settle}.timer`,22:45/09:50/14:55/22:50);
+> 单次 notify 超时 30→20s(最坏 22 次发送×20s + 11×systemctl 10s = 550s < 外层 600s)。
 > 脚本:`scripts/check_exec_timers_fresh.py`;用例:`scripts/tests/test_exec_timers_freshness.py`。
 > **2026-12-04 交付批次红线**:当轮只交代码 + 本文样本 + 单元测试,不安装、不改云上、不启 AUTO_EXEC。
 > **2026-12-06 状态核正**:云上已于 2026-12-05 01:46 安装并启用本对单元(与仓库 `ops/auto-trade/install/`
@@ -336,6 +339,10 @@ sudo systemctl daemon-reload
 | `trade-nextday-exec@sell.timer` | 14:58 | 10 分钟 | 到期卖出 |
 | `trade-nextday-exec@summary.timer` | 15:05 | 10 分钟 | 当日汇总 |
 | `trade-sim-reconcile.timer` | 23:05 | 10 分钟 | 模拟账本对账 |
+| `trade-sim-trade-signal.timer` | 22:45 | 10 分钟 | 仿真信号定格(#424 纳入) |
+| `trade-sim-trade-buy-fill.timer` | 09:50 | 10 分钟 | 仿真买入成交落账(#424 纳入) |
+| `trade-sim-trade-sell-order.timer` | 14:55 | 10 分钟 | 仿真到期卖出(#424 纳入) |
+| `trade-sim-trade-settle.timer` | 22:50 | 10 分钟 | 仿真结算确认(#424 纳入) |
 
 > **宽限统一 10 分钟(2026-12-04 复审 F2)**:原 summary/reconcile 给 20 分钟会让 15:15 / 23:15
 > 两个检查点看到的是「上一交易日」的期望,与本表不符。LastTriggerUSec 是**触发时刻**(正常 1s 内),

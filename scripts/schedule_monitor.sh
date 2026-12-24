@@ -5258,7 +5258,11 @@ try:
         print(f"[sim-days] 四阶段缺日(signal/buy_fill critical 直发, 其余入聚合队列): "
               f"{_r_sim.stdout.strip()[:200]}")
     else:
-        print(f"[warn] sim-days 无法判定 rc={_r_sim.returncode}: "
+        # P1-2(2026-12-24): rc=2 不再只是 stderr 一行 —— check_sim_trade_days 自己已按
+        # 稳定键 sim_days|unobservable|{reason} critical 直发(判不了≠健康), 本行留作进程侧
+        # 可见性(其余 checker rc=2 仍只打印, 不扩告警面)。
+        print(f"[warn] sim-days 无法判定 rc={_r_sim.returncode}"
+              "(检查器已尝试按 sim_days|unobservable 键 critical 直发,结果见 stderr): "
               f"{(_r_sim.stdout + _r_sim.stderr).strip()[:200]}", file=sys.stderr)
 except Exception as e:
     print(f"[warn] sim-days 检查失败(不阻塞主流程): {e}", file=sys.stderr)
@@ -5283,7 +5287,9 @@ try:
         print(f"[sim-result] 仿真链业务结果缺失(已 critical 直发): "
               f"{_r_sim_result.stdout.strip()[:200]}")
     else:
-        print(f"[warn] sim-result 无法判定 rc={_r_sim_result.returncode}: "
+        # P1-2(2026-12-24): 同上, rc=2 由检查器自己按 sim_result|unobservable|{reason} 直发。
+        print(f"[warn] sim-result 无法判定 rc={_r_sim_result.returncode}"
+              "(检查器已尝试按 sim_result|unobservable 键 critical 直发,结果见 stderr): "
               f"{(_r_sim_result.stdout + _r_sim_result.stderr).strip()[:200]}",
               file=sys.stderr)
 except Exception as e:

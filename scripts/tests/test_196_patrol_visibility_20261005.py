@@ -45,7 +45,8 @@ HEALTHY_SHOW = {u: {"ActiveState": "active", "LoadState": "loaded", "UnitFileSta
 
 # ── 云上实测 fixture(#203, 2026-10-06 只读 `systemctl show` 逐字取证) ──
 # 形态与云上真值同形: `.timer` 只带 `Triggers=<名>.service`(timer 无 ExecStart),
-# ExecStart 落在其触发的 `.service` 上。WATCHMAN_UNITS 9 个 timer 的真实目标脚本:
+# ExecStart 落在其触发的 `.service` 上。WATCHMAN_UNITS 各 timer 的真实目标脚本
+# (#424 后 15 个; 清单增删必须与 adr.WATCHMAN_UNITS 两处同步, 由 membership_locked 用例机检):
 CLOUD_ROOT = "/home/ubuntu/code/trade-data"
 WATCHMAN_SCRIPT_BY_UNIT = {
     "trade-cloud-unit-patrol.timer": f"{CLOUD_ROOT}/scripts/cloud_unit_patrol.sh",
@@ -58,6 +59,23 @@ WATCHMAN_SCRIPT_BY_UNIT = {
     "trade-alert-weekly-review.timer": f"{CLOUD_ROOT}/scripts/alert_weekly_review.py",
     # #258 云上批(2026-10-22): 新增 WATCHMAN 第 9 项(daily 21:50 dry-run)。
     "trade-freeze-orphan-cleanup.timer": f"{CLOUD_ROOT}/scripts/signal_kelly_freeze_cleanup.py",
+    # #424 P1-2(2026-12-24): 「看门狗的看门狗」(无数据产物可反证其存活)。
+    "trade-sim-fill-watch.timer": f"{CLOUD_ROOT}/scripts/check_sim_trade_fills.py",
+    "trade-exec-timer-watch.timer": f"{CLOUD_ROOT}/scripts/check_exec_timers_fresh.py",
+    # #424 P1-2: 4 个 sim stage timer(单元级存活在此清单, 到点未触发由 check_exec_timers_fresh)。
+    # 被触发的是模板实例 trade-sim-trade@<stage>.service(见 WATCHMAN_SERVICE_BY_UNIT)。
+    "trade-sim-trade-signal.timer": f"{CLOUD_ROOT}/scripts/sim_trade_trigger.py",
+    "trade-sim-trade-buy-fill.timer": f"{CLOUD_ROOT}/scripts/sim_trade_trigger.py",
+    "trade-sim-trade-sell-order.timer": f"{CLOUD_ROOT}/scripts/sim_trade_trigger.py",
+    "trade-sim-trade-settle.timer": f"{CLOUD_ROOT}/scripts/sim_trade_trigger.py",
+}
+
+# 模板 timer → 实例 .service 名(systemd `@` 实例化; 不能简单 .timer→.service)。
+WATCHMAN_SERVICE_BY_UNIT = {
+    "trade-sim-trade-signal.timer": "trade-sim-trade@signal.service",
+    "trade-sim-trade-buy-fill.timer": "trade-sim-trade@buy_fill.service",
+    "trade-sim-trade-sell-order.timer": "trade-sim-trade@sell_order.service",
+    "trade-sim-trade-settle.timer": "trade-sim-trade@settle.service",
 }
 
 
@@ -70,7 +88,7 @@ def _real_cloud_show(root=CLOUD_ROOT):
     """
     show = {}
     for timer, script in WATCHMAN_SCRIPT_BY_UNIT.items():
-        svc = timer.replace(".timer", ".service")
+        svc = WATCHMAN_SERVICE_BY_UNIT.get(timer, timer.replace(".timer", ".service"))
         show[timer] = {"Id": timer, "ActiveState": "active", "LoadState": "loaded",
                        "UnitFileState": "enabled", "Triggers": svc}
         ipath = (f"{root}/.venv/bin/python" if script.endswith(".py") else "/bin/bash")
@@ -194,7 +212,7 @@ def test_resolve_exec_entries_timer_real_cloud_shape_nonempty():
     """#203 根因回归(核心): 云上真实形态(.timer 无 ExecStart, 只带 Triggers 指向 .service)下,
     ②b 层必须解析出**非空**的真实脚本路径 —— 修复前恒空(生产空转/假绿)。
 
-    9 个 WATCHMAN_UNITS timer 逐个断言, 路径与云上 systemctl show 真值一致。"""
+    WATCHMAN_UNITS 各 timer 逐个断言, 路径与云上 systemctl show 真值一致(清单增删自动跟随)。"""
     show = _real_cloud_show()
 
     def _lookup(u):
@@ -357,7 +375,7 @@ def test_cfu_watchman_stopped_rc1(tmp_path):
 
 
 def _plant_cloud_scripts(root, skip=None):
-    """在受控 root 下按云上真值文件名铺 9 个守护脚本(供 exists/missing 两分支确定性测试)。"""
+    """在受控 root 下按云上真值文件名铺全部守护脚本(供 exists/missing 两分支确定性测试)。"""
     (root / "scripts").mkdir(parents=True, exist_ok=True)
     for script in WATCHMAN_SCRIPT_BY_UNIT.values():
         if script == skip:
@@ -611,10 +629,17 @@ def test_watchman_units_exist_in_cloud_snapshot():
 
 
 def test_watchman_units_have_syslog_service_counterpart():
-    """每个 .timer 都应有配套 .service(云上 unit 成对生成; 缺 = 快照不完整)。"""
+    """每个 .timer 都应有配套 .service(云上 unit 成对生成; 缺 = 快照不完整)。
+
+    模板实例(`trade-sim-trade@signal.service` 等)在快照里以模板 `trade-sim-trade@.service`
+    形式存在,故按 WATCHMAN_SERVICE_BY_UNIT 取服务名后再折叠成模板文件名断言。
+    """
     snap = (ROOT / "docs" / "deploy" / "systemd-units-cloud-snapshot.txt").read_text(encoding="utf-8")
     for u, _ in adr.WATCHMAN_UNITS:
-        assert f"@@@FILE:{u.replace('.timer', '.service')}" in snap, f"{u} 缺配套 .service"
+        svc = WATCHMAN_SERVICE_BY_UNIT.get(u, u.replace(".timer", ".service"))
+        if "@" in svc:
+            svc = svc.split("@", 1)[0] + "@.service"
+        assert f"@@@FILE:{svc}" in snap, f"{u} 缺配套 .service(查找 {svc})"
 
 
 def test_watchman_units_membership_locked():
