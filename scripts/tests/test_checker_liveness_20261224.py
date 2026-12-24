@@ -366,7 +366,7 @@ def _run_result(tmp_path, dbp, cal, *extra):
 
 
 def test_sim_result_weekend_skips_zero_alerts(tmp_path, capsys):
-    """证据用例 F2-①: 周六 --now 2026-12-19T11:00 → rc=0, 零 critical(旧版每 15min 一条)。"""
+    """证据用例 F2-①: 周六 --now 2026-12-19T11:00 → rc=0, 零 critical(旧版每 6h 一条,约 4 封/日)。"""
     cal = _calendar(tmp_path, dates=("20261218", "20261221"))
     _steps_only_next_day(tmp_path)
     _plan_doc(tmp_path, date="20261221")
