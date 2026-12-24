@@ -5258,7 +5258,11 @@ try:
         print(f"[sim-days] 四阶段缺日(signal/buy_fill critical 直发, 其余入聚合队列): "
               f"{_r_sim.stdout.strip()[:200]}")
     else:
-        print(f"[warn] sim-days 无法判定 rc={_r_sim.returncode}: "
+        # P1-2(2026-12-24): rc=2 不再只是 stderr 一行 —— check_sim_trade_days 自己已按
+        # 稳定键 sim_days|unobservable|{reason} critical 直发(判不了≠健康), 本行留作进程侧
+        # 可见性(其余 checker rc=2 仍只打印, 不扩告警面)。
+        print(f"[warn] sim-days 无法判定 rc={_r_sim.returncode}"
+              "(检查器已尝试按 sim_days|unobservable 键 critical 直发,结果见 stderr): "
               f"{(_r_sim.stdout + _r_sim.stderr).strip()[:200]}", file=sys.stderr)
 except Exception as e:
     print(f"[warn] sim-days 检查失败(不阻塞主流程): {e}", file=sys.stderr)
@@ -5290,15 +5294,43 @@ try:
         print(f"[sim-result] 仿真链业务结果缺失(已 critical 直发): "
               f"{_r_sim_result.stdout.strip()[:200]}")
     else:
-        # 注意: rc=2 只表示「买入侧期望源不可用」; 同一轮 --notify 里卖出侧可能已按账本
-        # 直发了 sell critical(输出见 MISSING/SIM_RESULT_SELL 行)。本行「无法判定」不代表
-        # 卖侧没有告警, 排查时先看上面的 MISSING 行与 notify 日志。
-        print(f"[warn] sim-result 买入侧无法判定 rc={_r_sim_result.returncode}"
-              f"(卖出侧可能已单独告警): "
+        # P1-2(2026-12-24): rc=2 由检查器自己按 sim_result|unobservable|{reason} 直发。
+        # 注意: rc=2 只表示「买入侧无法判定」; 同一轮 --notify 里卖出侧可能已按账本
+        # 直发了 sell critical(输出见 MISSING/SIM_RESULT_SELL 行), 排查时一并看。
+        print(f"[warn] sim-result 无法判定 rc={_r_sim_result.returncode}"
+              "(检查器已尝试按 sim_result|unobservable 键 critical 直发,结果见 stderr; "
+              "卖出侧可能已单独告警): "
               f"{(_r_sim_result.stdout + _r_sim_result.stderr).strip()[:200]}",
               file=sys.stderr)
 except Exception as e:
     print(f"[warn] sim-result 检查失败(不阻塞主流程): {e}", file=sys.stderr)
+
+# 仿真链「连续空计划」可解释提醒（P1-1, 2026-12-24 #423）：
+# 补「计划→定格→成交」对账之外的第三类：天天有买入信号、计划却天天为空（用户只能自己发现）。
+# 判据 = 回溯 30 个交易日，取末尾「计划空（当日读 nextday_plan；历史日读 auto_trade_steps 的
+# 非回填 seq1 买入行，不用快照空列表）且 signal_daily 当日买入类信号>0」连续链，链长≥3 触发，
+# 正文按真实链长 + 当日 empty_reason/empty_detail（未入样 X / 降亏剔除 Y）。**notice 级（非 critical）**：
+# 主题 [提示]，feishu alert 群 + 邮件双通道，dedup `sim_plan_empty_streak|{T}` 21600s。
+# 脚本自门控：只在计划生成时点 22:30 后且计划 date==今天 时判（不会次日早晨重复提醒）。
+# 退出码 0=无提醒/未到点 / 1=命中已提醒 / 2=无法判定（只打印不告警）。
+# 超时梯度（F2,L55）：内层脚本 notify 子进程上限 60s → 本层 120s，外层必须 > 内层留梯度。
+try:
+    _r_plan_streak = subprocess.run(
+        [sys.executable, str(REPO / "scripts" / "check_sim_plan_streak.py"),
+         "--repo", str(REPO), "--notify"],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    _ps_out = _r_plan_streak.stdout.strip()
+    if _r_plan_streak.returncode == 0:
+        print(f"[sim-plan-streak] {_ps_out.splitlines()[0] if _ps_out else '无连续空计划'}")
+    elif _r_plan_streak.returncode == 1:
+        print(f"[sim-plan-streak] 连续空计划提醒已发(notice, 非 critical): {_ps_out[:200]}")
+    else:
+        print(f"[warn] sim-plan-streak 无法判定 rc={_r_plan_streak.returncode}: "
+              f"{(_r_plan_streak.stdout + _r_plan_streak.stderr).strip()[:200]}",
+              file=sys.stderr)
+except Exception as e:
+    print(f"[warn] sim-plan-streak 检查失败(不阻塞主流程): {e}", file=sys.stderr)
 
 # Heartbeat：每次完整跑完都更新时间戳（主控 Claude Code cron 读此文件，
 # 超过 30 分钟未更新 = launchd 层可能挂了，立即提示用户）。

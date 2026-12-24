@@ -385,6 +385,55 @@ def test_backfilled_only_expected_flagged(tmp_path, capsys):
     assert "kind=signal_missing" in capsys.readouterr().out
 
 
+# ── P1-1(#423, 2026-12-24): 回填链两链分叉标题标注 ─────────────────────────
+def test_backfilled_signal_missing_subject_tagged():
+    """回填期望缺 signal → 标题含 [回填链] + 正文标「只来自历史回填」。"""
+    res = chk.evaluate({"513650"}, {}, {}, {}, "20261217",
+                       backfilled_only=frozenset({"513650"}))
+    assert len(res["alerts"]) == 1
+    a = res["alerts"][0]
+    assert a["subject"].startswith("[告警][回填链] "), a["subject"]
+    assert "513650" in a["subject"]
+    assert "只来自历史回填链" in a["detail"]
+    assert a["backfilled"] is True
+    assert a["key"] == "sim_result_signal_missing|20261217|513650"
+
+
+def test_non_backfilled_signal_missing_subject_unchanged():
+    """当日真实计划(非回填)缺 signal → 标题保持原样, 不带 [回填链]。"""
+    res = chk.evaluate({CODE}, {}, {}, {}, D)
+    subj = res["alerts"][0]["subject"]
+    assert subj == f"[告警] 仿真链零定格: {D} 计划买入 {CODE} 无 signal", subj
+    assert "[回填链]" not in subj
+    assert "只来自历史回填链" not in res["alerts"][0]["detail"]
+    assert res["alerts"][0]["backfilled"] is False
+
+
+def test_backfilled_expected_notify_subject_end_to_end(tmp_path, capsys):
+    """端到端: 回填步骤(513650)缺 signal, --notify 桩收到的主题含 [回填链]。"""
+    _steps(tmp_path, [_step("20261217", "513650", backfilled=True,
+                            updated_at="2026-12-16 22:30:05")])
+    _plan(tmp_path, [], empty=True, date="20261216")
+    d = _db(tmp_path)
+    cal = _calendar(tmp_path, dates=("20261216", "20261217", D_OLD))
+    stub = tmp_path / "stub_notify.py"
+    log = tmp_path / "notify_calls.txt"
+    stub.write_text(
+        "import sys\n"
+        f"open({str(log)!r}, 'a', encoding='utf-8').write(' '.join(sys.argv[1:]) + '\\n')\n"
+        f"sys.stderr.write({STUB_SENT!r})\n", encoding="utf-8")
+    rc = _run(tmp_path, d, cal, "--date", "20261217",
+              "--as-of", "2026-12-17T10:05:00+08:00",
+              "--notify", "--notify-script", str(stub))
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "backfilled=1" in out
+    calls = log.read_text(encoding="utf-8").strip().splitlines()
+    assert len(calls) == 1, calls
+    assert "[回填链]" in calls[0]
+    assert "sim_result_signal_missing|20261217|513650" in calls[0]
+
+
 # ── 期望源可用性: 步骤表缺失时的降级/拒绝 ─────────────────────────────────
 def test_steps_missing_current_plan_still_judges(tmp_path, capsys):
     """步骤表缺失但 nextday_plan 是当日计划(date==前一交易日) → 用它兜底照判。"""

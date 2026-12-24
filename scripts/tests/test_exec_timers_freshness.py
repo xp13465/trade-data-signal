@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""check_exec_timers_fresh.py —— 执行器 7 timer 静默停止看门狗 正反例(2026-12-04)。
+"""check_exec_timers_fresh.py —— 执行器 timer(2026-12-24 起 11 个)静默停止看门狗 正反例(2026-12-04)。
 
 覆盖任务书「测试(必须)」清单:
   交易日正常触发不告警 / 超过 grace 告警 / 非交易日不告警 / timer inactive 告警 /
@@ -40,6 +40,11 @@ SELL = "trade-nextday-exec@sell.timer"
 SUMMARY = "trade-nextday-exec@summary.timer"
 DUE = "trade-sell-due-reminder.timer"
 RECON = "trade-sim-reconcile.timer"
+# #424 P1-2(2026-12-24): 4 个 sim stage timer 纳入看门狗(此前只有 sim-reconcile)
+SIM_SIGNAL = "trade-sim-trade-signal.timer"
+SIM_BUY_FILL = "trade-sim-trade-buy-fill.timer"
+SIM_SELL_ORDER = "trade-sim-trade-sell-order.timer"
+SIM_SETTLE = "trade-sim-trade-settle.timer"
 
 SENT = "[notify] 汇总：已发出 email/feishu\n"
 
@@ -62,7 +67,20 @@ def _all_fresh(now_date="2026-12-04"):
         SELL: _props("2026-12-03 14:58:00"),
         SUMMARY: _props("2026-12-03 15:05:00"),
         RECON: _props("2026-12-03 23:05:00"),
+        # 4 个 sim stage timer: 09:55 视角下最近已到点 = 上一交易日(12-03)各自计划点
+        SIM_SIGNAL: _props("2026-12-03 22:45:01"),
+        SIM_BUY_FILL: _props("2026-12-03 09:50:01"),
+        SIM_SELL_ORDER: _props("2026-12-03 14:55:01"),
+        SIM_SETTLE: _props("2026-12-03 22:50:01"),
     }
+
+
+def _all_fresh_late(now_date="2026-12-04"):
+    """09:50 之后视角(10:30/12:00): buy_fill 当日已触发(不能把 14:55 的 sell_order 也提前,
+    那是未来时刻会被判 clock_skew); 15:15 档由调用方自行补 sell_order 当日值。"""
+    d = _all_fresh(now_date)
+    d[SIM_BUY_FILL] = _props(f"{now_date} 09:50:01")
+    return d
 
 
 def _env(tmp_path: Path, dump: dict, dates=CAL) -> dict:
@@ -244,7 +262,8 @@ def test_real_send_once_then_dedup(tmp_path, monkeypatch):
         assert "--dedup-window 86400" in calls[0]
         assert f"exec_timer_stale|{PLACE}|20261204T0915" in calls[0]
         assert env["state"].exists()
-        # 同日再跑(12:00): 同 key 24h 内不重复
+        # 同日再跑(12:00): 同 key 24h 内不重复(buy_fill 当日已触发, 不引入新 finding)
+        _env_write_dump(env, {**_all_fresh_late(), PLACE: _props("2026-12-03 09:15:01")})
         assert _run(env, "2026-12-04T12:00:00+08:00", *extra) == 0
         assert len(env["log"].read_text(encoding="utf-8").strip().splitlines()) == 1
         assert trap.hits == [], f"零外发被破坏: {trap.hits}"
@@ -259,7 +278,8 @@ def test_recovery_sent_once_then_cleared(tmp_path, monkeypatch):
     with ZeroOutboundTrap() as trap:
         assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 0
         # 15:15 恢复: place 当日已触发 + 全链健康
-        fresh = _all_fresh()
+        fresh = _all_fresh_late()
+        fresh[SIM_SELL_ORDER] = _props("2026-12-04 14:55:01")
         fresh[TAIL] = _props("2026-12-04 14:57:00")
         fresh[SELL] = _props("2026-12-04 14:58:00")
         fresh[SUMMARY] = _props("2026-12-04 15:05:00")
@@ -313,6 +333,7 @@ def test_failed_notify_does_not_land_state_and_retries(tmp_path, monkeypatch):
     extra = ("--notify", "--notify-script", str(fail_stub))
     assert _run(env, "2026-12-04T09:55:00+08:00", *extra) == 2  # 未确认发出 ⇒ fail-visible
     assert not env["state"].exists(), "未确认发出不得落签"
+    _env_write_dump(env, {**_all_fresh_late(), PLACE: _props("2026-12-03 09:15:01")})
     assert _run(env, "2026-12-04T10:30:00+08:00", *extra) == 2  # 同 key 无落签 ⇒ 重试
     assert len(fail_log.read_text(encoding="utf-8").strip().splitlines()) == 2
 
@@ -334,6 +355,10 @@ def test_cross_day_new_expected_new_key_alerts_again(tmp_path, monkeypatch):
         SELL: _props("2026-12-04 14:58:00"),
         SUMMARY: _props("2026-12-04 15:05:00"),
         RECON: _props("2026-12-04 23:05:00"),
+        SIM_SIGNAL: _props("2026-12-04 22:45:01"),
+        SIM_BUY_FILL: _props("2026-12-04 09:50:01"),
+        SIM_SELL_ORDER: _props("2026-12-04 14:55:01"),
+        SIM_SETTLE: _props("2026-12-04 22:50:01"),
     }
     _env_write_dump(env, monday)
     assert _run(env, "2026-12-07T09:58:00+08:00", *extra) == 0
@@ -404,11 +429,11 @@ def test_f1_recovery_generation_not_swallowed_same_day(tmp_path, monkeypatch):
     extra = ("--notify", "--notify-script", str(stub))
     with ZeroOutboundTrap() as trap:
         assert _run(env, "2026-12-04T09:58:00+08:00", *extra) == 0
-        # 恢复: place 已加载 + 当天已触发
-        _env_write_dump(env, _all_fresh())
+        # 恢复: place 已加载 + 当天已触发(buy_fill 同时刻已到点, 用 late fixture 防引入新 finding)
+        _env_write_dump(env, _all_fresh_late())
         assert _run(env, "2026-12-04T10:30:00+08:00", *extra) == 0
         # 同日再异常(同一 kind/同一应触发时点): 必须拿到 g1 新键并发得出去
-        _env_write_dump(env, dump)
+        _env_write_dump(env, {**dump, SIM_BUY_FILL: _props("2026-12-04 09:50:01")})
         assert _run(env, "2026-12-04T11:00:00+08:00", *extra) == 0
         outcomes = log.read_text(encoding="utf-8").strip().splitlines()
         assert len(outcomes) == 3, outcomes

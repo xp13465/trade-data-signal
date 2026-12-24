@@ -120,7 +120,7 @@ Worker `/api/purge-cache` 接口认证密码，需同时在两处配置：
 | `signal-backup` | 私有（不绑域名，老账号 legacy） | 迁移前存量（**不搬**，只读） | — |
 
 > ⚠️ **老桶 signal-backup 存量部分回收**（#179 定案）：新老两桶已配 **5 条 lifecycle 规则**（`pre-upload/` 7 天 / `weekly/` 28 / `monthly/` 365 / `claude-backup/` 30 / `backup/` 14，用户 2026-10-05 配置；老桶 `pre-upload/` 3.13 GiB 存量预计 24h 内开始被清）。**不回收的仅 3 个前缀**：`large-json/`（无规则，CF prefix 无通配符，配 `large-json/` 会误删 flat 31,673 唯一副本）+ `decommissioned/` + `mac-backups/`（刻意不配删除规则）→ **永久滞留 ≈2.81 GiB**（0.68+0.01+2.12）。
-> 注（2026-12-07）：本表记录的是 **CF Dashboard 侧 lifecycle 规则**（用户配置的历史事实，未动）；代码侧 `upload_r2.py` 的保留期已另按 2026-12-07 压容量拍板收紧（pre-upload 2 天 / 小库 4/7/90 / public_fund 2/7/30，见 §4.2），实际生效 = 两者取更短。public_fund 代码侧 2026-12-09 再收紧为日备 1 天（现 1/7/30）；小库月备代码侧 2026-12-17 #395 再由 90 缩短为 30 天（现 4/7/30，见 docs/ops/395-monthly-shorten-impl-20261217.md）。
+> 注（2026-12-07）：本表记录的是 **CF Dashboard 侧 lifecycle 规则**（用户配置的历史事实，未动）；代码侧 `upload_r2.py` 的保留期已另按 2026-12-07 压容量拍板收紧（pre-upload 2 天 / 小库 4/7/90 / public_fund 2/7/30，见 §4.2），实际生效 = 两者取更短。public_fund 代码侧 2026-12-09 再收紧为日备 1 天（现 1/7/30）；小库月备代码侧 2026-12-17 #395 再由 90 缩短为 30 天（现 4/7/30，见 docs/ops/395-monthly-shorten-impl-20261217.md）；**代码侧 pre-upload 2026-12-24 #429 D1 再收紧为 1 天、state 集合 14→7 天**（依据 docs/ops/r2-capacity-review-20261224.md）。**同批 D3：新桶 `signal-backup2` lifecycle 已由用户 2026-12-24 在 CF 面板收紧为 `backup/`5 / `weekly/`8 / `monthly/`31 / `claude-backup/` 维持 30 / nav 1 / `pre-upload/`1 天**（老桶保持 2026-10-05 原配置；API 403 仍无法自测，以面板为准）。
 
 ### 2.4.1 换桶后的一次性回填（#178）
 

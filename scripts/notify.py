@@ -1014,6 +1014,13 @@ ALERT_DIGEST_FILE = ALERTS_DIR / "alert_digest.jsonl"
 ALERT_DIGEST_LOCK_FILE = ALERTS_DIR / "alert_digest.flushlock"
 ALERT_DIGEST_STATE_FILE = ALERTS_DIR / "alert_digest_state.json"
 ALERT_DIGEST_HM = "23:25"
+# ── P1-2(2026-12-24, RCA alert-gap-rca-20261223 §7): warning 积压守卫 ──────────────
+# 病灶(12-22 实测): 23:00 的 warning 到 23:30 才并入摘要, 错过 23:25 窗口 ⇒ 压到次日
+# 23:25 才可能出线(last_sent_day 每日只前进一次)。守卫在 flush_digest 每轮先判一次:
+# 条目已过「其 day 的 23:25 + 2h」且当日摘要未发 → 发一条 critical, 键含最早 day, 6h 去重。
+DIGEST_BACKLOG_GRACE_SECONDS = 2 * 3600   # 摘要到期窗口后再等 2h 才算积压(给 23:25 发送留宽限)
+DIGEST_BACKLOG_DEDUP_WINDOW = 21600       # 6h 同键抑制(积压未消失最坏 4 封/日, 有界不轰炸)
+DIGEST_BACKLOG_KEY_PREFIX = "digest_backlog|"
 
 # ── #264 件C 故障域聚合层 + 件E 非 critical 重复类预算(2026-10-15) ──────────────
 # 依据: RCA docs/ops/alert-noise-rca-20261015.md §4.1 C/E(10-15 单日 83 条里, 一个真实
@@ -4234,6 +4241,101 @@ def _flush_warning_batch_legacy_locked(dry_run: bool = False) -> dict:
             "digested": _digested}
 
 
+def _digest_backlog_deadline(entry: dict) -> datetime | None:
+    """条目「该发但没发」的截止时刻 = 其 day 的 ALERT_DIGEST_HM(23:25); day 坏则退回 ts。"""
+    day = str(entry.get("day") or "").strip()
+    if len(day) == 10:
+        try:
+            return datetime.strptime(day + " " + ALERT_DIGEST_HM, "%Y-%m-%d %H:%M")
+        except ValueError:
+            pass
+    ts = str(entry.get("ts") or "").strip()
+    try:
+        return datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def check_digest_backlog(dry_run: bool = False, now: datetime | None = None) -> dict:
+    """业务 warning 积压守卫(P1-2, 2026-12-24; RCA alert-gap-rca-20261223 §7 P1-2)。
+
+    病灶(12-22 实测): 23:00 的 warning 在 23:30 才满 30min 窗口并并入摘要, 已错过当日
+    23:25 摘要窗口 ⇒ 该条 `category=warning_batch` 在 buffer 里躺到**次日 23:25** 才可能出线
+    (alert_digest_state.last_sent_day 每日只前进一次)。用户在那 24h 里收不到任何业务信号。
+
+    判据(任一 warning_batch 条目同时满足):
+      ① 已过「其 day 的 ALERT_DIGEST_HM + 2h」(给 23:25 那次发送留宽限);
+      ② 当日摘要未发(`last_sent_day < today`), 即不是「今天的还没到点」;
+      ③ 当前没有进行中的摘要投递(state.pending_delivery 为空 —— 在投递/重试就不算积压)。
+    → 发一条 critical「业务 warning 积压未送达」, 稳定键 `digest_backlog|{最早 day}`,
+      dedup 21600s(6h)同键抑制; 发送成功才落 dedup 窗(未发出下轮重试)。
+    时间戳坏行按「积压」处理(不静默积压, 与 flush_warning_batch 同口径)。
+    dry_run 只打印不发不落盘。由 flush_digest 每轮(约 15min)先判一次。
+    """
+    if os.environ.get("ALERT_DIGEST_DISABLE") == "1":
+        return {"alerted": False, "n": 0, "reason": "disabled"}
+    try:
+        raw = ALERT_DIGEST_FILE.read_bytes() if ALERT_DIGEST_FILE.exists() else b""
+        entries, _bad = _parse_buffer_lines(raw)
+    except OSError as exc:
+        return {"alerted": False, "n": 0, "reason": f"read_error:{exc}"}
+    entries = [e for e in entries
+               if "ops_event_refs" not in e and str(e.get("category") or "") == "warning_batch"]
+    if not entries:
+        return {"alerted": False, "n": 0, "reason": "no_warning_batch"}
+    state: dict = {}
+    try:
+        raw_state = json.loads(ALERT_DIGEST_STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw_state, dict):
+            state = raw_state
+    except FileNotFoundError:
+        pass
+    except Exception as exc:  # noqa: BLE001 - state 坏不能静默吞掉积压判断
+        print(f"[notify][digest] 积压守卫 state 读取失败(按空处理): {exc}", file=sys.stderr)
+    if state.get("pending_delivery"):
+        return {"alerted": False, "n": len(entries), "reason": "delivery_in_progress"}
+    now = now or datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    if str(state.get("last_sent_day") or "") >= today:
+        return {"alerted": False, "n": len(entries), "reason": "sent_today"}
+    grace = timedelta(seconds=DIGEST_BACKLOG_GRACE_SECONDS)
+    overdue = []
+    for e in entries:
+        deadline = _digest_backlog_deadline(e)
+        if deadline is None or now >= deadline + grace:
+            overdue.append(e)
+    if not overdue:
+        return {"alerted": False, "n": 0, "reason": "within_grace"}
+    days = sorted({str(e.get("day") or "?") for e in overdue})
+    key = f"{DIGEST_BACKLOG_KEY_PREFIX}{days[0]}"
+    sample = [str(e.get("subject") or "")[:80] for e in overdue[:5]]
+    detail_lines = [
+        f"摘要 buffer 中 {len(overdue)} 条 category=warning_batch 已过「当日 {ALERT_DIGEST_HM} "
+        f"摘要窗口 + {DIGEST_BACKLOG_GRACE_SECONDS // 3600}h」仍未外发。",
+        f"- 涉及 day: {', '.join(days)}",
+        f"- alert_digest_state.last_sent_day: {state.get('last_sent_day') or '(空)'}",
+        "- 代表条目: " + " | ".join(s for s in sample if s),
+        "影响: 业务级 warning(含仿真缺日/回补滞后等)卡在摘要里 = 用户收不到, 等于静默。",
+        "处置: ① 查 data/alerts/alert_digest.jsonl 与 alert_digest_state.json "
+        "② 手工触发 python3 scripts/notify.py --flush-digest ③ 核实摘要发送渠道(邮件/飞书 report 群)。",
+        f"dedup_key={key}",
+    ]
+    body = "<br>".join(detail_lines)
+    subject = f"[告警] 业务 warning 积压未送达: {len(overdue)} 条已超 {DIGEST_BACKLOG_GRACE_SECONDS // 3600}h 未出摘要"
+    if dry_run:
+        print(f"[notify][digest][dry-run] 积压守卫将告警 key={key} n={len(overdue)}(不发不落盘)",
+              file=sys.stderr)
+        return {"alerted": False, "n": len(overdue), "reason": "dry_run", "key": key}
+    if check_dedup(key, DIGEST_BACKLOG_DEDUP_WINDOW):
+        return {"alerted": False, "n": len(overdue), "reason": "dedup", "key": key}
+    results = send(subject, body, severe=True, from_prefix="[告警]", feishu_group="alert",
+                   ledger_tier="critical", ledger_key=key)
+    sent = any(results.get(ch) for ch in ("email", "telegram", "feishu"))
+    if sent:
+        update_dedup(key)
+    return {"alerted": sent, "n": len(overdue), "key": key, "channels": results}
+
+
 def flush_digest(dry_run: bool = False) -> dict:
     """把摘要 buffer 中「当日到期(>=23:25 且当日未发)」或「隔日 stale」条目聚合 1 条发出。
 
@@ -4253,6 +4355,15 @@ def flush_digest(dry_run: bool = False) -> dict:
     """
     if os.environ.get("ALERT_DIGEST_DISABLE") == "1":
         return {"sent": False, "n": 0, "n_remaining": 0}
+    # P1-2(2026-12-24): 先跑 warning 积压守卫(只读 buffer/state + 至多一条 critical 直发;
+    # severe 在摘要吸收闸门结构性豁免, 不会被本函数后续的摘要逻辑吞掉)。异常不阻断摘要主流程。
+    try:
+        backlog = check_digest_backlog(dry_run=dry_run)
+        if backlog.get("alerted"):
+            print(f"[notify][digest] warning 积压告警已发出 key={backlog.get('key')} "
+                  f"n={backlog.get('n')}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify][digest] 积压守卫异常(不影响摘要主流程): {exc}", file=sys.stderr)
     # #230 同模式面（2026-10-11，§23.3 举一反三）：dry_run 不落任何盘——跳过 digest lock 的
     # mkdir+open。与 flush_warning_batch #230 病灶逐字同型（此前 `--flush-digest --dry-run`
     # 也会留下 0 字节 alert_digest.lock + 建 ALERTS_DIR）。dry-run 全路径只读

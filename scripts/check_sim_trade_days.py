@@ -36,6 +36,13 @@
   · dedup window = 21600s(6h), dedup key = `sim_missing_{stage}_{date}`(逐项独立去重, 两档同键);
   · 聚合域 = `plan`(次日计划/模拟交易运行面; critical 直发仍按 severe 落 alert 群);
   · 首报策略 = signal/buy_fill 首报必达(critical 直发) / sell_order/settle 入聚合(warning)。
+  · **不可判定(rc=2)也告警(2026-12-24 P1-2, RCA=alert-gap-rca-20261223 §7 P1-2)**:
+    交易日历/账本 DB 缺失或读不了 = 本检查器「判不了」, 不等于健康。`--notify` 下同走
+    critical + `--severe` 直发, 稳定键 `sim_days|unobservable|{reason}`(reason 枚举:
+    calendar_missing/calendar_bad/db_missing/db_read_error/eval_error), dedup 21600s(6h)。
+    依据: 旧版由 schedule_monitor 对 rc=2 只 `print("[warn] ...")`, 12-22 的日历故障下
+    没有任何外发信号。**只本检查器(及 check_sim_trade_result)提级, 其余 checker rc=2
+    保持只打印**(避免一次扩大全站告警面)。
   **默认 dry 只打印, `--notify` 才真发**(§18 L48: 真发链路先打桩; 自测用 --notify-script 指桩)。
   落签判据 = `notify_sent.py`(真实路由结果, 不看 rc); 未真发出则下轮重试。
   不发「恢复邮件」(告警消失即自然不再发, 与 check_preupload_backup.py 同口径)。
@@ -73,6 +80,8 @@ STAGE_ORDER = {s: i for i, s in enumerate(STAGES)}
 GRACE_MINUTES = 15
 DEFAULT_DAYS = 5
 DEFAULT_DEDUP_WINDOW = 21600  # 6h, 防 15min 轮询轰炸(与 check_preupload_backup.py 同款)
+UNOBSERVABLE_DEDUP_WINDOW = 21600  # 6h; 不可判定(rc=2)稳定键窗, 与缺日键同量级
+UNOBSERVABLE_KEY_PREFIX = "sim_days|unobservable|"
 TIER_CRITICAL = "critical"
 TIER_WARNING = "warning"
 # 2026-12-23 P0-2(RCA 12-22): signal/buy_fill 缺日 = 次日没有买入计划 / 成交没落账,
@@ -229,6 +238,30 @@ def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
         return False
 
 
+def unobservable(notify_script: Path, reason: str, detail: str, *,
+                 notify_enabled: bool,
+                 dedup_window: int = UNOBSERVABLE_DEDUP_WINDOW) -> None:
+    """rc=2「无法判定」分支: 打印 + (--notify 时) critical 直发稳定键 `sim_days|unobservable|{reason}`。
+
+    reason 是**枚举**而非自由文本, 同一根因 6h 内只报一次; detail 写清缺什么/期望什么。
+    notify_enabled=False(dry)时只打印 WOULD_NOTIFY, 不发、不写盘(§18 L48)。
+    """
+    key = f"{UNOBSERVABLE_KEY_PREFIX}{reason}"
+    print(f"SIM_DAYS_UNKNOWN 无法判定: {detail} key={key}")
+    if not notify_enabled:
+        print(f"WOULD_NOTIFY key={key} tier=critical (dry: 加 --notify 才真发)")
+        return
+    subject = "[告警] 模拟交易缺日检查无法判定"
+    body = (
+        f"check_sim_trade_days 判不了四阶段缺日状态(reason={reason}): {detail}\n"
+        "判不了 ≠ 健康: 无法确认 signal/buy_fill/sell_order/settle 是否漏跑, 按故障处理。\n"
+        "请核实 data/trade_dates.txt(交易日历, 含未来日期)与 data/sim_trade.db 是否存在可读,"
+        "修复后重跑 python3 scripts/check_sim_trade_days.py --notify --strict。\n"
+        f"dedup_key={key}"
+    )
+    do_notify(notify_script, subject, body, key, dedup_window, TIER_CRITICAL)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="模拟交易四阶段缺日巡检(G2)")
     ap.add_argument("--repo", default=str(data_root()),
@@ -251,16 +284,29 @@ def main(argv: list[str] | None = None) -> int:
     db_path = Path(args.db) if args.db else repo / "data" / "sim_trade.db"
     cal_path = Path(args.trade_dates) if args.trade_dates else repo / "data" / "trade_dates.txt"
     notify_script = Path(args.notify_script) if args.notify_script else SCRIPT_DIR / "notify.py"
+    notify_enabled = args.notify and not args.dry_run
 
     try:
         now = parse_now(args.now)
+    except ValueError as exc:
+        # --now 注入格式坏(测试/手工): 同属「判不了」, 单独 reason 便于区分, 不冒充日历故障
+        unobservable(notify_script, "now_bad", f"--now 无法解析: {exc}",
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
+        return 2
+    try:
         calendar = load_trading_dates(cal_path)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"SIM_DAYS_UNKNOWN 无法判定: {exc}")
+    except FileNotFoundError as exc:
+        unobservable(notify_script, "calendar_missing", str(exc),
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
+        return 2
+    except ValueError as exc:
+        unobservable(notify_script, "calendar_bad", str(exc),
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
 
     if not db_path.is_file():
-        print(f"SIM_DAYS_UNKNOWN 无法判定: 账本 DB 不存在 {db_path}")
+        unobservable(notify_script, "db_missing", f"账本 DB 不存在 {db_path}",
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
@@ -269,12 +315,14 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             con.close()
     except sqlite3.Error as exc:
-        print(f"SIM_DAYS_UNKNOWN 无法判定: 读账本失败 {exc}")
+        unobservable(notify_script, "db_read_error", f"读账本失败 {exc}",
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
 
     result = evaluate(runs, calendar, now, date=args.date, days=args.days)
     if "error" in result:
-        print(f"SIM_DAYS_UNKNOWN 无法判定: {result['error']}")
+        unobservable(notify_script, "eval_error", str(result["error"]),
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
 
     for item in result["failures"]:

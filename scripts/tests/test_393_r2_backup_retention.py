@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """#393(2026-12-17)signal-backup2 保留规则单测: 删除防护 + 失败告警 + 参数集中。
 
-背景: 治「只进不出」。2026-12-07/12-09 已 merge 的收紧(4/1/7/30 + pre-upload 2 天)缺三样:
+背景: 治「只进不出」。2026-12-07/12-09 已 merge 的收紧(4/1/7/30 + pre-upload 2 天;
+2026-12-24 #429 D1 再收 pre-upload 2→1、state 14→7)缺三样:
   ①删除失败全静默(_prune_layer 仅 print ⚠ / _prune_pre_upload 吞异常且不查 DELETE 状态码);
   ②无异常量中止(单轮误判可整层删光);
   ③无白名单对账; ④参数散落硬编码。#393 补齐并集中到顶部参数区。
@@ -88,8 +89,8 @@ def test_params_centered_values():
     assert ur.R2_BACKUP_KEEP_DAYS == 4, "小库日备 4 天(2026-12-07 拍板)"
     assert ur.R2_BACKUP_WEEKLY_DAYS == 7, "周备 7 天"
     assert ur.R2_BACKUP_MONTHLY_DAYS == 30, "月备 30 天(2026-12-17 #395 拍板由 90 缩短)"
-    assert ur.R2_STATE_CAPTURE_KEEP_DAYS == 14, "state 集合 14 天"
-    assert ur._PREUPLOAD_RETENTION_DAYS == 2, "pre-upload 2 天(2026-12-07 拍板)"
+    assert ur.R2_STATE_CAPTURE_KEEP_DAYS == 7, "state 集合 7 天(2026-12-24 #429 D1 由 14 收紧)"
+    assert ur._PREUPLOAD_RETENTION_DAYS == 1, "pre-upload 1 天(2026-12-24 #429 D1 由 2 收紧)"
     assert ur.R2_PRUNE_MAX_DELETE_PER_ROUND == 500, "单轮删除缺省上限 500(#393 约束5)"
     # F1 返修: pre-upload 按层独立上限(2026-12-17 生产桶实测日滑出 3834/4244, 6000=峰值×1.4)
     assert ur.R2_PRUNE_MAX_DELETE_PER_LAYER == {"pre-upload/": 6000}, \
@@ -232,14 +233,19 @@ def test_prune_state_captures_negative_window_recent_floor_blocks(monkeypatch, n
 
 # ── ⑥ _prune_pre_upload: 到期删 / 未到期留 / 失败计数 / 异常量中止 ────────────
 def test_prune_pre_upload_stale_fresh(monkeypatch, nlog):
+    """保留期 1 天(#429 D1): cutoff = 今天−1, 删 < cutoff ⇒ 留今天/昨天, 删前天起。"""
     monkeypatch.setattr(ur, "BACKUP_BUCKET", TEST_BUCKET)
+    yday = f"pre-upload/{(NOW - timedelta(days=1)).strftime('%Y%m%d')}/data/z.json"   # =cutoff 留
+    minus2 = f"pre-upload/{(NOW - timedelta(days=2)).strftime('%Y%m%d')}/data/w.json"  # <cutoff 删
     old = f"pre-upload/{(NOW - timedelta(days=3)).strftime('%Y%m%d')}/data/x.json"
     fresh = f"pre-upload/{NOW.strftime('%Y%m%d')}/data/x.json"
     older = f"pre-upload/{(NOW - timedelta(days=5)).strftime('%Y%m%d')}/data/y.json"
-    monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: [old, fresh, older])
+    monkeypatch.setattr(ur, "_list_keys",
+                        lambda prefix, bucket=None: [old, fresh, older, minus2, yday])
     calls = _mk_s3(monkeypatch)
     ur._prune_pre_upload(NOW.strftime("%Y%m%d"), label="test", now=NOW)
-    assert sorted(c[1] for c in calls) == sorted([old, older]), "只删 >2 天的, 当日留"
+    assert sorted(c[1] for c in calls) == sorted([old, older, minus2]), \
+        "只删 >1 天(早于昨天)的, 今天/昨天留"
 
 
 def test_prune_pre_upload_non204_not_counted_and_alerts(monkeypatch, nlog, capsys):
@@ -293,27 +299,27 @@ def test_prune_pre_upload_list_fail_alerts(monkeypatch, nlog):
     assert len(nlog.sent) == 1, "LIST 失败也告警(否则堆积无人知晓)"
 
 
-# ── ⑦ _prune_state_captures: 过期删 / 常量 14 天 / 失败告警 ───────────────────
+# ── ⑦ _prune_state_captures: 过期删 / 常量 7 天 / 失败告警 ────────────────────
 def test_prune_state_captures_stale_fresh(monkeypatch, nlog):
     keys = [
-        f"backup/state_{(NOW - timedelta(days=13)).strftime('%Y%m%d')}.tar.gz",   # 14 天窗口内 留
-        f"backup/state_{(NOW - timedelta(days=15)).strftime('%Y%m%d')}.tar.gz",   # 超 14 天 删
+        f"backup/state_{(NOW - timedelta(days=6)).strftime('%Y%m%d')}.tar.gz",   # 7 天窗口内 留
+        f"backup/state_{(NOW - timedelta(days=8)).strftime('%Y%m%d')}.tar.gz",   # 超 7 天 删
         "backup/sentiment_20261216.db.gz",                                        # 非本层, 不动
     ]
     monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: list(keys))
     calls = _mk_s3(monkeypatch)
     deleted = ur._prune_state_captures(bucket=TEST_BUCKET, now=NOW)
-    assert deleted == 1 and [c[1] for c in calls] == [keys[1]], "只删超 14 天的 state 集合"
+    assert deleted == 1 and [c[1] for c in calls] == [keys[1]], "只删超 7 天的 state 集合"
     assert not nlog.sent
 
 
 def test_prune_state_captures_default_uses_param_zone(monkeypatch, nlog):
-    """keep_days 缺省取参数区 R2_STATE_CAPTURE_KEEP_DAYS(14), 不再散写默认。"""
-    keys = [f"backup/state_{(NOW - timedelta(days=15)).strftime('%Y%m%d')}.tar.gz"]
+    """keep_days 缺省取参数区 R2_STATE_CAPTURE_KEEP_DAYS(7), 不再散写默认。"""
+    keys = [f"backup/state_{(NOW - timedelta(days=8)).strftime('%Y%m%d')}.tar.gz"]
     monkeypatch.setattr(ur, "_list_keys", lambda prefix, bucket=None: list(keys))
     calls = _mk_s3(monkeypatch)
     deleted = ur._prune_state_captures(bucket=TEST_BUCKET, now=NOW)  # 不传 keep_days
-    assert deleted == 1 and calls, "缺省走参数区常量 14 天(15 天前 ⇒ 删)"
+    assert deleted == 1 and calls, "缺省走参数区常量 7 天(8 天前 ⇒ 删)"
 
 
 def test_prune_state_captures_fail_alerts(monkeypatch, nlog):
