@@ -101,7 +101,7 @@
 | 5 | mock 5 日全链演练 PASS | `exec-dryrun-report.md` §2 命令 | `all_ok=True` | 2026-12-03 PASS |
 | 6 | 总开关默认关 | `data/auto_exec.json` `enabled=false` | 干跑零 order/零写入 | 样本期保持 false |
 | 7 | 卖出划断日持久配置 | 基线报告建议值写入 `sell_cutoff` | 写模式 sell 不缺配置 | 装载前写入 |
-| 8 | 告警默认关闭 / 演练打桩 | `EXEC_ALERTS_ENABLED=0` 或 `--notify-dry-run` | 无真实通知 | 生产 12-09 已置 1,样本同步 |
+| 8 | 告警开关 / 演练打桩 | `EXEC_ALERTS_ENABLED=0` 或 `--notify-dry-run` | 除 `day_unfilled`(#426 业务结果直达,**不受该开关约束**)外无真实通知 | 生产 12-09 已置 1,样本同步 |
 | 9 | 时点不撞 + 单元语法 | `systemd-analyze verify`;对照 §14 时点 | 无冲突、verify PASS | 未执行(不装) |
 | 10 | 回滚预案可执行 | 见 §5 | 关开关/停 timer/删单元三步可逆 | 见 §5 |
 
@@ -311,7 +311,9 @@ sudo systemctl daemon-reload
 ```
 
 - 只关执行:把 `data/auto_exec.json` 的 `enabled` 改回 `false`(或 `--toggle off` 写审计)。
-- 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),告警退化为 `[alert][off]` 日志。
+- 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),**其余 7 类**告警退化为 `[alert][off]` 日志。
+- **例外:`day_unfilled`(#426 当日买入未成交)走业务结果直达,不受 `EXEC_ALERTS_ENABLED` 约束**。云上 summary 现置 1;要静音它必须停 `trade-nextday-exec@summary.timer` 或关 AUTO_EXEC(关 AUTO_EXEC 后 summary 非写模式不发)。
+- 历史日期手动重跑 `--stage summary` 会按该日期发 `day_unfilled`(dedup 键带日期);不该外发时加 `--notify-dry-run`。
 - 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。
 
 ## 6. 静默停止看门狗(2026-12-04 设计;**2026-12-05 01:46 已装云上并启用**,12-07 09:58 首跑)

@@ -19,11 +19,16 @@
 monkeypatch ``subprocess.run`` 或直接断言 ``build_command()`` 的参数(含 dedup key/窗口)。
 
 **例外——业务结果告警 ``day_unfilled`` 必须直达(不走开关)**:该事件由执行器 15:05 summary
-在「当日有买入计划但未全部成交」时触发。云上 unit 未设 ``EXEC_ALERTS_ENABLED`` ⇒ 若仍受开关
-约束就又是一条哑告警(#426 要求)。故调用方显式传 ``bypass_switch=True``,以 notify.py 主通道
-(critical 直发,仍保留 24h dedup)触达;``--notify-dry-run`` 依旧生效(演练/测试不真发)。
-四元组同其它事件:critical / 86400(键 ``exec_day_unfilled_{date}_all``,每日一封) /
-``exec`` / 首报必达。
+在「当日有买入计划但未全部成交」时触发。云上 ``trade-nextday-exec@summary.service`` 现置
+``EXEC_ALERTS_ENABLED=1``;bypass 不是补开关缺失,而是把「当日买入未成交」定为**业务结果直达**
+的显式例外——即便将来有人关掉 exec_alerts 总开关、或换环境未设,这类业务结果告警仍必须送达。
+故调用方显式传 ``bypass_switch=True``,以 notify.py 主通道(critical 直发,仍保留 24h dedup)
+触达;``--notify-dry-run`` 依旧生效(演练/测试不真发;**手动重跑历史日期的 summary 也应用它
+避免按历史日期外发**)。四元组同其它事件:critical / 86400(键
+``exec_day_unfilled_{date}_all``,每日一封) / ``exec`` / 首报必达。
+**真正静音本条**:停 ``trade-nextday-exec@summary.timer`` 或把 ``data/auto_exec.json`` 的
+``enabled`` 置 false(关 AUTO_EXEC → summary 非写模式不发;盘中关窗口同样静音);不要指望
+``EXEC_ALERTS_ENABLED=0`` 能静掉它。
 """
 from __future__ import annotations
 

@@ -119,7 +119,7 @@ def test_no_buy_plan_day_sends_no_alert(tmp_path, capsys, monkeypatch):
 
 # ---------------------------------------------------------------- 证据用例 ④
 def test_day_unfilled_bypasses_exec_alerts_switch(monkeypatch):
-    """云上 unit 未设 EXEC_ALERTS_ENABLED 时:day_unfilled 仍直达 notify.py;其它事件仍被开关拦。"""
+    """开关关闭(env 未设 EXEC_ALERTS_ENABLED)时:day_unfilled 仍直达 notify.py;其它事件仍被开关拦。"""
     calls = _capture_alert_calls(monkeypatch, exec_alerts)
 
     # 对照:普通事件在开关关闭时跳过、不触达 notify
@@ -150,8 +150,49 @@ def test_all_pending_rows_send_no_alert(tmp_path, capsys, monkeypatch):
     calls = _capture_alert_calls(monkeypatch)
     assert env.run("summary", extra=["--notify-dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "全部 pending" in out
+    assert "均未真正执行" in out
     assert calls == []
+
+
+def test_all_pending_summary_rerun_still_no_alert(tmp_path, capsys, monkeypatch):
+    """F0:同日跑两遍 all-pending 都不发 —— summary 自己把 pending 标 skipped 后,
+    重跑不得把「汇总跳过」误当成「真实执行过」而误发 day_unfilled。"""
+    env = Env(tmp_path, enabled=True, scenario="low_open")
+    calls = _capture_alert_calls(monkeypatch)
+    for _ in range(2):
+        assert env.run("summary", extra=["--notify-dry-run"]) == 0
+        capsys.readouterr()
+    assert calls == [], _subjects(calls)
+    # 落的是显式「汇总跳过」标记,而非可被误判为执行的普通 skipped
+    st = env.step(1)
+    assert st["status"] == "skipped"
+    assert st.get("summary_skipped_no_exec") is True
+
+
+def test_original_reason_kept_after_summary_rewrites_status(tmp_path, capsys, monkeypatch):
+    """F4:submitted/cancelled 被 summary 改 failed 会覆盖 remark,正文必须用改写前快照的原始原因。"""
+    base = {"date": DATE, "etf_code": ETF, "etf_name": "电力ETF大成", "amount": 10000,
+            "shares_planned": 8900, "order_price": 0.985}
+    rows = [
+        dict(base, seq=1, time_slot="09:15", action="buy", status="submitted",
+             status_text="已报", remark="券商拒单: 价格超涨停"),
+        dict(base, seq=2, time_slot="09:25", action="buy", status="cancelled",
+             status_text="已撤", remark="手动撤单"),
+        dict(base, seq=3, time_slot="14:57", action="buy", status="pending",
+             status_text="待执行"),
+    ]
+    env = Env(tmp_path, enabled=True, scenario="low_open", step_rows=rows)
+    calls = _capture_alert_calls(monkeypatch)
+    assert env.run("summary", extra=["--notify-dry-run"]) == 0
+    capsys.readouterr()
+    hits = [a for a in calls if "当日买入未成交" in a[2]]
+    assert len(hits) == 1
+    body = hits[0][3]
+    assert "券商拒单: 价格超涨停" in body
+    assert "手动撤单" in body
+    assert "15:05 汇总: 当日未完成" not in body
+    # F5:正文提示卖出侧失败另有告警
+    assert "order_failed" in body
 
 
 def test_alert_not_sent_when_executor_disabled(tmp_path, capsys, monkeypatch):
