@@ -51,6 +51,10 @@
     `sim_result_fill_missing|{date}|{code}`(逐标的独立; 同一天 10:05 首报后 15:20 复查不再轰炸);
   · 聚合域 = `plan`(次日计划/模拟交易运行面);
   · 首报策略 = 首报必达(新 key 直发; 发送成功才由 notify.py 落去重窗, 未真发出下轮重试)。
+  · **不可判定(rc=2)也告警(2026-12-24 P1-2, RCA §7 P1-2)**: `--notify` 下 rc=2 分支同走
+    critical + `--severe` 直发稳定键 `sim_result|unobservable|{reason}`(reason 枚举见
+    `unobservable()` docstring), dedup 21600s。判不了 ≠ 健康; 旧版由 schedule_monitor
+    对 rc=2 只 print。**只 sim_days/sim_result 两支提级, 其余 checker rc=2 保持只打印。**
   **默认 dry 只打印, `--notify` 才真发**(§18 L48: 真发链路先打桩; 自测用 --notify-script 指桩)。
   落签判据 = `notify_sent.py`(真实路由结果, 不看 rc)。
   不发「恢复邮件」(告警消失即自然不再发, 与 check_sim_trade_days.py 同口径)。
@@ -95,6 +99,8 @@ TZ_NAME = "Asia/Shanghai"
 SIM_LEDGER_FIRST_EXEC_DATE = "20261201"
 CHECK_AFTER = "10:05"          # buy_fill 09:50 + GRACE 15min
 DEFAULT_DEDUP_WINDOW = 21600   # 6h: 同一天 10:05 首报后 15:20 复查不再轰炸
+UNOBSERVABLE_DEDUP_WINDOW = 21600  # 6h; 不可判定(rc=2)稳定键窗(P1-2, 2026-12-24)
+UNOBSERVABLE_KEY_PREFIX = "sim_result|unobservable|"
 FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending")
 
 
@@ -401,6 +407,45 @@ def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
         return False
 
 
+def unobservable(notify_script: Path, reason: str, detail: str, *,
+                 notify_enabled: bool,
+                 dedup_window: int = UNOBSERVABLE_DEDUP_WINDOW) -> None:
+    """rc=2「无法判定」分支: 打印 + (--notify 时) critical 直发稳定键 `sim_result|unobservable|{reason}`。
+
+    reason 枚举: calendar_missing / calendar_bad / now_bad / date_not_in_calendar /
+    no_target_date / expected_source_unavailable / db_missing / db_read_error /
+    internal_exception。同一根因 6h 内只报一次(dedup key 稳定)。
+    """
+    key = f"{UNOBSERVABLE_KEY_PREFIX}{reason}"
+    print(f"SIM_RESULT_UNKNOWN 无法判定: {detail} key={key}")
+    if not notify_enabled:
+        print(f"WOULD_NOTIFY key={key} tier=critical (dry: 加 --notify 才真发)")
+        return
+    subject = "[告警] 仿真链业务结果对账无法判定"
+    body = (
+        f"check_sim_trade_result 判不了「期望买入→定格→成交」对账(reason={reason}): {detail}\n"
+        "判不了 ≠ 健康: 无法确认当日仿真是否漏定格/漏成交, 按故障处理。\n"
+        "请核实 data/trade_dates.txt、data/sim_trade.db 与 static-site/data/"
+        "auto_trade_steps.json/nextday_plan.json 是否可读,修复后重跑 "
+        "python3 scripts/check_sim_trade_result.py --notify。\n"
+        f"dedup_key={key}"
+    )
+    do_notify(notify_script, subject, body, key, dedup_window)
+
+
+def _argv_notify_options(argv: list[str]) -> tuple[bool, Path]:
+    """从原始 argv 里取 --notify / --dry-run / --notify-script(供 main 兜底分支使用:
+    内部异常时 argparse 已完成, 但异常发生在 _main 内, 拿不到 args 对象)。"""
+    notify_on = ("--notify" in argv) and ("--dry-run" not in argv)
+    script = SCRIPT_DIR / "notify.py"
+    for i, a in enumerate(argv):
+        if a == "--notify-script" and i + 1 < len(argv):
+            script = Path(argv[i + 1])
+        elif a.startswith("--notify-script="):
+            script = Path(a.split("=", 1)[1])
+    return notify_on, script
+
+
 def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="仿真链业务结果对账看门狗(期望→定格→成交)")
     repo_default = data_root()
@@ -428,24 +473,38 @@ def _main(argv: list[str] | None = None) -> int:
                  else _pick_existing(repo / "static-site" / "data" / "nextday_plan.json",
                                      repo / "data" / "nextday_plan.json"))
     notify_script = Path(args.notify_script) if args.notify_script else SCRIPT_DIR / "notify.py"
+    notify_enabled = args.notify and not args.dry_run
 
     try:
-        as_of = parse_dt(args.as_of) if args.as_of else None
         now = parse_now(args.now or args.as_of)
+    except ValueError as exc:
+        unobservable(notify_script, "now_bad", str(exc),
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
+        return 2
+    as_of = parse_dt(args.as_of) if args.as_of else None
+    try:
         calendar = load_trading_dates(cal_path)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"SIM_RESULT_UNKNOWN 无法判定: {exc}")
+    except FileNotFoundError as exc:
+        unobservable(notify_script, "calendar_missing", str(exc),
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
+        return 2
+    except ValueError as exc:
+        unobservable(notify_script, "calendar_bad", str(exc),
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
 
     if args.date:
         date = args.date
         if date not in calendar:
-            print(f"SIM_RESULT_UNKNOWN 无法判定: --date {date} 不在交易日历中(非交易日或日历缺失)")
+            unobservable(notify_script, "date_not_in_calendar",
+                         f"--date {date} 不在交易日历中(非交易日或日历缺失)",
+                         notify_enabled=notify_enabled, dedup_window=args.dedup_window)
             return 2
     else:
         date, why = pick_target_date(calendar, now)
         if date is None:
-            print(f"SIM_RESULT_UNKNOWN 无法判定: {why}")
+            unobservable(notify_script, "no_target_date", why,
+                         notify_enabled=notify_enabled, dedup_window=args.dedup_window)
             return 2
 
     if date < SIM_LEDGER_FIRST_EXEC_DATE:
@@ -463,8 +522,10 @@ def _main(argv: list[str] | None = None) -> int:
                        and plan_meta.get("plan_date") == (prev_trading_day(calendar, date) or ""))
     if not plan_is_current and not steps:
         step_state = "缺失/坏" if steps is None else "为空"
-        print(f"SIM_RESULT_UNKNOWN 无法判定: 期望源不可用(auto_trade_steps {step_state}"
-              f"(steps={steps_path}), nextday_plan 也不是 {date} 的当日计划)")
+        unobservable(notify_script, "expected_source_unavailable",
+                     f"期望源不可用(auto_trade_steps {step_state}(steps={steps_path}), "
+                     f"nextday_plan 也不是 {date} 的当日计划)",
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
     if steps is None:
         print(f"[sim-result] auto_trade_steps 缺失/不可读, 用当日 nextday_plan 作期望兜底: "
@@ -478,7 +539,8 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"[sim-result] nextday_plan 交叉核对缺失/不可读: {plan_path}", file=sys.stderr)
 
     if not db_path.is_file():
-        print(f"SIM_RESULT_UNKNOWN 无法判定: 账本 DB 不存在 {db_path}")
+        unobservable(notify_script, "db_missing", f"账本 DB 不存在 {db_path}",
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
@@ -489,7 +551,8 @@ def _main(argv: list[str] | None = None) -> int:
         finally:
             con.close()
     except sqlite3.Error as exc:
-        print(f"SIM_RESULT_UNKNOWN 无法判定: 读账本失败 {exc}")
+        unobservable(notify_script, "db_read_error", f"读账本失败 {exc}",
+                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
 
     result = evaluate(expected, signals, fills, failures, date,
@@ -531,6 +594,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"SIM_RESULT_UNKNOWN 无法判定: 检查器内部异常 {type(exc).__name__}: {exc}",
               file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
+        # P1-2(2026-12-24): 判不了 = 不健康, 同样 critical 直发(稳定键 sim_result|unobservable|internal_exception)
+        notify_on, script = _argv_notify_options(sys.argv[1:] if argv is None else argv)
+        unobservable(script, "internal_exception", f"检查器内部异常 {type(exc).__name__}: {exc}",
+                     notify_enabled=notify_on)
         return 2
 
 
