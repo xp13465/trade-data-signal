@@ -401,7 +401,7 @@ def _build_steps_for_plan(p, now: str, sell_date: str) -> list[dict]:
     return [seq1, seq2, seq3, seq5]
 
 
-def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> bool:
+def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str, run_date: str = "") -> bool:
     """迁移逻辑(需求①): 已存在 seq1 但缺 seq2/3/5 的 date|etf 组自动补完整链。
 
     只对 date|etf 组内有 seq1 的组补(说明该日真实生成了计划), 不丢已有 seq1 状态,
@@ -411,6 +411,10 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
     跳过该组并 log, 不写 seq5 sell_date=null —— 下游 nextday_exec 用 `sell_date or date`
     回退会把 null 误判成当日到期。与主链计划 fail-fast 的区别: 主链不可执行=整轮非零退出,
     历史迁移只放弃补该组, 不阻断整轮。
+
+    #428 到期门槛(2026-12-24): 卖出日已过(早于运行日)的组是早已到期的旧持仓, 不再补出
+    「待执行」卖出行(防日历补齐后补出过期卖出行)。运行日取显式注入的 run_date,
+    未注入时从 now(YYYY-MM-DD HH:MM:SS)取日期段, 不调用 date.today()(L51 禁时敏)。
     """
     if not isinstance(steps, list) or not steps:
         return False
@@ -429,6 +433,8 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
             groups[k] = []
             order.append(k)
         groups[k].append(s)
+    # 运行日(到期门槛比较基准): 显式注入优先, 否则取 now 的日期段; 全程不调 date.today()(L51)。
+    _run_day = str(run_date or "").replace("-", "") or str(now or "")[:10].replace("-", "")
     for k in order:
         rows = groups[k]
         have = {int(s.get("seq") or 0) for s in rows}
@@ -445,6 +451,11 @@ def _backfill_missing_seqs(steps: list, trade_dates: list[str], now: str) -> boo
         if not sell_date:
             log(f"auto_trade_steps 迁移跳过 {s1['etf_code']} {s1.get('etf_name') or ''} "
                 f"date={s1['date']}: 交易日历算不出 D+10 卖出日(sell_date 空), 不写 seq5 null")
+            continue
+        # 到期门槛(#428 收口): 卖出日早于运行日 = 早已到期的旧持仓组, 不补出过期「待执行」卖出行。
+        if _run_day and sell_date < _run_day:
+            log(f"auto_trade_steps 迁移跳过 {s1['etf_code']} {s1.get('etf_name') or ''} "
+                f"date={s1['date']}: 卖出日 {sell_date} 早于运行日 {_run_day}(已到期), 不补过期卖出行")
             continue
         p = {
             "buy_date": s1["date"],
@@ -995,6 +1006,7 @@ def _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_
     幂等: date(buy_date)+seq1+etf_code(+repair 模式下 track_score)判定(一致跳过, 漂移删旧行重写自愈
     替换), 重复跑不产生重复行。
     只补未到期组(sell_date >= T 且非空): 已到期(sell_date < T)的旧持仓不生成卖出提醒(防过期骚扰)。
+    sell_date 算不出(日历截断)时无论日常/repair 模式都跳过该组(不写 seq5 空卖出日, #428 收口)。
     repair_backfill=True(--repair-backfill): 透传 _idempotency_check 豁免 ⑤ gate, 一次性重写已过执行日
     的漂移 backfilled 历史行(commit 2f9502a92 排序改冻结分前写错的行); 窗口扩展为
     _repair_backfill_window(常规窗口 + 枚举现有 backfilled 行 signal_date, 覆盖窗口外历史漂移行);
@@ -1017,7 +1029,15 @@ def _backfill_historical_groups(conn, cfg, db_path, trade_dates, T, freeze, sig_
         # repair 模式豁免(缺陷c 2026-09-18): --repair-backfill 目的就是改写历史漂移行, 已到期组
         # (卖出日 < T)同样有历史漂移, 必须继续走幂等 replace 改对 ts/code; 日常模式保持跳过不变。
         sell_date = _nth_trading_day_after(trade_dates, str(plan_b[0]["signal_date"]), 10) if trade_dates else ""
-        if (not sell_date or sell_date < T) and not repair_backfill:
+        # 空卖出日守卫(#428 收口, --repair-backfill 手工模式同样生效): 日历算不出 D+10 卖出日时
+        # 一律不写该组(不写 seq5 sell_date 空/None), 只跳过该组继续处理其余组——与主链 fail-fast
+        # 整轮非零的区别: 手工修复模式不阻断整轮。下游 nextday_exec 用 `sell_date or date` 回退,
+        # 空卖出日会被误判成买入日当卖到期日。
+        if not sell_date:
+            _logp(f"跳过组 buy_date={bd}: 交易日历算不出 D+10 卖出日(sell_date 空), 不写 seq5 空卖出日")
+            continue
+        # 已到期组(卖出日 < T)日常模式跳过, 防过期卖出提醒; repair 模式豁免(见 docstring 缺陷c)。
+        if sell_date < T and not repair_backfill:
             _logp(f"跳过已到期组 buy_date={bd} sell_date={sell_date}(< T {T})")
             continue
         # 幂等(与主链当日追加同判定, 2026-09-17 升级 buy_date+seq1+etf_code): 已有该执行日 seq1
@@ -1605,7 +1625,7 @@ def main():
     conn.close()  # 回填段为 conn 最后使用点, 后续落盘/R2/notify 均不依赖 SQLite 连接
 
     # 迁移: 已有 seq1 缺 seq2/3/5 的历史组自动补齐(需求① 不丢已有 seq1 状态)
-    if _backfill_missing_seqs(steps_doc["steps"], trade_dates, now):
+    if _backfill_missing_seqs(steps_doc["steps"], trade_dates, now, run_date=T):
         steps_changed = True
 
     if args.dry_run:
