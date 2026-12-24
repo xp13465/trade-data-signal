@@ -24,3 +24,11 @@ sudo systemctl start trade-r2-capacity-guard.service && journalctl -u trade-r2-c
 
 改超时/时点/阈值:改 `scripts/r2_capacity_guard.py` 顶部常量(阈值)或 doc §2.47 ini 块
 (时点/超时)→ 重渲染安装包 → 按上面流程同步云上 → 快照 txt 同批重生成(L55 四副本纪律)。
+
+## 2026-12-24 变更(#429 D2):timer 增第二时点 20:55
+
+本目录 timer 现为 `OnCalendar=*-*-* 08:07:00` + `*-*-* 20:55:00` 两个时点(20:55 = 21:00
+备份换轮前测日内峰值)。**云上必须重装一次**(照上面 1)~3) 流程;重装后核对
+`systemctl list-timers | grep r2-capacity` 出现两个 NEXT 时点,`systemctl show -p
+OnCalendar trade-r2-capacity-guard.timer` 含两行。D1 保留期收紧(代码侧 pre-upload 2→1 /
+state 14→7)随云上 `git pull` 后既有备份 timer 自动生效,**无 unit 改动**。

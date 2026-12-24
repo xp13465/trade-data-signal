@@ -19,8 +19,8 @@ sentiment.db / etf_national_team.db / stock_daily.db / sim_trade.db / public_fun
 2. **R2 异地备份**（`backup_db.sh` L82-88 调 `upload_r2.py upload-db`）：
    - gzip 压缩上传（102MB→30MB），私有桶 `signal-backup2`（独立 CF 账号；#178 2026-10-05 起的新写入桶，老桶 `signal-backup` 为迁移前 legacy 存量、只读不搬）
    - 覆盖 sentiment.db + etf_national_team.db + stock_daily.db + **sim_trade.db**（2026-12-03 G4 补入：模拟交易账本含冻结信号/成交/审计事件，历史不可重算）+ **public_fund.db**（2026-10-25 补入；2.9GB 大库走「SQLite 在线 backup 快照 → 4MiB 分块流式 gzip → 64MiB 分片流式上传」，不整库进内存；源文件 size+mtime 未变时跳过上传，台账 `data/.r2_db_backup_state.json`）
-   - 三层保留：日 `backup/` 4 天（public_fund 1 天）+ 周 `weekly/` 7 天 + 月 `monthly/` 30 天（public_fund 30 天）——2026-10-03 曾由 30 天缩减至 14 天，2026-12-07 用户拍板再收紧、2026-12-09 public_fund 日备再 2→1、2026-12-17 #395 小库月备再 90→30 至现值（满窗稳态 ≤9GiB；方案见 docs/ops/r2-backup-bucket-capacity-20261002.md + /tmp/r2-backup-bucket-audit-20261207.md + docs/ops/395-monthly-shorten-impl-20261217.md）；public_fund 因单份实测约 0.94GB（2026-12-09；首测 0.79GB/790,650,717 B/2026-10-25，库随交易日增长），单独更短（1/7/30）
-   - `_prune_r2_backup` 分层清理（代码为主；R2 lifecycle 是否在位未实测——GetBucketLifecycleConfiguration 403，需 CF 控制台/更高权限 token 确认）
+   - 三层保留：日 `backup/` 4 天（public_fund 1 天）+ 周 `weekly/` 7 天 + 月 `monthly/` 30 天（public_fund 30 天）——2026-10-03 曾由 30 天缩减至 14 天，2026-12-07 用户拍板再收紧、2026-12-09 public_fund 日备再 2→1、2026-12-17 #395 小库月备再 90→30 至现值（方案见 docs/ops/r2-backup-bucket-capacity-20261002.md + /tmp/r2-backup-bucket-audit-20261207.md + docs/ops/395-monthly-shorten-impl-20261217.md）。⚠️ **原「满窗稳态 ≤9GiB」口径已于 2026-12-24 #429 复核修正**：该算式漏算 `protected-versions/` 1.15GiB + `large-json/` 0.44GiB，补回后真实上界 10.23GiB（10.99GB）已越免费线（详见 §九「设计上界」+ docs/ops/r2-capacity-review-20261224.md）；public_fund 因单份实测约 0.94GB（2026-12-09；首测 0.79GB/790,650,717 B/2026-10-25，库随交易日增长），单独更短（1/7/30）
+   - `_prune_r2_backup` 分层清理（代码为主；lifecycle 只作「代码停跑后」的兜底，实际生效取两者更短。API `GetBucketLifecycleConfiguration` 仍 403 无法自测，数值以用户 CF 面板拍板为准：**新桶 2026-12-24 面板配置 = `backup/` 5 天、`weekly/` 8 天、`monthly/` 31 天、`claude-backup/` 维持 30 天、nav 1 天、`pre-upload/` 1 天**；老桶保持 2026-10-05 原配置）
    - **断点续传（2026-11-28 起；2026-11-29 返修 BLOCK-1；2026-12-03 P0-A/C 修订）**：multipart 上传每完成一片即把 `upload_id` + 已传分片 ETag 落盘 `data/.r2_multipart_resume.json`（7 天过期），下轮先 ListParts 与服务端对账，只补缺片。**public_fund 大库的上传落在稳定 staging key `backup_db/public_fund.db.gz`（不按日期轮换），续传身份取 gz 的 sha256（内容口径，2026-12-03 起；旧台账的 size+mtime_ns 仍兼容，逐位匹配则续传并升级为新口径），台账按稳定链名归档；完成后同桶服务端复制到当日 `backup/public_fund_<YYYYMMDD>.db.gz`（复制失败回退直传本地 gz）**——原因是 multipart `upload_id` 绑定创建时的 key，若直接把「日轮换 key」当续传键，隔夜 ListParts 必然 404，续传命中率为 0。改用内容口径的原因：`public_fund.db` 每晚 21:10/21:22 被 FOF 净值采集写入，size+mtime 身份必变，跨晚续传从未命中。**staging 生命周期（2026-12-07 起）**：`backup_db/public_fund.db.gz` 只在「上传中/失败/中止」期间常驻（跨晚续传的前提）；**日 key 已落地且来源证明复核通过后即 DELETE staging**（它与日 key 是同一内容的重复份，常驻白占 ≈0.94GB）；删除失败只警告不判备份失败（残留=旧现状，下一晚覆盖写、内容口径续传身份不受影响）。**ListParts 瞬时网络失败（SSL/EOF/超时/5xx/408/429）只返回 503，保留 upload_id 与台账，不 DELETE**；只有确认不存在（404/NoSuchUpload）或身份变更才 DELETE 重开。网络类失败按现有 5 次有界退避重试，返回分类 `network`；数据类（4xx 非 429/403 等）返回 `data`；未分类记 `unknown`。成功/放弃后才清理台账。
    - **进程内多轮重试 + 分片短超时（2026-12-03 P0-A/B）**：`public_fund.db` 上传失败后在同一进程再跑 2–3 轮（`R2_PFDB_UPLOAD_ROUNDS`，默认 3，上限 5），**每轮复用同一份 gz 与同一份续传台账**（只补缺片），轮间 `R2_PFDB_UPLOAD_RETRY_BACKOFF`（默认 45s，0–300 可配）退避；`data` 类失败不重试、工作预算不足不开新轮，日志逐轮写「第 N/M 轮 + 分类 + 本轮耗时 + 台账已保留分片数」。multipart 分片的 socket 超时单独取 `R2_UPLOAD_PART_TIMEOUT`（默认 120s，0/负数 = 关闭并沿用全局），大单文件 PUT 仍用全局 `R2_UPLOAD_HTTP_TIMEOUT`（云上 600s）——12-02 实测单分片卡死按 600s×5 次≈50 分钟，缩短后同样窗口可多跑 1–2 轮。
    - **小库（sentiment / etf_national_team / stock_daily）空间估算（2026-11-28 起；2026-11-29 返修 MUST-2）**：临时空间只需「快照 raw + 64MiB」，gz 在内存压缩（不再落磁盘 gz 副本，无需 `raw*2`）；空间不足且库 ≤512MiB 时走 `Connection.serialize()` 全内存快照——**有无来源证明都走**（有证明时 raw/表行数/gzip 指纹全部从内存直接算，不读快照文件；旧条件 `source=None` 让生产恒有证明的场景永远打不到，是死代码）；库超过 512MiB 内存上限才抛 `InsufficientTempSpace`，记「远端上传降级（本地热备已完成）」，**不把本地热备成功拖成 rc=1**。降级明细写进 `upload-db` receipt 的 `degraded` 字段，供告警正文合并。
@@ -386,7 +386,7 @@ etf_index_map/etf_track_index/lof_track_index 等）。本节机制把这套状�
   显式声明排除；`staticdata_backup_heartbeat.json`（88B 灾备心跳）已纳入清单
 - **归档**：R2 `signal-backup2` 私有桶 `backup/state_YYYYMMDD.tar.gz`（tar.gz 集合含
   manifest），proof 契约同 `upload-db`（`R2_STATE_CAPTURE_PROOF`+`R2_STATE_CAPTURE_RUN_ID`
-  成对传，receipt 同 schema:1 结构），保留 14 天滚动（`_prune_state_captures`）；上传成功前
+  成对传，receipt 同 schema:1 结构），保留 7 天滚动（`_prune_state_captures`；2026-12-24 #429 D1 由 14 收紧）、上传成功前
   本地集合不删
 - **备用机同步清单（G3/G4，2026-11-15）**：`standby/manifest_latest.json` 由既有上传链在
   `upload-db` 之后生成（`backup_db.sh` 调 `upload_r2.py standby-manifest <set_dir> <db_proof>
@@ -512,20 +512,32 @@ ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 \
 
 ---
 
-## 九、R2 免费额度护栏（2026-12-10 用户拍板，每日 08:07 自动巡检）
+## 九、R2 免费额度护栏（2026-12-10 用户拍板，每日 08:07 + 20:55 自动巡检；2026-12-24 #429 增测点）
 
 用户原话：「老账号也要计算好总上限10g 2个桶，不要超了免费额度」。R2 免费额度**按账号计**：
 - **老账号** = `signal-backup` + `signal-data` **两个桶合计**共用一个 10GB 免费额度（2026-12-10 实测约 5.51GB：3.90 + 1.61）；
-- **新账号** = `signal-backup2` 单桶一个 10GB（2026-12-10 实测约 8.35GB，仍在涨，见下「误报/处置」）。
+- **新账号** = `signal-backup2` 单桶一个 10GB（2026-12-10 实测约 8.35GB；2026-12-24 复核 8.223GB / 41,292 对象，15 天守门峰值 8.48→8.21GB **无上行趋势**——体检「2~3 天见底」已证伪，属设计稳态；见 docs/ops/r2-capacity-review-20261224.md §2.2）。
 
 ### 机制
 
-- 脚本 `scripts/r2_capacity_guard.py`（云上 `trade-r2-capacity-guard.timer` 每日 **08:07** 跑，避开盘/盘后任务时点）：**只读 LIST** 三桶（复用 `scripts/r2_capacity_measure.py`，凭据经 `upload_r2._route_bucket` 路由，护栏零凭据逻辑、零写 R2），按账号汇总，判阈值。
+- 脚本 `scripts/r2_capacity_guard.py`（云上 `trade-r2-capacity-guard.timer` 每日 **08:07**(盘后低点)+ **20:55**(21:00 备份换轮前的日内峰值)跑，避开交易时点）：**只读 LIST** 三桶（复用 `scripts/r2_capacity_measure.py`，凭据经 `upload_r2._route_bucket` 路由，护栏零凭据逻辑、零写 R2），按账号汇总，判阈值。
 - **容量口径 = 十进制 GB**（字节/1e9），与 R2 免费额度口径一致；报告同时给 GiB 便于对照。
-- **阈值：警告 8.5GB / 严重 9.0GB**；老账号按 2 桶**合计**判断，新账号按单桶；任一账号超阈值即告警（取最高档位）。
-- **告警与去重**：告警走 notify（warn → `--tier warning` 入当日摘要；crit → `--severe` 直发）。去重键 `r2_capacity_{账号}_{warn|crit}|{自然日}`，同 key **同自然日只发一条**（自管状态文件 `data/alerts/r2_capacity_guard_state.json` + notify CLI `--dedup-window 86400` 双层兜底）；测量失败走稳定键 `r2_capacity_measure_fail|{自然日}`（fail-visible，rc=3）。
+- **前缀级字节（2026-12-24 #429 D2）**：月 JSON 每点存 `prefixes`（顶层 `{桶: {前缀: 字节}}` + 每桶行内 `{前缀: {objs, bytes}}`，来自 measure 的前缀聚合），逐日增减可按前缀归因（此前只有桶级总量，12-13/14/20 的下降无法分解）。
+- **日内多时点（同日）**：#429 D2 起每日两个时点，当日**首点**（08:07）为基准行（旧版「每日一条」读取口径不变），其余时点进该行 `samples` 列表（按 `slot` 去重、按时刻排序）；升级当日的旧格式行降级为首点保留、其前缀字段为空（旧行无该数据，不伪造）。
+- **阈值：警告 8.5GB / 严重 9.0GB**；老账号按 2 桶**合计**判断，新账号按单桶；任一账号超阈值即告警（取最高档位）。**阈值定位**：这是**运营预警线**，不等于「安全上界」——按修正后的稳态算式真实上界 10.23GiB（10.99GB，见下「设计上界」）已越 10GB 免费线，所以 warn 触发本身不是数据异常，是「设计上界逼近」的正常表现；处置按 D 方案（D1 已落地、D4 触发式第二级）。
+- **告警与去重**：告警走 notify（warn → `--tier warning` 入当日摘要；crit → `--severe` 直发）。去重键 `r2_capacity_{账号}_{warn|crit}|{自然日}`，同 key **同自然日只发一条**（自管状态文件 `data/alerts/r2_capacity_guard_state.json` + notify CLI `--dedup-window 86400` 双层兜底；两个测点共用同一自然日键 ⇒ 20:55 首越阈也只发一条）；测量失败走稳定键 `r2_capacity_measure_fail|{自然日}`（fail-visible，rc=3）。同日两个测点共用「自然日」键：同档位只发一条；**未发过的更高档位（warn→crit）仍会升级告警**（键含档位）。
 - 退出码：0 正常 / 1 warn / 2 crit / 3 测量失败 / 4 告警未送达（unit `SuccessExitStatus=0 1 2`，数据档位不算单元失败；3/4 会进 08:27 unit 巡检）。
-- 产物：`data/logs/r2_capacity_guard_YYYYMM.json`（月文件，每日一条）+ `data/logs/r2_capacity_guard_YYYYMM.log`；journal/`*.out` 见 systemd。
+- 产物：`data/logs/r2_capacity_guard_YYYYMM.json`（月文件，每日一条、日内多时点进 `samples`）+ `data/logs/r2_capacity_guard_YYYYMM.log`；journal/`*.out` 见 systemd。
+
+### 设计上界（2026-12-24 #429 修正原算式）
+
+#393/#395 的稳态算式只算了 `backup/ + weekly/ + monthly/ + pre-upload/ + claude-backup + state`，**漏算两个前缀**：`protected-versions/` 1.15GiB + `large-json/` 0.44GiB。补回后（#395 后 monthly 30 天 = 1 份）：
+- 上界 **8.64GiB + 1.59GiB = 10.23GiB（10.99GB），已越过 10GB 免费线**；下限 7.07 + 1.59 = 8.66GiB。
+- 追加口径说明：保留 N 天实际保留 N+1 个日期（`cutoff = 今天 − N`，删 < cutoff），算式 pre-upload「2 天 ≈ 2 个日量」改前实际是 3 个日期，故按实际日期计的改前真上界 ≈ 11.24GiB（12.07GB）；D1 后（pre-upload 1 天 = 2 个日期）≈ 10.12GiB（10.86GB，保守锚 1029MiB/日；按当前实测 ~0.7GB/日则 ≈9.5GiB 量级）。以上为算式推演，非实测；依据与实测明细见 `docs/ops/r2-capacity-review-20261224.md`。
+
+**D1（2026-12-24 落地）**：`pre-upload` 保留 2→1 天、`state` 集合 14→7 天（`scripts/upload_r2.py` 参数区），零备份层数据损失；实测 12-24 新账号 8.223GB，D1 后预期 7.42~7.45GB。**D4（触发式，30 天复核）**：峰值 >8.5GB 连续 2 天或月净增 >0.4GB 时再动第二级（首选 large-json 迁老桶 −0.47GB）。
+
+**D3 lifecycle 兜底（2026-12-24 用户已在 CF 面板完成配置）**：新桶 `signal-backup2` 实际生效规则 = `backup/` **5 天** / `weekly/` **8 天** / `monthly/` **31 天** / `claude-backup/` **维持 30 天不动** / nav 1 天 / `pre-upload/` **1 天**（与 D1 代码同频）。逻辑 = 「代码保留期 + 1 天」保守配，只兜「prune 代码坏掉/停跑但上传继续」的失控场景，不降当前用量；`large-json/`（唯一副本）、`decommissioned/`、`mac-backups/` 仍不配删除规则。老桶 `signal-backup` 保持 2026-10-05 原配置（`backup/` 14 / `weekly/` 28 / `monthly/` 365 / `pre-upload/` 7 / `claude-backup/` 30）。
 
 ### 改阈值在哪 / 手动跑
 
@@ -537,6 +549,6 @@ ssh -i ~/tdsignal.pem ubuntu@122.51.111.173 \
 ### 误报处置
 
 - **误报（实际未超）**：先核 R2 控制台真实用量；脚本只读 LIST 不可能影响数据。误报多因阈值过紧 → 按上面改阈值；或临时压噪 `alert_ack.py` 人工确认该 key（24h 免打扰，`check_data_gap_alerts` 同契约）。
-- **真超了**：按桶清理——老桶 lifecycle 只覆盖 `backup/`14天、`monthly/`365天、`weekly/`28天、`pre-upload/`7天、`claude-backup/`30天 + multipart 7天，**无 `db-archive/` 规则**（需单独处理）；新桶日备保留 2→1 天已定（2026-12-09 拍板，`commit 429e42554`）。清理前守 §25 删除前必备份铁律。
-- **新账号 8.35GB（2026-12-10 实测）已逼近 8.5GB 警告线**：若持续增长，近期会触发 warn——这是护栏正常工作，按上面清理即可。
+- **真超了**：按桶清理——老桶 lifecycle 只覆盖 `backup/`14天、`monthly/`365天、`weekly/`28天、`pre-upload/`7天、`claude-backup/`30天 + multipart 7天，**无 `db-archive/` 规则**（需单独处理）；新桶 lifecycle 2026-12-24 面板已收紧为 `backup/`5 / `weekly/`8 / `monthly/`31 / `claude-backup/`30(维持) / nav 1 / `pre-upload/`1；代码侧 public_fund 日备 2→1 天（2026-12-09 拍板，`commit 429e42554`）、**pre-upload 2→1 天 / state 集合 14→7 天（2026-12-24 #429 D1）**。清理前守 §25 删除前必备份铁律。
+- **新账号 8.35GB（2026-12-10 实测）→ 8.223GB（2026-12-24）**：距 8.5GB 警告线 0.28GB，下一次 nav_bucket 全量重写（protected-versions 单轮可 +1.1GB、同轮 prune 约 −0.6GB）就可能触发 warn——这是护栏正常工作；D1 落地后回 7.4GB 量级。清理/收紧动作按 §九「设计上界」的 D4 触发条件决策，不按单日跳变拍脑袋。
 - 单测：`pytest -q scripts/tests/test_r2_capacity_guard.py`（假数据注入，不打网络）。

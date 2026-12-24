@@ -339,6 +339,8 @@ BACKUP2_HOST = urlparse(BACKUP2_ENDPOINT).hostname if BACKUP2_ENDPOINT else None
 # 注:老桶存量**部分**回收(#179 定案,2026-10-05):新老两桶已配 5 条 lifecycle 规则
 # (pre-upload 7 / weekly 28 / monthly 365 / claude-backup 30 / backup 14);**不回收的仅**
 # large-json/(无规则,flat 唯一副本)+ decommissioned/ + mac-backups/(刻意不配)→ 永久滞留。
+# 2026-12-24 #429 D3:新桶 lifecycle 已由用户 CF 面板收紧为 backup 5 / weekly 8 / monthly 31 /
+# claude-backup 维持 30 / nav 1 / pre-upload 1 天(代码保留期+1 天兜底);老桶仍为上面 10-05 原配置。
 # 存量保留在原桶,是否清理由人工另议(勿信旧报告「其余前缀全无 lifecycle」的配置前快照)。
 # .env 可配 R2_BACKUP_BUCKET 覆盖(测试隔离用不存在的桶名,实测 404 零污染,不 commit .env)。
 BACKUP_BUCKET = os.environ.get("R2_BACKUP_BUCKET", BACKUP2_BUCKET)
@@ -359,10 +361,23 @@ SERVICE = "s3"
 #   ⇒ 10.84GiB / 60 天窗 N=2 ⇒ 9.74GiB / 45 天窗 N=2 ⇒ 9.74GiB(均超 9GiB ✗)/
 #   30 天窗 N=1 ⇒ 8.64GiB ≤9GiB ✓(区间下端 ≈7.07GiB)。**30 是满足 ≤9GiB 的最大窗口**,
 #   故小库月备 90→30。pf 月备窗口本就 30(1 份), 本拍板不动。
+# #429 / D1+D2(2026-12-24 容量复核, 依据 docs/ops/r2-capacity-review-20261224.md):
+#   ① 上面算式**漏算两个前缀**: protected-versions/ 1.15GiB + large-json/ 0.44GiB
+#      ⇒ 补回后按上表口径满窗上界 = 8.64GiB + 1.59GiB = 10.23GiB(10.99GB), **已越过
+#      10GB 免费线**(下限 7.07+1.59 = 8.66GiB)。这是「逼近上限」根因, 不是某天突涨。
+#   ② D1 小步收紧(零备份层数据损失): pre-upload 保留 2→1 天 / state 集合 14→7 天。
+#      口径说明: 保留 N 天 = 实际保留 N+1 个日期(cutoff = 今天−N, 删 < cutoff);上表
+#      pre-upload「2天≈1372-2058」是 2 个日量, 而改前实际 3 个日期(≈2058-3087), 即上表
+#      该项本身还偏乐观一日。按实际日期重算(保守锚 1029MiB/日):
+#        改前真上界 ≈ 3069+2324+1125+3087+30+245+1631 = 11.24GiB(12.07GB);
+#        D1 后 ≈ 3069+2324+1125+2058+30+123+1631 = 10.12GiB(10.86GB, 保守锚口径),
+#        按当前实测日量(~0.7GB/日 pre-upload)则 ≈9.5GiB 量级。
+#      ⇒ D1 后仍贴/略越免费线 ⇒ 30 天后按 D4 触发条件(峰值 >8.5GB 连续 2 天, 或月净增
+#      >0.4GB)决定第二级(large-json 迁老桶 −0.47GB 等)。数字均为算式推演, 非实测。
 R2_BACKUP_KEEP_DAYS = 4          # backup/ 小库日备(sentiment/etf_national_team/stock_daily/sim_trade)
 R2_BACKUP_WEEKLY_DAYS = 7       # weekly/ 周备(小库)
 R2_BACKUP_MONTHLY_DAYS = 30    # monthly/ 月备(小库; 2026-12-17 #395 用户拍板由 90 缩短, 满窗 3份→1份)
-R2_STATE_CAPTURE_KEEP_DAYS = 14  # backup/state_*.tar.gz 状态集合
+R2_STATE_CAPTURE_KEEP_DAYS = 7   # backup/state_*.tar.gz 状态集合(2026-12-24 #429 D1 由 14 收紧为 7)
 # public_fund 大库(0.94GB/份)分层覆盖: 日备 1 天(2026-12-09 由 2 收紧)/周备 7/月备 30。
 # backup_db/ 是 multipart staging 前缀(跨晚续传, 不按日期轮换), 不参与分层清理;
 # 成功路径(日 key 落地+proof 复核通过)后即 DELETE staging, 失败/中止保留供续传
@@ -384,8 +399,10 @@ R2_PRUNE_MAX_DELETE_PER_LAYER = {
     "pre-upload/": 6000,
 }
 # pre-upload/ 前缀保留天数(export-guard L5 覆盖前备份, 过期按天 prune 防无限增长);
-# 2026-12-07 用户拍板由 7 天收紧为 2 天。原定义在 _prune_pre_upload 旁, #393 移入本参数区。
-_PREUPLOAD_RETENTION_DAYS = 2
+# 2026-12-07 用户拍板由 7 天收紧为 2 天; 2026-12-24 #429 D1 再 2→1 天(容量复核
+# docs/ops/r2-capacity-review-20261224.md, 回收 ≈0.72GB)。原定义在 _prune_pre_upload 旁,
+# #393 移入本参数区。保留 1 天 = 实际保留 2 个日期(今天 + 昨天)。
+_PREUPLOAD_RETENTION_DAYS = 1
 
 
 # R2 上传 HTTP 连接超时(秒):默认 30(本机带宽快够用);云上跨境上传带宽 ~1.2-1.6Mbps,
@@ -2340,7 +2357,7 @@ def _prune_safety_check(bucket, layer, stale, keep_keys, limit=None):
 
 
 def _prune_pre_upload(today_str, label="", now=None):
-    """删除 BACKUP_BUCKET/pre-upload/ 下超过保留期(默认 2 天, _PREUPLOAD_RETENTION_DAYS)的旧备份 key。
+    """删除 BACKUP_BUCKET/pre-upload/ 下超过保留期(默认 1 天, _PREUPLOAD_RETENTION_DAYS)的旧备份 key。
 
     按 key 前缀日期 `pre-upload/<YYYYMMDD>/` 解析, 早于 cutoff 直接 DELETE。
     #393(2026-12-17, F1/F2 返修): ①删除前底线对账(当日前缀, 独立构造)+单轮上限(按层,
@@ -6295,7 +6312,7 @@ def cmd_upload_state_capture(set_dir):
     - proof 机制复用 backup_db.sh→upload-db 同款契约: R2_STATE_CAPTURE_PROOF 与
       R2_STATE_CAPTURE_RUN_ID 成对传(只传一个 = 报错), receipt 结构同 r2-db-source-*
       (schema:1 + run_id + complete + objects), 对象 run 绑定元数据同 metadata()。
-    - 保留: backup/state_*.tar.gz 自带 14 天滚动清理(_prune_layer 的 .db.gz 正则
+    - 保留: backup/state_*.tar.gz 自带 7 天滚动清理(2026-12-24 #429 D1 由 14 收紧; _prune_layer 的 .db.gz 正则
       不匹配本前缀, 单独清理); 与 backup/ 层 DB 日备同一保留口径。
     - 上传成功前不得删除本地集合(任务书「归档接线」): 本命令不删任何本地文件;
       上传成功后回写 manifest.archive(F3: 本地集合由 backup_state_capture.py 的
@@ -6392,7 +6409,7 @@ def cmd_upload_state_capture(set_dir):
 def _prune_state_captures(keep_days=None, bucket=None, now=None):
     """删 backup/state_YYYYMMDD.tar.gz 超过 keep_days 的旧集合(_prune_layer 的 .db.gz
     正则不匹配 tar.gz, 状态集单独清理, 防无限堆积)。keep_days 缺省取 #393 参数区
-    R2_STATE_CAPTURE_KEEP_DAYS(14, 与 backup/ 层同口径)。
+    R2_STATE_CAPTURE_KEEP_DAYS(7, 2026-12-24 #429 D1 由 14 收紧, 与 backup/ 层同口径)。
     #393(2026-12-17, F2 返修): 底线对账(当日 key 独立构造)+单轮上限(_prune_safety_check)
     +删除失败告警(约束3/5)+ now 测试注入(L51)。"""
     import re, datetime as _dt
