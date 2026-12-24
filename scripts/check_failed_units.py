@@ -99,6 +99,32 @@
     - 同步成功后状态文件被同步脚本删除 ⇒ 自动清零、无残留。
     告警未送达 ⇒ rc=4(与 failed-unit 通道同约定, 由 schedule_monitor 独立复核)。
 
+【#425 P2-1 告警语义业务化 + 噪音分离(2026-12-24)】
+  背景(告警盲区 RCA docs/ops/alert-gap-rca-20261223.md §7 P2-1): 主题固定「云上 unit 巡检
+  发现异常(N 项)」+ 正文只有 systemctl 话术, 不映射业务后果; 且 overfit-monitor 连续多日
+  失败使 unit 告警脱敏成背景音。12-22 22:45 三封虽点名 trade-sim-trade@signal, 用户读到的
+  是运维话术, 看不出「明天 159059 不会买」。
+  行为:
+    - **交易链 unit**(`trade-sim-trade@<signal|buy_fill|sell_order|settle>.service` 仿真链 +
+      `trade-nextday-exec@<place|confirm|tail|sell|summary>.service` 真实链)失败 ⇒
+      主题改用独立前缀 `[交易链]` + 业务摘要; 正文逐 unit 追加业务影响行。计划识别口径:
+      · **空计划**(生成器 `empty:true` + `empty_reason/detail`, **无 plan 键**)⇒ 判空、codes=[],
+        文案「明日/今日计划为空(原因) → 零成交属预期」,**绝不回退 steps 报历史 etf_code**(F1);
+      · **相对告警时点**判「明日/今日/过期」(用 date/next_trading_day/buy_date, 复用
+        check_sim_plan_streak 口径): 当晚=明日、次日=今日、过执行日=计划已过期(F2);
+      · 计划文件**缺失/损坏**才回退 `auto_trade_steps.json`;均不可读 ⇒ 「计划数据不可读」。
+      · 真实链按 stage 给业务后果(place 挂单未提交/confirm 成交确认未入账/tail 尾盘兜底未执行/
+        sell 到期卖出未执行/summary 当日汇总未生成)(F3)。
+      · **F4 崩溃安全**:畸形 plan 元素(`plan[0]` 非 dict)有类型保护不 AttributeError;业务映射
+        (`_trading_chain_notification`)整体包 try/except, 任何异常退回「[交易链]+unit 名」保守
+        文案 —— **映射失败绝不丢告警**(崩溃=rc1 会被 monitor 当「已处理」反吞业务告警)。
+      · 空计划原因优先 `empty_detail`(带计数)→ 中文枚举(`_EMPTY_REASON_CN`, 与生成器同源),
+        不裸展示英文 reason;steps 回退的过期文案写「steps 账本执行日」而非「生成于」。
+    - **监控类 unit**(overfit/r2-consistency 等其余全部)失败 ⇒ **保持原主题与原话术**(纯监控
+      类时正文仍是「failed unit(运行过但失败): ...」, 与改动前逐字一致)。
+    - 两类同时失败 ⇒ 单封邮件内**分段**: 「交易链故障(含业务影响)」段 + 「监控类 unit 故障」段,
+      分开可见; 不扩大告警量 —— 去重仍走 failed_units_daily_judge(按集合判定, 与语义无关)。
+
 【出口码】0=健康 / 1=发现异常且告警**真发出**或按设计静默(降噪抑制)/ dry 打印
   / 4=发现异常但告警**未送达**(结构化结果 status ∉ {sent, digested}; 不落签名, 下轮重试)
   / 3=跳过(非云上: 无 systemctl 且无注入样本) / 2=内部错误(如注入样本解析失败、
@@ -192,6 +218,281 @@ PROJECT_UNIT_SUFFIXES = (".service", ".timer", ".socket")
 PROJECT_NAMESPACE_PROBES = tuple(f"{FORBIDDEN_ALLOW_PREFIX}zzz{s}" for s in PROJECT_UNIT_SUFFIXES)
 # 代码仓根(resolve 后): 云上 $REPO/scripts 是 symlink, 静态 unit 文档在代码仓而非数据仓。
 _CODE_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# ── #425 P2-1(2026-12-24): 交易链 unit 失败业务化 + 与监控类 unit 分主题/分可见 ──
+# 交易链 = 仿真链(sim_trade_trigger 四 stage, 模板实例 trade-sim-trade@<stage>.service)
+#        + 真实链(nextday_exec 各 stage, 模板实例 trade-nextday-exec@<stage>.service)。
+# 这两条链失败有明确业务后果(明日计划未定格→零成交 / 当日买入卖出未执行),
+# 而 overfit-monitor / r2-consistency 等监控类 unit 失败只是运维噪声 → 分主题, 防被背景音淹没。
+TRADING_CHAIN_UNIT_PREFIXES = ("trade-sim-trade@", "trade-nextday-exec@")
+# 交易链失败独立主题前缀(与监控类「[告警] 云上 unit 巡检发现异常」分开可见; 不新增告警量,
+# 仍走本脚本原有的集合去重 failed_units_daily_judge —— 仅改语义与可见性)。
+TRADING_CHAIN_SUBJECT_PREFIX = "[交易链]"
+
+
+def _is_trading_chain_unit(unit: str) -> bool:
+    """是否属交易/仿真执行链(有业务后果的 unit)。其余(overfit/r2-consistency 等)= 监控类。"""
+    return any(unit.startswith(p) for p in TRADING_CHAIN_UNIT_PREFIXES)
+
+
+def _sim_stage_of(unit: str) -> str:
+    """trade-sim-trade@<stage>.service → <stage>; 非该模板 → ''。"""
+    prefix = "trade-sim-trade@"
+    if unit.startswith(prefix):
+        return unit[len(prefix):].split(".", 1)[0]
+    return ""
+
+
+def _exec_stage_of(unit: str) -> str:
+    """trade-nextday-exec@<stage>.service → <stage>; 非该模板 → ''。"""
+    prefix = "trade-nextday-exec@"
+    if unit.startswith(prefix):
+        return unit[len(prefix):].split(".", 1)[0]
+    return ""
+
+
+def _load_json_soft(path: Path):
+    """读 JSON, 缺失/损坏/非 dict → None(告警映射是 best-effort, 不因读文件失败而崩)。"""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _pick_plan_file(repo: Path) -> Path:
+    """计划文件默认布局: static-site/data 优先, 回退 data(与 check_sim_trade_result 同口径)。"""
+    for p in (Path(repo) / "static-site" / "data" / "nextday_plan.json",
+              Path(repo) / "data" / "nextday_plan.json"):
+        if p.is_file():
+            return p
+    return Path(repo) / "static-site" / "data" / "nextday_plan.json"
+
+
+def _pick_steps_file(repo: Path) -> Path:
+    for p in (Path(repo) / "static-site" / "data" / "auto_trade_steps.json",
+              Path(repo) / "data" / "auto_trade_steps.json"):
+        if p.is_file():
+            return p
+    return Path(repo) / "static-site" / "data" / "auto_trade_steps.json"
+
+
+# 真实链各 stage 的业务后果(place=挂单未提交 / confirm=成交确认未入账 / tail=尾盘兜底未执行 /
+# sell=到期卖出未执行 / summary=当日汇总未生成);未知 stage 用通用措辞。
+_EXEC_STAGE_IMPACT = {
+    "place": "挂单未提交 → 当日实盘买入未下单",
+    "confirm": "成交确认未入账 → 实际成交与账本可能不一致",
+    "tail": "尾盘兜底未执行 → 尾盘补单/兜底动作未发生",
+    "sell": "到期卖出未执行 → 持仓可能无法按计划卖出",
+    "summary": "当日汇总未生成 → 当日执行结果无复盘记录",
+}
+# 空计划原因英文枚举 → 中文人话。与 nextday_plan_generator._EMPTY_REASON_CN 同源(改一处须两处同步)。
+_EMPTY_REASON_CN = {
+    "no_buy_signal": "当日无任何买入信号, 按规则不出买入计划",
+    "not_in_universe": "当日有买入信号但均未进入买入计划(未入样/被过滤/被剔除), 按规则不出买入计划",
+    "no_next_trading_day": "当日之后无下一交易日(如假期前/交易日历末端), 按规则不出买入计划",
+}
+
+
+def _parse_now(s):
+    """--now 解析(ISO datetime / YYYYMMDD / YYYY-MM-DD);缺省 → datetime.now()。测试注入用。"""
+    if not s:
+        return datetime.now()
+    for fmt in (None, "%Y%m%d", "%Y-%m-%d"):
+        try:
+            return datetime.fromisoformat(str(s)) if fmt is None else datetime.strptime(str(s), fmt)
+        except ValueError:
+            continue
+    return datetime.now()
+
+
+def _read_plan(repo: Path):
+    """读计划快照(用于业务映射)。返回结构 dict 或 None(完全不可读)。
+
+    · `nextday_plan.json` 是最权威快照: 只要它是**可解析且带 date 的 dict**, 就按它判定 ——
+      **空计划**(生成器空计划只写 `empty:true` + `empty_reason/detail`, **不写 plan 键**,
+      见 nextday_plan_generator.py:1532-1542)必须识别为空、codes=[], **绝不再回退 steps**
+      (否则会把历史 etf_code 当成「明日计划」误报;2026-12-24 审查 F1)。
+    · 仅当计划文件**缺失/损坏**(非 dict / 无 date)时, 才回退 `auto_trade_steps.json`
+      (取最新 date 的 action==buy 行)兜底。
+    · 都不可读 → None(调用方如实降级「计划数据不可读」)。
+    """
+    doc = _load_json_soft(_pick_plan_file(repo))
+    if isinstance(doc, dict) and str(doc.get("date") or "").strip():
+        plan_list = doc.get("plan") if isinstance(doc.get("plan"), list) else None
+        empty = doc.get("empty")
+        if empty is None:  # 旧格式无 empty 键 → 以 plan 列表是否为空兜底(与 check_sim_plan_streak 同口径)
+            empty = not bool(plan_list)
+        codes: list[str] = []
+        if not empty and plan_list:
+            for it in plan_list:
+                if isinstance(it, dict):
+                    c = str(it.get("etf_code") or "").strip()
+                    if c and c not in codes:
+                        codes.append(c)
+        # F4: plan[0] 可能非 dict(畸形元素) ⇒ 类型保护, 绝不 AttributeError(否则 rc=1 被
+        # monitor 当「已处理」→ 业务告警反被吞)。
+        first = plan_list[0] if plan_list and isinstance(plan_list[0], dict) else {}
+        buy = str(first.get("buy_date") or "") or str(doc.get("next_trading_day") or "")
+        return {"available": True, "empty": bool(empty), "codes": codes,
+                "reason": str(doc.get("empty_reason") or ""),
+                "detail": str(doc.get("empty_detail") or ""),
+                "date": str(doc.get("date") or ""), "buy_date": buy, "source": "plan"}
+    # 计划文件缺失/损坏 → 回退 steps
+    sdoc = _load_json_soft(_pick_steps_file(repo))
+    if isinstance(sdoc, dict) and isinstance(sdoc.get("steps"), list):
+        buys = [st for st in sdoc["steps"]
+                if isinstance(st, dict) and str(st.get("action") or "") == "buy"
+                and str(st.get("etf_code") or "").strip()]
+        if buys:
+            latest = max(str(st.get("date") or "") for st in buys)
+            codes = []
+            for st in buys:
+                if str(st.get("date") or "") != latest:
+                    continue
+                c = str(st["etf_code"]).strip()
+                if c and c not in codes:
+                    codes.append(c)
+            return {"available": True, "empty": not bool(codes), "codes": codes,
+                    "reason": "", "detail": "", "date": latest, "buy_date": latest,
+                    "source": "steps"}
+    return None
+
+
+def _plan_phase(plan, now_date: str) -> str:
+    """计划相对告警时点的阶段: tomorrow / today / expired / unknown(now_date、日期均 YYYYMMDD)。
+
+    复用 check_sim_plan_streak 的 date/next_trading_day 口径: 用 buy 执行日比对告警当日 ——
+    生成当晚(T)为「明日」; 次日晨(buy 执行日)为「今日」; 久未清除以致过执行日 → 「过期」。
+    """
+    if plan is None:
+        return "unknown"
+    buy = str(plan.get("buy_date") or "") or str(plan.get("date") or "")
+    if not buy or not now_date:
+        return "unknown"
+    if now_date < buy:
+        return "tomorrow"
+    if now_date == buy:
+        return "today"
+    return "expired"
+
+
+def _phase_word(phase: str) -> str:
+    return {"tomorrow": "明日", "today": "今日"}.get(phase, "")
+
+
+def _empty_reason_text(plan) -> str:
+    """空计划原因人话:优先 empty_detail(带计数), 再 CN 枚举, 最后「无买入信号」。"""
+    detail = str(plan.get("detail") or "")
+    if detail:
+        return detail
+    reason = str(plan.get("reason") or "")
+    return _EMPTY_REASON_CN.get(reason, reason or "无买入信号")
+
+
+def _expired_text(plan) -> str:
+    """过期文案:steps 回退来源的 date 是执行日, 不能写「生成于」。"""
+    if plan.get("source") == "steps":
+        return f"计划已过期(steps 账本执行日 {plan.get('date') or '?'}), 无待执行仿真买入"
+    return (f"计划已过期(生成于 {plan.get('date') or '?'}, 应于 "
+            f"{plan.get('buy_date') or '?'} 执行), 无待执行仿真买入")
+
+
+def _signal_impact(plan, phase: str) -> str:
+    """signal stage 的业务影响(含 不可读/空计划/过期 三向降级)。"""
+    if plan is None:
+        return "计划数据不可读, 无法映射业务后果"
+    word = _phase_word(phase)
+    if plan["empty"]:
+        return f"{word}计划为空({_empty_reason_text(plan)}) → 零成交属预期"
+    codes = plan["codes"]
+    if phase == "expired":
+        return _expired_text(plan)
+    code_hint = f"({','.join(codes)})" if codes else ""
+    return f"{word}仿真计划 {len(codes)} 只{code_hint}未定格 → 09:50 预计零成交"
+
+
+def _business_impact_line(unit: str, plan, phase: str) -> str:
+    """单个交易链 unit → 一行业务影响文案(附 unit 名便于排查)。"""
+    stage = _sim_stage_of(unit)
+    if stage:  # 仿真链(未知 stage 也留在本支, 不当真实链)
+        if stage == "signal":
+            impact = "影响: " + _signal_impact(plan, phase)
+        elif stage == "buy_fill":
+            impact = "影响: 今日仿真买入(buy_fill)未执行 → 预计零成交"
+        elif stage == "sell_order":
+            impact = "影响: 今日仿真卖出挂单(sell_order)未执行 → 持仓可能无法按计划卖出"
+        elif stage == "settle":
+            impact = "影响: 今日仿真结算(settle)未完成 → 账本/持仓状态可能失真"
+        else:
+            impact = f"影响: 仿真链 {stage} 阶段未完成"
+    else:  # 真实链(exec);_exec_stage_of 空时给通用措辞, 不冒充仿真链
+        ex = _exec_stage_of(unit)
+        detail = _EXEC_STAGE_IMPACT.get(ex, "实盘环节未完成")
+        impact = f"影响: 真实交易链 {ex or '(未知阶段)'} {detail}(核对 nextday_exec 步骤状态)"
+    return f"{unit}: {impact}"
+
+
+def _signal_subject_clause(plan, phase: str) -> str:
+    if plan is None:
+        return "仿真 signal 未定格: 计划数据不可读 → 业务后果未知"
+    word = _phase_word(phase)
+    if plan["empty"]:
+        return f"仿真 signal 未定格: {word}计划为空({_empty_reason_text(plan)}) → 零成交属预期"
+    if phase == "expired":
+        return (f"仿真 signal 故障: 计划已过期(应于 {plan.get('buy_date') or '?'} 执行)"
+                " → 无待执行买入")
+    codes = plan["codes"]
+    code_hint = f"({','.join(codes)})" if codes else ""
+    return f"仿真 signal 未定格: {word} {len(codes)} 只{code_hint} → 预计零成交"
+
+
+def _trading_chain_notification(repo: Path, trading_units, now: datetime):
+    """交易链 failed units → (标题业务摘要, 正文影响行列表)。
+
+    标题摘要优先取最有业务冲击的 stage(signal > buy_fill > sell_order > settle > exec),
+    让 12-22 那种「明日有 1 只计划却没定格」在主题就一眼可见; 正文逐 unit 列业务影响。
+    计划相对告警时点判「明日/今日/过期」(F2), 空计划/不可读/过期三向降级(F1/F2)。
+
+    ⚠️ F4(2026-12-24 审查):**业务映射任何异常都不得丢告警** —— 包 try/except, 异常时退回
+    「[交易链] + unit 名」保守文案(不再向上抛; 否则 rc=1 被 monitor 当「已处理」→ 业务告警被吞)。
+    """
+    try:
+        plan = _read_plan(repo)
+        now_date = now.strftime("%Y%m%d")
+        phase = _plan_phase(plan, now_date)
+        impact_lines = [_business_impact_line(u, plan, phase) for u in trading_units]
+
+        def _rank(u):
+            s = _sim_stage_of(u)
+            order = {"signal": 0, "buy_fill": 1, "sell_order": 2, "settle": 3}
+            return order.get(s, 4) if s else 4
+
+        primary = sorted(trading_units, key=_rank)[0]
+        stage = _sim_stage_of(primary)
+        if stage == "signal":
+            clause = _signal_subject_clause(plan, phase)
+        elif stage == "buy_fill":
+            clause = "仿真买入(buy_fill)故障 → 今日预计零成交"
+        elif stage == "sell_order":
+            clause = "仿真卖出挂单(sell_order)故障 → 持仓可能无法按计划卖出"
+        elif stage == "settle":
+            clause = "仿真结算(settle)故障 → 账本/持仓可能失真"
+        elif _exec_stage_of(primary):  # 真实链(显式判, 未知 sim stage 不走这里)
+            ex = _exec_stage_of(primary)
+            detail = _EXEC_STAGE_IMPACT.get(ex, "实盘环节未完成")
+            clause = f"真实交易链 {ex} 故障 → {detail.split(' → ')[0]}"
+        else:
+            clause = f"交易链 {primary} 故障 → 业务后果未知"
+        if len(trading_units) > 1:
+            clause += f" 等 {len(trading_units)} 项"
+        return clause, impact_lines
+    except Exception as e:  # noqa: BLE001 - 业务映射失败绝不丢告警(保守兜底)
+        names = ", ".join(trading_units)
+        print(f"[failed-units] 交易链业务映射异常({type(e).__name__}: {e}), 退回保守文案",
+              file=sys.stderr)
+        return (f"交易链故障(业务映射失败, 请人工核对计划): {names}",
+                [f"{u}: 影响: 业务映射失败, 请人工核对 {u} 与 nextday_plan/plan 数据"
+                 for u in trading_units])
 
 
 def _static_project_units():
@@ -876,6 +1177,9 @@ def _main_impl() -> int:
     ap.add_argument("--ops-unit-event-refs", default=None, metavar="JSON",
                     help="仅公募/overfit: unit -> {key,event_id,phase,source_run,exit_code}; "
                          "核验真实 InvocationID 后引用 schedule 事件; 缺身份保留原告警")
+    ap.add_argument("--now", default=None,
+                    help="自测桩: 冻结观测时点(ISO datetime / YYYYMMDD; 缺省 datetime.now); "
+                         "生产不传, 仅测试判「明日/今日/过期」业务文案用")
     args = ap.parse_args()
 
     repo = Path(args.repo)
@@ -990,7 +1294,7 @@ def _main_impl() -> int:
         for s in suppressed:
             print(f"[suppress] {s}")
 
-    now = datetime.now()
+    now = _parse_now(args.now)
     now_str = now.strftime("%Y-%m-%d %H:%M:%S")
     today_str = now.strftime("%Y-%m-%d")
     ops_refs = _verified_ops_refs(args.ops_unit_event_refs, failed, _show, repo)
@@ -1051,10 +1355,25 @@ def _main_impl() -> int:
     # 判定为纯函数(adr.failed_units_daily_judge), 状态单独落盘。
     _sig = adr.failed_units_signature(problems)
     _send, _reason = adr.failed_units_daily_judge(_prev_state, _sig, _identity, today_str, now)
-    subject = f"[告警] 云上 unit 巡检发现异常({len(problems)} 项) {now_str[5:16]}"
+    # ── #425 P2-1: 交易链 unit 失败业务化 + 与监控类 unit 分主题/分可见 ──
+    # 交易链(仿真/实盘执行)失败 → 独立主题前缀 + 正文业务影响; 监控类(overfit/r2 等)保持原话术。
+    # ⚠️ 不新增告警量: subject/body 只是**呈现层**, 去重仍由上面的 failed_units_daily_judge
+    #    按集合(_sig/_identity)判定, trading 与否不改变「何时发/发几封」。
+    trading_units = [u for u in failed if _is_trading_chain_unit(u)]
+    monitor_units = [u for u in failed if not _is_trading_chain_unit(u)]
     body_lines = ["说明：以下为本轮状态观测，不能据此推断当前对象连续停摆时长。"]
-    if failed:
-        body_lines.append("<b>failed unit(运行过但失败)</b>: " + ", ".join(failed))
+    if trading_units:
+        _clause, impact_lines = _trading_chain_notification(repo, trading_units, now)
+        subject = f"{TRADING_CHAIN_SUBJECT_PREFIX} {_clause} {now_str[5:16]}"
+        body_lines.append("<b>交易链故障(仿真/实盘执行, 含业务影响)</b>:")
+        body_lines.extend("　- " + ln for ln in impact_lines)
+        if monitor_units:  # 混合时: 监控类单独一段, 与交易链分开可见
+            body_lines.append("<b>监控类 unit 故障</b>: " + ", ".join(monitor_units))
+    else:
+        subject = f"[告警] 云上 unit 巡检发现异常({len(problems)} 项) {now_str[5:16]}"
+        # 纯监控类: 保持原话术(与改动前逐字一致, 满足「监控类保持原话术」)
+        if failed:
+            body_lines.append("<b>failed unit(运行过但失败)</b>: " + ", ".join(failed))
     if watchman:
         body_lines.append("<b>巡检者自身存活异常</b>:")
         body_lines.extend("　- " + w for w in watchman)
