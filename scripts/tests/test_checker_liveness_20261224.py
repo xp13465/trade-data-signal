@@ -13,7 +13,10 @@
   ④ 摘要积压守卫: warning_batch 条目过「其 day 的 23:25 + 2h」且 last_sent_day<today →
      critical `digest_backlog|{day}` 发出; 新条目(宽限内)/当日已发/投递中 → 不发;
      发送成功才落 dedup 窗; flush_digest 每轮会调用守卫(接线结构守卫)。
-  ⑤ schedule_monitor 接线守卫: sim-days/sim-result 的 rc=2 行写明检查器已直发(不再只 print)。
+  ⑤ schedule_monitor 接线守卫: sim-days/sim-result 的 rc=2 行写明检查器已尝试直发(不再只 print)。
+  ⑥ F2 返修(审查返修 2026-12-24): sim-result 非交易日(周末/节假日)不判定 rc=0 零告警;
+     steps 空/翻页时按「当日证据」(nextday_plan.date==target 或 signal_kelly_day_snapshot
+     含该日)判正常空计划 rc=0;证据全缺才 rc=2 提级(真不可判定)。事故回放仍报 159059。
 
 日期全部注入(--now / now 参数),禁依赖真实 today(§18 L51)。
 """
@@ -319,9 +322,126 @@ def test_flush_digest_calls_backlog_guard(monkeypatch):
 
 
 # ══════════════════════════════════════════════════════════════════
+# ⑥ F2 返修: 非交易日门控 + 期望源「当日证据」(审查返修 2026-12-24)
+# ══════════════════════════════════════════════════════════════════
+def _write_json(path: Path, doc: dict) -> Path:
+    path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _steps_only_next_day(tmp_path: Path) -> Path:
+    """steps 已翻页: 只含下一交易日(date=next)的买入行, 没有 target 日行。"""
+    return _write_json(tmp_path / "auto_trade_steps.json", {"schema_version": "v1", "steps": [
+        {"date": "20261224", "etf_code": CODE, "etf_name": "ETF", "amount": 10000, "seq": 1,
+         "action": "buy", "status": "pending", "updated_at": "2026-12-23 22:30:05"}]})
+
+
+def _plan_doc(tmp_path: Path, *, date: str, empty: bool = True) -> Path:
+    doc = {"date": date, "empty": empty}
+    if not empty:
+        doc["plan"] = [{"etf_code": CODE, "etf_name": "ETF", "prev_close": 1.0,
+                        "amount": 10000, "signal": "buy", "buy_date": "20261224"}]
+    return _write_json(tmp_path / "nextday_plan.json", doc)
+
+
+def _snapshot_doc(tmp_path: Path, days: dict) -> Path:
+    return _write_json(tmp_path / "signal_kelly_day_snapshot.json",
+                       {"schema_version": "1", "days": days})
+
+
+def _empty_db(tmp_path: Path) -> Path:
+    import sim_trade_db as sdb
+    p = tmp_path / "sim_trade.db"
+    con = sdb.init_db(p)
+    con.close()
+    return p
+
+
+def _run_result(tmp_path, dbp, cal, *extra):
+    return csr.main(["--repo", str(tmp_path), "--db", str(dbp), "--trade-dates", str(cal),
+                     "--steps", str(tmp_path / "auto_trade_steps.json"),
+                     "--plan", str(tmp_path / "nextday_plan.json"),
+                     "--snapshot", str(tmp_path / "signal_kelly_day_snapshot.json"),
+                     *extra])
+
+
+def test_sim_result_weekend_skips_zero_alerts(tmp_path, capsys):
+    """证据用例 F2-①: 周六 --now 2026-12-19T11:00 → rc=0, 零 critical(旧版每 15min 一条)。"""
+    cal = _calendar(tmp_path, dates=("20261218", "20261221"))
+    _steps_only_next_day(tmp_path)
+    _plan_doc(tmp_path, date="20261221")
+    stub, log = _stub(tmp_path)
+    rc = _run_result(tmp_path, _empty_db(tmp_path), cal,
+                     "--now", "2026-12-19T11:00:00+08:00", "--notify", "--notify-script", str(stub))
+    assert rc == 0
+    assert _calls(log) == []
+    assert "SIM_RESULT_SKIP non-trading-day 20261219" in capsys.readouterr().out
+
+
+def test_sim_result_empty_plan_pageflip_plan_evidence_rc0(tmp_path):
+    """证据用例 F2-②: 交易日 09:00 target=前一交易日, steps 已翻页但 plan.date==target → 空计划 rc=0。"""
+    cal = _calendar(tmp_path, dates=("20261222", "20261223", "20261224"))
+    _steps_only_next_day(tmp_path)          # 只含 20261224 的步骤
+    _plan_doc(tmp_path, date="20261223")    # 该日 22:30 生成、已翻页(date==target)
+    # 快照缺失也不影响(plan 证据已足够)
+    stub, log = _stub(tmp_path)
+    rc = _run_result(tmp_path, _empty_db(tmp_path), cal,
+                     "--now", "2026-12-24T09:00:00+08:00", "--notify", "--notify-script", str(stub))
+    assert rc == 0, _calls(log)
+    assert _calls(log) == []
+
+
+def test_sim_result_empty_plan_pageflip_snapshot_evidence_rc0(tmp_path):
+    """证据用例 F2-②: plan 已翻到次日 + 快照含 target(空数组) → 正常空计划 rc=0。"""
+    cal = _calendar(tmp_path, dates=("20261222", "20261223", "20261224"))
+    _steps_only_next_day(tmp_path)
+    _plan_doc(tmp_path, date="20261224", empty=False)   # 已翻到 12-24 的计划
+    _snapshot_doc(tmp_path, {"20261222": [], "20261223": []})
+    stub, log = _stub(tmp_path)
+    rc = _run_result(tmp_path, _empty_db(tmp_path), cal,
+                     "--now", "2026-12-24T09:00:00+08:00", "--notify", "--notify-script", str(stub))
+    assert rc == 0, _calls(log)
+    assert _calls(log) == []
+
+
+def test_sim_result_true_unobservable_when_no_evidence(tmp_path):
+    """证据用例 F2-③(判别力): steps 空+plan 非当日+快照无该日 → rc=2 + critical 提级。"""
+    cal = _calendar(tmp_path, dates=("20261222", "20261223", "20261224"))
+    _steps_only_next_day(tmp_path)
+    _plan_doc(tmp_path, date="20261224")                # 非 target
+    _snapshot_doc(tmp_path, {"20261222": []})            # 不含 20261223
+    stub, log = _stub(tmp_path)
+    rc = _run_result(tmp_path, _empty_db(tmp_path), cal,
+                     "--now", "2026-12-24T09:00:00+08:00", "--notify", "--notify-script", str(stub))
+    assert rc == 2
+    calls = _calls(log)
+    assert len(calls) == 1, calls
+    assert "sim_result|unobservable|expected_source_unavailable" in calls[0]
+    assert "--severe" in calls[0]
+
+
+def test_sim_result_calendar_stale_still_alerts(tmp_path):
+    """日历陈旧(max<今天)不得当休市: rc=2 calendar_stale(与 check_exec_timers_fresh 同口径)。"""
+    cal = _calendar(tmp_path, dates=("20261218", "20261219"))
+    _steps_only_next_day(tmp_path)
+    _plan_doc(tmp_path, date="20261219")
+    stub, log = _stub(tmp_path)
+    rc = _run_result(tmp_path, _empty_db(tmp_path), cal,
+                     "--now", "2026-12-24T09:00:00+08:00", "--notify", "--notify-script", str(stub))
+    assert rc == 2
+    calls = _calls(log)
+    assert len(calls) == 1, calls
+    assert "sim_result|unobservable|calendar_stale" in calls[0]
+
+
+# ══════════════════════════════════════════════════════════════════
 # ⑤ schedule_monitor 接线结构守卫(进程侧只留可见性, 告警由检查器自己发)
 # ══════════════════════════════════════════════════════════════════
 def test_schedule_monitor_rc2_lines_reference_unobservable_keys():
+    """进程侧只留可见性, 且文案必须是「已尝试直发(结果见 stderr)」——
+    do_notify 失败时不该自称已发(审查小项 3)。"""
     src = (SCRIPTS / "schedule_monitor.sh").read_text(encoding="utf-8")
     assert "sim_days|unobservable" in src
     assert "sim_result|unobservable" in src
+    assert "已尝试按 sim_days|unobservable 键 critical 直发,结果见 stderr" in src
+    assert "已尝试按 sim_result|unobservable 键 critical 直发,结果见 stderr" in src

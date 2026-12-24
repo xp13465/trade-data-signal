@@ -40,10 +40,17 @@
   · **时间门控**: D 日 10:05(buy_fill 09:50 + GRACE 15min)后才判; schedule_monitor 每 15min
     一拍, 从 10:05 起每轮轻量重判(仅 4 条只读 SQL + 小 JSON), 6h 去重防轰炸; 15:20 后仍重判,
     填补「上午漏拍/成交晚到」的窗口。默认 D = 最近的「已过 10:05」交易日;`--date` 显式指定。
+  · **非交易日门控(2026-12-24 F2 返修)**: `--date` 缺省时, 今天不在交易日历(周末/节假日)
+    → rc=0 不判定不告警; 日历最新日期<今天(日历陈旧) → rc=2 提级(不把取不到日历当休市)。
+    病灶: 本脚本由 schedule_monitor 每 15min 调, 周末 target=最后交易日但计划文件已翻页 ⇒
+    旧逻辑 rc=2 每 15min 一条 critical(长假日×天数=误报风暴)。
+  · **期望源可用性(同日 F2 返修)**: steps 为空/翻页时按「当日证据」区分 ——
+    nextday_plan.date==D(那天 22:30 已生成/翻页)或 signal_kelly_day_snapshot.days 含 D
+    (哪怕空数组) ⇒ 正常空计划 rc=0 继续判(实际 signals/fills 仍逐条核对); 证据全缺/坏
+    ⇒ rc=2 提级(这才是「读不到/写坏」的真不可判定)。
   · **边界诚实**: 本检查器只判「计划→定格→成交」这一条买入链的**业务量**, 不判价格是否真实
     可成交(归 L65/execution-semantics-contract)、不判卖链、不自动补跑。计划源自身失败
-    (22:30 nextday_plan 生成失败)由其自身通道告警; 本检查器在「步骤表缺失/为空 且
-    nextday_plan 非当日」时 rc=2(见【输出】), 不把读不到/写坏当空计划。
+    (22:30 nextday_plan 生成失败)由其自身通道告警。
 
 【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md)】
   · 默认 tier = critical(`notify.py --severe` 直发; 业务结果缺失是用户能直接感知的事故);
@@ -62,9 +69,11 @@
 【输入依赖】
   `--repo`(默认 pick_repo.data_root())→ `<repo>/data/sim_trade.db`(只读 URI)
   + `<repo>/data/trade_dates.txt` + `<repo>/static-site/data/auto_trade_steps.json`
-  + `<repo>/static-site/data/nextday_plan.json`。
+  + `<repo>/static-site/data/nextday_plan.json`
+  + `<repo>/static-site/data/signal_kelly_day_snapshot.json`(仅作空计划翻页证据)。
 【输出】stdout 判定行; exit 0=健康/空计划/未到点 / 1=业务异常(已告警) / 2=无法判定。
-  期望源「步骤表缺失或为空 且 nextday_plan 非当日」→ rc=2(不把读不到/写坏当空计划);
+  期望源「步骤表缺失或为空 且 nextday_plan/快照均无该日证据」→ rc=2(真不可判定);
+  有空计划翻页证据(plan.date==D 或快照含 D)则按空计划 rc=0 继续判;
   检查器自身未捕获异常也收成 rc=2(不让 traceback 逃逸成 exit=1 被调度链误判「已告警」)。
 【用法】
   python3 scripts/check_sim_trade_result.py                     # dry, 最近已到点交易日
@@ -199,6 +208,26 @@ def steps_expected(path: Path, date: str, as_of: datetime | None) -> dict[str, d
                                     "backfilled_only": True})
         # 同一标的只要有一条非回填行, 就视为「当日真实计划的期望」而非历史回填
         rec["backfilled_only"] = rec["backfilled_only"] and bool(st.get("backfilled"))
+    return out
+
+
+def snapshot_days(path: Path) -> set[str] | None:
+    """读 signal_kelly_day_snapshot.json 的 days 键(YYYYMMDD)集合; 缺失/坏 → None(不作证据)。
+
+    用途(2026-12-24 F2 返修): 当日证据之一 —— 快照里出现 target 日(哪怕是空数组)就证明
+    计划生成链那天跑过, 空 steps 属「正常空计划翻页」而不是「期望源不可判定」。
+    """
+    doc = _read_json(path)
+    if not isinstance(doc, dict):
+        return None
+    days = doc.get("days")
+    if not isinstance(days, dict):
+        return None
+    out = set()
+    for k in days:
+        s = str(k)
+        if len(s) == 8 and s.isdigit():
+            out.add(s)
     return out
 
 
@@ -412,9 +441,9 @@ def unobservable(notify_script: Path, reason: str, detail: str, *,
                  dedup_window: int = UNOBSERVABLE_DEDUP_WINDOW) -> None:
     """rc=2「无法判定」分支: 打印 + (--notify 时) critical 直发稳定键 `sim_result|unobservable|{reason}`。
 
-    reason 枚举: calendar_missing / calendar_bad / now_bad / date_not_in_calendar /
-    no_target_date / expected_source_unavailable / db_missing / db_read_error /
-    internal_exception。同一根因 6h 内只报一次(dedup key 稳定)。
+    reason 枚举: calendar_missing / calendar_bad / calendar_stale / now_bad /
+    date_not_in_calendar / no_target_date / expected_source_unavailable / db_missing /
+    db_read_error / internal_exception。同一根因 6h 内只报一次(dedup key 稳定)。
     """
     key = f"{UNOBSERVABLE_KEY_PREFIX}{reason}"
     print(f"SIM_RESULT_UNKNOWN 无法判定: {detail} key={key}")
@@ -454,6 +483,9 @@ def _main(argv: list[str] | None = None) -> int:
     ap.add_argument("--trade-dates", default=None, help="交易日历(默认 <repo>/data/trade_dates.txt)")
     ap.add_argument("--steps", default=None, help="auto_trade_steps.json(默认 <repo>/static-site/data/)")
     ap.add_argument("--plan", default=None, help="nextday_plan.json(默认 <repo>/static-site/data/)")
+    ap.add_argument("--snapshot", default=None,
+                    help="signal_kelly_day_snapshot.json(默认 <repo>/static-site/data/; "
+                         "作「正常空计划翻页」的当日证据)")
     ap.add_argument("--date", default=None, help="只校验该业务日 YYYYMMDD(计划买入日/exec_date)")
     ap.add_argument("--as-of", default=None, help="观测时点 ISO: 只看该时点前写入的记录(防补跑修绿)")
     ap.add_argument("--now", default=None, help="注入当前时间(ISO, 测试冻结时钟用)")
@@ -472,6 +504,10 @@ def _main(argv: list[str] | None = None) -> int:
     plan_path = (Path(args.plan) if args.plan
                  else _pick_existing(repo / "static-site" / "data" / "nextday_plan.json",
                                      repo / "data" / "nextday_plan.json"))
+    snapshot_path = (Path(args.snapshot) if args.snapshot
+                     else _pick_existing(repo / "static-site" / "data"
+                                         / "signal_kelly_day_snapshot.json",
+                                         repo / "data" / "signal_kelly_day_snapshot.json"))
     notify_script = Path(args.notify_script) if args.notify_script else SCRIPT_DIR / "notify.py"
     notify_enabled = args.notify and not args.dry_run
 
@@ -492,6 +528,25 @@ def _main(argv: list[str] | None = None) -> int:
         unobservable(notify_script, "calendar_bad", str(exc),
                      notify_enabled=notify_enabled, dedup_window=args.dedup_window)
         return 2
+
+    # 第一道门控(2026-12-24 F2 返修): 非交易日不判定。
+    # 病灶: schedule_monitor 每 15min 调、无交易日门控 —— 周末/节假日 target=最后交易日,
+    # 但计划文件已被次日计划覆盖(steps 翻页 + plan.date≠该日) ⇒ 旧逻辑 rc=2, 每 15min
+    # 一条 critical(长假日 × 天数 = 误报风暴)。空计划是常态(12-04~12-16 连续 13 个交易日
+    # 空计划), 不能当异常。
+    # 口径同 check_exec_timers_fresh: 日历最新日期<今天 = 日历陈旧(非休市) → rc=2;
+    # 今天在日历内但非交易日 → 正常休市 rc=0。显式 --date(手工/回放)不套本门控。
+    if args.date is None:
+        today = now.strftime("%Y%m%d")
+        if today > calendar[-1]:
+            unobservable(notify_script, "calendar_stale",
+                         f"交易日历最新日期 {calendar[-1]} < 今天 {today}(日历可能陈旧/未更新), "
+                         "无法确认今天是否交易日",
+                         notify_enabled=notify_enabled, dedup_window=args.dedup_window)
+            return 2
+        if today not in calendar:
+            print(f"SIM_RESULT_SKIP non-trading-day {today}(非交易日不判定, 不告警)")
+            return 0
 
     if args.date:
         date = args.date
@@ -514,19 +569,36 @@ def _main(argv: list[str] | None = None) -> int:
 
     steps = steps_expected(steps_path, date, as_of)
     plan_codes, plan_meta = plan_expected(plan_path, date)
-    # 期望源可用性: 步骤表缺失**或为空**时, 只有「当日的 nextday_plan」(date==前一交易日)
-    # 才能顶上; 否则期望为空 ≠ 空计划, 会把「读不到/写坏的计划」误判健康 ⇒ 一律 rc=2
-    # 无法判定(宁可卡住不上报绿)。空计划日的合法形态是 plan 当日且 empty:true / 或 steps
-    # 至少一条 buy, 二者具备其一才允许判 rc=0。
+    # 期望源可用性(2026-12-24 F2 返修): 步骤表为空 ≠ 一定不可判定。优先级:
+    #   ① 正常态 = steps 有 date==D 的 buy 行, 或 nextday_plan 是 D 的前一交易日生成(plan 当日);
+    #   ② steps 已翻页/为空时, 找「当日证据」区分正常空计划 vs 真不可判定:
+    #      - nextday_plan.date == D(该日 22:30 生成、已翻到次日计划) → 那天计划链跑过;
+    #      - signal_kelly_day_snapshot.days 含 D(哪怕空数组) → 同批产物证明那天跑过。
+    #      有任一证据 ⇒ 按空计划继续判(实际 signals/fills 仍逐条核对, 不装绿);
+    #   ③ 证据全缺/坏 = 真不可判定(读不到/写坏的计划曾被旧逻辑当 rc=2 → 现在仍 rc=2 提级)。
     plan_is_current = (plan_meta.get("available")
                        and plan_meta.get("plan_date") == (prev_trading_day(calendar, date) or ""))
+    same_day_plan = bool(plan_meta.get("available") and plan_meta.get("plan_date") == date)
+    snap_days = snapshot_days(snapshot_path)
+    snapshot_has_day = snap_days is not None and date in snap_days
     if not plan_is_current and not steps:
-        step_state = "缺失/坏" if steps is None else "为空"
-        unobservable(notify_script, "expected_source_unavailable",
-                     f"期望源不可用(auto_trade_steps {step_state}(steps={steps_path}), "
-                     f"nextday_plan 也不是 {date} 的当日计划)",
-                     notify_enabled=notify_enabled, dedup_window=args.dedup_window)
-        return 2
+        if same_day_plan or snapshot_has_day:
+            evidence = []
+            if same_day_plan:
+                evidence.append(f"nextday_plan.date=={date}(已翻到次日计划)")
+            if snapshot_has_day:
+                evidence.append(f"signal_kelly_day_snapshot.days 含 {date}")
+            print("[sim-result] steps 为空/已翻页, 当日证据在(" + "; ".join(evidence)
+                  + ") ⇒ 按正常空计划判(实际 signals/fills 仍逐条核对)", file=sys.stderr)
+        else:
+            step_state = "缺失/坏" if steps is None else "为空"
+            unobservable(notify_script, "expected_source_unavailable",
+                         f"期望源不可用(auto_trade_steps {step_state}(steps={steps_path}), "
+                         f"nextday_plan 非 {date} 当日/前一日计划(plan_date="
+                         f"{plan_meta.get('plan_date') or '缺'}), signal_kelly_day_snapshot "
+                         f"无 {date} 记录(snapshot={snapshot_path})",
+                         notify_enabled=notify_enabled, dedup_window=args.dedup_window)
+            return 2
     if steps is None:
         print(f"[sim-result] auto_trade_steps 缺失/不可读, 用当日 nextday_plan 作期望兜底: "
               f"{steps_path}", file=sys.stderr)
