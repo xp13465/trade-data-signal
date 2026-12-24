@@ -24,7 +24,8 @@
      语义边界: 只证明「自最近一次热备以来没有变少」, 不是跨全历史的单调证明(历史单调由
      月度归档 + append-only 触发器共同保证, 见 sim_trade_db.py TRIGGER 定义)。
 
-【输出/退出码】stdout 判定行; 0=三层全 PASS; 1=任一 FAIL; 2=无法判定(DB/日历/R2 缺失)。
+【输出/退出码】stdout 判定行; 0=三层全 PASS; 1=任一 FAIL; 2=无法判定(DB/日历/R2 缺失,
+  以及**检查器内部异常** —— 顶层兜底收成 rc=2 + unobservable 告警, 绝不让 traceback 逃逸成 rc=1)。
 【告警/四元组(2026-12-24 P0-5a 挂生产时声明, 登记 docs/ops/alert-checker-registry-20261015.md)】
   默认 tier=critical(`--severe` 直发; 备份/留存断档与「判不了」都是要人处理的事故);
   dedup window=86400s(键 `sim_retention_fail|{today}` / `sim_retention_unobservable|{today}`,
@@ -52,6 +53,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import traceback
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -311,7 +313,7 @@ def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
         return False
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="模拟交易账本备份+留存完整性巡检(G4)")
     ap.add_argument("--repo", default=str(data_root()), help="数据仓根(含 data/)")
     ap.add_argument("--skip-r2", action="store_true", help="不查 R2(离线); R2 层判无法判定 rc2")
@@ -367,6 +369,63 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"WOULD_NOTIFY key={key} tier=critical (dry: 加 --notify 才真发)")
     return rc
+
+
+def _argv_notify_options(argv: list[str]) -> tuple[bool, Path]:
+    """从原始 argv 取 --notify / --notify-script(供 main 兜底分支用:
+    内部异常发生在 argparse 之后, 拿不到 args 对象)。"""
+    notify_on = "--notify" in argv
+    script = SCRIPT_DIR / "notify.py"
+    if "--notify-script" in argv:
+        i = argv.index("--notify-script")
+        if i + 1 < len(argv):
+            script = Path(argv[i + 1])
+    return notify_on, script
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口兜底: 检查器自身未捕获异常一律收成 rc=2(无法判定)。
+
+    为什么(F1, 2026-12-24 审查): 备份库损坏(垃圾字节/非 sqlite)时 _counts 抛 DatabaseError,
+    异常若逃逸 → 进程 exit=1, schedule_monitor 会把它当成「业务异常(已 critical 直发)」打印,
+    实际既没 notify 也没落签; 真正原因(traceback)也在 stderr 被截断丢弃。改 rc=2 走「无法判定」
+    分支 + unobservable 键 critical 直发(判不了≠健康), 与 check_sim_trade_result.py B6 同款。
+    """
+    try:
+        return _main(argv)
+    except SystemExit:  # argparse --help/坏参数: 保持原语义
+        raise
+    except Exception as exc:  # noqa: BLE001 - 任何内部异常都不许逃逸成 exit=1
+        args = sys.argv[1:] if argv is None else argv
+        # --today 显式给了就用(测试冻结时钟, L51); 否则取真实今天
+        today = None
+        if "--today" in args:
+            i = args.index("--today")
+            if i + 1 < len(args):
+                today = args[i + 1]
+        today = today or datetime.now(TZ).strftime("%Y%m%d")
+        key = f"sim_retention_unobservable|{today}"
+        print(f"SIM_RETENTION_UNKNOWN 无法判定: 检查器内部异常 {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        traceback.print_exc(file=sys.stderr)
+        notify_on, script = _argv_notify_options(args)
+        body = (
+            f"check_sim_trade_retention 内部异常,判不了备份/留存(R2 备份是否≤2天 / JSONL 月份是否"
+            f"连续 / 活库行数是否≥最新热备): {type(exc).__name__}: {exc}\n"
+            "判不了 ≠ 健康: 常见原因是 data/backups/sim_trade_*.db 损坏或 data/sim_trade.db 读不了。\n"
+            "请检查上述文件完整性,修复后重跑 "
+            "python3 scripts/check_sim_trade_retention.py --repo <数据仓> --notify。\n"
+            f"dedup_key={key}"
+        )
+        if notify_on:
+            if do_notify(script, "[告警] 模拟交易账本备份/留存无法判定", body, key,
+                         DEFAULT_DEDUP_WINDOW):
+                print(f"SIM_RETENTION_NOTIFY_SENT key={key}")
+            else:
+                print(f"SIM_RETENTION_NOTIFY_FAILED key={key}(下轮重试)")
+        else:
+            print(f"WOULD_NOTIFY key={key} tier=critical (dry: 加 --notify 才真发)")
+        return 2
 
 
 if __name__ == "__main__":

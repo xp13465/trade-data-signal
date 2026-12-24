@@ -276,6 +276,31 @@ def test_cli_dry_without_notify_prints_would_notify(tmp_path, capsys):
     assert f"WOULD_NOTIFY key=sim_retention_unobservable|{TODAY} tier=critical" in out, out
 
 
+def test_corrupt_backup_db_is_unobservable_not_crash(tmp_path, capsys):
+    """F1(2026-12-24 审查): 备份库损坏 → rc=2 + unobservable 告警, 不许 traceback 逃逸成 rc=1
+    (逃逸成 1 时 schedule_monitor 会谎报「已 critical 直发」而实际什么都没发)。"""
+    import sqlite3 as _sq
+    (tmp_path / "data" / "logs").mkdir(parents=True)
+    (tmp_path / "data" / "backups").mkdir(parents=True)
+    con = _sq.connect(tmp_path / "data" / "sim_trade.db")
+    for t in ret.TABLES:
+        con.execute(f'CREATE TABLE "{t}" (id INTEGER)')
+    con.commit()
+    con.close()
+    (tmp_path / "data" / "logs" / "sim_trade_run_20261202.jsonl").write_text("{}\n")
+    # 垃圾字节冒充备份库: 首条 SELECT 必抛 DatabaseError(file is not a database)
+    (tmp_path / "data" / "backups" / "sim_trade_20261202_2100.db").write_bytes(b"not a sqlite db")
+    stub = tmp_path / "notify.py"
+    stub.write_text("import sys\nprint('[notify] 汇总：已发出 email/feishu', file=sys.stderr)\n",
+                    encoding="utf-8")
+    rc = ret.main(["--repo", str(tmp_path), "--skip-r2", "--today", TODAY,
+                   "--notify", "--notify-script", str(stub)])
+    out = capsys.readouterr()
+    assert rc == 2, out
+    assert "SIM_RETENTION_UNKNOWN 无法判定" in out.err, out.err
+    assert f"SIM_RETENTION_NOTIFY_SENT key=sim_retention_unobservable|{TODAY}" in out.out, out.out
+
+
 # ---------------------------------------------------------------- archive
 def _logs(log_dir: Path, dates):
     log_dir.mkdir(parents=True, exist_ok=True)

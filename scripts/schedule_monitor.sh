@@ -5353,10 +5353,16 @@ try:
         )
         _rt_out = (_r_rt.stdout or "").strip()
         _rt_last = _rt_out.splitlines()[-1] if _rt_out else f"rc={_r_rt.returncode}"
+        _rt_err = (_r_rt.stderr or "").strip()
         if _r_rt.returncode == 0:
             print(f"[sim-retention] {_rt_last}")
         else:
-            print(f"[sim-retention] 留存/备份异常或无法判定(检查器已尝试 critical 直发): {_rt_last}")
+            # 不谎报「已直发」: 告警是否真发出以检查器 stdout 的 NOTIFY_SENT/FAILED 行为准,
+            # 这里只报 rc + 末行 + stderr 尾部(traceback 等排查线索不被吞)。
+            print(f"[sim-retention] 留存/备份异常或无法判定(rc={_r_rt.returncode}): {_rt_last}")
+            if _rt_err:
+                print(f"[sim-retention] stderr 尾部: {_rt_err.splitlines()[-1][:300]}",
+                      file=sys.stderr)
         # 落「今日已跑」: 健康, 或告警确已送达(检查器打 SIM_RETENTION_NOTIFY_SENT 标记)
         if _r_rt.returncode == 0 or "SIM_RETENTION_NOTIFY_SENT" in _rt_out:
             alert_state[_rt_gate] = {"date": _rt_today, "rc": _r_rt.returncode,

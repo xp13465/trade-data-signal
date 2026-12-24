@@ -55,6 +55,16 @@ def test_gate_registry_mutation_selftest():
     assert "RESULT=FAIL" in r.stdout, r.stdout
 
 
+def test_escaped_pipe_cell_parses_as_one_cell():
+    """登记表单元格内的 `\\|` 是字面竖线(如代码告警键 sim_retention|daily), 不得被切成两栏。"""
+    _skip_if_absent()
+    sys.path.insert(0, str(SCRIPT.parent))
+    import check_gate_registry as g
+
+    cells = g._split_row("| a | `sim_retention\\|daily` | c |")
+    assert cells == ["a", "`sim_retention|daily`", "c"], cells
+
+
 def test_gate_registry_malformed_row_fails(tmp_path):
     """判别力:某闸门行单元格数≠表头 → 必须 FAIL 报行号/列数(不得静默丢行后仍 PASS)。"""
     _skip_if_absent()

@@ -339,9 +339,14 @@ def test_c2_replay_1212_direct_alert_gone(tmp_path, monkeypatch, capsys):
 
 
 def test_c3_replay_1217_0058_digest_gone(tmp_path, monkeypatch, capsys):
-    """12-17 00:58 摘要: schedule_stats+simtrade 2 个/89KB, 00:47 时当日各链均未跑(ts=昨天)
-    ⇒ 双双压掉; 预置连续第 8 轮(旧实现靠轮次判据入摘要), 门控后记名空 ⇒ 计数清零不发。"""
-    files = [("schedule_stats.json", 45 * 1024), ("simtrade.json", 44 * 1024)]
+    """12-17 00:58 摘要: 2 个小文件/89KB, 00:47 时当日各链均未跑(ts=昨天)
+    ⇒ 双双压掉; 预置连续第 8 轮(旧实现靠轮次判据入摘要), 门控后记名空 ⇒ 计数清零不发。
+
+    注(2026-12-24 P0-5c F2): 原样本里的 simtrade.json 已从 all-data 永久排除(单一 owner =
+    data-files 导出链, 防 14 天 TTL 后 all-data 接管覆盖被可行性闸门挡下的发布), 本回放改用
+    同为共享小文件的 signal_stats.json 保持场景语义(窗口错位未升级 ⇒ 记名空)。
+    """
+    files = [("schedule_stats.json", 45 * 1024), ("signal_stats.json", 44 * 1024)]
     _mk_tree(tmp_path, monkeypatch, files)
     prev = (_dt.datetime.now() - _dt.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
     # ts 必须与冻结场景时刻(now=12-17 00:58)同一时间基: 正主昨天(12-16 盘后)跑过。
@@ -352,7 +357,7 @@ def test_c3_replay_1217_0058_digest_gone(tmp_path, monkeypatch, capsys):
         now_override=_dt.datetime(2026, 12, 17, 0, 58, 10).strftime("%Y-%m-%dT%H:%M:%S"),
         pre_state={"last_round_ts": prev, "consecutive_rounds": 7,
                    "last_count": 2, "last_bytes": 89000})
-    assert sorted(sent) == ["schedule_stats.json", "simtrade.json"]
+    assert sorted(sent) == ["schedule_stats.json", "signal_stats.json"]
     assert calls == [], f"12-17 摘要误报必须归零, 实际发了: {calls}"
     assert after is not None and after.get("consecutive_rounds") == 0, \
         "记名空 ⇒ 连续轮次清零(时窗错位不攒轮次)"

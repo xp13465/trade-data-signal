@@ -791,18 +791,49 @@ def _write_violating_ledger(base: Path) -> None:
 
 
 def test_export_publish_blocks_when_feasibility_fails(tmp_path):
-    """端到端(离线): 可行性 FAIL ⇒ 脚本 exit 1, 不跑一致性、不传 R2, JSON 保留在本地。"""
+    """端到端(离线): 可行性 FAIL ⇒ 脚本 exit 1, 不跑一致性、不传 R2, JSON 保留在本地。
+
+    ⚠️ F3(2026-12-24 审查): 子进程必须注入**假 R2 凭据/端点**(upload_r2 会按优先级 fallback
+    读 /Users/linhuichen/code/trade/.env 真凭据)。不隔离时, 本用例一开始就跑在「真上传可达」
+    的配置上 —— 一旦 feasibility 未来误放行, 本机跑全量 pytest 会真覆盖生产 simtrade.json。
+    假凭据下即使误走到上传, 也只会打 `R2 upload FAILED`(哨兵断言禁止出现)。
+    """
     base = tmp_path / "repo"
     _write_violating_ledger(base)
     env = dict(os.environ)
-    env.update({"REPO": str(base), "GIT_REPO": str(SCRIPTS.parent), "PY": sys.executable})
+    env.update({
+        "REPO": str(base), "GIT_REPO": str(SCRIPTS.parent), "PY": sys.executable,
+        # R2 隔离: 全部指向不存在的桶/无效端点/假凭据(env 优先于 .env 的 setdefault 加载)
+        "R2_BUCKET": "demo-nowhere", "R2_BACKUP_BUCKET": "demo-nowhere",
+        "R2_BACKUP2_BUCKET": "demo-nowhere",
+        "R2_S3_ENDPOINT": "https://invalid.example",
+        "R2_S3_ACCESS_KEY_ID": "dummy-ak", "R2_S3_SECRET_ACCESS_KEY": "dummy-sk",
+        "R2_BACKUP2_ENDPOINT": "https://invalid.example",
+        "R2_BACKUP2_ACCESS_KEY_ID": "dummy-ak", "R2_BACKUP2_SECRET_ACCESS_KEY": "dummy-sk",
+    })
+    for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_ENDPOINT_URL"):
+        env.pop(k, None)
     r = subprocess.run(["bash", str(PUBLISH)], capture_output=True, text=True,
                        timeout=120, check=False, env=env)
     assert r.returncode == 1, (r.stdout, r.stderr)
     log = (base / "data" / "logs" / "simtrade_export.log").read_text(encoding="utf-8")
     assert "fill feasibility FAILED" in log, log
     assert "trigger consistency" not in log, log    # 没走到一致性闸门
-    assert "R2 upload" not in log and "done" not in log   # 没上传
+    # 哨兵: 上传通道根本没有被调用(不是「上传失败」, 而是压根没走到)
+    assert "R2 upload" not in log and "done" not in log, log
+    assert "upload_r2.py" not in log, log
+
+
+def test_all_data_excludes_simtrade_json_single_owner():
+    """F2: simtrade.json 单一 owner = upload-data-files(导出链); all-data 永久排除。
+
+    否则 data-files 台账 14 天 TTL 过期后, deploy 的 upload-all-data 会重新接管该 key,
+    把「可行性闸门挡下、R2 保留上一份可信 JSON」的语义破坏掉(可能覆盖回旧/被挡内容)。
+    """
+    import upload_r2
+
+    assert upload_r2._is_all_data_excluded(Path("simtrade.json")) is True
+    assert upload_r2._is_all_data_excluded(Path("nextday_plan.json")) is False  # 对照: 普通共享键不误伤
 
 
 def test_bars_datalen_for_ignores_future_calendar(tmp_path):

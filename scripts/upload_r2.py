@@ -4031,10 +4031,15 @@ def _is_data_large_file(f):
 
 
 def _is_all_data_excluded(f):
-    """all-data 排除条件(True=跳过): 独立命令前缀 + signal_kelly_trades + 大 range + overfit_monitor
-    + >=1MB。后两者与 data-large 文件集互斥(修双传, 设计文档 §3.5)。"""
+    """all-data 排除条件(True=跳过): 独立命令前缀 + simtrade.json + signal_kelly_trades
+    + 大 range + overfit_monitor + >=1MB。后两者与 data-large 文件集互斥(修双传, 设计文档 §3.5)。"""
     name = f.name
     if any(name.startswith(p) for p in _DATA_EXCLUDE_PREFIXES):
+        return True
+    # simtrade.json 单一 owner = data-files(22:55 simtrade_export_publish.sh 上传)。2026-12-24
+    # P0-5c F2: data-files 台账有 14 天 TTL,过期后本通道会重新接管 → 把「导出链可行性闸门
+    # 挡下、R2 保留上一份可信 JSON」的语义破坏(用本地旧/被挡文件覆盖)。永久排除, 唯一写者=导出链。
+    if name == "simtrade.json":
         return True
     if name.startswith("signal_kelly_trades"):
         return True
@@ -4265,6 +4270,8 @@ def cmd_upload_all_data(publication_lock_held=False):
       - fund_score* (upload-fund-score -> fund_score/ 前缀)
       - etf_score_list* (upload-etf-score -> data/ 前缀,独立命令已处理)
       - signal_kelly_trades* (>=1MB,upload-data-large 已覆盖,防双副本)
+      - simtrade.json (单一 owner = upload-data-files 导出链,永久排除; 2026-12-24 P0-5c F2:
+        导出链可行性闸门 FAIL 时 R2 须保留上一份可信 JSON, all-data 14 天 TTL 后接管会破坏该语义)
       - signal_kelly_trades_parts/ 子目录(upload-kelly-parts 独立命令; *.json glob 不递归天然不匹配,此处记录防漏)
       - signal_kelly_snapshots/ 子目录(upload-kelly-snapshots 独立命令; *.json glob 不递归天然不匹配,此处记录防漏)
       - 大 range 文件 *-{all,5y,3y}.json (upload-data-large -> data/ 前缀)
