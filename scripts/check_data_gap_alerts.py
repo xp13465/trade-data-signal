@@ -101,6 +101,17 @@ fund_holding_freshness
                       run_alerts 每日一发+恢复, 不进 alert_state 抑制通道(设计 §4.3)。
                       设计全文: docs/ops/mustreach-watchdog-design-20261220.md
                       (纯新增, 不改现有检查器; 四元组: severe/86400/data-gap/首报必达)
+volume_floor/homepage_core/cross_product_dates
+                      业务数据巡逻 P0(checker 20/21/22, 2026-12-24, 依据
+                      docs/ops/data-patrol-inventory-20261224.md §4.1): 补「MAX(date) 型检查
+                      判健康但业务量塌陷/首页字段空/跨产物日期不一致」盲区。20 市场数据每日
+                      量级下限(etf_daily T-1 行/accum_nav、index_daily、daily_metric、
+                      ind_turn、signal_daily、score_daily、fund_daily_nav 行/unit_nav);
+                      21 首页 overview 核心字段非空(date/scores/today.scores/signals_today);
+                      22 跨产物日期一致(overview/signal_daily/score_daily/board_etf_map/
+                      industry_meta/fund_score == T; nextday_plan/kelly 快照 22:30 在飞容忍)。
+                      阈值全来自云上 30 交易日实测; 复用 22:35 挂载 + run_alerts 每日一发+恢复
+                      (key 不带日期防伪恢复); 四元组: severe/86400/data-gap/首报必达。
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
@@ -143,6 +154,7 @@ import json
 import os
 os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))  # #245 批2 W1: 台账 source 溯源
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -2289,6 +2301,373 @@ def check_trade_calendar_horizon(repo: Path, today: datetime) -> list[Finding]:
         "(docs/ops/trade-calendar-fix-20261223.md)。")]
 
 
+# ── checker 20/21/22: 业务数据巡逻 P0(2026-12-24,依据 docs/ops/data-patrol-inventory-20261224.md §4.1) ──
+# 三条纯确定性业务巡逻(只读 DB/JSON, 不写业务数据, 不调 AI), 复用 22:35 trade-check-data-gap
+# 既有挂载(run()/run_alerts), 不新建 unit。阈值全部来自云上权威库 30 交易日实测
+# (2026-12-24 只读核验: data/trade_dates.txt 过滤交易日), 见各常量注释。
+#
+# 去重/恢复语义(§4.0 设计原则; 四元组登记=alert-checker-registry §2.8):
+#   复用 run_alerts 的 data_gap_alert_state.json「每日一发 + 恢复」——**key 不带日期**
+#   (与既有 18 个 checker 一致): 带日期会导致「每天 D* 前移 ⇒ 昨日 key 本轮不活跃 ⇒
+#   持续故障期每天多一条伪『恢复』邮件」。被检查的日期 D*/T 写进标题/正文做追溯。
+
+VOLUME_FLOOR_MED_MULT = 0.90  # 「近20日中位数 × 0.9」比例下限: 30日实测日间波动极小(min/median≈0.99),0.9 留余量防品种池季度收缩误报
+VOLUME_FLOOR_MED_N = 20       # 中位数窗口(近20个完整交易日, 排除当日 T 的盘在飞)
+ETF_DAILY_FLOOR_ABS = 1500    # 云30d: etf_daily 完整日 1569-1671 / med20 1663 → floor=max(1500,0.9×med); D*=T-1(完整 T 日数据 T+1 20:07 才齐)
+INDEX_DAILY_FLOOR_ABS = 150   # 云30d: index_daily distinct 150-158 / med20 157 → floor=max(150,0.9×med); D*=T(21:00 回补后)
+DAILY_METRIC_FLOOR_ABS = 190  # 云30d: daily_metric distinct 正常 199(21:10 turnover 后); 20:59 在飞 158-160
+IND_TURN_EXPECT = 31          # 申万一级 31 行业换手率(精确); 云30d 完整日恒 31
+SIGNAL_DAILY_FLOOR = 3        # 云30d: signal_daily rows 5-104 / med20 9 → ≥3; 1-2 行 warn, 0 行 severe
+SCORE_DAILY_FLOOR = 9         # 云30d: score_daily 恒 11 → ≥9
+FUND_DAILY_FLOOR_ABS = 24000  # 云30d: fund_daily_nav rows 24796-26468 / med20 26037 → floor=max(24000,0.9×med); D*=T-1
+FUND_UNIT_NN_FLOOR_ABS = 23000  # 云30d: unit_nav 非空 23819-25946 / med20 24937 → floor=max(23000,0.9×med)
+HOMEPAGE_MIN_SCORES = 9       # 首页核心情绪卡下限 = len(EMOTION_SCORE_IDS)(check_data_integrity.py:437-441 9 张); 当前 overview 11/today.scores 11
+PATROL_CHECK_HHMM = 22 * 60 + 30   # nextday_plan/signal_kelly_day_snapshot「在飞容忍」起算(22:30 计划生成)
+PATROL_HARD_HHMM = 22 * 60 + 50    # 超过此时点仍为 T-1 → severe(在飞窗口 22:30-22:50 只容忍 1 日滞后, >1 日恒 severe)
+
+
+def _median_counts(counts: dict, trade_days: list[str], upto: str, n: int | None = None):
+    """近 n 个完整交易日(<=upto)该表的按日计数的中位数; 无样本返回 None(由绝对 floor 兜底)。
+
+    n 缺省走 VOLUME_FLOOR_MED_N(在函数体内取, 不作默认参数值——否则 source_module 类
+    测试只 exec 白名单常量+全部函数时会因默认参数求值 NameError, L52 家族源码形状守卫)。"""
+    n = n or VOLUME_FLOOR_MED_N
+    window = [d for d in trade_days if d <= upto][-n:]
+    vals = [int(counts[d]) for d in window if d in counts]
+    if not vals:
+        return None
+    return int(statistics.median(vals))
+
+
+def _patrol_query_counts(db: Path, sql: str, params: tuple = ()) -> dict | None:
+    """只读按日计数 {date: int}; 库缺失/读失败返回 None(环境异常由其他 checker 报, 不重复刷屏)。"""
+    if not db.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+        try:
+            return {str(k): int(v) for k, v in conn.execute(sql, params).fetchall()}
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
+    """checker 20: 市场数据每日量级下限(业务结果型: 应产出 N vs 实际多少)。
+
+    病灶(2026-12-24 实测): etf_daily 当日仅 12 行、index_daily 127 在飞, 所有 MAX(date)
+    型检查都判健康 —— 「date 前进但只写少量行」零告警。本 checker 按表级 SLO 定「最近一个
+    应完整交易日 D*」, 校验行数/关键非空列下限, 防「量级塌陷但日期对」。
+
+    D* 与告警档(依据 inventory §4.1 P0-1 + 云 30d 实测):
+      etf_daily 行数/accum_nav 非空: D*=T-1(完整 T 日数据 T+1 20:07 才齐), severe
+      index_daily distinct: D*=T(21:00 回补后); 当日短→warn(可能在飞), MAX 未推进到 T→severe
+      daily_metric distinct: D*=T(21:10 turnover 后), severe(<190)
+      ind_turn_sw_* : D*=T; 当日有数据但<31→warn(重算不全; 0 行/停更由 checker 15 报, 不重复)
+      signal_daily 行数: D*=T; 0→severe, 1..2→warn(>=3)
+      score_daily 行数: D*=T; <9→severe
+      fund_daily_nav 行数/unit_nav 非空: D*=T-1(17:00 发布), severe
+    非交易日不判; 各库缺失跳过(环境异常由其他 checker 报)。
+    """
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    ti = ds.index(t)
+    if ti < 1:
+        return []  # 日历无前一交易日, 跳过(异常由日历守卫报)
+    t1 = ds[ti - 1]  # 前一交易日 T-1
+    lo = ds[max(0, ti - 1 - 40)]  # 基线窗口回看起点(40 交易日足够覆盖近20中位)
+    sent = repo / "data" / "sentiment.db"
+    etf = repo / "data" / "etf_national_team.db"
+    fund = repo / "data" / "public_fund.db"
+    out: list[Finding] = []
+
+    def floor_of(counts: dict, dstar: str, abs_floor: int) -> int:
+        med = _median_counts(counts, ds, dstar)
+        return max(abs_floor, int(round(VOLUME_FLOOR_MED_MULT * (med or 0))))
+
+    # etf_daily 行数 + accum_nav 非空(D*=T-1)
+    etf_rows = _patrol_query_counts(etf, "select date,count(*) from etf_daily where date>=? group by date", (lo,))
+    etf_nn = _patrol_query_counts(etf, "select date,count(*) from etf_daily where date>=? and accum_nav is not null group by date", (lo,))
+    if etf_rows is not None:
+        fl = floor_of(etf_rows, t1, ETF_DAILY_FLOOR_ABS)
+        n = etf_rows.get(t1, 0)
+        if n < fl:
+            out.append(Finding(
+                "data_gap:volume_floor:etf_daily_rows", "severe",
+                f"etf_daily 完整日 {t1} 仅 {n} 行(<下限 {fl})",
+                f"etf_daily date={t1}(T-1 完整日)行数 {n}, 低于 max({ETF_DAILY_FLOOR_ABS}, "
+                f"0.9×近20日中位)={fl}。云30d 正常 1569-1671 行; 12-24 当日仅 12 行(盘在飞)曾零告警。<br>"
+                f"影响: ETF 日线大面积缺失, 前端 ETF/评分/回测读到残缺池。<br>"
+                f"生产链: 完整 T 日数据 T+1 20:07 才齐, 故 D*=T-1; 建议查 etf 采集/回补日志。"))
+    if etf_nn is not None:
+        fl = floor_of(etf_nn, t1, ETF_DAILY_FLOOR_ABS)
+        n = etf_nn.get(t1, 0)
+        if n < fl:
+            out.append(Finding(
+                "data_gap:volume_floor:etf_daily_accum_nav", "severe",
+                f"etf_daily {t1} accum_nav 非空仅 {n} 行(<下限 {fl})",
+                f"etf_daily date={t1} accum_nav IS NOT NULL 行数 {n}, 低于 {fl}。云30d 完整日 1662-1670。"
+                f"<br>影响: 累计净值缺价成片(净值占位/回填坏)。建议查 accum_nav 回填链(既有 checker 2/3 兜底)。"))
+
+    # index_daily distinct(D*=T; 当日短→warn 在飞, MAX 未推进→severe)
+    idx = _patrol_query_counts(sent, "select date,count(distinct index_id) from index_daily where date>=? group by date", (lo,))
+    if idx is not None:
+        fl = floor_of(idx, t1, INDEX_DAILY_FLOOR_ABS)  # 基线排除当日 T 在飞
+        dmax = max(idx) if idx else ""
+        if dmax < t:
+            out.append(Finding(
+                "data_gap:volume_floor:index_daily", "severe",
+                f"index_daily 未推进到最近交易日 {t}(最新 {dmax or '零行'})",
+                f"index_daily MAX(date)={dmax or '空'}, 落后最近交易日 {t}。<br>"
+                f"影响: 指数日线停更, 宽度/情绪分/回测基准全读旧值。云30d distinct 150-158。"
+                f"<br>建议查 21:00 指数回补槽 + 02:00 兜底槽日志。"))
+        elif idx.get(t, 0) < fl:
+            out.append(Finding(
+                "data_gap:volume_floor:index_daily", "warn",
+                f"index_daily 当日回补未完成: {t} 仅 {idx.get(t, 0)} 个 index(<下限 {fl})",
+                f"index_daily date={t} distinct index_id={idx.get(t, 0)}, 低于 {fl}(云30d 完整日 150-158)。"
+                f"21:00 回补可能未完成(02:00 还有兜底槽)——若次日仍缺将升 severe。"
+                f"<br>建议核 update_all core 指数段 + 21:00 回补日志。"))
+
+    # daily_metric distinct(D*=T, severe)
+    dm = _patrol_query_counts(sent, "select date,count(distinct metric_id) from daily_metric where date>=? group by date", (lo,))
+    dm_bad = False
+    if dm is not None:
+        n = dm.get(t, 0)
+        if n < DAILY_METRIC_FLOOR_ABS:
+            dm_bad = True
+            out.append(Finding(
+                "data_gap:volume_floor:daily_metric", "severe",
+                f"daily_metric 当日 {t} 仅 {n} 个 metric(<下限 {DAILY_METRIC_FLOOR_ABS})",
+                f"daily_metric date={t} distinct metric_id={n}, 低于 {DAILY_METRIC_FLOOR_ABS}"
+                f"(云30d 正常 199, 20:59 在飞 158-160, 21:10 turnover 后应到 199)。<br>"
+                f"影响: 宽度/资金面/换手率等成族指标缺失。建议查 17:50 core 采集 + 21:10 turnover_backfill 日志。"))
+
+    # ind_turn_sw_* 当日覆盖(D*=T; 仅当总量正常但子集不全时报, 0行/停更交 checker 15 不重复)
+    it = _patrol_query_counts(sent, "select date,count(distinct metric_id) from daily_metric where date>=? and metric_id like 'ind_turn_sw_%' group by date", (lo,))
+    if it is not None and not dm_bad:
+        n = it.get(t)
+        if n is not None and 0 < n < IND_TURN_EXPECT:
+            out.append(Finding(
+                "data_gap:volume_floor:ind_turn", "warn",
+                f"31 行业换手率当日仅 {n}/{IND_TURN_EXPECT}(重算不全)",
+                f"daily_metric date={t} ind_turn_sw_* distinct={n}, 预期 31(申万一级)。"
+                f"说明当日总量正常但换手率子集缺行业(部分重算未生效)。0 行/整体停更由 checker 15 "
+                f"(ind_turn_freshness)负责, 此处不重复。建议查 21:10 turnover_backfill 的 ind_turn 段。"))
+
+    # signal_daily 行数(D*=T; 0→severe, 1..2→warn)
+    sig = _patrol_query_counts(sent, "select date,count(*) from signal_daily where date>=? group by date", (lo,))
+    if sig is not None:
+        n = sig.get(t, 0)
+        if n == 0:
+            out.append(Finding(
+                "data_gap:volume_floor:signal_daily", "severe",
+                f"signal_daily 当日 {t} 零行(应≥{SIGNAL_DAILY_FLOOR})",
+                f"signal_daily date={t} 无任何信号行。云30d 工作日 5-104 行(med20 9), 0 行属异常"
+                f"(信号计算挂/全表重算未写)。<br>影响: 凯利覆盖/次日计划/邮件信号链读空。"
+                f"建议查 app/compute/signals.py 当日全表重算日志。"))
+        elif n < SIGNAL_DAILY_FLOOR:
+            out.append(Finding(
+                "data_gap:volume_floor:signal_daily", "warn",
+                f"signal_daily 当日 {t} 仅 {n} 行(<{SIGNAL_DAILY_FLOOR})",
+                f"signal_daily date={t} 行数 {n}, 低于 {SIGNAL_DAILY_FLOOR}(云30d min 5)。"
+                f"可能是部分信号未算出; 0 行会升 severe。建议核当日信号计算完整性。"))
+
+    # score_daily 行数(D*=T, severe)
+    sc = _patrol_query_counts(sent, "select date,count(*) from score_daily where date>=? group by date", (lo,))
+    if sc is not None:
+        n = sc.get(t, 0)
+        if n < SCORE_DAILY_FLOOR:
+            out.append(Finding(
+                "data_gap:volume_floor:score_daily", "severe",
+                f"score_daily 当日 {t} 仅 {n} 行(<{SCORE_DAILY_FLOOR})",
+                f"score_daily date={t} 行数 {n}, 低于 {SCORE_DAILY_FLOOR}(云30d 恒 11)。<br>"
+                f"影响: 首页情绪分/跟踪分当前值缺卡。建议查 22:00 前评分链日志。"))
+
+    # fund_daily_nav 行数 + unit_nav 非空(D*=T-1, severe)
+    fdn = _patrol_query_counts(fund, "select date,count(*) from fund_daily_nav where date>=? group by date", (lo,))
+    if fdn is not None:
+        fl = floor_of(fdn, t1, FUND_DAILY_FLOOR_ABS)
+        n = fdn.get(t1, 0)
+        if n < fl:
+            out.append(Finding(
+                "data_gap:volume_floor:fund_daily_nav_rows", "severe",
+                f"fund_daily_nav {t1} 仅 {n} 行(<下限 {fl})",
+                f"fund_daily_nav date={t1}(T-1) 行数 {n}, 低于 max({FUND_DAILY_FLOOR_ABS}, 0.9×med)={fl}。"
+                f"云30d 正常 24796-26468。T-1 17:00 前应入库。<br>影响: 场外基金净值/筛选器读到残缺池。"
+                f"建议查 trade-public-fund-daily 日更日志。"))
+    fdnu = _patrol_query_counts(fund, "select date,count(*) from fund_daily_nav where date>=? and unit_nav is not null group by date", (lo,))
+    if fdnu is not None:
+        fl = floor_of(fdnu, t1, FUND_UNIT_NN_FLOOR_ABS)
+        n = fdnu.get(t1, 0)
+        if n < fl:
+            out.append(Finding(
+                "data_gap:volume_floor:fund_daily_nav_unit_nav", "severe",
+                f"fund_daily_nav {t1} unit_nav 非空仅 {n} 行(<下限 {fl})",
+                f"fund_daily_nav date={t1} unit_nav IS NOT NULL={n}, 低于 max({FUND_UNIT_NN_FLOOR_ABS},0.9×med)={fl}。"
+                f"云30d 正常 23819-25946。<br>影响: 单位净值成片空。建议查公募净值发布一致性(既有 checker 11/12/13 兜底)。"))
+    return out
+
+
+def check_homepage_core(repo: Path, today: datetime) -> list[Finding]:
+    """checker 21: 首页 overview.json 核心字段非空(防「首页空但 deploy 可过」零值盲区 Z1-Z4)。
+
+    判据(交易日 22:35, T=当日): date == T; len(scores) >= HOMEPAGE_MIN_SCORES(9);
+    today.scores 同为 dict 且 >= 9; signals_today 必须是 list(允许 [] —— 买信号 0 条合法,
+    云30d 有 3 天 buy=0)。任一不满足 → severe。当前云正常值: 11 score / 11 today.scores /
+    signals_today 595 条。overview 缺失/不可解析也 severe。
+    """
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    p = repo / "static-site" / "data" / "overview.json"
+    issues: list[str] = []
+    if not p.exists():
+        issues.append("overview.json 文件缺失")
+    else:
+        doc = _load_json(p, None)
+        if not isinstance(doc, dict):
+            issues.append("overview.json 不可解析或非 dict")
+        else:
+            d0 = str(doc.get("date") or "")[:8]
+            if d0 != t:
+                issues.append(f"date={d0 or '空'} != 最近交易日 {t}")
+            sc = doc.get("scores")
+            if not isinstance(sc, dict) or len(sc) < HOMEPAGE_MIN_SCORES:
+                issues.append(f"scores={len(sc) if isinstance(sc, dict) else type(sc).__name__}"
+                              f" < {HOMEPAGE_MIN_SCORES}")
+            today_d = doc.get("today") if isinstance(doc.get("today"), dict) else {}
+            tsc = today_d.get("scores")
+            if not isinstance(tsc, dict) or len(tsc) < HOMEPAGE_MIN_SCORES:
+                issues.append(f"today.scores={len(tsc) if isinstance(tsc, dict) else type(tsc).__name__}"
+                              f" < {HOMEPAGE_MIN_SCORES}")
+            if not isinstance(doc.get("signals_today"), list):
+                issues.append("signals_today 不是 list(读不到/结构坏)")
+    if not issues:
+        return []
+    return [Finding(
+        "data_gap:homepage_core", "severe",
+        f"首页 overview.json 核心字段异常 {len(issues)} 项",
+        "交易日 " + t + " 22:35 首页核心字段:" + "; ".join(issues) + "。<br>"
+        "影响: 首页情绪卡/评分卡/信号区读到空或旧值(用户可见)。schema 用 EMOTION_SCORE_IDS "
+        "(9 张)动态下限, 不写死 11; signals_today=[] 属合法(买信号 0 条)。"
+        "<br>建议查 22:00 前 overview 导出链(build_overview / export)。")]
+
+
+def check_cross_product_dates(repo: Path, today: datetime) -> list[Finding]:
+    """checker 22: 跨产物日期一致(§22 用户视角多展示位必须一致)。
+
+    交易日 22:35, 以下应全部等于最近交易日 T: overview.date / max(signal_daily.date) /
+    max(score_daily.date) / board_etf_map._meta.date(缺失回退 mtime) /
+    industry-all-meta.json heatmap[].last_date 最大值 / fund_score.json.date。
+    nextday_plan.date(22:30 后)与 signal_kelly_day_snapshot.days 含 T(22:30 后)按「在飞
+    容忍」判: 22:30-22:50 窗口只容忍 1 交易日滞后, >1 交易日恒 severe; >=22:50 要求 ==T。
+    任一不一致 → severe(产品级 key, 每日一发 + 恢复)。
+    """
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    sdir = repo / "static-site" / "data"
+    out: list[Finding] = []
+
+    def mismatch(product: str, actual: str, hint: str) -> None:
+        out.append(Finding(
+            f"data_gap:cross_date:{product}", "severe",
+            f"跨产物日期不一致: {product} 最新={actual or '空'} != 最近交易日 {t}",
+            f"{product} 最新日期 {actual or '空'}, 应等于最近交易日 {t}。{hint}"))
+
+    # overview.date
+    ov = _load_json(sdir / "overview.json", {})
+    ovd = str(((ov or {}).get("date")) or "")[:8] if isinstance(ov, dict) else ""
+    if ovd != t:
+        mismatch("overview", ovd, "首页 overview 导出链可能停更。")
+
+    # signal_daily / score_daily MAX(date)
+    sent = repo / "data" / "sentiment.db"
+    sig_max = score_max = ""
+    if sent.exists():
+        try:
+            conn = sqlite3.connect(f"file:{sent}?mode=ro", uri=True, timeout=30.0)
+            try:
+                r = _q1(conn, "SELECT MAX(date) FROM signal_daily")
+                sig_max = str(r[0] or "") if r else ""
+                r = _q1(conn, "SELECT MAX(date) FROM score_daily")
+                score_max = str(r[0] or "") if r else ""
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            sig_max = score_max = ""
+    if sig_max != t:
+        mismatch("signal_daily", sig_max, "signal_daily 停更(信号计算/全表重算未写)。")
+    if score_max != t:
+        mismatch("score_daily", score_max, "score_daily 停更(评分链未写)。")
+
+    # board_etf_map._meta.date(缺失回退 mtime)
+    bm = _load_json(sdir / "board_etf_map.json", {})
+    bmd = str((((bm or {}).get("_meta")) or {}).get("date") or "")[:8] if isinstance(bm, dict) else ""
+    if not bmd:
+        try:
+            bmd = datetime.fromtimestamp((sdir / "board_etf_map.json").stat().st_mtime).strftime("%Y%m%d")
+        except OSError:
+            bmd = ""
+    if bmd != t:
+        mismatch("board_etf_map", bmd, "板块-ETF 映射产物未更新(17:50/20:25 两批生成)。")
+
+    # industry-all-meta.json heatmap[].last_date 最大值
+    im = _load_json(sdir / "industry-all-meta.json", {})
+    hm = (im or {}).get("heatmap") if isinstance(im, dict) else None
+    lads = [str(h.get("last_date")) for h in (hm or []) if isinstance(h, dict) and h.get("last_date")]
+    ind_max = max(lads) if lads else ""
+    if ind_max != t:
+        mismatch("industry_meta", ind_max, "31 行业/91 概念热力图产物停更。")
+
+    # fund_score.date
+    fs = _load_json(sdir / "fund_score.json", {})
+    fsd = str(((fs or {}).get("date")) or "")[:8] if isinstance(fs, dict) else ""
+    if fsd != t:
+        mismatch("fund_score", fsd, "场外基金评分产物未更新。")
+
+    # nextday_plan.date(22:30 后, 在飞容忍到 22:50)
+    now_min = today.hour * 60 + today.minute
+    if now_min >= PATROL_CHECK_HHMM:
+        doc = _load_json(sdir / "nextday_plan.json", None)
+        nd = str(((doc or {}).get("date")) or "")[:8] if isinstance(doc, dict) else ""
+        gap = _trading_days_gap(repo, nd, t) if nd else 10 ** 6
+        hard = now_min >= PATROL_HARD_HHMM
+        if hard:
+            if gap != 0:
+                mismatch("nextday_plan", nd,
+                         f"已过 22:50 仍非当日({gap} 交易日滞后), 次日计划未生成。")
+        elif gap >= 2:  # 在飞窗口 22:30-22:50: 只容忍 1 日滞后
+            mismatch("nextday_plan", nd, f"已停更 {gap} 交易日(>1 日), 次日计划链坏。")
+
+    # signal_kelly_day_snapshot.days 含 T(22:30 后, 在飞容忍到 22:50)
+    if now_min >= PATROL_CHECK_HHMM:
+        doc = _load_json(sdir / "signal_kelly_day_snapshot.json", None)
+        days = (doc or {}).get("days") if isinstance(doc, dict) else None
+        if isinstance(days, dict):
+            keys = sorted(str(k) for k in days.keys())
+        elif isinstance(days, list):
+            keys = sorted(str(x) for x in days)
+        else:
+            keys = []
+        latest = keys[-1] if keys else ""
+        gap = _trading_days_gap(repo, latest, t) if latest else 10 ** 6
+        hard = now_min >= PATROL_HARD_HHMM
+        if hard:
+            if gap != 0:
+                mismatch("kelly_snapshot", latest,
+                         f"已过 22:50 快照仍不含当日({gap} 交易日滞后), 日快照未更新。")
+        elif gap >= 2:
+            mismatch("kelly_snapshot", latest, f"已停更 {gap} 交易日(>1 日), 快照生成链坏。")
+    return out
+
+
 # ── 出口: dedup + ack + notify(复用 notify.py 既有通道) ──
 
 def _load_json(p: Path, default):
@@ -2448,8 +2827,8 @@ def run_alerts(repo: Path, findings: list[Finding], dry_run: bool,
     _save_state_atomic(state_p, state)
 
 
-def run(repo: Path, dry_run: bool) -> int:
-    today = datetime.now()
+def run(repo: Path, dry_run: bool, now: datetime | None = None) -> int:
+    today = now or datetime.now()
     state_p = repo / "data" / "alerts" / "data_gap_alert_state.json"
     prev_state: dict = _load_json(state_p, {})
     findings: list[Finding] = []
@@ -2480,6 +2859,10 @@ def run(repo: Path, dry_run: bool) -> int:
     findings += check_mustreach_files(repo, today)
     findings += check_mustreach_db(repo, today)
     findings += check_trade_calendar_horizon(repo, today)
+    # checker 20/21/22: 业务数据巡逻 P0(2026-12-24, inventory §4.1)
+    findings += check_volume_floors(repo, today)
+    findings += check_homepage_core(repo, today)
+    findings += check_cross_product_dates(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "
@@ -3263,6 +3646,182 @@ def self_test() -> int:
             if not (fQ4 and fQ4[0].level == "warn"):
                 fails.append(f"case Q4 表缺失应 warn(不误报 severe), 实得 {[(f.level, f.title) for f in fQ4]}")
 
+    # ── case V/W/X(checker 20/21/22, 2026-12-24 业务数据巡逻 P0): three-way 自测 ──
+    # 阈值锚点全部来自云上 30 交易日实测(2026-12-24 只读核验); 用固定 datetime, 不依赖真实钟
+    # (L51: 禁时敏)。fixture 全在临时库/临时 JSON, 不碰生产。
+    _tdays = ["20261208", "20261209", "20261210", "20261211", "20261214", "20261215",
+              "20261216", "20261217", "20261218", "20261221", "20261222", "20261223", "20261224"]
+    _T, _T1 = "20261224", "20261223"
+    _now = datetime(2026, 12, 24, 22, 35)
+
+    def _patrol_build(base_p: Path, trade_days, *, idx, dm_total, dm_itturn, sig, sc,
+                      etf_rows, etf_nn, fund_rows, fund_nn, jf):
+        d = base_p / "data"
+        s = base_p / "static-site" / "data"
+        d.mkdir(parents=True, exist_ok=True)
+        s.mkdir(parents=True, exist_ok=True)
+        (d / "trade_dates.txt").write_text("\n".join(trade_days) + "\n", encoding="utf-8")
+        c = sqlite3.connect(d / "sentiment.db")
+        c.execute("CREATE TABLE index_daily(date TEXT, index_id TEXT, close REAL)")
+        c.execute("CREATE TABLE daily_metric(date TEXT, metric_id TEXT, value REAL, source TEXT, updated_at TEXT)")
+        c.execute("CREATE TABLE signal_daily(date TEXT, index_id TEXT, signal TEXT)")
+        c.execute("CREATE TABLE score_daily(date TEXT, score_id TEXT, value REAL)")
+        for dt, n in idx.items():
+            c.executemany("INSERT INTO index_daily VALUES(?,?,?)", [(dt, f"i{i}", 1.0) for i in range(n)])
+        for dt, n in dm_total.items():
+            nit = dm_itturn.get(dt, 0)
+            rows = [(dt, f"ind_turn_sw_{i}", 1.0, "t", "t") for i in range(nit)]
+            rows += [(dt, f"m_{i}", 1.0, "t", "t") for i in range(max(0, n - nit))]
+            c.executemany("INSERT INTO daily_metric VALUES(?,?,?,?,?)", rows)
+        for dt, n in sig.items():
+            c.executemany("INSERT INTO signal_daily VALUES(?,?,?)", [(dt, f"c{i}", "buy_special") for i in range(n)])
+        for dt, n in sc.items():
+            c.executemany("INSERT INTO score_daily VALUES(?,?,?)", [(dt, f"s{i}", 1.0) for i in range(n)])
+        c.commit(); c.close()
+        ec = sqlite3.connect(d / "etf_national_team.db")
+        ec.execute("CREATE TABLE etf_daily(date TEXT, etf_code TEXT, etf_name TEXT, accum_nav REAL)")
+        for dt, n in etf_rows.items():
+            nn = etf_nn.get(dt, 0)
+            ec.executemany("INSERT INTO etf_daily VALUES(?,?,?,?)",
+                           [(dt, f"c{i}", "n", (1.0 if i < nn else None)) for i in range(n)])
+        ec.commit(); ec.close()
+        fc = sqlite3.connect(d / "public_fund.db")
+        fc.execute("CREATE TABLE fund_daily_nav(date TEXT, fund_code TEXT, fund_name TEXT, unit_nav REAL, "
+                   "acc_nav REAL, prev_unit_nav REAL, nav_change_pct REAL)")
+        for dt, n in fund_rows.items():
+            nn = fund_nn.get(dt, 0)
+            fc.executemany("INSERT INTO fund_daily_nav VALUES(?,?,?,?,?,?,?)",
+                           [(dt, f"f{i}", "x", (1.0 if i < nn else None), None, None, None) for i in range(n)])
+        fc.commit(); fc.close()
+        for name, obj in jf.items():
+            (s / name).write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
+
+    def _patrol_defaults():
+        return dict(
+            idx={d: 157 for d in _tdays}, dm_total={d: 199 for d in _tdays},
+            dm_itturn={d: 31 for d in _tdays}, sig={d: 13 for d in _tdays},
+            sc={d: 11 for d in _tdays}, etf_rows={d: 1665 for d in _tdays},
+            etf_nn={d: 1660 for d in _tdays}, fund_rows={d: 26000 for d in _tdays[:-1]},
+            fund_nn={d: 24500 for d in _tdays[:-1]},
+            jf={"overview.json": {"date": _T, "scores": {f"s{i}": 1 for i in range(11)},
+                                  "today": {"scores": {f"s{i}": 1 for i in range(11)}}, "signals_today": []},
+                "board_etf_map.json": {"_meta": {"date": _T}},
+                "industry-all-meta.json": {"heatmap": [{"last_date": _T}]},
+                "fund_score.json": {"date": _T},
+                "nextday_plan.json": {"date": _T1},          # 22:35 在飞(gap1)应容忍
+                "signal_kelly_day_snapshot.json": {"days": {_T1: {}}}})
+
+    def _patrol_run(base_p, *, now=_now, which="all"):
+        fs: list[Finding] = []
+        if which in ("all", "vol"):
+            fs += check_volume_floors(base_p, now)
+        if which in ("all", "home"):
+            fs += check_homepage_core(base_p, now)
+        if which in ("all", "cross"):
+            fs += check_cross_product_dates(base_p, now)
+        return fs
+
+    def _levels(fs):
+        m: dict[str, set] = {}
+        for f in fs:
+            m.setdefault(f.key, set()).add(f.level)
+        return m
+
+    # case V1(正常): 三 checker 全零命中
+    with tempfile.TemporaryDirectory(prefix="patrol_ok_") as td:
+        b = Path(td); _patrol_build(b, _tdays, **_patrol_defaults())
+        fV = _patrol_run(b)
+        bad = [f for f in fV if SEV_ORDER.get(f.level, 0) >= 1]
+        if bad:
+            fails.append(f"case V1(巡逻正常态)不应命中 warn/severe: {[(f.key, f.level) for f in bad]}")
+
+    # case V2(量级塌陷): 多表 severe + index 不误报
+    with tempfile.TemporaryDirectory(prefix="patrol_collapse_") as td:
+        b = Path(td)
+        kw = _patrol_defaults()
+        kw["etf_rows"][_T1] = 12; kw["etf_nn"][_T1] = 0
+        kw["fund_rows"][_T1] = 1000; kw["fund_nn"][_T1] = 100
+        kw["sig"][_T] = 0; kw["sc"][_T] = 5; kw["dm_total"][_T] = 100
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="vol"))
+        expectV2 = ["data_gap:volume_floor:etf_daily_rows", "data_gap:volume_floor:etf_daily_accum_nav",
+                    "data_gap:volume_floor:signal_daily", "data_gap:volume_floor:score_daily",
+                    "data_gap:volume_floor:daily_metric", "data_gap:volume_floor:fund_daily_nav_rows",
+                    "data_gap:volume_floor:fund_daily_nav_unit_nav"]
+        for k in expectV2:
+            if "severe" not in lv.get(k, set()):
+                fails.append(f"case V2(量级塌陷)期望 {k}=severe, 实得 {sorted(lv.get(k, set()))}")
+
+    # case V2b(index 当日短→warn, 非 severe)
+    with tempfile.TemporaryDirectory(prefix="patrol_idx_warn_") as td:
+        b = Path(td); kw = _patrol_defaults(); kw["idx"][_T] = 127
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="vol"))
+        if lv.get("data_gap:volume_floor:index_daily") != {"warn"}:
+            fails.append(f"case V2b index 当日短应仅 warn, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
+        if any("severe" in s for k, s in lv.items() if k == "data_gap:volume_floor:index_daily"):
+            fails.append("case V2b index 当日短不应 severe")
+
+    # case V2c(index MAX 未推进→severe)
+    with tempfile.TemporaryDirectory(prefix="patrol_idx_stale_") as td:
+        b = Path(td); kw = _patrol_defaults(); kw["idx"] = {d: 157 for d in _tdays[:-1]}
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="vol"))
+        if "severe" not in lv.get("data_gap:volume_floor:index_daily", set()):
+            fails.append(f"case V2c index 未推进应 severe, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
+
+    # case V2h(ind_turn 当日 30/31→warn, 总量正常时不重复 severe)
+    with tempfile.TemporaryDirectory(prefix="patrol_itturn_") as td:
+        b = Path(td); kw = _patrol_defaults(); kw["dm_itturn"][_T] = 30
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="vol"))
+        if lv.get("data_gap:volume_floor:ind_turn") != {"warn"}:
+            fails.append(f"case V2h ind_turn 30/31 应 warn, 实得 {lv.get('data_gap:volume_floor:ind_turn')}")
+
+    # case W(homepage 核心字段空→severe)
+    with tempfile.TemporaryDirectory(prefix="patrol_home_") as td:
+        b = Path(td); kw = _patrol_defaults()
+        kw["jf"]["overview.json"] = {"date": _T1, "scores": {}, "today": {"scores": {}}, "signals_today": "x"}
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="home"))
+        if "severe" not in lv.get("data_gap:homepage_core", set()):
+            fails.append(f"case W 首页空应 severe, 实得 {lv.get('data_gap:homepage_core')}")
+
+    # case X1(signal_daily 日期落后→cross severe)
+    with tempfile.TemporaryDirectory(prefix="patrol_x1_") as td:
+        b = Path(td); kw = _patrol_defaults(); kw["sig"] = {d: 13 for d in _tdays[:-1]}
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="cross"))
+        if "severe" not in lv.get("data_gap:cross_date:signal_daily", set()):
+            fails.append(f"case X1 signal_daily 落后应 cross severe, 实得 {lv.get('data_gap:cross_date:signal_daily')}")
+
+    # case X2(nextday_plan 停更>1日→cross severe; 在飞窗口)
+    with tempfile.TemporaryDirectory(prefix="patrol_x2_") as td:
+        b = Path(td); kw = _patrol_defaults(); kw["jf"]["nextday_plan.json"] = {"date": "20261218"}
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="cross"))
+        if "severe" not in lv.get("data_gap:cross_date:nextday_plan", set()):
+            fails.append(f"case X2 nextday_plan 停更应 cross severe, 实得 {lv.get('data_gap:cross_date:nextday_plan')}")
+
+    # case X3(kelly 快照停更>1日→cross severe)
+    with tempfile.TemporaryDirectory(prefix="patrol_x3_") as td:
+        b = Path(td); kw = _patrol_defaults()
+        kw["jf"]["signal_kelly_day_snapshot.json"] = {"days": {"20261218": {}}}
+        _patrol_build(b, _tdays, **kw)
+        lv = _levels(_patrol_run(b, which="cross"))
+        if "severe" not in lv.get("data_gap:cross_date:kelly_snapshot", set()):
+            fails.append(f"case X3 kelly 快照停更应 cross severe, 实得 {lv.get('data_gap:cross_date:kelly_snapshot')}")
+
+    # case X4(硬窗 23:00: nextday_plan 仍 T-1→severe; 22:35 同数据不报, 证明时点门控生效)
+    with tempfile.TemporaryDirectory(prefix="patrol_x4_") as td:
+        b = Path(td); _patrol_build(b, _tdays, **_patrol_defaults())
+        lv_soft = _levels(_patrol_run(b, now=datetime(2026, 12, 24, 22, 35), which="cross"))
+        if "data_gap:cross_date:nextday_plan" in lv_soft:
+            fails.append("case X4 22:35 在飞窗口 nextday_plan=T-1 不应报")
+        lv_hard = _levels(_patrol_run(b, now=datetime(2026, 12, 24, 23, 0), which="cross"))
+        if "severe" not in lv_hard.get("data_gap:cross_date:nextday_plan", set()):
+            fails.append(f"case X4 23:00 硬窗 nextday_plan=T-1 应 severe, 实得 {lv_hard.get('data_gap:cross_date:nextday_plan')}")
+
     if fails:
         for x in fails:
             print(f"[self-test] FAIL: {x}")
@@ -3283,7 +3842,10 @@ def self_test() -> int:
           " / E4 日历缺失跳过 / E5 mx 不在日历跳过 / E6 库缺失跳过"
           " / E7 最新日全NULL+前一日有值(lag=1)零命中 / E8 取已发布净值日(lag=2)→severe"
           " / Q1 应到Q3实际Q2→季报severe / Q2 已到季末零命中 / Q3 披露窗口未过零命中"
-          " / Q4 表缺失→warn / Q5 滞后<=15交易日仅info)")
+          " / Q4 表缺失→warn / Q5 滞后<=15交易日仅info"
+          " / V1 巡逻正常态零命中 / V2 量级塌陷多表severe / V2b index当日短warn / V2c index未推进severe"
+          " / V2h ind_turn 30/31 warn / W 首页核心空severe / X1 signal日期落后severe"
+          " / X2 nextday_plan停更severe / X3 kelly快照停更severe / X4 22:35在飞不报 vs 23:00硬窗severe)")
     return 0
 
 
@@ -3295,6 +3857,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="two-way 自测")
     ap.add_argument("--deploy-mode", action="store_true",
                     help="deploy 闸门: 只查占位残留混合行, 命中 exit 1 阻断上线")
+    ap.add_argument("--now", default="", help="冻结运行时刻 YYYY-MM-DDTHH:MM(测试/补跑注入, 禁时敏 L51)")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
@@ -3302,7 +3865,10 @@ def main() -> int:
         REPO = Path(a.repo)
     if a.deploy_mode:
         return run_deploy_gate(REPO)
-    return run(REPO, dry_run=a.dry_run)
+    now = None
+    if a.now:
+        now = datetime.strptime(a.now, "%Y-%m-%dT%H:%M")
+    return run(REPO, dry_run=a.dry_run, now=now)
 
 
 if __name__ == "__main__":
