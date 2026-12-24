@@ -172,8 +172,23 @@ def test_business_line_signal_empty_uses_reason(tmp_path):
     _plant(tmp_path, "nextday_plan.json", PLAN_EMPTY)
     plan = cfu_mod._read_plan(tmp_path)
     line = cfu_mod._business_impact_line("trade-sim-trade@signal.service", plan, "tomorrow")
-    assert "明日计划为空(not_in_universe)" in line and "零成交属预期" in line
+    # 人话优先 empty_detail(带计数), 不再裸英文 reason
+    assert "明日计划为空(" in line and "零成交属预期" in line
+    assert "not_in_universe" not in line and "未入样 5" in line
     assert "159363" not in line
+
+
+def test_empty_reason_text_cn_mapping():
+    from datetime import datetime  # noqa: F401
+    # 无 detail → CN 枚举
+    p = {"empty": True, "reason": "not_in_universe", "detail": ""}
+    assert "未进入买入计划" in cfu_mod._empty_reason_text(p)
+    # detail 优先
+    p2 = {"empty": True, "reason": "not_in_universe", "detail": "未入样 5"}
+    assert cfu_mod._empty_reason_text(p2) == "未入样 5"
+    # 未知 reason → 原样
+    p3 = {"empty": True, "reason": "weird_x", "detail": ""}
+    assert cfu_mod._empty_reason_text(p3) == "weird_x"
 
 
 def test_business_line_signal_expired(tmp_path):
@@ -211,6 +226,63 @@ def test_trading_chain_notification_empty_no_history(tmp_path):
         tmp_path, ["trade-sim-trade@signal.service"], datetime(2026, 12, 22, 22, 45))
     assert "计划为空" in clause and "零成交属预期" in clause
     assert all("159363" not in x for x in lines) and "159363" not in clause
+
+
+# ── F4 崩溃安全(映射失败绝不丢告警) ──
+def test_read_plan_malformed_element_no_crash(tmp_path):
+    """F4: plan[0] 非 dict 时不得 AttributeError; 仍取到可用 code。"""
+    _plant(tmp_path, "nextday_plan.json", json.dumps({
+        "date": "20261222", "next_trading_day": "20261223",
+        "plan": ["not-a-dict", {"etf_code": "159059", "buy_date": "20261223"}]}))
+    p = cfu_mod._read_plan(tmp_path)  # 不崩即通过
+    assert p["codes"] == ["159059"]
+
+
+def test_read_plan_bad_json_falls_back_to_steps(tmp_path):
+    """F4: 计划文件是坏 JSON → 回退 steps。"""
+    _plant(tmp_path, "nextday_plan.json", "{ this is not json")
+    _plant(tmp_path, "auto_trade_steps.json", json.dumps({
+        "steps": [{"date": "20261223", "action": "buy", "etf_code": "159059"}]},
+        ensure_ascii=False))
+    p = cfu_mod._read_plan(tmp_path)
+    assert p and p["codes"] == ["159059"] and p["source"] == "steps"
+
+
+def test_read_plan_nonbool_empty(tmp_path):
+    """F4: empty 非布尔值(字符串/数值)不崩, 真值按空计划处理。"""
+    _plant(tmp_path, "nextday_plan.json", json.dumps(
+        {"date": "20261222", "next_trading_day": "20261223", "empty": "true"}))
+    p = cfu_mod._read_plan(tmp_path)
+    assert p and p["empty"] is True and p["codes"] == []
+    _plant(tmp_path, "nextday_plan.json", json.dumps(
+        {"date": "20261222", "next_trading_day": "20261223", "empty": 1}))
+    p2 = cfu_mod._read_plan(tmp_path)
+    assert p2 and p2["empty"] is True
+
+
+def test_trading_chain_notification_mapping_failure_fallback(tmp_path, monkeypatch):
+    """F4 核心: 业务映射任何异常 → 保守兜底([交易链]+unit 名), 不向上抛(绝不丢告警)。"""
+    def _boom(_repo):
+        raise RuntimeError("simulated mapping crash")
+    monkeypatch.setattr(cfu_mod, "_read_plan", _boom)
+    clause, lines = cfu_mod._trading_chain_notification(
+        tmp_path, ["trade-sim-trade@signal.service"], datetime(2026, 12, 22, 22, 45))
+    assert "交易链故障" in clause and "业务映射失败" in clause
+    assert "trade-sim-trade@signal.service" in clause
+    assert len(lines) == 1 and "trade-sim-trade@signal.service" in lines[0]
+
+
+def test_evidence_malformed_plan_e2e_still_alerts(tmp_path):
+    """F4 e2e: 畸形 plan 元素不得令进程崩溃(崩溃=rc1 且无 SUBJECT → 告警被吞)。"""
+    _plant(tmp_path, "nextday_plan.json", json.dumps({
+        "date": "20261222", "next_trading_day": "20261223",
+        "plan": ["bad", [1, 2], {"etf_code": "159059", "buy_date": "20261223"}]}))
+    r = _run_cfu(tmp_path, failed_text=(
+        "trade-sim-trade@signal.service loaded failed failed sim signal\n"),
+        now="2026-12-22T22:45:00")
+    assert "Traceback" not in r.stderr, r.stderr
+    assert "SUBJECT:" in r.stderr, "畸形 plan 仍须产出告警主题(不得崩溃吞掉)"
+    assert "[交易链]" in (r.stdout + r.stderr)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -277,6 +349,7 @@ def test_f1_real_empty_plan_no_history_codes(tmp_path):
     assert "计划为空" in combined and "零成交属预期" in combined
     assert "159363" not in combined, "空计划绝不回退 steps 报历史 etf_code"
     assert "1 只" not in combined
+    assert "not_in_universe" not in combined, "裸英文 reason 应换中文/明细"
 
 
 # ══════════════════════════════════════════════════════════════════
