@@ -5291,16 +5291,18 @@ except Exception as e:
 
 # 仿真链「连续空计划」可解释提醒（P1-1, 2026-12-24 #423）：
 # 补「计划→定格→成交」对账之外的第三类：天天有买入信号、计划却天天为空（用户只能自己发现）。
-# 判据 = 最近 3 个交易日「nextday_plan.empty=true 且 signal_daily 当日买入类信号>0」全部成立，
-# 正文带当日 empty_reason/empty_detail（未入样 X / 降亏剔除 Y）。**notice 级（非 critical）**：
+# 判据 = 回溯 30 个交易日，取末尾「计划空（当日读 nextday_plan；历史日读 auto_trade_steps 的
+# 非回填 seq1 买入行，不用快照空列表）且 signal_daily 当日买入类信号>0」连续链，链长≥3 触发，
+# 正文按真实链长 + 当日 empty_reason/empty_detail（未入样 X / 降亏剔除 Y）。**notice 级（非 critical）**：
 # 主题 [提示]，feishu alert 群 + 邮件双通道，dedup `sim_plan_empty_streak|{T}` 21600s。
 # 脚本自门控：只在计划生成时点 22:30 后且计划 date==今天 时判（不会次日早晨重复提醒）。
 # 退出码 0=无提醒/未到点 / 1=命中已提醒 / 2=无法判定（只打印不告警）。
+# 超时梯度（F2,L55）：内层脚本 notify 子进程上限 60s → 本层 120s，外层必须 > 内层留梯度。
 try:
     _r_plan_streak = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "check_sim_plan_streak.py"),
          "--repo", str(REPO), "--notify"],
-        capture_output=True, text=True, timeout=60, check=False,
+        capture_output=True, text=True, timeout=120, check=False,
     )
     _ps_out = _r_plan_streak.stdout.strip()
     if _r_plan_streak.returncode == 0:

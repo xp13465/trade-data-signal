@@ -6,29 +6,40 @@
   `nextday_plan_generator` 已能给空计划标 `empty_reason` / `empty_detail`(未入样 X / 降亏剔除 Y),
   但只进 lab/admin(#410), **没有任何告警**看「连续多日有买信号、计划却天天为空」。
   12-22 用户在 16:20 才问「怎么没买」——这条链本可以在 12-21 晚就自己说出来。
-  空计划原因的原始分叉信息见 `scripts/nextday_plan_generator.py:938-963`(build_empty_detail)。
 
 【判定口径(逐日 AND, 连续计数)】
   · 信号日 T = nextday_plan.json 的 `date` 字段(= 计划生成日 / signal_daily 的日期);
     计划里的 buy_date = T 的下一交易日。
   · 某日 T 记「空计划且当天有买信号」⇔ 下面两条**同时**成立:
-      ① 计划为空: T 是当日计划 → 读 `nextday_plan.json.empty`(权威, 含 empty_reason/detail);
-         T 是历史日 → 读 `signal_kelly_day_snapshot.json` 的 `days[T]`, 空列表 ⇔ 空计划
-         (该快照由同一生成器同一时刻固化「当日入样买信号排序结果」, 空列表 = 没有可执行买计划;
-          判定逻辑见 `nextday_plan_generator.py:843-871`)。
+      ① 计划为空:
+         - T 是当日计划(`date==T`)→ 读 `nextday_plan.json.empty`(权威, 含 empty_reason/detail);
+         - T 是历史日 → 读 `auto_trade_steps.json`: 该计划执行日(buy_date = T 的下一交易日)上
+           有没有 `seq==1 且 action==buy 且 backfilled!=true` 的买入行; 没有行 = 空计划。
+           **这是 #420 P0-1 认定的计划事实源**(行为级账本, 每日生成时写入并长期保留);
+           只用回填行(backfilled=true)的执行日仍算空(回填是历史持仓补链, 不是当日新计划)。
+         ⚠️ 不用 `signal_kelly_day_snapshot.json` 判空(2026-12-24 审查 F1 实证的反例):
+            快照剔除晚到信号(`nextday_plan_generator.py:859 _bt_late`)、且停牌/伪跳空双校验
+            在快照之后(`:894/:904`)可能清掉计划 ⇒ 快照 days[T]==[] 与「计划为空」不等价
+            (最近 30 交易日实测 2/30 天相反, 例 20261222 快照空但计划有 159059)。
       ② 买入类信号 > 0: `sentiment.db` 的 `signal_daily` 当日 `signal ∈ {buy, buy_aux,
          buy_special, buy_backup}` 计数 > 0(与 signal_kelly_backtest.BUY_SIGNALS 同集口径)。
-  · 从 T 往前数最近 `STREAK_WINDOW_DAYS`(10)个交易日, 取末尾「连续满足 ①②」的链:
-    链长 >= 3 才发一条 notice(正文按真实链长写「连续 N 日」, 不把 5 日压成 3 日)。
-    不足 3 日不触发;「空计划但当天没有买信号」不触发(那是正常空计划, 已由每日计划邮件
-    说明原因)。窗口取 10 日只多读 7 个快照 key + 1 条 SQL, 成本可忽略。
+         ⚠️ 口径诚实(F4): `signal_daily` 每日**全表重算**(`app/compute/signals.py:1492-1500`
+         DELETE+INSERT), 同一历史日的「N 条」可能随后续重算漂移; 本提醒在当日 22:30 后判一次,
+         以当时库为准, 正文的 N 是判读时点快照, 不作长期事实。
+  · 从 T 往前数最近 `STREAK_WINDOW_DAYS`(30, 与自动交易账本可视历史匹配)个交易日, 取末尾
+    「连续满足 ①②」的链: 链长 >= 3 才发一条 notice, 正文按**真实链长**写「连续 N 日」
+    (12-23 实测为 13 日, 不压成 3 日); 窗口被整段吃满时写「≥N」(更早不可知, 不猜)。
+    不足 3 日不触发;「空计划但当天没有买信号」不触发(正常空计划, 已由每日计划邮件说明原因)。
   · 时间门控(生产缺省): 只在计划生成时点(22:30, 见 nextday_plan_generator 定时)之后、
     且计划文件 date == 今天 时判 —— 同一份计划不在次日早晨再提醒一次。
     `--date` 显式指定时跳过门控(事故回放/自测用, 但仍要求计划文件 date == --date)。
-  · 历史细分的诚实边界: nextday_plan.json 每日覆盖, 只有当日(`date==T`)留 empty_detail;
-    历史 2 天只知「空/非空」(快照), 正文标注「细分未留存」——不编造。
+  · 边界诚实(F3): 历史日只靠 `auto_trade_steps.json` 的 seq1 行判空, 两类情况会判不准, 已显式降级:
+    ① 该执行日早于 steps 文件现存最早行(= 留存下界) → 未知, 不猜、中断连续链;
+    ② 某日计划**生成器整体失败**(没跑)也会表现为「该执行日无行」→ 计入空计划; 生成器失败
+       另有 `nextday_plan_fail` 告警通道, 本提醒不冒充「计划为空的原因」, 正文提示两者对照。
+    历史日 `empty_reason/empty_detail` 不落 steps, 正文如实标「细分未留存」——不编造。
 
-【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md §2.1 #58※)】
+【告警(四元组, 见 docs/ops/alert-checker-registry-20261015.md §2.1 #59※)】
   · 默认 tier = **notice**(notify.py `send()` 旧行为, 不加 `--severe`/`--tier`; 台账 tier=notice。
     不用 `--tier warning` 是因为 warning 会被并入 23:25 摘要(可能压 24h, 见 RCA §7 P1-2),
     本提醒要在当晚之前到达);
@@ -42,19 +53,19 @@
 【输入依赖】
   `--repo`(默认 pick_repo.data_root())
     + `<repo>/static-site/data/nextday_plan.json`(回退 `<repo>/data/`, 双布局兼容)
-    + `<repo>/static-site/data/signal_kelly_day_snapshot.json`(回退 `<repo>/data/`)
+    + `<repo>/static-site/data/auto_trade_steps.json`(回退 `<repo>/data/`)
     + `<repo>/data/trade_dates.txt`
     + `<repo>/data/sentiment.db`(`--sentiment-db` 可指, 只读打开; 只查 signal_daily 一张表)
-【输出】stdout 判定行; exit 0=无提醒/未到点/历史不足 / 1=命中并(准备)提醒 / 2=无法判定。
-  无法判定: 计划文件缺失/坏、日历缺失、--date 与计划文件不一致、signal_daily 库缺失/读失败。
-  历史快照缺失 ⇒ 只影响「前 2 日能否确认」, 按「无提醒 + 说明」处理(rc=0, 不静默假绿也不刷告警:
-  快照自身停更另有 check_data_integrity 兜底)。
-  内部未捕获异常 → rc=2(同 check_sim_trade_result B6: 不许逃逸成 exit=1 被调度链误判「已提醒」)。
+【输出】stdout 判定行; exit 0=无提醒/未到点/历史不可确认 / 1=命中并(准备)提醒 / 2=无法判定。
+  无法判定: 计划文件缺失/坏、steps 账本缺失/坏、日历缺失、--date 与计划文件不一致、
+  signal_daily 库缺失/读失败。内部未捕获异常 → rc=2(同 check_sim_trade_result B6: 不许逃逸成
+  exit=1 被调度链误判「已提醒」)。
 【用法】
   python3 scripts/check_sim_plan_streak.py                 # dry, 今晚计划(22:30 后)
   python3 scripts/check_sim_plan_streak.py --notify        # 真发(notice)
   python3 scripts/check_sim_plan_streak.py --date 20261222 --now 2026-12-22T22:40:00+08:00
-溯源: 2026-12-23 RCA §7 P1-1(#423)「13 个交易日空计划只有 Feishu notice, 无连续 N 日检测」。
+溯源: 2026-12-23 RCA §7 P1-1(#423)「13 个交易日空计划只有 Feishu notice, 无连续 N 日检测」;
+      2026-12-24 审查 F1 返修: 历史日判空改用 auto_trade_steps 非回填 seq1 行(弃快照空列表口径)。
 """
 from __future__ import annotations
 
@@ -81,7 +92,7 @@ from check_sim_trade_result import (  # noqa: E402
 )
 
 STREAK_DAYS = 3                 # 连续多少天算「天天有信号、天天不买」(触发阈值)
-STREAK_WINDOW_DAYS = 10         # 回溯窗口: 用于报告真实连续天数(>=STREAK_DAYS 才发)
+STREAK_WINDOW_DAYS = 30         # 回溯窗口: 用于报告真实连续天数(与自动交易账本可视历史匹配)
 PLAN_READY_TIME = time(22, 30)  # nextday_plan_generator 计划生成时点(生产 22:30)
 DEFAULT_DEDUP_WINDOW = 21600    # 6h
 BUY_SIGNALS = ("buy", "buy_aux", "buy_special", "buy_backup")  # 与 signal_kelly_backtest.BUY_SIGNALS 同集
@@ -104,21 +115,51 @@ def plan_state(plan_doc: dict | None, day: str) -> dict | None:
             "detail": str(plan_doc.get("empty_detail") or "")}
 
 
-def snapshot_empty(snapshot: dict | None, day: str) -> bool | None:
-    """历史日是否空计划(来自 signal_kelly_day_snapshot.json)。
+def steps_retention_floor(steps_doc: dict | None) -> str:
+    """steps 账本的留存下界 = 现存所有行的最早 date(8 位)。无行 → ""(无下界信息)。"""
+    dates = []
+    for st in (steps_doc or {}).get("steps") or []:
+        if isinstance(st, dict):
+            d = str(st.get("date") or "")
+            if d:
+                dates.append(d)
+    return min(dates) if dates else ""
 
-    `days[day]` 是当日固化的入样买信号排序结果(截 K 前), 空列表 ⇔ 空计划。
-    缺该日 key / 结构不符 → None(未知, 不用猜测的值继续判)。
+
+def steps_plan_empty(steps_doc: dict | None, buy_date: str,
+                     floor: str = "") -> bool | None:
+    """历史日计划是否为空(来自 auto_trade_steps.json 的行为事实源)。
+
+    计划非空 ⇔ 该执行日(buy_date)存在 `seq==1 且 action=='buy' 且 backfilled!=true` 的买入行
+    (#420 P0-1 同源口径; 回填行 backfilled=true 属历史持仓补链, 不计当日计划)。
+    该执行日早于留存下界(floor) → None(未知, 不猜)。
     """
-    if not isinstance(snapshot, dict):
+    if not buy_date:
         return None
-    days = snapshot.get("days")
-    if not isinstance(days, dict) or day not in days:
+    if floor and buy_date < floor:
         return None
-    val = days[day]
-    if not isinstance(val, list):
+    for st in (steps_doc or {}).get("steps") or []:
+        if not isinstance(st, dict):
+            continue
+        if str(st.get("date") or "") != buy_date:
+            continue
+        if str(st.get("action") or "") != "buy":
+            continue
+        if str(st.get("seq")) != "1":
+            continue
+        if st.get("backfilled"):
+            continue
+        if str(st.get("etf_code") or ""):
+            return False
+    return True
+
+
+def next_trading_day(calendar: list[str], day: str) -> str | None:
+    """day 的下一个交易日; day 不在日历或已是末日 → None。"""
+    if day not in calendar:
         return None
-    return len(val) == 0
+    idx = calendar.index(day)
+    return calendar[idx + 1] if idx + 1 < len(calendar) else None
 
 
 def buy_signal_counts(db_path: Path, days: list[str]) -> dict[str, int]:
@@ -140,8 +181,9 @@ def evaluate_streak(days: list[str], states: dict[str, dict]) -> dict:
     """纯判定(无 IO): 从最后一天往前数「空计划且有买入信号」的连续天数。
 
     states[day] = {"empty": bool|None, "buy": int, "reason": str, "detail": str}
-    返回 {streak_days, streak, trigger, stopped_at}。
-    `empty is None` = 该日空/非空不可确认(快照缺该日), 当前链到此为止(不猜)。
+    返回 {streak_days, streak, trigger, stopped_at, truncated}。
+    `empty is None` = 该日空/非空不可确认(steps 早于留存下界等), 当前链到此为止(不猜)。
+    `truncated` = 整段窗口都命中(更早不可知), 文案应写「≥N」。
     """
     run: list[str] = []
     stopped_at = ""
@@ -150,7 +192,7 @@ def evaluate_streak(days: list[str], states: dict[str, dict]) -> dict:
         empty = st.get("empty")
         buy = int(st.get("buy") or 0)
         if empty is None:
-            stopped_at = f"{day}: 空计划状态不可确认(计划文件只留当日, 快照无该日记录)"
+            stopped_at = f"{day}: 空计划状态不可确认(steps 账本无该执行日/早于留存下界)"
             break
         if empty and buy > 0:
             run.append(day)
@@ -161,8 +203,10 @@ def evaluate_streak(days: list[str], states: dict[str, dict]) -> dict:
             stopped_at = f"{day}: 空计划但当天没有买入信号(正常空计划)"
         break
     run.reverse()
+    truncated = bool(days) and len(run) == len(days)
     return {"streak_days": run, "streak": len(run),
-            "trigger": len(run) >= STREAK_DAYS, "stopped_at": stopped_at}
+            "trigger": len(run) >= STREAK_DAYS, "stopped_at": stopped_at,
+            "truncated": truncated}
 
 
 def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
@@ -192,10 +236,17 @@ def do_notify(notify_script: Path, subject: str, detail: str, dedup_key: str,
         return False
 
 
+def _streak_label(result: dict) -> str:
+    """连续天数文案: 窗口吃满 = 更早不可知 ⇒ 「≥N」; 否则精确 N。"""
+    n = str(result["streak"])
+    return f"≥{n}" if result.get("truncated") else n
+
+
 def _build_notice(target: str, result: dict, states: dict[str, dict]) -> tuple[str, str, str]:
     """拼提醒的 (主题, 正文, dedup_key)。正文带每日买信号条数 + 空计划原因/细分。"""
     key = f"sim_plan_empty_streak|{target}"
-    lines = [f"连续 {result['streak']} 个交易日「当天有买入信号 → 次日买入计划为空」:", ""]
+    label = _streak_label(result)
+    lines = [f"连续 {label} 个交易日「当天有买入信号 → 次日买入计划为空」:", ""]
     for day in result["streak_days"]:
         st = states.get(day) or {}
         seg = f"{day}: 买入类信号 {int(st.get('buy') or 0)} 条 → 空计划"
@@ -206,13 +257,17 @@ def _build_notice(target: str, result: dict, states: dict[str, dict]) -> tuple[s
         else:
             seg += ", 细分未留存(计划文件每日覆盖, 只有当日留 empty_detail)"
         lines.append(seg)
+    if result.get("truncated"):
+        lines += ["", f"注: 回溯窗口已到 {len(result['streak_days'])} 日上限, 更早是否同样为空不可知, "
+                      f"故按「≥{result['streak']}」表述。"]
     lines += [
         "",
         "含义: 仿真链每天收到买入信号、每天都不出买入计划(不是某天偶发), 请核对:",
         "  ① 入样宇宙(信号凯利冻结表是否收录) ② AI 降亏过滤剔除 ③ nextday_plan_generator 日志",
+        "  (若某日计划生成器整体失败而没跑, 执行日同样没有买入行, 也会计入本链 —— 请对照 nextday_plan_fail 告警)",
         f"dedup_key={key}",
     ]
-    subject = f"[提示] 仿真链连续{result['streak']}日空计划但每天有买入信号({target})"
+    subject = f"[提示] 仿真链连续{label}日空计划但每天有买入信号({target})"
     return subject, "\n".join(lines), key
 
 
@@ -220,7 +275,7 @@ def _main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="连续空计划可解释提醒(notice 级)")
     ap.add_argument("--repo", default=str(data_root()), help="数据仓根(含 data/ 与 static-site/data/)")
     ap.add_argument("--plan", default=None, help="nextday_plan.json(默认 <repo>/static-site/data/)")
-    ap.add_argument("--snapshot", default=None, help="signal_kelly_day_snapshot.json(默认同目录)")
+    ap.add_argument("--steps", default=None, help="auto_trade_steps.json(默认 <repo>/static-site/data/)")
     ap.add_argument("--trade-dates", default=None, help="交易日历(默认 <repo>/data/trade_dates.txt)")
     ap.add_argument("--sentiment-db", default=None, help="signal_daily 所在库(默认 <repo>/data/sentiment.db)")
     ap.add_argument("--date", default=None, help="显式信号日 YYYYMMDD(跳过 22:30 门控; 回放/自测用)")
@@ -235,9 +290,9 @@ def _main(argv: list[str] | None = None) -> int:
     plan_path = (Path(args.plan) if args.plan
                  else _pick_existing(repo / "static-site" / "data" / "nextday_plan.json",
                                      repo / "data" / "nextday_plan.json"))
-    snap_path = (Path(args.snapshot) if args.snapshot
-                 else _pick_existing(repo / "static-site" / "data" / "signal_kelly_day_snapshot.json",
-                                     repo / "data" / "signal_kelly_day_snapshot.json"))
+    steps_path = (Path(args.steps) if args.steps
+                  else _pick_existing(repo / "static-site" / "data" / "auto_trade_steps.json",
+                                      repo / "data" / "auto_trade_steps.json"))
     cal_path = Path(args.trade_dates) if args.trade_dates else repo / "data" / "trade_dates.txt"
     sig_db = Path(args.sentiment_db) if args.sentiment_db else sentiment_db(repo)
     notify_script = Path(args.notify_script) if args.notify_script else SCRIPT_DIR / "notify.py"
@@ -277,7 +332,12 @@ def _main(argv: list[str] | None = None) -> int:
         print(f"SIM_PLAN_STREAK_UNKNOWN 无法判定: 交易日历在 {target} 之前不足 {STREAK_DAYS} 个交易日")
         return 2
 
-    snapshot = _read_json(snap_path)
+    steps_doc = _read_json(steps_path)
+    if not isinstance(steps_doc, dict):
+        print(f"SIM_PLAN_STREAK_UNKNOWN 无法判定: auto_trade_steps 缺失/不可读({steps_path})")
+        return 2
+    floor = steps_retention_floor(steps_doc)
+
     states: dict[str, dict] = {}
     for day in days:
         if day == plan_date:
@@ -286,7 +346,9 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"SIM_PLAN_STREAK_UNKNOWN 无法判定: 计划文件缺 {day} 的状态")
                 return 2
         else:
-            st = {"empty": snapshot_empty(snapshot, day), "reason": "", "detail": ""}
+            bd = next_trading_day(calendar, day)
+            st = {"empty": steps_plan_empty(steps_doc, bd or "", floor),
+                  "reason": "", "detail": ""}
         st["buy"] = 0
         states[day] = st
 
@@ -308,8 +370,9 @@ def _main(argv: list[str] | None = None) -> int:
         return 0
 
     subject, detail, key = _build_notice(target, result, states)
-    print(f"EMPTY_PLAN_STREAK date={target} streak={result['streak']} level=NOTICE key={key}")
+    print(f"EMPTY_PLAN_STREAK date={target} streak={_streak_label(result)} level=NOTICE key={key}")
     print(f"SIM_PLAN_STREAK_NOTICE date={target} streak={result['streak']} "
+          f"truncated={int(bool(result.get('truncated')))} "
           f"days={','.join(result['streak_days'])}")
     if args.notify and not args.dry_run:
         do_notify(notify_script, subject, detail, key, args.dedup_window)
