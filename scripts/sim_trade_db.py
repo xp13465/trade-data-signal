@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS sim_trade_signal (
   frozen_at          TEXT NOT NULL,             -- 触发时刻(ISO)
   trigger_source     TEXT NOT NULL,             -- nextday_plan.json/manual/backfill
   supersedes_signal_id TEXT,                    -- 计划变更时新行指向旧行
+  backfill_orig_date TEXT,                      -- 回填链追补行承载的原 buy_date(#411;非追补/历史行 NULL)
   revision           INTEGER NOT NULL DEFAULT 1,
   note               TEXT,
   created_at         TEXT NOT NULL
@@ -471,6 +472,20 @@ def _migrate_fill_exec_fidelity(cur: sqlite3.Cursor) -> None:
                 raise
 
 
+def _migrate_signal_backfill_orig_date(cur: sqlite3.Cursor) -> None:
+    """存量库一次性加 sim_trade_signal.backfill_orig_date(#411 晚到信号追补;
+    历史行 NULL=legacy, 非追补行 NULL)。append-only 触发器不拦 ALTER ADD COLUMN,
+    并发竞态由 PRAGMA 预检 + duplicate column 容错覆盖(与 _migrate_fill_* 同款)。"""
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(sim_trade_signal)").fetchall()}
+    if "backfill_orig_date" in cols:
+        return
+    try:
+        cur.execute("ALTER TABLE sim_trade_signal ADD COLUMN backfill_orig_date TEXT")
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" not in str(exc).lower():
+            raise
+
+
 def ensure_schema(con: sqlite3.Connection) -> None:
     cur = con.cursor()
     for sql in TABLE_DDL:
@@ -479,6 +494,7 @@ def ensure_schema(con: sqlite3.Connection) -> None:
     _migrate_fill_executor(cur)
     _migrate_fill_exec_fidelity(cur)
     _migrate_trigger_trace_id(cur)
+    _migrate_signal_backfill_orig_date(cur)
     # trace_id 索引必须等迁移补列之后再建(旧库 CREATE TABLE IF NOT EXISTS 不改列)。
     cur.execute("CREATE INDEX IF NOT EXISTS idx_sim_trigger_trace ON sim_trade_trigger(trace_id)")
     for sql in TRIGGER_DDL:

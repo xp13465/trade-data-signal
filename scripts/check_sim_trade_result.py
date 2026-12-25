@@ -39,6 +39,10 @@
          `[回填链]` 前缀。两链分叉仍是真事实(必须报), 但**不是当日新故障**——历史回填
          不会补 simulator 信号, 收到告警先核对 nextday_plan 是否本就没有该笔计划。
          非回填(当日真实计划)保持原标题不变。
+      6) **回填链追补后自动消警(#411, 2026-12-25)**: buy_fill 把回填买入行在下一个动作时点
+         补执行成 `source=backfill` 的 signal(exec_date=追补日 D, signal_date=backfill_orig_date=原 buy_date)。
+         对账原 buy_date 这一天时, 若存在该标的的追补 signal, 视为「回填链已补执行」不再判缺失
+         (其成交在追补日 D 独立对账); 超窗未补(无追补 signal)仍报 `[回填链]`。
   · **`--as-of <ISO>`**: 只看该时点前写入的记录(signal.frozen_at / fill.created_at /
     event.event_at / steps.updated_at 全 <= as_of), 并作为 now 判定是否到点——
     防「人工补跑把历史修绿」掩盖事故(事故回放用例 ⑤)。缺省不截断(=实时视图)。
@@ -424,15 +428,47 @@ def collect_failure_events(con: sqlite3.Connection, date: str,
     return out
 
 
+def collect_catchup_orig_dates(con: sqlite3.Connection, orig_date: str,
+                               as_of: datetime | None) -> set[str]:
+    """业务日 orig_date 的回填链追补 signal(#411)对应标的集合。
+
+    追补 signal 的 exec_date=追补日 D(≠ orig_date),但 backfill_orig_date=原 buy_date==orig_date。
+    对账 orig_date 这一天时, 只要存在该标的的追补 signal(且 as_of 时点可见), 就视为
+    「回填链已补执行」——其最终成交结果在追补日 D 的对账里独立判定, 这里不再重复判
+    (避免回填链 [告警] 在追补后仍挂)。旧库无该列 → 返回空集(不误判, 交迁移后自然生效)。
+    """
+    try:
+        rows = con.execute(
+            "SELECT etf_code, frozen_at FROM sim_trade_signal "
+            "WHERE backfill_orig_date=? AND source='backfill'", (orig_date,)).fetchall()
+    except sqlite3.OperationalError:
+        return set()
+    out: set[str] = set()
+    for code, frozen_at in rows:
+        if as_of is not None:
+            frozen = parse_dt(frozen_at)
+            if frozen is not None and frozen > as_of:
+                continue
+        c = str(code or "")
+        if c:
+            out.add(c)
+    return out
+
+
 def evaluate(expected: set[str], signals: dict[str, dict], fills: dict[str, dict],
              failures: dict[str, list[str]], date: str,
-             backfilled_only: frozenset[str] = frozenset()) -> dict:
+             backfilled_only: frozenset[str] = frozenset(),
+             catchup_codes: frozenset[str] = frozenset()) -> dict:
     """纯判定(无 IO): 返回 {alerts:[{kind,code,key,subject,detail}], stats...}。"""
     signal_codes = set(signals)
     fill_codes = set(fills)
     codes = sorted(expected | signal_codes)
     alerts = []
     for code in codes:
+        if code in catchup_codes:
+            # #411 回填链已补执行(追补 signal 见 collect_catchup_orig_dates):
+            # 成交结果在追补日 D 独立对账, 本日不再判 signal/fill 缺失。
+            continue
         in_expected = code in expected
         if in_expected and code not in signal_codes:
             key = f"sim_result_signal_missing|{date}|{code}"
@@ -1118,12 +1154,14 @@ def _main(argv: list[str] | None = None) -> int:
     sell_expl: dict[str, dict] = {}
     sell_open: dict[str, set[str]] = {}
     ledger_exec_dates: dict[str, set[str]] = {}
+    catchup_codes: set[str] = set()
     try:
         con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
         try:
             signals = collect_signals(con, date, as_of)
             fills = collect_buy_fills(con, date, as_of)
             failures = collect_failure_events(con, date, as_of)
+            catchup_codes = collect_catchup_orig_dates(con, date, as_of)
             if sell_date is not None:
                 sell_ledger = collect_sell_positions(con, sell_date, as_of)
                 sell_fills = collect_sell_fills(con, sell_date, as_of)
@@ -1168,7 +1206,8 @@ def _main(argv: list[str] | None = None) -> int:
         return 2
 
     result = evaluate(expected, signals, fills, failures, date,
-                      backfilled_only=backfilled_only)
+                      backfilled_only=backfilled_only,
+                      catchup_codes=frozenset(catchup_codes))
     all_alerts = result["alerts"] + sell_result["alerts"]
     if not all_alerts:
         print(f"SIM_RESULT_OK date={date} expected={result['expected']} "

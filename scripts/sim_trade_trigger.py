@@ -103,6 +103,17 @@ def next_trading_day(dates: list[str], t: str) -> str | None:
     return nth_trading_day_after(dates, t, 1)
 
 
+def prev_trading_day(dates: list[str], t: str) -> str | None:
+    """前一个交易日(< t 的最近交易日; t 不在日历则取 < t 的最近一个)。"""
+    prev = None
+    for d in dates:
+        if d < t:
+            prev = d
+        else:
+            break
+    return prev
+
+
 def _is_sh_etf(code: str) -> bool:
     return str(code or "").startswith(("51", "58"))
 
@@ -932,6 +943,127 @@ def _result_payload(result) -> str:
     }, ensure_ascii=False, sort_keys=True)
 
 
+def _catchup_backfilled_buys(con: sqlite3.Connection, args, date: str,
+                             dates: list[str]) -> dict:
+    """晚到信号追补(#411,2026-12-25 用户拍板):把 auto_trade_steps 里回填的买入行(backfilled=true)
+    在**下一个动作时点**(本次 buy_fill 的业务日 date)**补执行**成一条 source=backfill 的 signal。
+
+    设计要点(L65 铁律 + 用户裁定「回填行次日执行、不追溯历史价」):
+      · 只补「窗内」行:原 buy_date B ∈ {date, 前一交易日}。已过 1 个以上动作窗口 ⇒ 不补
+        (记 backfill_catchup_skipped 事件, 见 [回填链] 告警), 避免无限追历史。
+      · 补执行 signal 的 exec_date = date(今天), signal_date = B(原 buy_date), backfill_orig_date=B;
+        成交价仍走既有 quote_at_action 引擎(不新增价格口径), 缺 bar/区间外=unfillable 不成交。
+      · 幂等:账本已有该 code 在 exec_date==B(原计划本就有)或在 exec_date==date(当日计划已买)的
+        非追补 signal, 或已有 backfill_orig_date==B 的追补 signal ⇒ 不重复补。
+    只建 signal;订单/成交由 run_buy_fill 正常循环(引擎/失败事件/bar 快照)统一处理。
+    """
+    stats = {"catchup_inserted": 0, "catchup_skipped_window": 0, "catchup_already": 0}
+    steps_path = Path(str(args.data_dir)) / "auto_trade_steps.json"
+    if not steps_path.is_file():
+        return stats
+    try:
+        doc = load_json(steps_path)
+    except (OSError, ValueError):
+        return stats
+    steps = doc.get("steps") if isinstance(doc, dict) else None
+    if not isinstance(steps, list):
+        return stats
+    # 回填买入行按 (原 buy_date B, etf_code) 去重, 取最早档(seq 最小)作代表。
+    cand: dict[tuple[str, str], dict] = {}
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        if str(st.get("action") or "") != "buy" or not st.get("backfilled"):
+            continue
+        b = str(st.get("date") or "").strip()
+        code = str(st.get("etf_code") or "").strip()
+        if not b or not code:
+            continue
+        key = (b, code)
+        prev = cand.get(key)
+        if prev is None or int(st.get("seq") or 99) < int(prev.get("seq") or 99):
+            cand[key] = st
+    if not cand:
+        return stats
+    in_window_day = prev_trading_day(dates, date)
+    etf_db = open_etf_ro(args.etf_db)
+    try:
+        for (b, code), st in sorted(cand.items()):
+            # 幂等 1: 原计划本就有(B 日有效 signal)
+            if con.execute(
+                    "SELECT 1 FROM sim_trade_signal WHERE etf_code=? AND exec_date=? LIMIT 1",
+                    (code, b)).fetchone():
+                stats["catchup_already"] += 1
+                continue
+            # 幂等 2: 当日计划已买同一标的(非追补)
+            if con.execute(
+                    "SELECT 1 FROM sim_trade_signal WHERE etf_code=? AND exec_date=? "
+                    "AND COALESCE(source,'')<>'backfill' LIMIT 1", (code, date)).fetchone():
+                stats["catchup_already"] += 1
+                continue
+            # 幂等 3: 已有针对该 (B, code) 的追补 signal
+            if con.execute(
+                    "SELECT 1 FROM sim_trade_signal WHERE etf_code=? AND backfill_orig_date=? "
+                    "AND source='backfill' LIMIT 1", (code, b)).fetchone():
+                stats["catchup_already"] += 1
+                continue
+            # 窗口判定: B==今天 或 B==前一交易日 才补, 否则超窗不补(记一次事件)
+            if b != date and b != in_window_day:
+                note = f"backfill_catchup_skipped:{b}:{code}"
+                if not con.execute(
+                        "SELECT 1 FROM sim_trade_event WHERE event_type='backfill_catchup_skipped' "
+                        "AND note=? LIMIT 1", (note,)).fetchone():
+                    db.record_event(
+                        con, "backfill_catchup_skipped",
+                        payload={"orig_date": b, "exec_date": date, "etf_code": code,
+                                 "reason": "out_of_window",
+                                 "note": "超窗未补(超过 1 个动作窗口), 见 [回填链] 告警"},
+                        source="sim_trade_trigger", note=note)
+                    stats["catchup_skipped_window"] += 1
+                continue
+            sell_due = nth_trading_day_after(dates, b, 10) or ""
+            bar = etf_bar(etf_db, code, b) if etf_db else None
+            amount = float(st.get("amount") or 10000)
+            # plan_prev_close 供 buy_fill 复算 qty_plan(amount/prev_close); 取回填行挂单价,
+            # 缺则用 shares_planned 反推, 二者都与原 shares_planned 同口径(整手)。
+            op = st.get("order_price")
+            shares = st.get("shares_planned")
+            if op:
+                prev_close = float(op)
+            elif shares:
+                prev_close = amount / float(shares)
+            else:
+                prev_close = None
+            plan_hash = db.stable_id("backfill", b, code, st.get("signal") or "", round(amount, 6))
+            signal_id = db.stable_id("A", b, date, code, plan_hash)
+            row = {
+                "signal_id": signal_id, "schema_version": db.SCHEMA_VERSION, "strategy": "A",
+                "signal_date": b, "exec_date": date, "sell_due_date": sell_due,
+                "index_id": code, "etf_code": code, "etf_name": st.get("etf_name"),
+                "signal": st.get("signal"), "track_score": st.get("track_score"),
+                "source": "backfill", "trigger_source": "backfill_catchup",
+                "backfill_orig_date": b, "k_cap": 1, "k_rank": 1,
+                "amount": amount, "plan_prev_close": prev_close,
+                "signal_accum_nav": (bar or {}).get("accum_nav"),
+                "signal_close_raw": (bar or {}).get("close"),
+                "plan_hash": plan_hash, "frozen_at": db.now_iso(), "revision": 1,
+                "note": (f"回填链追补(#411): 原 buy_date={b} 回填行, 于动作时点 {date} "
+                         f"09:50 按可成交价补执行(不追溯历史价)"),
+                "created_at": db.now_iso(),
+            }
+            if db.insert_or_ignore(con, "sim_trade_signal", row):
+                db.record_event(
+                    con, "backfill_catchup", signal_id=signal_id,
+                    payload={"orig_date": b, "exec_date": date, "etf_code": code,
+                             "source": "backfill", "note": "回填链追补 signal 建立"},
+                    source="sim_trade_trigger")
+                stats["catchup_inserted"] += 1
+    finally:
+        if etf_db:
+            etf_db.close()
+    return stats
+
+
 # ---------------------------------------------------------------------------
 # 阶段 2: buy_fill(T+1 09:50)
 # ---------------------------------------------------------------------------
@@ -940,12 +1072,23 @@ def run_buy_fill(args) -> dict:
     con = _open_db(args)
     stats = {"stage": "buy_fill", "date": date, "signals": 0, "orders": 0,
              "fills": 0, "fill_failed": 0, "confirmed_existing": 0, "skipped": 0,
-             "superseded": 0, "triggers": 0, "alerts": []}
+             "superseded": 0, "triggers": 0, "alerts": [],
+             "catchup_inserted": 0, "catchup_skipped_window": 0, "catchup_already": 0}
     trigger_buffer: list = []
     emit = make_trigger_emitter(con, "buy_fill", date, trigger_buffer,
                                 executor=ledger_executor(args))
     # --dry-run 零副作用:不构建客户端(构建 MockBroker 会落状态文件),只算不写。
     broker = None if args.dry_run else build_executor_broker(args)
+    # 晚到信号追补(#411): 读 signals 前先把回填买入行补执行成今日 signal(dry-run 零写不补)。
+    if not args.dry_run:
+        try:
+            dates = load_trade_dates(args.trade_dates)
+        except OSError as exc:
+            print(f"回填追补跳过(交易日历读取失败: {exc})", file=sys.stderr)
+            dates = []
+        if dates:
+            for k, v in _catchup_backfilled_buys(con, args, date, dates).items():
+                stats[k] += v
     signals = con.execute(
         "SELECT * FROM v_sim_signal_effective WHERE exec_date=? AND signal_date<?", (date, date)).fetchall()
     stats["signals"] = len(signals)
