@@ -9,8 +9,12 @@
 命中即发一条提醒(notify.py ``--severe`` + dedup key ``sell_due_{date}_{etf}`` 24h 去重);
 无到期 → 0 条、exit 0。
 
-红线(批 3b): 默认 **不真发**——``EXEC_ALERTS_ENABLED=1`` 才真发;测试/演练加
-``--notify-dry-run`` 走 notify.py 的 dry-run(打桩输出, 不写 dedup、不发邮件/飞书)。
+业务结果直达(#430,与 day_unfilled 同款): 本提醒属「今日该卖哪些」的当日动作业务结果,
+经 ``exec_alerts.send_custom(..., bypass_switch=True)`` 直达 notify.py 主通道,**不受**
+``EXEC_ALERTS_ENABLED`` 开关约束——云上 ``trade-sell-due-reminder.service`` 实测置 0 时旧实现
+按开关静默跳过(12-23 到期 1 只 159059 变成哑告警)。要静音本提醒 = 停
+``trade-sell-due-reminder.timer``,而非关开关。测试/演练/历史日期重跑加 ``--notify-dry-run``
+走 notify.py dry-run(打桩输出, 不写 dedup、不发邮件/飞书),其优先级高于直达。
 
 四元组(#264 包3 件F;登记 docs/ops/alert-checker-registry-20261015.md):
 - 默认 tier: critical(``--severe``)
@@ -21,7 +25,7 @@
 用法::
 
     python3 scripts/check_sell_due_reminder.py --date 20261207 --notify-dry-run
-    EXEC_ALERTS_ENABLED=1 python3 scripts/check_sell_due_reminder.py   # 生产 timer 用
+    python3 scripts/check_sell_due_reminder.py   # 生产 timer 用(业务结果直达,不受开关约束)
 """
 from __future__ import annotations
 
@@ -119,7 +123,7 @@ def build_message(day: str, rows: list[dict]) -> tuple[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="D+10 到期卖出提醒(打桩默认,不真发)")
+    ap = argparse.ArgumentParser(description="D+10 到期卖出提醒(业务结果直达,不受 EXEC_ALERTS_ENABLED 约束;--notify-dry-run 打桩)")
     ap.add_argument("--date", default=_date.today().strftime("%Y%m%d"), help="业务日 YYYYMMDD")
     ap.add_argument("--db", default=str(DEFAULT_DB))
     ap.add_argument("--steps-path", default=str(DEFAULT_STEPS))
@@ -135,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         for r in rows:
             key = f"sell_due_{args.date}_{r.get('etf_code')}"
             res = exec_alerts.send_custom(subject=subject, body=body, dedup_key=key,
-                                          dry_run=args.notify_dry_run)
+                                          dry_run=args.notify_dry_run, bypass_switch=True)
             summary["alerts"].append(res)
     print(json.dumps(summary, ensure_ascii=False))
     return 0

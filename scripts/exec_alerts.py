@@ -18,17 +18,24 @@
 加 ``--notify-dry-run``)才触达 notify.py;否则只打一条 ``[alert][off]`` 日志。测试可
 monkeypatch ``subprocess.run`` 或直接断言 ``build_command()`` 的参数(含 dedup key/窗口)。
 
-**例外——业务结果告警 ``day_unfilled`` 必须直达(不走开关)**:该事件由执行器 15:05 summary
-在「当日有买入计划但未全部成交」时触发。云上 ``trade-nextday-exec@summary.service`` 现置
-``EXEC_ALERTS_ENABLED=1``;bypass 不是补开关缺失,而是把「当日买入未成交」定为**业务结果直达**
-的显式例外——即便将来有人关掉 exec_alerts 总开关、或换环境未设,这类业务结果告警仍必须送达。
-故调用方显式传 ``bypass_switch=True``,以 notify.py 主通道(critical 直发,仍保留 24h dedup)
-触达;``--notify-dry-run`` 依旧生效(演练/测试不真发;**手动重跑历史日期的 summary 也应用它
-避免按历史日期外发**)。四元组同其它事件:critical / 86400(键
-``exec_day_unfilled_{date}_all``,每日一封) / ``exec`` / 首报必达。
-**真正静音本条**:停 ``trade-nextday-exec@summary.timer`` 或把 ``data/auto_exec.json`` 的
-``enabled`` 置 false(关 AUTO_EXEC → summary 非写模式不发;盘中关窗口同样静音);不要指望
-``EXEC_ALERTS_ENABLED=0`` 能静掉它。
+**例外——业务结果告警必须直达(不走开关,调用方显式 ``bypass_switch=True``)**:bypass 不是补
+开关缺失,而是把「用户按日需要动作的业务结果」定为**直达**的显式例外——即便将来有人关掉
+exec_alerts 总开关、或换环境未设,这类业务结果告警仍必须送达。目前有两处:
+
+- ``day_unfilled``(#426,当``trade-nextday-exec`` 15:05 summary「当日有买入计划但未全部成交」
+  时触发;云上 ``trade-nextday-exec@summary.service`` 现置 ``EXEC_ALERTS_ENABLED=1``)。四元组:
+  critical / 86400(键 ``exec_day_unfilled_{date}_all``,每日一封) / ``exec`` / 首报必达。
+  **真正静音本条**:停 ``trade-nextday-exec@summary.timer`` 或把 ``data/auto_exec.json`` 的
+  ``enabled`` 置 false(关 AUTO_EXEC → summary 非写模式不发;盘中关窗口同样静音);不要指望
+  ``EXEC_ALERTS_ENABLED=0`` 能静掉它。
+- ``sell_due``(到期卖出提醒,`check_sell_due_reminder.py` 每日 14:50 触发;经 ``send_custom``
+  带 ``bypass_switch=True`` 直达)。云上 ``trade-sell-due-reminder.service`` 实测置
+  ``EXEC_ALERTS_ENABLED=0``(#430 核实体:12-23 到期 1 只 159059,旧实现按开关静默跳过 =
+  哑告警)。该提醒属「今日该卖哪些」的业务结果,与 day_unfilled 同款直达;keys
+  ``sell_due_{date}_{etf}`` / 86400。**真正静音本条**:停 ``trade-sell-due-reminder.timer``;
+  ``EXEC_ALERTS_ENABLED=0`` 不再能静掉它。
+
+``--notify-dry-run``(``dry_run=True``)对以上例外**依旧优先生效**——演练/测试/历史日期重跑不真发。
 """
 from __future__ import annotations
 
@@ -159,14 +166,19 @@ def send_custom(
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     timeout: int = 30,
+    bypass_switch: bool = False,
 ) -> dict:
     """发一条自定义告警(同一档 --severe + 24h dedup),供到期卖出提醒等复用。
 
     与 ``send_event`` 同安全门:默认不真发,``EXEC_ALERTS_ENABLED=1`` 或 dry_run 才触达。
+
+    ``bypass_switch=True`` 仅用于业务结果直达告警(到期卖出提醒 ``sell_due``,#430):忽略
+    ``EXEC_ALERTS_ENABLED`` 开关直接走 notify.py 主通道,与 ``day_unfilled`` 同款显式例外
+    ——防未来开关变化/换环境未设(云上现为 0)时成为哑告警。``dry_run`` 仍优先生效。
     """
     source = os.environ if env is None else env
     enabled = str(source.get("EXEC_ALERTS_ENABLED") or "") == "1"
-    if not enabled and not dry_run:
+    if not enabled and not dry_run and not bypass_switch:
         print(f"[alert][off] {dedup_key}: EXEC_ALERTS_ENABLED!=1,未发送(本批默认关闭真实通知)",
               file=sys.stderr)
         return {"dedup_key": dedup_key, "dry_run": False, "rc": None, "skipped": True}

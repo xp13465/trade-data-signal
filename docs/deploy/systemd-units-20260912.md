@@ -2255,7 +2255,7 @@ WantedBy=timers.target
 service+timer)到安装落地」期间的已知时间窗漂移告警(`--check-snapshot` 快照多 2 /
 `check_unit_registry_drift` 登记表多 2)已随安装结束;执行器服务 `trade-nextday-exec@.service`
 与对账 `trade-sim-reconcile.service` 侧的 `EXEC_ALERTS_ENABLED` 已按 2026-12-09 用户拍板由 0 置 1
-(执行器/对账告警开启);`trade-sell-due-reminder.service` 保持 0(到期提醒仍打桩不发)。
+(执行器/对账告警开启);`trade-sell-due-reminder.service` 保持 0(12-09 历史:到期提醒当时仍打桩不发;**#430 起 0 不再静音该提醒(业务结果直达 `send_custom(bypass_switch=True)`),静音须停 `trade-sell-due-reminder.timer`**)。
 
 `trade-exec-timer-watch.service`:
 ```ini
