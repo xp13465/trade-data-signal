@@ -121,6 +121,18 @@ def test_daily_brief_empty_text_warns(tmp_path):
     assert fs and fs[0].level == "warn"
 
 
+def test_daily_brief_t_minus_1_date_warns_content(tmp_path):
+    """P1-4: 正文在但 date 停在 T-1 → 内容 warn(B2 缺报 severe 仍在 ≥2 交易日)。"""
+    _cal(tmp_path)
+    _json(tmp_path, "daily_brief.json",
+          {"meta": {"date": "20261223"},
+           "text": {"review": "x" * 100, "trend": "y" * 100,
+                    "watch": "z" * 100, "risk": "w" * 100}})
+    fs = [f for f in _mustreach(tmp_path) if f.key.startswith("mustreach:daily_brief")]
+    assert len(fs) == 1 and fs[0].key == "mustreach:daily_brief_content"
+    assert fs[0].level == "warn" and "20261223" in fs[0].title
+
+
 def test_daily_brief_stale_date_still_severe(tmp_path):
     """内容下限不能把原有「缺报 severe」降级: 日期旧仍是 severe。"""
     _cal(tmp_path)

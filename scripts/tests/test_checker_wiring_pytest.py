@@ -74,7 +74,7 @@ def find_unmounted(names: set[str], mount_texts: dict[str, str]) -> list[str]:
 def test_registry_checkers_all_mounted():
     registry = (REPO / REGISTRY_REL).read_text(encoding="utf-8")
     names = registered_checkers(registry)
-    # 防空转: 登记表必须真解析出检查器(2026-12-25 表格行实解析 14 个); 过少 = 格式变更/空转。
+    # 防空转: 登记表必须真解析出检查器(2026-12-25 表格+bullet 实解析 15 个); 过少 = 格式变更/空转。
     assert len(names) >= 12, f"registry 解析出的 checker 只有 {len(names)} 个(疑似格式变更/空转)"
     for name in names:
         assert (REPO / "scripts" / name).is_file(), f"registry 登记了不存在的检查器: {name}"

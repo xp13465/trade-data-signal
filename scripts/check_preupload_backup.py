@@ -47,7 +47,8 @@
   落签判据 = scripts/notify_sent.py(真实路由结果, 不看 rc; 与 #240 F1 / #241 同实现)。
 
 【输入依赖】--repo(默认按 REPO/GIT_REPO/MAIN_REPO env 候选, 回退本机 trade-data)+ data/logs/。
-【输出】stdout 判定行 + exit 0=OK/NO_RUN / 1=FAIL / 2=无法判定(日期/日志/R2 证据不足)
+【输出】stdout 判定行 + exit 0=OK/NO_RUN/NO_RUN_UPLOADED(warn 由 --notify 入聚合, rc 仍 0)/
+  1=FAIL / 2=无法判定(日期/日志/R2 证据不足)
   P2(2026-11-30): FAIL 消息把失败文件清单(key[stage]，最多前 3 +N)放最前 ——
   schedule_monitor.sh 只留 stdout 前 200 字符、notify.py latest.md 只留 497 字符，
   完整 JSON 证据仍附消息尾部不删。
