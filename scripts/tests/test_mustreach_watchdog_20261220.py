@@ -377,14 +377,27 @@ def _touch(path: Path, dt: datetime) -> None:
 
 
 def _fresh_news_lab(sdir: Path, now: datetime) -> None:
-    """铺满新鲜的 B3/B4 产物, 让 B1/B2 用例只暴露目标变量。"""
+    """铺满新鲜的 B3/B4 产物, 让 B1/B2 用例只暴露目标变量。
+
+    2026-12-25 P1-4: news 内容下限上线后, `{}` 不再算「新鲜」(date/news 校验会 warn);
+    夹具改为真实形态(date=当日 + 40 条), 仍只让目标变量暴露。
+    """
     news = sdir / "news_digest.json"
-    news.write_text("{}", encoding="utf-8")
+    news.write_text(json.dumps({"date": now.strftime("%Y-%m-%d"),
+                                "news": [{"title": f"n{i}"} for i in range(40)]}),
+                    encoding="utf-8")
     _touch(news, now - timedelta(hours=2))
     (sdir / "lab").mkdir(exist_ok=True)
     lab = sdir / "lab" / "signal_summary.json"
     lab.write_text("{}", encoding="utf-8")
     _touch(lab, now.replace(hour=19, minute=30))
+
+
+def _valid_brief(date: str) -> dict:
+    """daily_brief 正常形态(2026-12-25 P1-4 内容下限: 正文展平须 >=200 字符)。"""
+    return {"meta": {"date": date},
+            "text": {"review": "x" * 100, "trend": "y" * 100,
+                     "watch": "z" * 100, "risk": "w" * 100}}
 
 
 def test_e8_b1_summary_history(tmp_path):
@@ -394,7 +407,7 @@ def test_e8_b1_summary_history(tmp_path):
     now = datetime(2026, 12, 18, 22, 35)
     _fresh_news_lab(sdir, now)
     (sdir / "daily_brief.json").write_text(
-        json.dumps({"meta": {"date": "20261218"}}), encoding="utf-8")
+        json.dumps(_valid_brief("20261218")), encoding="utf-8")
     # 新鲜(items[0].date=当日) → 不告
     (sdir / "summary_history.json").write_text(
         json.dumps({"items": [{"date": "20261218", "v": 1}]}), encoding="utf-8")
@@ -425,7 +438,7 @@ def test_e8_b2_daily_brief(tmp_path):
         json.dumps({"items": [{"date": "20261218"}]}), encoding="utf-8")
     # B2 截止 23:10 → 22:35 断言 T-1=12-17; 当日已写(12-18) → 超前不告
     (sdir / "daily_brief.json").write_text(
-        json.dumps({"meta": {"date": "20261218"}}), encoding="utf-8")
+        json.dumps(_valid_brief("20261218")), encoding="utf-8")
     fs = cdg.check_mustreach_files(repo, datetime(2026, 12, 18, 22, 35))
     _chk(fs == [], f"B2 当日已写不应告(超前天然通过): {fs}")
     # meta.date=12-11(落后应到日 12-17 达 4 交易日) → severe
@@ -450,11 +463,13 @@ def test_e8_b3_news_and_b4_lab(tmp_path):
     (sdir / "summary_history.json").write_text(
         json.dumps({"items": [{"date": "20261218"}]}), encoding="utf-8")
     (sdir / "daily_brief.json").write_text(
-        json.dumps({"meta": {"date": "20261218"}}), encoding="utf-8")
+        json.dumps(_valid_brief("20261218")), encoding="utf-8")
     now = datetime(2026, 12, 18, 22, 35)  # 周五(工作日)
-    # B3: mtime 2h 前 → 新鲜; B4: lab 19:30 → 新鲜
+    # B3: mtime 2h 前 → 新鲜; B4: lab 19:30 → 新鲜(2026-12-25 P1-4: news 须 date=当日+>=5 条)
     news = sdir / "news_digest.json"
-    news.write_text("{}", encoding="utf-8")
+    news.write_text(json.dumps({"date": "2026-12-18",
+                                "news": [{"title": f"n{i}"} for i in range(40)]}),
+                    encoding="utf-8")
     _touch(news, now - timedelta(hours=2))
     (sdir / "lab").mkdir()
     lab = sdir / "lab" / "signal_summary.json"
@@ -470,7 +485,9 @@ def test_e8_b3_news_and_b4_lab(tmp_path):
     _chk(set(keys) == {"mustreach:news_digest", "mustreach:lab_data"},
          f"B3/B4 滞后应各告一条: {[(f.key, f.title) for f in fs]}")
     _chk(keys["mustreach:news_digest"].level == "warn", "B3 应 warn 低档")
-    _chk("7" in keys["mustreach:news_digest"].title, f"B3 应报 7 小时: {keys['mustreach:news_digest'].title}")
+    # 2026-12-25 P1-4: 标题收敛为「异常 N 项」, 具体小时数在 detail(仍断言可追溯)
+    _chk("7" in keys["mustreach:news_digest"].detail,
+         f"B3 应报 7 小时: {keys['mustreach:news_digest'].detail}")
     _chk(keys["mustreach:lab_data"].level == "warn", "B4 应 warn 低档")
     # B3 周末不判(设计 §2 表: 工作日 mtime 滞后 >6h)
     fs = cdg.check_mustreach_files(repo, datetime(2026, 12, 19, 12, 0))

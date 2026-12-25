@@ -21,6 +21,11 @@
     候选数不参与空转判据：新 key 源侧 404 可合法无备份;
     2026-12-03 G15 起「只换存储编码、内容与本地源一致」的整轮跳过(equivalent_md5)也不产生
     备份对象, 故 skipped-only 日不判空转(只有真拷贝数>0 才要求备份桶有落地对象)。
+  · **NO_RUN_UPLOADED(P1-5, 2026-12-25)**:21:30 后当日日志已有 pre-upload 活动证据
+    (`备份开始 day=<day>` / `pre-upload/<day>/` 目标行)但完成记录 runs=0 ⇒ 护栏可能崩在
+    半路/被静默跳过, 判 **warn**(rc 仍 0, 不算 FAIL: 无失败证据; 但不能当 NO_RUN 合法)。
+    无任何当日上传活动时 NO_RUN 合法(不告警) —— 用「通道日志有上传」做前置, 避免误报
+    (inventory §4.2 P1-5 / §3 Z16)。
   · 全量流式读取留存 *.log 及数字轮换(.log.1/.log.2.gz)，不裁尾丢弃旧错；
     已被外部日志保留策略永久删除的事件无法重建，本检查器不是永久事故账本。
 
@@ -93,6 +98,10 @@ _RE_SAMPLE_EXC = re.compile(r"覆盖前备份异常[^:]*:\s*(.+)$")
 # 即已 prune, 无补救动作)。
 DEFAULT_HISTORY_TTL_DAYS = 14
 DEFAULT_ACK_NAME = "preupload_backup_ack.json"
+# P1-5(2026-12-25): 21:30 后「当日有 pre-upload 活动但 runs=0」判 warn。
+# 依据 inventory §4.2 P1-5: 21:00 DB 热备 + 盘后上传基本收尾, 21:30 仍零完成记录而通道已有
+# 活动 = 护栏半路崩/被静默跳过；无活动则 NO_RUN 合法(不误报)。
+NO_RUN_WARN_HHMM = 21 * 60 + 30
 
 # 数据仓候选(#384 批4 收敛): 单源 pick_repo.data_root() —— env REPO(读侧守卫) → 布局派生。
 # 不再自建 env + 本机 trade-data 硬编码候选(防把代码仓陈旧镜像当数据候选)。
@@ -206,7 +215,8 @@ def scan_today_logs(logs_dir: Path, day: str) -> dict:
     """
     stat = parse_log_lines([])
     stat.update(current_failures=[], historical_failures=[], undated_failures=[],
-                prior_undated_successes=[], undated_runs=0, log_errors=[])
+                prior_undated_successes=[], undated_runs=0, log_errors=[],
+                day_activity=0)  # P1-5: 当日 pre-upload 活动证据行数(与 runs 独立)
     families = {}
     for path in sorted(logs_dir.iterdir()):
         match = _RE_LOG_FILE.match(path.name)
@@ -222,7 +232,12 @@ def scan_today_logs(logs_dir: Path, day: str) -> dict:
                 try:
                     opener = gzip.open if path.suffix == ".gz" else open
                     with opener(path, "rt", encoding="utf-8", errors="replace") as stream:
-                        yield from stream
+                        for ln in stream:
+                            # P1-5: 当日有上传/备份活动证据(即使没有完成行) —— 只认日期化标记,
+                            # 普通日志时间不可靠(见 _dated_log_events 注释), 不用 mtime。
+                            if f"备份开始 day={day}" in ln or f"pre-upload/{day}/" in ln:
+                                stat["day_activity"] += 1
+                            yield ln
                 except (OSError, EOFError) as exc:
                     stat["log_errors"].append(f"{path}: {type(exc).__name__}")
         for event in _dated_log_events(rows(), family):
@@ -364,8 +379,11 @@ def _fingerprint(events) -> str:
 
 
 def evaluate(landed: int, stat: dict, *, ack=(), ttl_days: int = DEFAULT_HISTORY_TTL_DAYS,
-             day: str | None = None) -> tuple:
+             day: str | None = None, now_hhmm: int | None = None) -> tuple:
     """返回 (rc, verdict, msg, active_events, audit_sections)。判定口径见模块 docstring(纯函数, 可单测)。
+
+    now_hhmm: 当日分钟数(如 22:35→1355); 仅用于 P1-5 NO_RUN_UPLOADED 的 21:30 门控。
+    不传(None)= 静态单测/--dump 的旧行为(NO_RUN 不升级), 向后兼容。
 
     ③ 的判据用「日志自称(claimed=copied+skipped) vs R2 实见(landed)」而非「候选数 vs landed」:
       候选数(candidates)只说明"这一轮有 N 个待备 key",**不代表应当落地** —— 首次上传的
@@ -404,6 +422,15 @@ def evaluate(landed: int, stat: dict, *, ack=(), ttl_days: int = DEFAULT_HISTORY
                               f"log_errors={stat.get('log_errors', [])}"
                               + ("; " + audit_brief if audit_brief else "")), [], audit_sections
     if stat["runs"] == 0:
+        activity = int(stat.get("day_activity", 0) or 0)
+        if now_hhmm is not None and now_hhmm >= NO_RUN_WARN_HHMM and activity > 0:
+            # P1-5: 当日确有上传/备份活动(日期化标记 >=activity 处)但零完成记录 ⇒ 护栏可能
+            # 半路崩/被静默跳过。warn 而非 FAIL(无失败证据), rc=0 不改变监控对「无法判定」的
+            # 语义; 由 main 在 --notify 时入聚合队列(稳定键, 6h 去重防 15min 轰炸)。
+            return 0, "NO_RUN_UPLOADED", (
+                f"当日有上传活动 {activity} 处但备份完成记录 runs=0(护栏可能半路崩/静默跳过; "
+                f"landed={landed}), 不判定为健康"
+                + ("; " + audit_brief if audit_brief else "")), [], audit_sections
         return 0, "NO_RUN", (f"当日无备份完成记录(未跑/过渡期/在飞; landed={landed}), 不判定"
                              + ("; " + audit_brief if audit_brief else "")), [], audit_sections
     claimed = stat["copied"] + stat["skipped"]
@@ -507,8 +534,11 @@ def main() -> int:
         except OSError as e:
             print(f"PREUPLOAD_ERROR 日志不可读: {type(e).__name__}: {e}")
             return 2
+    _now = datetime.datetime.now()
+    # P1-5 时点门控只对「当天」生效: 查历史日(--day 过去)时 NO_RUN 不升级, 防追溯误报。
+    _now_hhmm = (_now.hour * 60 + _now.minute) if day == _now.strftime("%Y%m%d") else None
     rc, verdict, msg, active_events, audit_sections = evaluate(
-        landed, stat, ack=ack, ttl_days=args.history_ttl_days, day=day)
+        landed, stat, ack=ack, ttl_days=args.history_ttl_days, day=day, now_hhmm=_now_hhmm)
     print(f"PREUPLOAD_{verdict} day={day} {msg}")
     if rc != 1 and audit_sections:
         # 全量审计 JSON 单列一行: schedule_monitor 只取首行, 不把 3KB JSON 灌进每 15min 日志。
@@ -516,12 +546,19 @@ def main() -> int:
             f"{title}备份错误 " + json.dumps(events, ensure_ascii=False)
             for title, events in audit_sections))
 
-    if rc == 1 and args.notify:
-        dedup_key = _fingerprint(active_events) if active_events else "preupload_backup_fail"
-        ok = do_notify(f"pre-upload 覆盖前备份护栏异常({verdict})",
-                       f"day={day} {msg}。pre-upload 为 §25「备份先于覆盖」的唯一回滚层, "
-                       f"护栏失效=覆盖不可逆。查 upload_r2.py _backup_overwritten_keys 与当日通道日志。",
-                       dedup_key=dedup_key)
+    if (rc == 1 or verdict == "NO_RUN_UPLOADED") and args.notify:
+        if verdict == "NO_RUN_UPLOADED":
+            dedup_key = "preupload_no_run_uploaded"   # P1-5 稳定键(不随 activity 数漂移, L60)
+            subject = "pre-upload 护栏当日有上传但零完成记录(NO_RUN_UPLOADED)"
+            detail = (f"day={day} {msg}。当日通道日志已有 pre-upload 活动, 但没有任何"
+                      f"「备份完成」行 —— 护栏可能在半路崩/被静默跳过, 覆盖保护实际可能为 0。"
+                      f"查 upload_r2.py _backup_overwritten_keys 与当日通道日志。")
+        else:
+            dedup_key = _fingerprint(active_events) if active_events else "preupload_backup_fail"
+            subject = f"pre-upload 覆盖前备份护栏异常({verdict})"
+            detail = (f"day={day} {msg}。pre-upload 为 §25「备份先于覆盖」的唯一回滚层, "
+                      f"护栏失效=覆盖不可逆。查 upload_r2.py _backup_overwritten_keys 与当日通道日志。")
+        ok = do_notify(subject, detail, dedup_key=dedup_key)
         if ok:
             print("[preupload] 告警已入聚合队列", file=sys.stderr)
     return rc

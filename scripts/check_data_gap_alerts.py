@@ -112,6 +112,17 @@ volume_floor/homepage_core/cross_product_dates
                       industry_meta/fund_score == T; nextday_plan/kelly 快照 22:30 在飞容忍)。
                       阈值全来自云上 30 交易日实测; 复用 22:35 挂载 + run_alerts 每日一发+恢复
                       (key 不带日期防伪恢复); 四元组: severe/86400/data-gap/首报必达。
+industry_meta_counts/d1_sync_freshness + mustreach 17 内容下限
+                      业务数据巡逻 P1(checker 23/24, 2026-12-25, 依据
+                      docs/ops/data-patrol-inventory-20261224.md §4.2): 23 行业/概念产物数量下限
+                      (industry-all-meta.json `index_ids==31` / `concept_ids>=91`; 新鲜度
+                      last_date==T 已由 checker 22 cross_date:industry_meta 覆盖, 本节不双报);
+                      24 D1 读回新鲜度(sync_meta.score_date 落后 T 超过 1 交易日 → warn; wrangler
+                      只读 SELECT, 读不到走独立 unobservable 键不静默)。checker 17 的 B2/B3 同时补
+                      内容下限: daily_brief.text 展平后 >=200 字符、news_digest.date==T 且 news>=5
+                      (原来只看 meta.date/mtime, 空正文/空数组/旧 date 被 touch 均判健康)。
+                      阈值来源: 云上 2026-12-24/12-25 实测 + 本机 2026-11-05/11-06 实测(见常量注释);
+                      复用 22:35 挂载 + run_alerts 每日一发+恢复; 四元组: warn/severe 分层, 86400, data-gap。
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
@@ -234,6 +245,32 @@ def _jd(d: str) -> int:
         return datetime.strptime(str(d)[:8], "%Y%m%d").toordinal()
     except Exception:
         return 0
+
+
+def _d8(v) -> str:
+    """日期字段归一化为 YYYYMMDD(兼容 '2026-12-25' / '20261225' / int; 非法返回 '')。
+
+    产品间日期格式不统一: industry-all-meta/signal_daily 用 YYYYMMDD,
+    news_digest/news 归档用 YYYY-MM-DD —— 直接 str()[:8] 会把 '2026-12-' 当日期
+    (2026-12-25 实测 news_digest.date 即连字符格式), 故先剔除非数字。
+    """
+    digits = "".join(ch for ch in str(v or "") if ch.isdigit())
+    return digits[:8] if len(digits) >= 8 else ""
+
+
+def _brief_text_blob(text) -> str:
+    """把 daily_brief.text(dict/list/str)展平成字符串, 用于「正文非空」下限判定。
+
+    真实形态是 dict{review,trend,watch,risk,note}(2026-12-24 云上/11-05 本机实测),
+    len(dict) 只有 4-5, 不能直接当正文字数 —— 必须把值拼起来再量。
+    """
+    if isinstance(text, str):
+        return text
+    if isinstance(text, dict):
+        return "\n".join(_brief_text_blob(v) for v in text.values())
+    if isinstance(text, (list, tuple)):
+        return "\n".join(_brief_text_blob(v) for v in text)
+    return "" if text is None else str(text)
 
 
 def _find_holes(dates: list[str], hole_days: int) -> list[tuple[str, str, int]]:
@@ -2093,24 +2130,30 @@ def check_mustreach_files(repo: Path, today: datetime) -> list[Finding]:
 
     # B2 daily_brief.json(gen_daily_brief 20:40): meta.date 落后 D*(=前一交易日, 截止 23:10
     # 在飞语义) ≥1 交易日。当日已写(meta.date=lt)则 gap 为负, 天然不误报。
+    # P1-4(2026-12-25) 追加内容下限: text(dict)展平后必须 >=DAILY_BRIEF_MIN_TEXT 字符 ——
+    # 原判据只看 meta.date, 正文被清空/只剩空键仍判健康。日期问题保持 severe(缺报),
+    # 正文问题只 warn(非资金类, 且日期已在场说明生成链跑过)。
     if prev:
         p = sdir / "daily_brief.json"
-        d0, why = "", ""
+        d0, date_why, content_why = "", "", ""
         if not p.exists():
-            why = "产物文件缺失"
+            date_why = "产物文件缺失"
         else:
             try:
                 doc = json.loads(p.read_text(encoding="utf-8"))
-                d0 = str((doc.get("meta") or {}).get("date") or "")[:8]
+                d0 = _d8((doc.get("meta") or {}).get("date"))
                 if not d0:
-                    raise ValueError("meta 缺 date 字段")
+                    date_why = "meta 缺 date 字段"
+                blob = _brief_text_blob(doc.get("text")).strip()
+                if len(blob) < DAILY_BRIEF_MIN_TEXT:
+                    content_why = f"text 展平仅 {len(blob)} 字符(<下限 {DAILY_BRIEF_MIN_TEXT})"
             except Exception as e:
-                why = f"产物文件不可解析({e})"
-        if why or not d0:
+                date_why = f"产物文件不可解析({e})"
+        if date_why or not d0:
             out.append(Finding(
                 "mustreach:daily_brief_json", "severe",
-                f"必达产物【daily_brief.json AI 每日速递】缺报({why or '无 meta.date'})",
-                f"{p} {why or '读不到 meta.date'}。按该产品缺报, 不级联。<br>"
+                f"必达产物【daily_brief.json AI 每日速递】缺报({date_why or '无 meta.date'})",
+                f"{p} {date_why or '读不到 meta.date'}。按该产品缺报, 不级联。<br>"
                 f"生产链: trade-daily-brief 20:40(run_daily_brief.sh 非交易日不覆盖)。"
                 f"建议查 daily_brief 日志。"))
         else:
@@ -2122,31 +2165,51 @@ def check_mustreach_files(repo: Path, today: datetime) -> list[Finding]:
                     f"meta.date={d0}, 落后应到交易日 {prev} 达 {lag} 交易日(检查时刻在当日"
                     f"截止 23:10 前, 按在飞口径断言 T-1)。<br>"
                     f"生产链: trade-daily-brief 20:40。建议查 gen_daily_brief 日志。"))
+            elif content_why:
+                out.append(Finding(
+                    "mustreach:daily_brief_content", "warn",
+                    f"【daily_brief.json】正文为空/过短({content_why})",
+                    f"meta.date={d0} 已在场, 但 {content_why}。正常正文是 dict{{review/trend/"
+                    f"watch/risk/note}}, 云上 30 日展平 min 307 / median 336 / max 343。"
+                    f"<br>影响: 前端 AI 每日速递弹窗正文空/截断(用户可见, 非资金类)。"
+                    f"生产链: trade-daily-brief 20:40; 建议查 gen_daily_brief 的 text 生成/"
+                    f"脱敏(scrub_text)段。"))
 
-    # B3 news_digest.json(fetch-news 每 30 分钟): 工作日 mtime 滞后 >6h → warn(低档)
+    # B3 news_digest.json(fetch-news 每 30 分钟): P1-4(2026-12-25) 从「只看 mtime」扩为
+    # 三重判据 —— mtime>6h / date!=T / news 条数<NEWS_DIGEST_MIN_ITEMS。原病灶: 写入空数组、
+    # 或旧 date 被 touch(mtime 新)均判健康(inventory §3 Z11)。
     if today.weekday() < 5:
         p = sdir / "news_digest.json"
+        issues: list[str] = []
         if not p.exists():
-            out.append(Finding(
-                "mustreach:news_digest", "warn",
-                "必达产物【news_digest.json 新闻摘要】文件缺失",
-                f"{p} 不存在(fetch-news 每 30 分钟写)。按该产品缺报。"))
+            issues.append("文件缺失(fetch-news 每 30 分钟写)")
         else:
             try:
                 lag_h = (today.timestamp() - p.stat().st_mtime) / 3600.0
+                if lag_h > 6:
+                    issues.append(f"mtime 距今 {lag_h:.1f} 小时(>6h)")
             except OSError as e:
-                lag_h = None
-                out.append(Finding(
-                    "mustreach:news_digest", "warn",
-                    "必达产物【news_digest.json】mtime 读取失败",
-                    f"{p}: {e}。"))
-            if lag_h is not None and lag_h > 6:
-                out.append(Finding(
-                    "mustreach:news_digest", "warn",
-                    f"新闻摘要已 {lag_h:.1f} 小时未更新(mtime 滞后 >6h)",
-                    f"news_digest.json mtime 距今 {lag_h:.1f} 小时(fetch-news 每 30 分钟"
-                    f"应刷新; 7:30-21:00 窗口外采近期也有存量)。<br>"
-                    f"用户可感但非资金类风险, 低档 warn。建议查 fetch-news 日志。"))
+                issues.append(f"mtime 读取失败({e})")
+            doc = _load_json(p, None)
+            if not isinstance(doc, dict):
+                issues.append("JSON 不可解析/非 dict")
+            else:
+                d0 = _d8(doc.get("date"))
+                if d0 != t:
+                    issues.append(f"date={d0 or '空'} != 最近交易日 {t}")
+                news = doc.get("news")
+                if not isinstance(news, list):
+                    issues.append(f"news 不是 list({type(news).__name__})")
+                elif len(news) < NEWS_DIGEST_MIN_ITEMS:
+                    issues.append(f"news 仅 {len(news)} 条(<下限 {NEWS_DIGEST_MIN_ITEMS})")
+        if issues:
+            out.append(Finding(
+                "mustreach:news_digest", "warn",
+                f"必达产物【news_digest.json 新闻摘要】异常 {len(issues)} 项",
+                f"检查时点 {today.strftime('%Y-%m-%d %H:%M')}: " + "; ".join(issues) + "。<br>"
+                f"实测正常值: 2026-12-24 云上 33 条 / 2026-12-25 云上 40 条 / 2026-11-06 本机 40 条。"
+                f"原判据只看 mtime, 空数组或旧 date 被 touch 均判健康(Z11); 现三重校验。"
+                f"<br>用户可感但非资金类风险, 低档 warn。建议查 fetch-news 日志与三源可用性。"))
 
     # B4 lab 族(lab-auto 19:00): 交易日 mtime >= 当日 19:00, 否则 warn(低档)
     lab_files = sorted(sdir.glob("lab_*.json")) + sorted((sdir / "lab").glob("*.json"))
@@ -2324,6 +2387,29 @@ FUND_UNIT_NN_FLOOR_ABS = 23000  # 云30d: unit_nav 非空 23819-25946 / med20 24
 HOMEPAGE_MIN_SCORES = 9       # 首页核心情绪卡下限 = len(EMOTION_SCORE_IDS)(check_data_integrity.py:437-441 9 张); 当前 overview 11/today.scores 11
 PATROL_CHECK_HHMM = 22 * 60 + 30   # nextday_plan/signal_kelly_day_snapshot「在飞容忍」起算(22:30 计划生成)
 PATROL_HARD_HHMM = 22 * 60 + 50    # 超过此时点仍为 T-1 → severe(在飞窗口 22:30-22:50 只容忍 1 日滞后, >1 日恒 severe)
+
+# ── checker 17 内容下限(inventory §4.2 P1-4, 2026-12-25) ──
+# 云上 30 日实测(2026-11-26~12-25 新闻归档 data/news_digest/2026/*.json):
+#   news 条数 min 30 / median 37.5 / max 40(含周末, 无低值日)。
+# 阈值取 5(远低于 30 日 min 30, 允许长假/源侧清淡日大幅收缩, 只抓「空数组/采集挂」)。
+NEWS_DIGEST_MIN_ITEMS = 5
+# daily_brief.text 是 dict(review/trend/watch/risk/note), 不是字符串 —— 判定前先展平。
+# 云上 30 日实测(daily_brief_history.items 前 30 条): 展平 min 307 / median 336 / max 343;
+# 单点锚点 2026-12-24 398 / 2026-11-05 本机 410。阈值 200 ≈ 30 日 min 的 65%。
+DAILY_BRIEF_MIN_TEXT = 200
+
+# ── checker 23/24: 业务数据巡逻 P1(2026-12-25, inventory §4.2 P1-1/P1-7) ──
+# 行业/概念数量: 2026-11-05 本机 31/91、2026-12-24 云上 31/91、2026-12-25 云上 31/91;
+# git 历史 39 份归档样本 index_ids 恒 31(concept_ids 早期 27→92 演进, 近 3 个锚点均 91)。
+INDUSTRY_INDEX_EXPECT = 31      # 申万一级 31 行业(精确; 与 ind_turn 同口径)
+INDUSTRY_CONCEPT_FLOOR = 91     # 概念/主题指数收录下限(>=91)
+# D1 读回: sync_fund_score_to_d1.sh 写 sync_meta(score_date/rows/synced_at);
+# 2026-12-25 09:0x 云上 wrangler 实测 score_date=20261224(T-1, 当日 16:xx 同步前)。
+# 判据: score_date 落后最近交易日超过 1 交易日 → warn(D1 是用户可见筛选器, 非资金链)。
+D1_SYNC_DB = "trade-fund-score"
+D1_SYNC_MAX_LAG_TDAYS = 1
+D1_SYNC_TIMEOUT_SEC = 90
+
 
 
 def _median_counts(counts: dict, trade_days: list[str], upto: str, n: int | None = None):
@@ -2701,6 +2787,144 @@ def check_cross_product_dates(repo: Path, today: datetime) -> list[Finding]:
     return out
 
 
+def check_industry_meta_volume(repo: Path, today: datetime) -> list[Finding]:
+    """checker 23: 行业/概念产物数量下限(inventory §4.2 P1-1, 2026-12-25)。
+
+    病灶(inventory §2①): `industry-all-meta.json` 的 `index_ids/concept_ids` 无任何数量检查 ——
+    只剩 10 个行业、或概念表塌成半张, 前端行业/概念热力图照常展示残缺池, 无人报。
+
+    判据(交易日 22:35): index_ids == INDUSTRY_INDEX_EXPECT(31, 精确) 且
+    concept_ids >= INDUSTRY_CONCEPT_FLOOR(91); 文件缺失/不可解析也 severe。
+    **日期不双报**: heatmap[].last_date == T 已由 checker 22 的
+    `data_gap:cross_date:industry_meta` 负责(2026-12-24 #432 已上线), 本节只判数量,
+    避免同一产物两条 severe 邮件。
+    阈值来源: 2026-11-05 本机 / 2026-12-24 / 2026-12-25 云上实测均 31/91;
+    git 历史 39 份归档样本 index_ids 恒 31(concept_ids 早期 27→92 演进)。
+    """
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    p = repo / "static-site" / "data" / "industry-all-meta.json"
+    if not p.exists():
+        return [Finding(
+            "data_gap:industry_meta_counts", "severe",
+            "行业/概念产物 industry-all-meta.json 文件缺失",
+            f"{p} 不存在。影响: 行业/概念热力图整块读不到(用户可见); "
+            f"生产链=行业/概念行情导出(17:50/20:25 批)。建议查 export 行业段日志。")]
+    doc = _load_json(p, None)
+    if not isinstance(doc, dict):
+        return [Finding(
+            "data_gap:industry_meta_counts", "severe",
+            "行业/概念产物 industry-all-meta.json 不可解析",
+            f"{p} 不是合法 JSON dict(读到 {type(doc).__name__})。"
+            f"影响: 行业/概念热力图整块读不到; 建议查导出是否写半截(原子写)。")]
+    idx = doc.get("index_ids")
+    con = doc.get("concept_ids")
+    ic = len(idx) if isinstance(idx, (list, tuple, dict)) else -1
+    cc = len(con) if isinstance(con, (list, tuple, dict)) else -1
+    issues: list[str] = []
+    if ic != INDUSTRY_INDEX_EXPECT:
+        issues.append(f"index_ids={max(ic, 0) if ic >= 0 else '非列表/缺失'} != {INDUSTRY_INDEX_EXPECT}")
+    if cc < INDUSTRY_CONCEPT_FLOOR:
+        issues.append(f"concept_ids={max(cc, 0) if cc >= 0 else '非列表/缺失'} < {INDUSTRY_CONCEPT_FLOOR}")
+    if not issues:
+        return []
+    return [Finding(
+        "data_gap:industry_meta_counts", "severe",
+        f"行业/概念产物数量不足({'; '.join(issues)})",
+        f"industry-all-meta.json 数量校验: {'; '.join(issues)}。<br>"
+        f"实测正常值: 2026-11-05 本机 / 2026-12-24 / 2026-12-25 云上均 index_ids=31、"
+        f"concept_ids=91; git 历史 39 份归档样本 index_ids 恒 31。<br>"
+        f"影响: 行业/概念热力图只展示残缺池(用户可见 §22 数据一致性)。"
+        f"日期新鲜度(last_date==T)由 checker 22 的 cross_date:industry_meta 负责, 本节不重复。"
+        f"建议查行业/概念行情导出(17:50/20:25 批)与收录清单是否被裁。")]
+
+
+def _fetch_d1_sync_meta(repo: Path) -> tuple[dict | None, str]:
+    """只读读取 CF D1 `sync_meta`(key→value), 返回 (meta, 失败原因)。
+
+    P1-7: sync_fund_score_to_d1.sh 每次成功同步写 sync_meta(score_date/rows/synced_at),
+    但此前无任何消费方 —— D1 停更只能靠同步脚本自身的失败状态(连败 2 次), 而「脚本成功
+    跑完但写进 D1 的日期是旧的」「D1 表被清空只剩旧 meta」都看不见。
+    用 wrangler 只读 SELECT(2026-12-25 云上实测 4.2s, 输出 JSON);
+    凭据缺失/超时/输出不可解析一律返回原因(上层走 unobservable 告警, 判不了≠健康)。
+    """
+    cmd = ["npx", "--yes", "wrangler", "d1", "execute", D1_SYNC_DB, "--remote", "--json",
+           "--command", "SELECT key,value FROM sync_meta"]
+    try:
+        r = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True,
+                           timeout=D1_SYNC_TIMEOUT_SEC)
+    except FileNotFoundError:
+        return None, "npx/wrangler 不可用(未安装 Node)"
+    except subprocess.TimeoutExpired:
+        return None, f"wrangler 超时(>{D1_SYNC_TIMEOUT_SEC}s)"
+    except Exception as e:  # noqa: BLE001
+        return None, f"wrangler 调用异常: {type(e).__name__}: {e}"
+    if r.returncode != 0:
+        tail = ((r.stdout or "") + (r.stderr or "")).strip()[-200:]
+        return None, f"wrangler rc={r.returncode}: {tail}"
+    try:
+        doc = json.loads(r.stdout)
+        first = doc[0] if isinstance(doc, list) and doc else doc
+        rows = first.get("results") if isinstance(first, dict) else None
+        if not isinstance(rows, list):
+            return None, "wrangler 输出无 results 列表"
+        meta = {str(x.get("key")): x.get("value") for x in rows if isinstance(x, dict)}
+        if not meta:
+            return None, "sync_meta 零行(表被清空/从未同步)"
+        return meta, ""
+    except Exception as e:  # noqa: BLE001
+        return None, f"wrangler 输出不可解析: {type(e).__name__}: {e}"
+
+
+def check_d1_sync_freshness(repo: Path, today: datetime,
+                            fetch_meta=None) -> list[Finding]:
+    """checker 24: D1 读回新鲜度(inventory §4.2 P1-7, 2026-12-25)。
+
+    判据(交易日 22:35): D1 `sync_meta.score_date` 落后最近交易日 T 超过
+    D1_SYNC_MAX_LAG_TDAYS(1) 个交易日 → warn; 读不到(凭据/网络/零行) → 独立
+    unobservable warn 键(L60: 稳定键, 不许因取值失败退化成无键/静默)。
+    只判 score_date, 不重复判 rows(rows 一致性由同步脚本导入后 count 对账负责)。
+    实测锚点: 2026-12-25 09:0x 云上 wrangler 读回 score_date=20261224(T-1), rows=28890。
+    D1 是用户可见场外筛选器(非资金链), 故 warn 而非 severe。
+    """
+    ds = _load_trade_dates(repo)
+    t = today.strftime("%Y%m%d")
+    if t not in ds:
+        return []
+    fetch = fetch_meta or _fetch_d1_sync_meta
+    meta, why = fetch(repo)
+    if meta is None:
+        return [Finding(
+            "data_gap:d1_sync:unobservable", "warn",
+            f"D1 sync_meta 读回失败({why})",
+            f"交易日 {t} 22:35 读 D1({D1_SYNC_DB}) sync_meta 失败: {why}。<br>"
+            f"影响: D1 场外基金筛选器的评分日期是否新鲜**无法判定**(判不了≠健康)。"
+            f"若为凭据/Node 环境问题, 同步脚本本身也会失败并由 check_failed_units 的 D1 通道报;"
+            f"本键负责「读回面」可见性。稳定键每日一发+恢复, 不随原因字符串漂移。"
+            f"<br>复现: cd <repo> && npx --yes wrangler d1 execute {D1_SYNC_DB} --remote --json "
+            f"--command \"SELECT key,value FROM sync_meta\"")]
+    score_date = _d8((meta or {}).get("score_date"))
+    if not score_date:
+        return [Finding(
+            "data_gap:d1_sync:stale", "warn",
+            "D1 sync_meta 缺 score_date",
+            f"D1 sync_meta 已读到但无 score_date 键(实际键: {sorted(meta)}), 无法判断新鲜度。"
+            f"影响: D1 场外筛选器评分日期未知。建议查 sync_fund_score_to_d1.sh 的 meta 写入段。")]
+    gap = _trading_days_gap(repo, score_date, t)
+    if gap > D1_SYNC_MAX_LAG_TDAYS:
+        return [Finding(
+            "data_gap:d1_sync:stale", "warn",
+            f"D1 sync_meta.score_date 落后 {gap} 个交易日(最新 {score_date})",
+            f"D1({D1_SYNC_DB}) sync_meta.score_date={score_date}, 落后最近交易日 {t} 达 {gap} 交易日"
+            f"(阈值 {D1_SYNC_MAX_LAG_TDAYS})。<br>"
+            f"影响: 场外基金筛选器 /api/fund_score 返回旧评分池(用户可见)。"
+            f"生产链: pf_score_daily/weekly → sync_fund_score_to_d1.sh(16:xx); 成功会刷新 sync_meta。"
+            f"若同步脚本连续失败, check_failed_units 的 D1 通道另行告警; 本键补「写进去了但日期旧」形态。")]
+    return []
+
+
 # ── 出口: dedup + ack + notify(复用 notify.py 既有通道) ──
 
 def _load_json(p: Path, default):
@@ -2896,6 +3120,9 @@ def run(repo: Path, dry_run: bool, now: datetime | None = None) -> int:
     findings += check_volume_floors(repo, today)
     findings += check_homepage_core(repo, today)
     findings += check_cross_product_dates(repo, today)
+    # checker 23/24: 业务数据巡逻 P1(2026-12-25, inventory §4.2 P1-1/P1-7)
+    findings += check_industry_meta_volume(repo, today)
+    findings += check_d1_sync_freshness(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "
@@ -3739,7 +3966,11 @@ def self_test() -> int:
             jf={"overview.json": {"date": _T, "scores": {f"s{i}": 1 for i in range(11)},
                                   "today": {"scores": {f"s{i}": 1 for i in range(11)}}, "signals_today": []},
                 "board_etf_map.json": {"_meta": {"date": _T}},
-                "industry-all-meta.json": {"heatmap": [{"last_date": _T}]},
+                "industry-all-meta.json": {
+                    "heatmap": [{"last_date": _T}],
+                    "index_ids": [f"sw_{i:06d}" for i in range(INDUSTRY_INDEX_EXPECT)],
+                    "concept_ids": [f"thsc_{i:06d}" for i in range(INDUSTRY_CONCEPT_FLOOR)],
+                },
                 "fund_score.json": {"date": _T},
                 "nextday_plan.json": {"date": _T1},          # 22:35 在飞(gap1)应容忍
                 "signal_kelly_day_snapshot.json": {"days": {_T1: {}}}})
@@ -3865,6 +4096,82 @@ def self_test() -> int:
         if "severe" not in lv_hard.get("data_gap:cross_date:nextday_plan", set()):
             fails.append(f"case X4 23:00 硬窗 nextday_plan=T-1 应 severe, 实得 {lv_hard.get('data_gap:cross_date:nextday_plan')}")
 
+    # ── case Y/Z/D1(业务数据巡逻 P1, 2026-12-25): three-way 自测 ──
+    # case Y1(行业数量不足 + 日期旧): checker 23 报数量 severe; last_date 旧由 checker 22 报,
+    # 两条键各司其职, 不重复同一轴(E6)。
+    with tempfile.TemporaryDirectory(prefix="patrol_ind_bad_") as td:
+        b = Path(td); kw = _patrol_defaults()
+        kw["jf"]["industry-all-meta.json"] = {
+            "heatmap": [{"last_date": _T1}],
+            "index_ids": [f"sw_{i}" for i in range(30)],
+            "concept_ids": [f"c_{i}" for i in range(90)],
+        }
+        _patrol_build(b, _tdays, **kw)
+        f_y1 = check_industry_meta_volume(b, _now) + check_cross_product_dates(b, _now)
+        lv_y1 = _levels(f_y1)
+        if "severe" not in lv_y1.get("data_gap:industry_meta_counts", set()):
+            fails.append(f"case Y1 行业数量不足应 severe, 实得 {lv_y1.get('data_gap:industry_meta_counts')}")
+        if "severe" not in lv_y1.get("data_gap:cross_date:industry_meta", set()):
+            fails.append(f"case Y1 last_date 旧应由 checker 22 报, 实得 {lv_y1.get('data_gap:cross_date:industry_meta')}")
+    # case Y2(行业正常): checker 23 零命中
+    with tempfile.TemporaryDirectory(prefix="patrol_ind_ok_") as td:
+        b = Path(td); _patrol_build(b, _tdays, **_patrol_defaults())
+        if check_industry_meta_volume(b, _now):
+            fails.append(f"case Y2 行业正常不应命中: "
+                         f"{[(f.key, f.level) for f in check_industry_meta_volume(b, _now)]}")
+
+    # case Z1(news_digest: 空数组/旧 date 即使 mtime 新也 warn; 正常 40 条零命中)
+    def _news_case(obj):
+        """独立临时目录建一套 fixture(避免重复 CREATE TABLE), 返回 check_mustreach_files 结果。"""
+        with tempfile.TemporaryDirectory(prefix="patrol_news_") as td:
+            b = Path(td); kw = _patrol_defaults()
+            kw["jf"]["news_digest.json"] = obj
+            _patrol_build(b, _tdays, **kw)
+            pn = b / "static-site" / "data" / "news_digest.json"
+            os.utime(pn, (_now.timestamp() - 3600, _now.timestamp() - 3600))  # mtime 新鲜
+            return check_mustreach_files(b, _now)
+
+    f_z1 = _news_case({"date": "2026-12-24", "news": []})
+    if not any(f.key == "mustreach:news_digest" and f.level == "warn" for f in f_z1):
+        fails.append(f"case Z1 news 空数组应 warn(即使 mtime 新鲜), 实得 "
+                     f"{[(f.key, f.level, f.title) for f in f_z1]}")
+    f_z1b = _news_case({"date": "2026-12-18", "news": [{"title": f"n{i}"} for i in range(40)]})
+    if not any(f.key == "mustreach:news_digest" and "date=" in f.detail for f in f_z1b):
+        fails.append(f"case Z1b news date 旧应 warn, 实得 {[(f.key, f.level) for f in f_z1b]}")
+    if any(f.key == "mustreach:news_digest"
+           for f in _news_case({"date": "2026-12-24", "news": [{"title": f"n{i}"} for i in range(40)]})):
+        fails.append("case Z1c news 正常(40 条/mtime 1h)不应命中")
+
+    # case Z2(daily_brief 正文空 → warn; 正常正文零命中; 日期旧仍走原 severe 路径)
+    def _brief_case(obj):
+        with tempfile.TemporaryDirectory(prefix="patrol_brief_") as td:
+            b = Path(td); kw = _patrol_defaults()
+            kw["jf"]["daily_brief.json"] = obj
+            _patrol_build(b, _tdays, **kw)
+            return check_mustreach_files(b, _now)
+
+    f_z2 = _brief_case({"meta": {"date": _T}, "text": {}})
+    if not any(f.key == "mustreach:daily_brief_content" and f.level == "warn" for f in f_z2):
+        fails.append(f"case Z2 brief 空正文应 warn, 实得 {[(f.key, f.level, f.title) for f in f_z2]}")
+    if any(f.key.startswith("mustreach:daily_brief") for f in _brief_case(
+            {"meta": {"date": _T},
+             "text": {"review": "x" * 100, "trend": "y" * 100,
+                      "watch": "z" * 100, "risk": "w" * 100}})):
+        fails.append("case Z2b brief 正文 400 字符不应命中")
+
+    # case D1(读回判定纯函数: T-1 通过 / 落后 3 日 warn / 读不到 unobservable warn)
+    with tempfile.TemporaryDirectory(prefix="patrol_d1_") as td:
+        b = Path(td); _patrol_build(b, _tdays, **_patrol_defaults())
+        ok = check_d1_sync_freshness(b, _now, fetch_meta=lambda _r: ({"score_date": _T1}, ""))
+        if ok:
+            fails.append(f"case D1a score_date=T-1 不应命中: {[(f.key, f.level) for f in ok]}")
+        stale = check_d1_sync_freshness(b, _now, fetch_meta=lambda _r: ({"score_date": "20261218"}, ""))
+        if not any(f.key == "data_gap:d1_sync:stale" and f.level == "warn" for f in stale):
+            fails.append(f"case D1b score_date 落后 3 交易日应 warn, 实得 {[(f.key, f.level) for f in stale]}")
+        un = check_d1_sync_freshness(b, _now, fetch_meta=lambda _r: (None, "凭据缺失"))
+        if not any(f.key == "data_gap:d1_sync:unobservable" and f.level == "warn" for f in un):
+            fails.append(f"case D1c 读不到应 unobservable warn, 实得 {[(f.key, f.level) for f in un]}")
+
     if fails:
         for x in fails:
             print(f"[self-test] FAIL: {x}")
@@ -3888,7 +4195,10 @@ def self_test() -> int:
           " / Q4 表缺失→warn / Q5 滞后<=15交易日仅info"
           " / V1 巡逻正常态零命中 / V2 量级塌陷多表severe / V2b index当日短warn / V2c index未推进severe"
           " / V2h ind_turn 30/31 warn / V2f 公募库缺失unreadable warn / W 首页核心空severe / X1 signal日期落后severe"
-          " / X2 nextday_plan停更severe / X3 kelly快照停更severe / X4 22:35在飞不报 vs 23:00硬窗severe)")
+          " / X2 nextday_plan停更severe / X3 kelly快照停更severe / X4 22:35在飞不报 vs 23:00硬窗severe"
+          " / P1-Y1 行业数量30/90→checker23 severe+日期旧由checker22报(不双报) / Y2 正常31/91零命中"
+          " / Z1 news空数组/旧date(mtime新)warn+正常零命中 / Z2 brief正文空warn+400字符零命中"
+          " / D1 score_date=T-1通过 / 落后3日warn / 读不到unobservable warn)")
     return 0
 
 
