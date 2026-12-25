@@ -28,6 +28,7 @@ if str(SCRIPTS) not in sys.path:
 
 import exec_alerts  # noqa: E402
 import check_sell_due_reminder as rem  # noqa: E402
+import sim_trade_db as db  # noqa: E402
 from test_sell_due_reminder_20261203 import DAY, _seed as seed  # noqa: E402
 
 
@@ -110,3 +111,42 @@ def test_send_custom_bypass_sends_when_switch_off(monkeypatch):
     assert argv[argv.index("--dedup-key") + 1] == "sell_due_20261225_159059"
     assert argv[argv.index("--dedup-window") + 1] == "86400"
     assert "--severe" in argv and "--dry-run" not in argv
+
+
+# ---------------------------------------------------------------- 多标的(2 ETF)
+def test_two_due_etfs_each_get_own_dedup_key(tmp_path, monkeypatch):
+    """2 只当日到期 → 2 条,各用 `sell_due_{date}_{etf}` 键、窗口 86400(去重按标的独立)。"""
+    db_path = seed(tmp_path)  # 510300
+    now = db.now_iso()
+    con = db.init_db(db_path)
+    db.insert_or_ignore(con, "sim_trade_signal", {
+        "signal_id": "sig2", "schema_version": 2, "strategy": "A",
+        "signal_date": "20261123", "exec_date": "20261124", "sell_due_date": DAY,
+        "index_id": "159915", "etf_code": "159023", "etf_name": "养殖ETF万家",
+        "signal": "buy", "source": "log", "frozen_at": now,
+        "trigger_source": "nextday_plan.json", "created_at": now,
+    })
+    db.insert_or_ignore(con, "sim_trade_order", {
+        "order_id": "ord2b", "signal_id": "sig2", "strategy": "A", "side": "buy",
+        "action": "open", "etf_code": "159023", "intended_at": "09:30",
+        "triggered_at": now, "trigger_source": "test", "initial_status": "filled",
+        "created_at": now,
+    })
+    db.insert_or_ignore(con, "sim_trade_fill", {
+        "fill_id": "fill2b", "order_id": "ord2b", "side": "buy", "fill_date": "20261124",
+        "fill_time": "09:30", "price_kind": "open", "price_raw": 1.0,
+        "shares_real": 10000.0, "source": "realtime", "status": "confirmed",
+        "executor": "sim", "created_at": now,
+    })
+    con.commit()
+    con.close()
+
+    monkeypatch.setenv("EXEC_ALERTS_ENABLED", "0")
+    calls = _spy_notify(monkeypatch)
+    assert rem.main(["--date", DAY, "--db", str(db_path),
+                     "--steps-path", str(tmp_path / "none.json")]) == 0
+    assert len(calls) == 2
+    keys = sorted(a[a.index("--dedup-key") + 1] for a in calls)
+    assert keys == [f"sell_due_{DAY}_159023", f"sell_due_{DAY}_510300"]
+    assert all(a[a.index("--dedup-window") + 1] == "86400" for a in calls)
+    assert all("--dry-run" not in a for a in calls)

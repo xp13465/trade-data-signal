@@ -315,7 +315,7 @@ sudo systemctl daemon-reload
 - 只关通知:去掉 `EXEC_ALERTS_ENABLED`(或置 0),**执行器 7 类故障告警**退化为 `[alert][off]` 日志。
 - **例外(业务结果直达,不受 `EXEC_ALERTS_ENABLED` 约束)**:
   - `day_unfilled`(#426 当日买入未成交):云上 summary 现置 1;要静音它必须停 `trade-nextday-exec@summary.timer` 或关 AUTO_EXEC(关 AUTO_EXEC 后 summary 非写模式不发)。
-  - `sell_due`(#430 到期卖出提醒):云上 `trade-sell-due-reminder.service` 实测 `EXEC_ALERTS_ENABLED=0` 仍会真发;要静音它必须停 `trade-sell-due-reminder.timer`(12-23 曾因此开关=0 变成哑告警)。
+  - `sell_due`(#430 到期卖出提醒):云上 `trade-sell-due-reminder.service` 实测 `EXEC_ALERTS_ENABLED=0` 仍会真发;要静音它必须停 `trade-sell-due-reminder.timer`(12-23 曾因此开关=0 变成哑告警)。注意:停 timer 会触发 `trade-exec-timer-watch` 看门狗告警(=漏跑安全网,属预期;`scripts/check_exec_timers_fresh.py` 覆盖 sell-due-reminder 14:50)。
 - 历史日期手动重跑 `--stage summary` 会按该日期发 `day_unfilled`(dedup 键带日期);不该外发时加 `--notify-dry-run`。
 - **不要在 09:15 买阶段(place)前手动跑 `--stage summary`**:summary 会把当日 pending 买入行标成「15:05 汇总: 未执行」(带 `summary_skipped_no_exec` 标记),后续 place 会按幂等跳过该标的、当天就不再买;该动作只应在 15:05 之后跑。
 - 恢复路径:单元文件全文在本文件 §1/§2,重新 `cp` + `daemon-reload` 即可;账本/步骤数据不受停 timer 影响。
