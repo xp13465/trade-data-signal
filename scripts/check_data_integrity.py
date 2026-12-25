@@ -2456,6 +2456,62 @@ def run_all_checks(data_dir: Path, repo_data_dir: Path) -> list[CheckResult]:
     return results
 
 
+def _nextday_day_expired(day: str, today) -> bool:
+    """买入执行日 day 的 D+10 卖出窗口是否已过(用于 #431 过期组豁免判据)。
+
+    过期 ⟺ (day, today] 内交易日数 >= 10, 等价于生成器 seq5 D+10 卖出日
+    `_nth_trading_day_after(trade_dates, day, 9)` 早于 today(与 #428 到期门槛同口径)。
+
+    保守护栏: 交易日历不可用 / day 无法解析 → 返回 False(不豁免, 维持完整性守卫),
+    宁可多报一条真不完整, 也不在日历不可靠时放宽。today 为 datetime.date(调用方注入,
+    便于测试冻结运行日, 见 L51)。
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from app.calendar import calendar_available, lag_trading_days
+    except Exception:  # noqa: BLE001  日历模块不可用 → 保守不豁免
+        return False
+    if not calendar_available():
+        return False
+    lag = lag_trading_days(day, today=today)
+    if lag is None:
+        return False
+    return lag >= 10
+
+
+def _nextday_steps_chain_error(steps: list, today) -> str | None:
+    """校验 auto_trade_steps 每个「有买入计划」执行日的 seq 链完整性(1/2/3/5)。
+
+    通过返回 None; 不完整返回错误消息(由调用方 _fail)。today 为 datetime.date,
+    注入以便测试冻结运行日(L51 禁时敏)。
+
+    #431 到期豁免(2026-12-25): #428 到期门槛起, 卖出日早于运行日的「过期组」生成器
+    不再回填 seq2/3/5(防补出过期「待执行」卖出行), 故遗留的「过期且仅 seq1」组会永久
+    停在缺链状态 —— 若仍按 1/2/3/5 强判, 一旦出现即天天断 deploy。这类组是已过 D+10
+    卖出窗口的历史持仓, 再补也无「可执行」意义, 予以豁免。**不放松真实守卫**: 未到期组
+    仍严格要求 1/2/3/5; 日历不可用时不豁免(见 _nextday_day_expired)。
+    """
+    by_day = {}
+    for st in steps:
+        if not isinstance(st, dict):
+            continue
+        by_day.setdefault(str(st.get("date") or ""), set()).add(int(st.get("seq") or 0))
+    for day, seqs in sorted(by_day.items()):
+        if not day:
+            continue
+        have_buy = any(str(st.get("date")) == day and (st.get("action") or "buy") != "sell"
+                       for st in steps)
+        if not have_buy:
+            continue  # 纯卖出行(独立卖出日)不要求完整买入链
+        missing = [s for s in (1, 2, 3, 5) if s not in seqs]
+        if missing:
+            if _nextday_day_expired(day, today):
+                continue  # 过期组豁免(生成器不再补, 见 docstring)
+            return (f"auto_trade_steps.json 执行日 {day} seq 链不完整: 缺 seq{missing} "
+                    f"(应有 1/2/3/5, 实有 {sorted(seqs)})")
+    return None
+
+
 def check_nextday_plan(data_dir: Path) -> CheckResult:
     """nextday_plan.json 盘后产物机检（2026-09-10 PRD 阶段一产物，F1 接入校验链）。
 
@@ -2541,22 +2597,10 @@ def check_nextday_plan(data_dir: Path) -> CheckResult:
         # 标准行为链 seq1(09:15挂单)/seq2(09:25竞价)/seq3(14:57兜底)/seq5(D+10卖出)。
         # 缺任一环 = 前端时间线推进断链(如只有 seq1 无 seq2/3 = 只有挂单提示没有后续判定),
         # 生成器回填历史持仓时"只有 seq1 老行"是预期中间态(迁移补行会补全), 但当前产物不完整仍 FAIL。
-        by_day = {}
-        for st in steps:
-            if not isinstance(st, dict):
-                continue
-            by_day.setdefault(str(st.get("date") or ""), set()).add(int(st.get("seq") or 0))
-        for day, seqs in sorted(by_day.items()):
-            if not day:
-                continue
-            have_buy = any(str(st.get("date")) == day and (st.get("action") or "buy") != "sell"
-                           for st in steps)
-            if not have_buy:
-                continue  # 纯卖出行(独立卖出日)不要求完整买入链
-            missing = [s for s in (1, 2, 3, 5) if s not in seqs]
-            if missing:
-                return _fail(name, f"auto_trade_steps.json 执行日 {day} seq 链不完整: 缺 seq{missing} "
-                                    f"(应有 1/2/3/5, 实有 {sorted(seqs)})")
+        # #431(2026-12-25): 过期组(卖出窗口已过)豁免, 细则见 _nextday_steps_chain_error。
+        _chain_err = _nextday_steps_chain_error(steps, datetime.now().date())
+        if _chain_err:
+            return _fail(name, _chain_err)
 
     # 结构合法: {date, plan[]} 或 {date, empty:true}
     has_empty = data.get("empty") is True
