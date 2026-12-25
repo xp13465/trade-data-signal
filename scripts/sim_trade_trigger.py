@@ -949,15 +949,25 @@ def _catchup_backfilled_buys(con: sqlite3.Connection, args, date: str,
     在**下一个动作时点**(本次 buy_fill 的业务日 date)**补执行**成一条 source=backfill 的 signal。
 
     设计要点(L65 铁律 + 用户裁定「回填行次日执行、不追溯历史价」):
+      · **非交易日空跑**:date 不在交易日历(工作日节假日,timer 是 Mon..Fri 不认节假日)⇒ 不追补。
+        否则会在非交易日插入 exec_date=非交易日的 append-only 行、且幂等层会让下一个真实交易日
+        不再补(语义被静默作废),非交易日又无 bar → unfillable 失败链静默。B=前一交易日的行在
+        下一个真实交易日仍在窗内, 追补照常。
       · 只补「窗内」行:原 buy_date B ∈ {date, 前一交易日}。已过 1 个以上动作窗口 ⇒ 不补
         (记 backfill_catchup_skipped 事件, 见 [回填链] 告警), 避免无限追历史。
-      · 补执行 signal 的 exec_date = date(今天), signal_date = B(原 buy_date), backfill_orig_date=B;
+      · 补执行 signal 的 exec_date = date(动作日 D), signal_date = prev_trading_day(B)(原信号日,
+        严格 <exec_date 防前视), backfill_orig_date = B(原 buy_date, 供对账按 B 日匹配);
         成交价仍走既有 quote_at_action 引擎(不新增价格口径), 缺 bar/区间外=unfillable 不成交。
       · 幂等:账本已有该 code 在 exec_date==B(原计划本就有)或在 exec_date==date(当日计划已买)的
         非追补 signal, 或已有 backfill_orig_date==B 的追补 signal ⇒ 不重复补。
+    已知边界(不处理, 交对账观测):①同一 B/etf 若同时被信号阶段 supersede 交叠, 以追补行独立入账,
+    不参与 supersede 链;②同 B 多标的混组时, 部分已补/部分超窗, 对账按 code 逐个判(已补 code 消警,
+    超窗 code 仍报 [回填链]), 不整组吞。
     只建 signal;订单/成交由 run_buy_fill 正常循环(引擎/失败事件/bar 快照)统一处理。
     """
     stats = {"catchup_inserted": 0, "catchup_skipped_window": 0, "catchup_already": 0}
+    if not dates or date not in dates:  # 非交易日空跑(见上「非交易日空跑」)
+        return stats
     steps_path = Path(str(args.data_dir)) / "auto_trade_steps.json"
     if not steps_path.is_file():
         return stats
@@ -971,18 +981,25 @@ def _catchup_backfilled_buys(con: sqlite3.Connection, args, date: str,
     # 回填买入行按 (原 buy_date B, etf_code) 去重, 取最早档(seq 最小)作代表。
     cand: dict[tuple[str, str], dict] = {}
     for st in steps:
-        if not isinstance(st, dict):
-            continue
-        if str(st.get("action") or "") != "buy" or not st.get("backfilled"):
-            continue
-        b = str(st.get("date") or "").strip()
-        code = str(st.get("etf_code") or "").strip()
-        if not b or not code:
-            continue
-        key = (b, code)
-        prev = cand.get(key)
-        if prev is None or int(st.get("seq") or 99) < int(prev.get("seq") or 99):
-            cand[key] = st
+        # per-row 容错: 脏行(非数字 seq 等)跳过 + 记 stderr, 不让单行炸掉整个 buy_fill。
+        try:
+            if not isinstance(st, dict):
+                continue
+            if str(st.get("action") or "") != "buy" or not st.get("backfilled"):
+                continue
+            b = str(st.get("date") or "").strip()
+            code = str(st.get("etf_code") or "").strip()
+            if not b or not code:
+                continue
+            seq = int(st.get("seq") or 99)
+            key = (b, code)
+            prev = cand.get(key)
+            if prev is None or seq < prev["_seq"]:
+                st = dict(st)
+                st["_seq"] = seq
+                cand[key] = st
+        except (ValueError, TypeError) as exc:
+            print(f"回填追补跳过脏行(seq 非法): {exc}; row={st!r}", file=sys.stderr)
     if not cand:
         return stats
     in_window_day = prev_trading_day(dates, date)

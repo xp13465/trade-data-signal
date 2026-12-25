@@ -231,6 +231,27 @@ def test_4_normal_plan_behavior_unchanged(tmp_path):
     assert len(fills) == 1 and abs(fills[0]["price_raw"] - 0.617) < 1e-9, fills
 
 
+# --------------------------------------------------------------- 证据用例 ⑦ 非交易日不插入
+def test_7_non_trading_day_no_catchup(tmp_path):
+    """date 不在交易日历(工作日节假日)→ 不追补(不进 append-only 行, 留待下一真实交易日)。
+
+    timer 是 Mon..Fri 不认节假日;若非交易日插入 exec_date=非交易日的 signal, 幂等层会让
+    下一个真实交易日不再补(用户语义被静默作废), 且非交易日无 bar → unfillable 静默失败。
+    """
+    root = Path(tmp_path)
+    holiday = "20270101"  # 周五, 不在 DATES(节假日)
+    assert holiday not in DATES
+    bars = _bars_json(root / "bars.json", date_s=holiday)
+    a = _env(root, date=holiday, bars_path=bars)
+    # 回填行 B = 节假日的前一交易日 20261231(若不加非交易日守卫则会被当窗内补执行)
+    _steps(root, [_backfill_buy_step("20261231")])
+    stats = trig.run_buy_fill(a)
+    assert stats["catchup_inserted"] == 0, stats
+    assert stats["catchup_skipped_window"] == 0, stats
+    assert _rows(a.db, "SELECT * FROM sim_trade_signal") == []
+    assert _rows(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'") == []
+
+
 # --------------------------------------------------------------- 证据用例 ⑤ 不可成交不成交
 def test_5_unfillable_no_bar_no_fill(tmp_path):
     """缺 09:50 bar → quote_at_action data_missing → 不成交,写 fill_failed;追补 signal 仍在。"""

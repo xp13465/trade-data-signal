@@ -40,9 +40,10 @@
          不会补 simulator 信号, 收到告警先核对 nextday_plan 是否本就没有该笔计划。
          非回填(当日真实计划)保持原标题不变。
       6) **回填链追补后自动消警(#411, 2026-12-25)**: buy_fill 把回填买入行在下一个动作时点
-         补执行成 `source=backfill` 的 signal(exec_date=追补日 D, signal_date=backfill_orig_date=原 buy_date)。
-         对账原 buy_date 这一天时, 若存在该标的的追补 signal, 视为「回填链已补执行」不再判缺失
-         (其成交在追补日 D 独立对账); 超窗未补(无追补 signal)仍报 `[回填链]`。
+         补执行成 `source=backfill` 的 signal(exec_date=追补日 D, signal_date=prev_trading_day(原 buy_date)
+         即原信号日, backfill_orig_date=原 buy_date)。
+         对账原 buy_date 这一天时, 若存在该标的的追补 signal(backfill_orig_date==原 buy_date), 视为
+         「回填链已补执行」不再判缺失(其成交在追补日 D 独立对账); 超窗未补(无追补 signal)仍报 `[回填链]`。
   · **`--as-of <ISO>`**: 只看该时点前写入的记录(signal.frozen_at / fill.created_at /
     event.event_at / steps.updated_at 全 <= as_of), 并作为 now 判定是否到点——
     防「人工补跑把历史修绿」掩盖事故(事故回放用例 ⑤)。缺省不截断(=实时视图)。
