@@ -12,7 +12,7 @@
   的漂移做成可机检闸门, 任一侧多/少一个 unit ⇒ 非零退出 + 明列差异。
 
 【口径(单事实源复用, 不新造第三份清单)】
-  - 登记表侧: `gen_schedule_stats.UNIT_REGISTRY`(47 个 `.service`, 含 3 个自监控)
+  - 登记表侧: `gen_schedule_stats.UNIT_REGISTRY`(46 个 `.service`, 含 3 个自监控)
     ∪ `gen_schedule_stats.CLOUD_MANAGED_UNITS` 的 `.service`(7 个云上专属, 以常量
     `len` 为准: sim-trade 模板 `trade-sim-trade@.service` / 执行器模板
     `trade-nextday-exec@.service` / 到期提醒 `trade-sell-due-reminder.service` /
@@ -23,7 +23,7 @@
     / 仿真交易成交看门狗 `trade-sim-fill-watch.service`(2026-12-14 登记, #391,
     尚未装云上——第二轮派单安装; 真实侧=静态 doc ∪ 动态 systemctl, 登记与 doc
     §2.48 同批 ⇒ 不构成漂移告警);
-    2026-12-14 起现共 **54 个** `.service` 参与对称差);
+    2026-12-25 #437b 退役盘中估值后现共 **53 个** `.service` 参与对称差);
   - 真实侧: 仿 `check_failed_units.collect_real_units()` = 静态(`docs/deploy/systemd-units-*.md`
     经 `gen_systemd_units.parse_units` 枚举) ∪ 动态(`systemctl list-unit-files` 现状);
   - 动态取不到(dev/CI 无 systemd)⇒ 回退静态集合 + 打 INFO(不崩、不因此放行);

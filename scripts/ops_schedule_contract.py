@@ -180,11 +180,11 @@ def inventory(contract, hashes):
     # = 11,再加到期提醒 service+timer 2 + 对账 service+timer 2,合计 15 个;
     # 2026-12-05 再加执行器 timer 看门狗 service+timer 2(安装包已入库 ops/auto-trade/install/,
     # 已装云上并启用 2026-12-05 01:46),合计 17 个。
-    # 它们不属于本「日程合同」的 47 个冻结任务: 模板含 @ 且多个 timer 指向同一模板的不同实例,
+    # 它们不属于本「日程合同」的 46 个冻结任务(2026-12-25 #437b 退役后 47→46): 模板含 @ 且多个 timer 指向同一模板的不同实例,
     # 没有 1:1 task↔timer 关系; 由 gen_schedule_stats.CLOUD_MANAGED_UNITS 单独登记并交给
-    # 漂移闸门核对。此处剔除后仍按原合同校验 47 个业务/基础 unit 的集合与 timer 配对完全一致。
+    # 漂移闸门核对。此处剔除后仍按原合同校验 46 个业务/基础 unit 的集合与 timer 配对完全一致。
     cloud_managed = set(getattr(registry, "CLOUD_MANAGED_UNITS", ()))
-    # S3(2026-11-28 审查建议): 云上专属族与 47 个冻结任务必须互斥。若某个 unit 同时被写进
+    # S3(2026-11-28 审查建议): 云上专属族与 46 个冻结任务必须互斥。若某个 unit 同时被写进
     # UNIT_REGISTRY(应被契约校验)和 CLOUD_MANAGED_UNITS(被剔除),契约会静默缩水仍绿——
     # 在此直接拒绝,防常量写错后保护面悄悄消失。
     overlap = cloud_managed & {r["unit"] for r in rows}

@@ -1203,12 +1203,27 @@ StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_la
 
 ### 2.28 public-fund-estimation —— 已退役 2026-12-25(#437b,保留占位不再生成)
 > **已退役 2026-12-25(#437b 用户拍板)**:上游天天基金实时估值 `fund_value_estimation_em` 2026-09 产品级下线,
-> 该任务每天 4 次 exit=0 但写 0 行、前端/导出零消费。云上 `trade-public-fund-estimation.timer/.service`
-> 已由主控停用(`systemctl disable --now` + `daemon-reload`)。
-> **本段已从生成源移除该对 unit**:不再出现在 `gen_systemd_units` 解析结果 / `systemd-units-cloud-snapshot.txt` /
-> `gen_schedule_stats.UNIT_REGISTRY`(=「应存在」清单 47→46);退役登记见 `gen_schedule_stats.RETIRED_UNITS`。
-> 脚本 `scripts/public_fund_estimation.sh` 与采集函数 `public_fund.fetch_estimation()` 保留供 git 回滚;
-> 数据表 `fund_estimation_nav`(双端 0 行)不 DROP,备份见 `~/backups/fund_estimation_nav_20261225.sql`。
+> 该任务每天 4 次 exit=0 但写 0 行、前端/导出零消费。
+> **代码侧退役(本 commit 已完成)**:本段已从生成源移除该对 unit,不再出现在 `gen_systemd_units` 解析结果 /
+> `systemd-units-cloud-snapshot.txt` / `gen_schedule_stats.UNIT_REGISTRY`(=「应存在」清单 47→46);
+> 退役登记见 `gen_schedule_stats.RETIRED_UNITS`。脚本 `scripts/public_fund_estimation.sh` 与采集函数
+> `public_fund.fetch_estimation()` 保留供 git 回滚;数据表 `fund_estimation_nav`(双端 0 行)不 DROP,
+> 备份见 `~/backups/fund_estimation_nav_20261225.sql`(本机 md5 9358fbe2… / 云上 574353ac…)。
+> **云上 unit 停用 = 待主控执行**(截至本 commit,云上实测 `trade-public-fund-estimation.timer` 仍 enabled/active)。
+>
+> **停用手法(必做;只 disable 不删文件 ⇒ 漂移闸门按文件存在性永远报「真实侧多」)**:
+> ```
+> sudo mkdir -p /home/ubuntu/backups/systemd-units-20261225 && sudo cp -p /etc/systemd/system/trade-public-fund-estimation.* /home/ubuntu/backups/systemd-units-20261225/
+> sudo systemctl disable --now trade-public-fund-estimation.timer
+> sudo systemctl stop trade-public-fund-estimation.service 2>/dev/null || true
+> sudo rm -f /etc/systemd/system/trade-public-fund-estimation.timer /etc/systemd/system/trade-public-fund-estimation.service /etc/systemd/system/trade-public-fund-estimation.service.bak-20260916
+> sudo systemctl daemon-reload && sudo systemctl reset-failed
+> systemctl list-unit-files --no-legend | grep -i estimation || echo "已清空"   # 期望无输出
+> ```
+> **回滚重装**:unit 文件内容 = 本段 git 历史渲染(与云上现文件逐字节 md5 一致),可
+> `git show <退役前commit>:docs/deploy/systemd-units-20260912.md`(§2.28 两 ini 块)重渲染回写
+> `/etc/systemd/system/` + `daemon-reload` + `systemctl enable --now trade-public-fund-estimation.timer`;
+> 或直接拷回 `/home/ubuntu/backups/systemd-units-20261225/` 下备份。
 
 ### 2.29 public-fund-full(22:00)
 - 脚本:`public_fund_full.sh` | ExitTimeOut=21600

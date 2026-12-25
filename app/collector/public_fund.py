@@ -386,7 +386,7 @@ CREATE INDEX IF NOT EXISTS idx_portfolio_hold_stock_code ON fund_portfolio_hold(
 
 -- 盘中实时净值估算（fund_value_estimation_em, 盘中才有, 非交易日/盘后返回空）
 -- ⚠️ 2026-12-25 #437b 已退役: 上游天天基金实时估值(fund_value_estimation_em)2026-09 下线,
---    timer(10:00/11:00/13:30/14:30 四档)已停用; 表结构保留(不 DROP)供 git 回滚 + 历史数据表免硬删。
+--    timer(10:00/11:00/13:30/14:30 四档)待主控停用; 表结构保留(不 DROP)供 git 回滚 + 历史数据表免硬删。
 CREATE TABLE IF NOT EXISTS fund_estimation_nav (
   fund_code TEXT NOT NULL,
   fund_name TEXT,
@@ -1121,7 +1121,7 @@ def fetch_estimation() -> int:
 
     ⚠️ 已退役(2026-12-25 #437b 用户拍板): 上游天天基金实时估值 fund_value_estimation_em
     2026-09 产品级下线(页面 404 + API Data:null), 全市场表 fund_estimation_nav 长期 0 行,
-    前端/导出零消费。专用 timer trade-public-fund-estimation(10:00/11:00/13:30/14:30)已停用。
+    前端/导出零消费。专用 timer trade-public-fund-estimation(10:00/11:00/13:30/14:30)待主控停用。
     本函数保留(不删)供 git 回滚; 当前调用恒走"优雅降级返回 0"分支, 不写库、不报错。
 
     接口特性:
