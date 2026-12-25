@@ -119,7 +119,9 @@ def test_1_in_window_catchup_fills_at_action_price(tmp_path):
     assert stats["catchup_inserted"] == 1, stats
     sig = _rows(a.db, "SELECT * FROM sim_trade_signal WHERE etf_code=? AND source='backfill'", (CODE,))
     assert len(sig) == 1, sig
-    assert sig[0]["exec_date"] == D and sig[0]["signal_date"] == D_PREV
+    assert sig[0]["exec_date"] == D, sig
+    # 原信号日 = buy_date 的前一交易日(D_PREV 的前一日 = D_PREV2)
+    assert sig[0]["signal_date"] == D_PREV2
     assert sig[0]["backfill_orig_date"] == D_PREV
     assert sig[0]["trigger_source"] == "backfill_catchup"
     fills = _rows(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'")
@@ -129,6 +131,20 @@ def test_1_in_window_catchup_fills_at_action_price(tmp_path):
     assert f["price_kind"] == "intraday" and f["fill_time"] == "09:50", f
     assert f["fill_date"] == D
     assert _events(a.db, "backfill_catchup"), "缺 backfill_catchup 审计事件"
+
+
+def test_1c_same_day_buy_date_catchup(tmp_path):
+    """回填行 buy_date==D(窗内)· 当日 09:50 补执行: signal_date=前一交易日(严格 <exec_date)。"""
+    root = Path(tmp_path)
+    bars = _bars_json(root / "bars.json", date_s=D)
+    a = _env(root, date=D, bars_path=bars)
+    _steps(root, [_backfill_buy_step(D)])  # buy_date == 今天
+    stats = trig.run_buy_fill(a)
+    assert stats["catchup_inserted"] == 1, stats
+    sig = _rows(a.db, "SELECT * FROM sim_trade_signal WHERE source='backfill'")
+    assert len(sig) == 1 and sig[0]["exec_date"] == D, sig
+    assert sig[0]["signal_date"] == D_PREV  # prev_day(D)==D_PREV
+    assert _rows(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'"), "当日窗内应成交"
 
 
 def test_1b_catchup_idempotent_on_rerun(tmp_path):

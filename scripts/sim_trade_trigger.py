@@ -1021,8 +1021,15 @@ def _catchup_backfilled_buys(con: sqlite3.Connection, args, date: str,
                         source="sim_trade_trigger", note=note)
                     stats["catchup_skipped_window"] += 1
                 continue
-            sell_due = nth_trading_day_after(dates, b, 10) or ""
-            bar = etf_bar(etf_db, code, b) if etf_db else None
+            # 原信号日 = buy_date 的前一交易日(回填行 date==buy_date, 生成器按 Tb=prev(buy_date)
+            # 重演)。signal_date 必须用它而非 buy_date: 严格满足防前视 signal_date<exec_date,
+            # 且 accum/close 参照取自原信号日 bar(与 run_signal 同口径)。
+            sig_b = prev_trading_day(dates, b)
+            if not sig_b or sig_b >= date:
+                stats["catchup_skipped_window"] += 1
+                continue
+            sell_due = nth_trading_day_after(dates, sig_b, 10) or ""
+            bar = etf_bar(etf_db, code, sig_b) if etf_db else None
             amount = float(st.get("amount") or 10000)
             # plan_prev_close 供 buy_fill 复算 qty_plan(amount/prev_close); 取回填行挂单价,
             # 缺则用 shares_planned 反推, 二者都与原 shares_planned 同口径(整手)。
@@ -1035,10 +1042,10 @@ def _catchup_backfilled_buys(con: sqlite3.Connection, args, date: str,
             else:
                 prev_close = None
             plan_hash = db.stable_id("backfill", b, code, st.get("signal") or "", round(amount, 6))
-            signal_id = db.stable_id("A", b, date, code, plan_hash)
+            signal_id = db.stable_id("A", sig_b, date, code, plan_hash)
             row = {
                 "signal_id": signal_id, "schema_version": db.SCHEMA_VERSION, "strategy": "A",
-                "signal_date": b, "exec_date": date, "sell_due_date": sell_due,
+                "signal_date": sig_b, "exec_date": date, "sell_due_date": sell_due,
                 "index_id": code, "etf_code": code, "etf_name": st.get("etf_name"),
                 "signal": st.get("signal"), "track_score": st.get("track_score"),
                 "source": "backfill", "trigger_source": "backfill_catchup",
