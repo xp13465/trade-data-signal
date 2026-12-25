@@ -28815,6 +28815,9 @@ async function renderFund() {
 // 复用 ETF 评分成熟模式: _etfScoreState / _renderEtfScoreBody / _etfScoreTier / _etfScoreColor
 const FUND_SCORE_TOP_URL_R2 = "https://ss.fx8.store/r2/fund_score/fund_score_top.json";
 const FUND_SCORE_TOP_URL_CF = "./data/fund_score_top.json";
+// #439 兜底陈旧护栏: 兜底(static)渲染时数据日期距今超过该自然日数 → 页面显著标注「历史快照,非最新评分」。
+// 目的: 防未来任何兜底通道(API→R2→CF/备站)漂移时静默展示旧数; API 正常路径零变化。阈值集中此处可配。
+const FUND_SCORE_STALE_DAYS = 7;
 const FUND_SCORE_PAGE_SIZE = 50;  // API 模式服务端分页 50/页（28400只≈568页）; fallback Top100 同尺寸
 // API 排序键白名单（须与 worker/fund_score.js SORTABLE 一致）
 const FUND_SCORE_API_SORT_KEYS = ["composite_score", "half_kelly_position", "final_suggestion", "sharpe", "manager_score", "star_rating", "score_drawdown", "score_stability"];
@@ -28855,6 +28858,44 @@ function _fundScoreColor(score) {
     "buy": "#c08080", "strong-buy": "#7a3030"
   };
   return map[tier] || "var(--text-3,#86909c)";
+}
+
+// #439: dateStr(YYYYMMDD / YYYY-MM-DD)距今自然日数; 无法解析/非法日期返回 null
+function _fundScoreDaysSince(dateStr) {
+  const s = String(dateStr == null ? "" : dateStr).replace(/[^0-9]/g, "");
+  if (s.length < 8) return null;
+  const y = +s.slice(0, 4), mo = +s.slice(4, 6) - 1, d = +s.slice(6, 8);
+  const t = new Date(y, mo, d, 12, 0, 0);   // 正午锚定, 规避夏令时/时区边界误差
+  if (isNaN(t.getTime()) || t.getMonth() !== mo || t.getDate() !== d) return null;   // 拦截 20260231 这类溢出日期
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+  return Math.round((today - t) / 86400000);
+}
+// #439: 兜底(static)数据是否陈旧; 非兜底模式/日期缺失/未超阈值一律 false（正常路径零变化）
+function _fundScoreIsStale() {
+  if (_fundScoreState.source !== "static") return false;
+  const n = _fundScoreDaysSince(_fundScoreState.meta && _fundScoreState.meta.date);
+  return n != null && n > FUND_SCORE_STALE_DAYS;
+}
+// #439: 陈旧警示标签 HTML(红字); 不陈旧返回空串。展示位多处复用保证 §22 一致。
+function _fundScoreStaleHTML() {
+  if (!_fundScoreIsStale()) return "";
+  const dateStr = String((_fundScoreState.meta && _fundScoreState.meta.date) || "");
+  const n = _fundScoreDaysSince(dateStr);
+  return '<span class="fund-score-stale" role="alert" title="数据日期 ' + _esc(dateStr) + ',已 ' + n
+    + ' 天未更新">⚠ ' + _esc(_t("fund_score_stale_warn")) + '</span>';
+}
+// #439 返修 F2(§22 三展示位一致): 工具栏「数据日期」span 的唯一内容来源。
+function _fundScoreUpdatedSpanHTML() {
+  return _t("fund_score_data_label") + ' ' + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || '-')
+    + (_fundScoreState.meta && _fundScoreState.meta.method ? ' · ' + _esc(_fundScoreState.meta.method) : '')
+    + _fundScoreStaleHTML();
+}
+// #439 返修 F2: 工具栏 span 只在进 tab 时建一次, 而筛选器降级/翻页等路径只重渲 body →
+// 旧实现会出现「统计条已换旧日期+红条, 工具栏仍显示旧日期且无红字」。每次 body 重渲幂等回填 span。
+function _fundScoreRefreshUpdatedSpan() {
+  const el = document.querySelector(".fund-score-updated");
+  if (el) el.innerHTML = _fundScoreUpdatedSpanHTML();
 }
 
 function _fundScorePages() {
@@ -29041,6 +29082,7 @@ function _renderFundScorePager(page, pages, total) {
 }
 
 function _renderFundScoreBody() {
+  _fundScoreRefreshUpdatedSpan();   // #439 F2: 统计条/工具栏/弹窗三展示位同源(降级/翻页也回填)
   const body = document.getElementById("fund-score-body");
   if (!body) return;
   const st = _fundScoreState;
@@ -29075,6 +29117,10 @@ function _renderFundScoreBody() {
       + ' · 按' + _fundScoreSortLabel() + _t("fund_score_sort_dir_suffix")
       + (st.meta && st.meta.date ? ' · ' + _t("fund_score_data_label") + ' ' + _esc(st.meta.date) : '')
       + '</div>';
+  }
+  // #439 兜底陈旧护栏: static(兜底)模式且数据超 FUND_SCORE_STALE_DAYS 天 → 列表顶部显著红条
+  if (_fundScoreIsStale()) {
+    html = '<div class="fund-score-stale-banner" role="alert">⚠ ' + _esc(_t("fund_score_stale_warn")) + '</div>' + html;
   }
 
   const rows = isServer ? st.all : filtered;
@@ -29409,7 +29455,7 @@ function openFundScoreDetailModal(code) {
     ? (_t("fund_score_data_label") + " " + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || "-") + " · 全市场")
     : (_fundScoreState.source === "screener"
       ? (_t("fund_score_data_label") + " " + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || "-") + " · " + _t("fund_screener_src_tag"))
-      : (_t("fund_score_data_label") + " " + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || "-") + " · Top100 兜底"));
+      : (_t("fund_score_data_label") + " " + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || "-") + " · Top100 兜底" + _fundScoreStaleHTML()));
 
   // 区块1: 决策头（名称/代码/类型 + tier chip + 星级 + 综合分大字 + 数据时点）
   const headHTML = `<div class="lab-custom-score-card lab-custom-block-gap">
@@ -29663,7 +29709,7 @@ async function renderOffshoreFund(container) {
     + '</select>'
     // #266 一期: 筛选入口（默认收起, 不点不改列表来源 → 默认视图逐位一致）
     + '<button id="fund-screener-toggle" class="fund-screener-toggle" type="button" aria-expanded="false" title="' + _esc(_t("fund_screener_toggle_tip")) + '">' + _t("fund_screener_toggle") + '</button>'
-    + '<span class="fund-score-updated">' + _t("fund_score_data_label") + ' ' + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || '-') + (_fundScoreState.meta && _fundScoreState.meta.method ? ' · ' + _esc(_fundScoreState.meta.method) : '') + '</span>';
+    + '<span class="fund-score-updated">' + _fundScoreUpdatedSpanHTML() + '</span>';
   _c.appendChild(bar);
 
   // 搜索（防抖）
