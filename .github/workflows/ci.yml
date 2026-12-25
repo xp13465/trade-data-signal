@@ -30,6 +30,9 @@
 #     ⑭ scripts/check_sim_trade_append_only.py  仿真账本 append-only 闸门(P0-5b, 2026-12-24):
 #        显式跑 main() 扫 scripts/sim_trade_*.py 的 UPDATE/DELETE/INSERT OR REPLACE + 临时库实测
 #        5 表全 ABORT(原先只靠 ⑧ pytest 间接 import, 无独立步骤)
+#     ⑮ scripts/tests/test_checker_wiring_pytest.py 检查器「已登记↔有挂点」对账(P1-6, 2026-12-25):
+#        解析 alert-checker-registry 表格行 + schedule_monitor/ci.yml/scripts /systemd 生成文档,
+#        任何已登记 check_*.py 无挂点即 FAIL(防「实现了没接线」; #433 前三件 sim checker 即实例)
 #     ⑧ 算法核心 pytest(FAIL 阻断, P0-1 产出, 2026-09-06): loss_rules 20 键 / S06 状态机 /
 #       凯利三件套, 固定输入→断言输出, 样本硬编码自线上产物冻结快照, 零外部数据依赖
 #       (#213 方案 A2 起依赖面 = pytest + pyyaml + numpy/pandas/pyarrow 5 件真数值库,
@@ -262,6 +265,13 @@ jobs:
         #   自测全程在 tempfile 临时库里跑: 不碰生产 DB / R2, 零外发(通知走临时目录里的 notify.py 桩;
         #   #250 独立复查已用零外发探针实证 TRAP_HITS=[], 阳性对照 RAISED)。
         #   交易日历取自仓库内 data/trade_dates.txt(git 跟踪; 脚本先读 parents[1] 仓根, CI 上可得)。
+
+      - name: ⑮ 检查器「已登记↔有挂点」对账(P1-6, FAIL 阻断)
+        run: python3 -m pytest -q scripts/tests/test_checker_wiring_pytest.py
+        # 依据 docs/ops/data-patrol-inventory-20261224.md §4.2 P1-6: 2026-12-24 盘点发现 3 个
+        #   sim checker 已实现但无生产挂点(只能人工发现);#433 已接线, 本步把「登记了必须接线」
+        #   固化成常驻闸门。纯仓库内输入(alert-checker-registry + 挂载源文本), 零网络/零生产库。
+        #   同时被 ⑧ 全量 pytest 收集; 单列 step 便于失败时一眼定位(P1-6 编号对账)。
 
       - name: ⑬ 依赖清单一致性机检(import ⊆ requirements + CI pin 一致, FAIL 阻断)
         run: |
