@@ -6553,6 +6553,15 @@ main { padding: 16px 24px; }
 }
 .fund-score-bar input[type="search"]:focus { border-color: var(--primary); }
 .fund-score-updated { font-size: 12px; color: var(--text-3); white-space: nowrap; }
+/* #439 兜底陈旧护栏: 数据日期超期时显著红字警示(仅兜底路径渲染, 正常 API 路径不出现) */
+.fund-score-stale { margin-left: 6px; color: #d93025; font-weight: 700; }
+.fund-score-stale-banner { margin: 4px 4px 10px; padding: 7px 10px; border-radius: 8px; font-size: 13px; font-weight: 700; color: #d93025; background: rgba(217, 48, 37, 0.08); border: 1px solid rgba(217, 48, 37, 0.45); }
+[data-theme="dark"] .fund-score-stale,
+[data-theme="redgold"] .fund-score-stale,
+[data-theme="morandi"] .fund-score-stale { color: #ff7b72; }
+[data-theme="dark"] .fund-score-stale-banner,
+[data-theme="redgold"] .fund-score-stale-banner,
+[data-theme="morandi"] .fund-score-stale-banner { color: #ff9c94; background: rgba(255, 123, 114, 0.16); border-color: rgba(255, 123, 114, 0.5); }
 .fund-score-stat { font-size: 13px; color: var(--text-3); margin: 4px 4px 10px; }
 .fund-score-empty { padding: 32px 16px; text-align: center; color: var(--text-3); font-size: 14px; }
 .fund-score-list {
