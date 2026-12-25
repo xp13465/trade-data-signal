@@ -48,7 +48,7 @@ static-site/data/feed.xml   # 只有这一个，其余全部 gitignored 走 R2
 | 回测统计数据 | `upload-trade-sim-json` | `trade_sim_data/` | \*_stats.json / _full.json |
 | 公募基金 | `upload-public-fund` | `public_fund/` | |
 | 场外基金 | `upload-offshore-fund` | `offshore_fund/` | |
-| 基金评分 | `upload-fund-score` | `fund_score/` | |
+| 基金评分 | `upload-fund-score` | `fund_score/` + `data/`(双写) | 前端第三级兜底读 `data/` 同为活文件(#438) |
 | ETF 评分 | `upload-etf-score` | `data/` | etf_score_list_\*.json |
 | 盘中实时快照（23 文件） | `upload-intraday` | `data/` | 盘中定时任务用 |
 

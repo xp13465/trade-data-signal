@@ -3877,7 +3877,7 @@ def cmd_upload_offshore_fund():
 
 
 def cmd_upload_fund_score():
-    """上传 static-site/data/fund_score*.json 到 R2 fund_score/ 前缀。
+    """上传 static-site/data/fund_score*.json 到 R2 规范前缀 fund_score/ + 兜底前缀 data/。
 
     阶段1 评分引擎(2026-07-20 新增): fund_score.json(头部2000) + fund_score_top.json(Top100)。
     按类别走 R2(implementer skill §3.1 新类别按前缀建独立命令, 不依赖 1MB 阈值兜底)。
@@ -3885,6 +3885,14 @@ def cmd_upload_fund_score():
     fallback 数据源(API 失败/未就绪保底不白屏) ⇒ 该前缀 R2 缺/旧 = 用户可见。
     #193(2026-10-05): 失败 loud 化(单点 notify, 见 _notify_channel_upload_fail); 此前仅被
     update_all.sh 的 echo 吞掉(不在 deploy R2_FAIL 框架)。
+    #438(2026-12-25, docs/ops/cf-fallback-staleness-20261225.md 方案 A): 双写 data/ 前缀。
+    根因: /data/fund_score*.json 自 2026-08-29 一次性上传后**零写入通道**
+    (_DATA_EXCLUDE_PREFIXES 排除 fund_score, 防 data-large/all-data 双副本), 而 worker 给它配
+    600s 日更 TTL、前端 fetchJSON 第三级兜底指向它 ⇒ 兜底一旦被触发就返回 8-28 旧 Top100 假成功。
+    本命令是 fund_score 的唯一写者: 规范前缀写成功后, 同一批本地文件原样再写到 data/ 前缀
+    (内容逐字节相同), 恢复「worker TTL/前端兜底 = 活文件」的设计契约。
+    两前缀各自 purge: 规范前缀 /r2/fund_score/*(r2ProxyHandler), data/ 前缀 /data/*(dataRewriteHandler)。
+    data/ 双写失败同样走本通道 loud(单点 _notify_channel_upload_fail), 不静默。
     """
     data_dir = STATIC_DIR / "data"
     ok, total, failed_rels, uploaded_keys = _upload_glob(data_dir, ["fund_score*.json"], "fund_score")
@@ -3896,6 +3904,21 @@ def cmd_upload_fund_score():
                                     "fund_score", ok, total, failed_rels)
         sys.exit(1)
     purge_cache(uploaded_keys, cache_prefix="/r2/")
+
+    # #438 双写兜底前缀 data/(单写者: data-large/all-data 仍排除 fund_score*, 防抢写)
+    ok_d, total_d, failed_d, uploaded_keys_d = _upload_glob(data_dir, ["fund_score*.json"], "data")
+    if total_d == 0:
+        # 规范前缀刚上传成功却此处零文件 = 文件在两次 glob 间消失(结构异常), 必须 loud 不静默
+        _notify_channel_upload_fail(
+            "fund-score-data", "upload-fund-score", "data", 0, 0, [],
+            impact_note="(data/fund_score* 为前端第三级兜底数据源)")
+        sys.exit(1)
+    if ok_d != total_d:
+        _notify_channel_upload_fail(
+            "fund-score-data", "upload-fund-score", "data", ok_d, total_d, failed_d,
+            impact_note="(data/fund_score* 为前端第三级兜底数据源)")
+        sys.exit(1)
+    purge_cache(uploaded_keys_d, cache_prefix="/")
 
 
 def _etf_score_on_fail(ok, total, failed_rels):
@@ -4009,6 +4032,9 @@ def cmd_upload_kelly_snapshots():
 # 见 cmd_upload_offshore_fund / cmd_upload_fund_score), data-large/all-data 传的是 data/ 前缀,
 # 若不排除会与专属前缀形成**双副本上传**。其「对账覆盖」由 _R2_CHANNELS 里的同名通道承担
 # (offshore-fund / fund-score), 与「是否进 data-large/all-data」是两回事, 别把排除误判为缺口。
+# #438(2026-12-25): fund_score 现由 cmd_upload_fund_score **自己**双写 data/fund_score*.json
+# (前端第三级兜底 + worker 600s TTL 的活文件契约), 故本排除必须**保持**——排除的是
+# data-large/all-data 这条写者, 保证 data/ 前缀只有 cmd_upload_fund_score 一个写者, 防抢写。
 _DATA_EXCLUDE_PREFIXES = ("industry-", "public_fund", "offshore_fund", "fund_score", "etf_score_list")
 # 大 range 文件前端 dataUrl 必走 R2(与 app.js _R2_LARGE_RANGE_RE 同规则), 无大小限制上传
 # (2026-08-03 sentiment-3y 962KB<1MB 漏传致线上 404 修复)
@@ -4267,7 +4293,7 @@ def cmd_upload_all_data(publication_lock_held=False):
       - industry-* (upload-industry -> industry/ 前缀)
       - public_fund* (upload-public-fund -> public_fund/ 前缀)
       - offshore_fund* (upload-offshore-fund -> offshore_fund/ 前缀; 定时链已停用 P2-15, exclude 保留防手动场景双副本)
-      - fund_score* (upload-fund-score -> fund_score/ 前缀)
+      - fund_score* (upload-fund-score -> fund_score/ 前缀 + data/ 前缀双写, #438; 本命令不再接管, 防抢写)
       - etf_score_list* (upload-etf-score -> data/ 前缀,独立命令已处理)
       - signal_kelly_trades* (>=1MB,upload-data-large 已覆盖,防双副本)
       - simtrade.json (单一 owner = upload-data-files 导出链,永久排除; 2026-12-24 P0-5c F2:

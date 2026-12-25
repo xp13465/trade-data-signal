@@ -294,3 +294,14 @@ python3 scripts/alert_weekly_review.py --check-four-tuple --scripts-dir scripts
 ② **news 日期格式** 实测是 `YYYY-MM-DD`(2026-12-25 云上),judge 前统一 `_d8` 剔非数字;`str()[:8]` 会把 `2026-12-` 当日期(实施时发现并修)。
 ③ **D1 只判 `score_date`**,不重复判 rows(rows 一致由同步脚本导入后 count 对账);读不到走独立稳定键不静默(判不了≠健康)。
 ④ **日期断言口径不同(防后人误读,2026-12-25 审查补充)**:`news_digest` 与 `daily_brief` 的**内容**校验断言 `date == 当日 T`(P1-4;两者在 22:00 前已刷新,22:35 跑时当日必须已在场,否则就是停在昨天/空数组);而 mustreach B1/B2 的**缺报**判据沿用**截止 23:10 的在飞口径**(B2 相对应到日 T-1:连续 ≥1 交易日缺报才 severe)。本批对齐后的分工:`brief date=T-1` 由内容层发 `mustreach:daily_brief_content`(warn),B2 severe 仍只在 ≥2 交易日缺报时发;两者不矛盾,不要拿其中一个口径去改另一个。
+
+### 2.10 2026-12-25 fund_score 兜底前缀陈旧根治(checker 25)
+
+来源:`docs/ops/cf-fallback-staleness-20261225.md`(任务 #438,方案 A);分支 `feat/fund-score-dual-20261225`。
+**复用既有挂载**:checker 25 进 22:35 `trade-check-data-gap` 的 `run()`/`run_alerts`,不新建 unit/timer。
+**为什么既有审计抓不到**:`check_r2_consistency` 比对的是同一 R2 key 的三条到达路径(R2 直链/CF 代理/主站 rewrite),同 key 旧对象三腿恒一致通过;本项比对的是 **data/ 与 fund_score/ 两个不同前缀**的同名对象,是专门补的盲区。
+**§5.3.1 三样**:①来源锚点=R2 LIST 实测(data/fund_score_top.json LastModified 2026-08-29T06:11Z + 内容 date=20260828;规范前缀 2026-12-24T10:26Z + date=20261224)+ 写侧 `_DATA_EXCLUDE_PREFIXES` 排除 fund_score 致零写入通道;②可机检=`check_data_gap_alerts.py --self-test`(case S1)+ `scripts/tests/test_438_fund_score_dual_20261225.py`(CI ⑧);③复审期限=项目类(随 fund_score 生成/上传链或前端兜底读法变更复审)。
+
+| # | 脚本(checker) | 挂载时点 | 默认 tier | dedup 窗口/键 | 聚合域 | 首报策略 |
+|---|---|---|---|---|---|---|
+| 67 | `check_data_gap_alerts.py` `check_fund_score_dual`(checker 25:#438 两前缀同日对账) | 复用 22:35 trade-check-data-gap | severe(两前缀 `fund_score_top.json` date 不等);读不到/缺 date → warn | 86400s;键 `data_gap:fund_score_dual`(severe,不带日期防伪恢复)与 `data_gap:fund_score_dual:unobservable`(warn,稳定键 L60) | data-gap | 首报必达(每自然日同 key 首条必发;恢复轮自动发恢复通知) |

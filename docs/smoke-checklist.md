@@ -500,10 +500,11 @@ fi
 - **关联**: `app.js L33 fetchJSON trade_sim_indices` / `lab.js` / `trade_sim_indices.json`
 
 ### P0-18 基金评分
-- **数据层 curl**: `curl -s https://ss.fx8.store/data/fund_score_top.json | python3 -c "import sys,json;d=json.load(sys.stdin);print('date:',d['date'],'count:',d.get('count'),'data_len:',len(d.get('data',[])))"`
-- **期望**: count==100;data len==100
+- **数据层 curl**(2026-12-25 #438 改双源 date 断言): `curl -s https://ss.fx8.store/data/fund_score_top.json -o /tmp/p0_18_data.json; curl -s https://ss.fx8.store/r2/fund_score/fund_score_top.json -o /tmp/p0_18_r2.json; python3 -c "import json;d=json.load(open('/tmp/p0_18_data.json'));r=json.load(open('/tmp/p0_18_r2.json'));print('data_date:',d.get('date'),'r2_date:',r.get('date'),'count:',d.get('count'),'data_len:',len(d.get('data',[])),'date_equal:',d.get('date')==r.get('date'),'OK' if d.get('date')==r.get('date') and d.get('count')==100 and len(d.get('data',[]))==100 else 'FAIL')"`
+- **期望**: `date_equal: True`(两前缀同日)且 count==100、data len==100
+- **判别力**: 修复前 `/data/` 兜底副本停在 20260828、规范源 20261224 ⇒ 本断言 FAIL(旧断言只看 count==100 会假绿放行);`/data/` 前缀边缘缓存 TTL 600s,刚上传后最多滞后 10 分钟属正常。
 - **文字验证**: 基金评分列表显示top100基金
-- **关联**: `app.js L16549 fetchJSON fund_score_top(R2)` / `fund_score_top.json`
+- **关联**: `app.js L16549 fetchJSON fund_score_top(R2)` / 规范源 `r2/fund_score/fund_score_top.json` + 兜底 `data/fund_score_top.json`(cmd_upload_fund_score 双写, #438)
 
 ### P0-19 定时任务监控
 - **数据层 curl**: `curl -s https://ss.fx8.store/data/schedule_stats.json | python3 -c "import sys,json;d=json.load(sys.stdin);print('len:',len(d),'tasks:',[x['task'] for x in d],'bad:',[x['task'] for x in d if x.get('last_exit') in (143,133,1)])"`
