@@ -64,7 +64,7 @@
 
 `scripts/check_data_integrity.py` 约 **35 个检查项**（`check_data_integrity.py:2384-2451`），在 deploy 17:50 链（以及 main-merge）跑：
 
-- 结构/存在：`board_etf_map` 空数组占比（≥80% FAIL / ≥30% WARN）、`board_etf_map_fresh`（>1 交易日 FAIL）、`overview` date、`sentiment_card_date`、`boot` 日期一致、`intraday_fresh`（amount_forecast >5 万亿 FAIL）、`alert/notifications/schedule_stats`、`fund_score`（count≤0 只 WARN）、`ad_line`、`a_stock`、`etf_index_map`、`export_manifest`（全量导出产物非空）、`public_fund_report_period`（8 个公募 JSON 报告期一致）、`nextday_plan`（空计划合法；非空结构/seq 链 1/2/3/5；**#431 过期组豁免**：卖出窗口 D+10 已过的组生成器不再回填 seq2/3/5，`_nextday_steps_chain_error` 对 `_nextday_day_expired` 为真的执行日豁免，未到期组仍强判；日历不可用保守不豁免；**known-issue（审查 P3）**：seq 链按「执行日 date」并集校验而非 (date, etf) 组，同日多 ETF 时一组缺 seq 可被另一组补集掩盖，当前真实数据 0 个多 ETF 日，主控另立待办跟踪）、`signal_kelly_day_snapshot`（days 非空、字段齐全）、`s06_state_snapshot`、`changelog_current_version`。
+- 结构/存在：`board_etf_map` 空数组占比（≥80% FAIL / ≥30% WARN）、`board_etf_map_fresh`（>1 交易日 FAIL）、`overview` date、`sentiment_card_date`、`boot` 日期一致、`intraday_fresh`（amount_forecast >5 万亿 FAIL）、`alert/notifications/schedule_stats`、`fund_score`（date 滞后>7 天 FAIL；count 低于下限 1800 FAIL 告警级（#437a 2026-12-25 补数量下限））、`ad_line`、`a_stock`、`etf_index_map`、`export_manifest`（全量导出产物非空）、`public_fund_report_period`（8 个公募 JSON 报告期一致）、`nextday_plan`（空计划合法；非空结构/seq 链 1/2/3/5；**#431 过期组豁免**：卖出窗口 D+10 已过的组生成器不再回填 seq2/3/5，`_nextday_steps_chain_error` 对 `_nextday_day_expired` 为真的执行日豁免，未到期组仍强判；日历不可用保守不豁免；**#436（2026-12-25 已收口）**：seq 链改按 **(date, etf_code) 组**校验（与生成器 date|etf 组口径一致，同日多 ETF 一组缺 seq 不再被另一组补集掩盖），过期组逐组豁免逻辑不变）、`signal_kelly_day_snapshot`（days 非空、字段齐全）、`s06_state_snapshot`、`changelog_current_version`。
 - 跨产物一致性：`track_score_map_vs_index`（全量两两）、`track_score_overview_vs_map`、`accum_nav_map_fresh/price_sane/split_consistency`、`etf_since_return`（非 null 占比 <90% FAIL）、`signal_accum_nav_lag`（信号日领先 nav >1 交易日 FAIL）、`fapi_mutex`（双源 close 差异 >0.5% FAIL）。
 - 公募净值：`check_fund_nav` 校验 256 桶结构、桶内 code 总数>0、覆盖率（deploy 模式 <98% FAIL）、抽样 DB 逐位一致、DB 当日全 NULL 第三口径。
 - 版本/治理：`check_version_consistency`、`check_version_progress`、`check_task_state`、`check_universe_alignment`、`check_fade_keys_alignment`、`check_overfit_split_parity`、`check_data_gap_alerts.py --deploy-mode`（占位残留阻断）。
@@ -118,7 +118,7 @@
 | 项 | 实测应有量级/时点 | 现有检查 | 缺口 |
 |---|---|---|---|
 | `fund_daily_nav` | 每日 24,762–26,468 行；unit_nav 非空 23,810–25,946 行；T-1 17:00 前入库（12-23 26442/24162） | `check_fund_nav_accnav/allnull/freshness`；deploy `check_fund_nav` 覆盖率 <98% FAIL；`mustreach` 不含（已有覆盖） | **无每日行数下限**：只写 1000 行但 unit_nav 有值可过 freshness/allnull |
-| `fund_score.json` | 2000 只，date=20261224 | deploy `check_fund_score`（date 滞后>7 天 FAIL；count≤0 只 WARN，且 alert-only） | **count=0 只 WARN**；无每日独立检查 |
+| `fund_score.json` | 2000 只，date=20261224（staticdata 近 12 次提交 12-01..12-24 实测全部 count=2000） | deploy `check_fund_score`（date 滞后>7 天 FAIL；count < `FUND_SCORE_MIN_COUNT`=1800 或非正整数 FAIL，alert-only） | ~~count≤0 只 WARN~~ **已补（#437a 2026-12-25）**：数量下限 1800 告警；仍无每日独立检查（deploy 链双次覆盖） |
 | `fund_estimation_nav` | **0 行**（上游天天基金实时估值 2026-09 下线，`public_fund.py:1140-1146`） | 无（timer 每天 4 次 exit=0；表空无告警） | **零输出任务**；前端未消费，建议退役或一次性 notice |
 | `fund_holding_stock` | 季报；Q3 应到 20260930 | `check_fund_holding_freshness`（>15 交易日 SEVERE） | 覆盖较好 |
 | `fund_index_daily` | 指数日表 | deploy `check_fund_index_daily`（alert-only） | 滞后只告警不阻断；可接受 |
@@ -196,7 +196,7 @@
 | Z2 | `check_data_integrity.py:469-473` | 情绪卡缺失直接 `continue`，9 张卡全缺也 OK | 首页 9 卡空 | 无 |
 | Z3 | `check_data_integrity.py:957-958` | `signals_today` 无 ETF 条目 → WARN（不阻断） | 首页信号区空 | 无 |
 | Z4 | `check_data_integrity.py:2031/2093` | track_score 比对 0 对 → `_ok`（“全量一致(0 对)”） | 两边都空=一致 | 无 |
-| Z5 | `check_data_integrity.py:673-675` | `fund_score count<=0` → WARN（alert-only） | 场外评分空 | 无；无每日检查 |
+| Z5 | `check_data_integrity.py:687-693` | `fund_score count<=0` / `count<1800` → FAIL（alert-only，非阻断） | 场外评分空/塌陷 | **已补（#437a 2026-12-25）**：数量下限 1800 |
 | Z6 | `check_data_integrity.py:727-735` | `a-stock-1y.metrics.a_amount.data` 空 → 跳过日期检查并 OK | A股概览空段 | 无 |
 | Z7 | `check_data_integrity.py:547-554` | `amount_forecast=None` 且 `is_closed=True` → OK | 盘后正常，但“假 closed”可掩盖空值 | 低风险 |
 | Z8 | `check_data_integrity.py:1035-1039` | `signal_daily` 无 buy 系信号 → OK（无法校验滞后） | 信号全无/算挂可过 | 部分（kelly_stale 有 buy 时才判） |
@@ -296,7 +296,7 @@
 ### 4.2 P1 规则（其余域）
 
 1. **P1-1 行业/概念新鲜度+数量**：`industry-all-meta.json.heatmap[].last_date == T`、`index_ids==31`、`concept_ids>=91`；mtime 只作辅助，不单独作判据；severe，key `data_gap:industry_meta|{date}`；复用 22:35。实测当前 31/91、last_date=20261224。
-2. **P1-2 公募内容下限**：`fund_score.count>=1000`（当前 2000；0 → severe）；`fund_daily_nav` 行数/非空下限并入 P0-1；`fund_estimation_nav`：连续 3 个交易日 0 行 → 一次性 notice“上游已下线，建议停用 timer/表”，不每日报；或在用户确认后直接退役。
+2. **P1-2 公募内容下限**：~~`fund_score.count>=1000`~~ **已实施（#437a 2026-12-25，阈值实测后定为 1800 = 0.9×近 30 日中位 2000，见 `check_data_integrity.py:FUND_SCORE_MIN_COUNT`）**；`fund_daily_nav` 行数/非空下限并入 P0-1（#434 已含 checker20）；`fund_estimation_nav`：连续 3 个交易日 0 行 → 一次性 notice“上游已下线，建议停用 timer/表”，不每日报；或在用户确认后直接退役（**#437b 待用户拍板，不在 #437a 范围**）。
 3. **P1-3 信号/快照新鲜度**：`signal_kelly_day_snapshot.days` 必须包含 T（22:30 后）；`signal_daily`/`score_daily` 行数下限（已含 P0-1）；`signal_daily.max(date)==T`；severe/warn 分层。
 4. **P1-4 新闻/简报内容下限**：`news_digest.date==T` 且 `len(news)>=5`（当前 33）；`daily_brief.meta.date==T` 且 `len(text)>=200`；`summary_history.items[0].date==T`（B1 已有）；warn（非资金类）。
 5. **P1-5 preupload NO_RUN 可见化**：在 21:30 后若 `runs==0` 且当日有 upload 活动 → warn；无 upload 则 NO_RUN 合法，需用“通道日志有上传”做前置，避免误报。

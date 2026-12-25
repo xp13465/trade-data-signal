@@ -68,6 +68,15 @@ AMOUNT_FORECAST_FAIL = 50000        # amount_forecast > 50000 亿 = FAIL（9.52 
 STALE_DAYS_WARN = 3                 # date 滞后 >3 天 = WARN（日频数据可能停更）
 STALE_DAYS_FAIL = 7                 # date 滞后 >7 天 = FAIL
 
+# fund_score.json 基金数量下限（#437a 数据巡逻 P1-2，2026-12-25 加）
+# 依据（云上实测，2026-12-25）：export_fund_score.py 默认 --top-n 2000，正常每天恒定导出
+# 2000 只 —— staticdata 仓近 12 次提交（2026-12-01..12-24）逐份解析 count 全部 = 2000；
+# public_fund.db 近 30 个 score_date 每交易日 2000 / 周内全量重算日 28890 行。
+# 取 max(1000, 0.9 × 近 30 日中位 2000) = 1800：留 10% 余量吸收合法波动，同时能拦住
+# 「部分行没算出来 / 导出被截断」这类塌陷（此前只判 count>0，200 也能过）。
+# ⚠️ 登记点：若 export_fund_score.py 的 top_n 默认值下调，必须同步本常量（与生成器口径绑定）。
+FUND_SCORE_MIN_COUNT = 1800
+
 # track_score 跨产物一致性（#29, 2026-08-22 全量两两对比替代旧 5 样本三版本抽样）
 # overview.json 与 index/{id}-all.json 都是 board_etf_map.json 的快照（同源透传），
 # 快照语义 = 全等（浮点安全容差 _TS_EQ_TOL）；不等 = 不同 build 产物混用：
@@ -649,7 +658,12 @@ def check_schedule_stats(data_dir: Path) -> CheckResult:
 
 
 def check_fund_score(data_dir: Path) -> CheckResult:
-    """校验 fund_score.json：date 存在且 count > 0。"""
+    """校验 fund_score.json：date 存在、新鲜度达标且数量 >= FUND_SCORE_MIN_COUNT。
+
+    #437a（2026-12-25）：数量下限 —— 此前只判 count>0，「200 只/1800 只」这类评分塌陷
+    或导出截断能静默过关。fund_score 属 ALERT_ONLY_CHECKS（告警级），此处 _fail 只发告警
+    不阻断部署（deploy.sh rc=3 继续），与「评分卡降级可容忍、塌陷必须可见」的定级一致。
+    """
     name = "fund_score"
     path = data_dir / "fund_score.json"
     data, err = _load_json(path)
@@ -671,8 +685,12 @@ def check_fund_score(data_dir: Path) -> CheckResult:
         return _warn(name, f"fund_score.json date={date_str} 滞后 {days} 天（日频数据）")
 
     count = data.get("count", 0)
-    if not count or count <= 0:
-        return _warn(name, f"fund_score.json count={count}（无基金数据）")
+    if not isinstance(count, int) or isinstance(count, bool) or count <= 0:
+        return _fail(name, f"fund_score.json count={count}（无基金数据/计数非法, 疑似评分塌陷; "
+                           f"下限 {FUND_SCORE_MIN_COUNT}）")
+    if count < FUND_SCORE_MIN_COUNT:
+        return _fail(name, f"fund_score.json count={count} < 数量下限 {FUND_SCORE_MIN_COUNT}"
+                           f"（疑似评分塌陷/导出截断; 云上实测正常 2000）")
 
     return _ok(name, f"date={date_str}, count={count} (滞后 {days} 天)")
 
@@ -2482,7 +2500,7 @@ def _nextday_day_expired(day: str, today) -> bool:
 
 
 def _nextday_steps_chain_error(steps: list, today) -> str | None:
-    """校验 auto_trade_steps 每个「有买入计划」执行日的 seq 链完整性(1/2/3/5)。
+    """校验 auto_trade_steps 每个「有买入计划」组 (date, etf_code) 的 seq 链完整性(1/2/3/5)。
 
     通过返回 None; 不完整返回错误消息(由调用方 _fail)。today 为 datetime.date,
     注入以便测试冻结运行日(L51 禁时敏)。
@@ -2495,28 +2513,42 @@ def _nextday_steps_chain_error(steps: list, today) -> str | None:
     「可执行」意义, 予以豁免。**不放松真实守卫**: 未到期组仍严格要求 1/2/3/5;
     日历不可用时不豁免(见 _nextday_day_expired)。
 
-    Known-issue(审查 P3): 本检查按「执行日 date」并集校验 seq, 而非 (date, etf) 组 ——
-    若同日出现多 ETF, 一组缺 seq 可被同日另一组补集掩盖(当前真实数据 0 个多 ETF 日;
-    主控另立待办跟踪)。
+    #436(2026-12-25, 原 Known-issue 审查 P3 收口): 分组口径由「执行日 date」并集改为
+    **(date, etf_code) 组**, 与生成器 date|etf 组口径一致(`_build_steps_for_plan` 每计划
+    条目写整链、`_backfill_missing_seqs` 按 date|etf 组补链; 幂等按键也是 buy_date+etf_code)。
+    旧并集口径下, 同日多 ETF 时「A 组缺 seq2、B 组有」会被 B 组补集掩盖而漏报。豁免仍
+    **逐组**生效: 过期判据只看该组 date, 过期组各自跳过, 不影响未到期组。
+    不完整时逐个组报(最多列前 3 组 + 总组数), 便于一次定位。
     """
-    by_day = {}
+    groups: dict[tuple[str, str], dict] = {}
     for st in steps:
         if not isinstance(st, dict):
             continue
-        by_day.setdefault(str(st.get("date") or ""), set()).add(int(st.get("seq") or 0))
-    for day, seqs in sorted(by_day.items()):
+        day = str(st.get("date") or "")
         if not day:
             continue
-        have_buy = any(str(st.get("date")) == day and (st.get("action") or "buy") != "sell"
-                       for st in steps)
-        if not have_buy:
+        etf = str(st.get("etf_code") or "")
+        g = groups.setdefault((day, etf), {"seqs": set(), "has_buy": False})
+        g["seqs"].add(int(st.get("seq") or 0))
+        if (st.get("action") or "buy") != "sell":
+            g["has_buy"] = True
+
+    errors = []
+    for day, etf in sorted(groups):
+        g = groups[(day, etf)]
+        if not g["has_buy"]:
             continue  # 纯卖出行(独立卖出日)不要求完整买入链
-        missing = [s for s in (1, 2, 3, 5) if s not in seqs]
-        if missing:
-            if _nextday_day_expired(day, today):
-                continue  # 过期组豁免(生成器不再补, 见 docstring)
-            return (f"auto_trade_steps.json 执行日 {day} seq 链不完整: 缺 seq{missing} "
-                    f"(应有 1/2/3/5, 实有 {sorted(seqs)})")
+        missing = [s for s in (1, 2, 3, 5) if s not in g["seqs"]]
+        if not missing:
+            continue
+        if _nextday_day_expired(day, today):
+            continue  # 过期组逐组豁免(生成器不再补, 见 docstring)
+        errors.append(f"执行日 {day} ETF {etf or '(无etf_code)'} 缺 seq{missing} "
+                      f"(应有 1/2/3/5, 实有 {sorted(g['seqs'])})")
+    if errors:
+        head = "; ".join(errors[:3])
+        more = f"; …等共 {len(errors)} 组" if len(errors) > 3 else ""
+        return f"auto_trade_steps.json seq 链不完整 {len(errors)} 组: {head}{more}"
     return None
 
 
@@ -2601,11 +2633,12 @@ def check_nextday_plan(data_dir: Path) -> CheckResult:
             for f in ("date", "seq", "action"):
                 if f not in st:
                     return _fail(name, f"auto_trade_steps.json steps[{i}] 缺字段: {f}")
-        # reviewer P2 ⑥(2026-09-12): seq 链完整性 — 每个有买入计划的执行日须覆盖
+        # reviewer P2 ⑥(2026-09-12): seq 链完整性 — 每个有买入计划的 (date, etf) 组须覆盖
         # 标准行为链 seq1(09:15挂单)/seq2(09:25竞价)/seq3(14:57兜底)/seq5(D+10卖出)。
         # 缺任一环 = 前端时间线推进断链(如只有 seq1 无 seq2/3 = 只有挂单提示没有后续判定),
         # 生成器回填历史持仓时"只有 seq1 老行"是预期中间态(迁移补行会补全), 但当前产物不完整仍 FAIL。
-        # #431(2026-12-25): 过期组(卖出窗口已过)豁免, 细则见 _nextday_steps_chain_error。
+        # #431(2026-12-25): 过期组(卖出窗口已过)豁免; #436: 分组按 (date, etf) 组校验。
+        # 细则见 _nextday_steps_chain_error。
         _chain_err = _nextday_steps_chain_error(steps, datetime.now().date())
         if _chain_err:
             return _fail(name, _chain_err)
