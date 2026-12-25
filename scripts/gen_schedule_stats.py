@@ -355,7 +355,7 @@ SELF_MONITOR_UNITS = [
 
 
 def _mk_registry():
-    """把 TASKS / EXTRA / UNIT_ONLY / SELF_MONITOR 展开成 47 行登记表。"""
+    """把 TASKS / EXTRA / UNIT_ONLY / SELF_MONITOR 展开成 46 行登记表(2026-12-25 #437b 退役后)。"""
     rows = []
     for t in TASKS:
         rows.append({
