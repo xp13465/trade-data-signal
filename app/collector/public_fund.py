@@ -385,6 +385,8 @@ CREATE INDEX IF NOT EXISTS idx_portfolio_hold_report_date ON fund_portfolio_hold
 CREATE INDEX IF NOT EXISTS idx_portfolio_hold_stock_code ON fund_portfolio_hold(stock_code);
 
 -- 盘中实时净值估算（fund_value_estimation_em, 盘中才有, 非交易日/盘后返回空）
+-- ⚠️ 2026-12-25 #437b 已退役: 上游天天基金实时估值(fund_value_estimation_em)2026-09 下线,
+--    timer(10:00/11:00/13:30/14:30 四档)已停用; 表结构保留(不 DROP)供 git 回滚 + 历史数据表免硬删。
 CREATE TABLE IF NOT EXISTS fund_estimation_nav (
   fund_code TEXT NOT NULL,
   fund_name TEXT,
@@ -1116,6 +1118,11 @@ def fetch_daily_nav() -> int:
 # ── Fetcher E2: 盘中实时净值估算 ─────────────────────────────────────────────────
 def fetch_estimation() -> int:
     """fund_value_estimation_em (盘中实时估算) -> fund_estimation_nav。
+
+    ⚠️ 已退役(2026-12-25 #437b 用户拍板): 上游天天基金实时估值 fund_value_estimation_em
+    2026-09 产品级下线(页面 404 + API Data:null), 全市场表 fund_estimation_nav 长期 0 行,
+    前端/导出零消费。专用 timer trade-public-fund-estimation(10:00/11:00/13:30/14:30)已停用。
+    本函数保留(不删)供 git 回滚; 当前调用恒走"优雅降级返回 0"分支, 不写库、不报错。
 
     接口特性:
     - 盘中(09:30-15:00)返回全市场基金当日实时估算净值/涨跌
@@ -4844,7 +4851,8 @@ def pipeline_full(top_n: int = FULL_TOP_N) -> dict:
 def pipeline_daily(*, budget_seconds: float = 290.0) -> dict:
     """日更 pipeline: fetch_daily_nav + fetch_estimation + fetch_index_daily + 估算仓位变化（~15s）。
 
-    fetch_estimation 盘后/非交易日返回 0(无数据正常), 盘中才有实时估算。
+    fetch_estimation 盘后/非交易日返回 0(无数据正常), 盘中才有实时估算;
+    ⚠️ 2026-12-25 #437b 起该源已下线, fetch_estimation 恒返回 0(调用保留不阻塞, 见其 docstring)。
     fetch_index_daily 刷新 hs300/csi500/gem 三指数日频(baostock ~5s), 供
     _compute_position_estimate 反推算法用——每日必采, 否则 fund_index_daily 滞后
     致 position_estimate.json 算不出最新交易日仓位(2026-08-02 根治: 原 pipeline_daily
@@ -4860,7 +4868,7 @@ def pipeline_daily(*, budget_seconds: float = 290.0) -> dict:
     print("=== pipeline_daily() ===", flush=True)
     stats: dict = {}
     stats["fund_daily_nav"] = fetch_daily_nav()
-    # 盘中实时估算(盘后/非交易日返回 0 正常, 不阻塞)
+    # 盘中实时估算(#437b 2026-12-25 起源下线 => 恒返回 0, 调用保留不阻塞、不写库)
     stats["fund_estimation_nav"] = fetch_estimation()
     # 三指数日频刷新(反推算法基准, baostock ~5s, 每日必采避免 fund_index_daily 滞后)。
     # 2026-11-13 有条件跳过: 17:00 补档且「同交易日 16:20 轮 E3 已成功」(当日标记, 跨日失效)时

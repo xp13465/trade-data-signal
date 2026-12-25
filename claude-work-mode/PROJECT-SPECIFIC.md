@@ -128,7 +128,7 @@
 | daily-summary-supplement | 20:30 |
 | **daily-brief**（AI 速递，gen_daily_brief.py） | 20:40 |
 | public-fund-full | 22:00 |
-| public-fund-estimation | 10:00 / 11:00 / 13:30 / 14:30 |
+| ~~public-fund-estimation~~（已退役 #437b 2026-12-25，上游下线/0 行） | ~~10:00 / 11:00 / 13:30 / 14:30~~ |
 | rzhb-backfill | 08:00 / 19:15 |
 | public-fund-quarterly | 03:00 / 04:00 / 07:00 |
 | pf-score-weekly | 03:17 |

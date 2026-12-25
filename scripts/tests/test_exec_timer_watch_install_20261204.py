@@ -96,7 +96,7 @@ def test_no_overlap_with_unit_registry():
 
 
 def test_doc_services_timers_derivation_consistent():
-    """doc 生成源 .service/.timer 集与登记侧派生一致(2026-12-14 起 54/61)。"""
+    """doc 生成源 .service/.timer 集与登记侧派生一致(2026-12-25 #437b 退役后 53/60)。"""
     order, _ = gsu.parse_units(str(DOC))
     services = {u for u in order if u.endswith(".service")}
     timers = {u for u in order if u.endswith(".timer")}
@@ -105,4 +105,4 @@ def test_doc_services_timers_derivation_consistent():
     reg_units = {r["unit"] for r in gss.UNIT_REGISTRY}
     assert services == reg_units | cloud_services, "doc .service 集 != UNIT_REGISTRY ∪ cloud"
     assert timers == {u.removesuffix(".service") + ".timer" for u in reg_units} | cloud_timers
-    assert len(services) == 54 and len(timers) == 61
+    assert len(services) == 53 and len(timers) == 60

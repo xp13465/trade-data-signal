@@ -1201,44 +1201,14 @@ StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_l
 StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_daily_launchd.err
 ```
 
-### 2.28 public-fund-estimation(10:00 / 11:00 / 13:30 / 14:30)
-- 脚本:`public_fund_estimation.sh` | ExitTimeOut=120
-
-`trade-public-fund-estimation.timer`:
-```ini
-[Unit]
-Description=Trade public-fund-estimation 4 points (源 com.trade.public-fund-estimation)
-
-[Timer]
-OnCalendar=*-*-* 10:00:00
-OnCalendar=*-*-* 11:00:00
-OnCalendar=*-*-* 13:30:00
-OnCalendar=*-*-* 14:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-`trade-public-fund-estimation.service`:
-```ini
-[Unit]
-Description=Trade public-fund-estimation (源 com.trade.public-fund-estimation)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_estimation.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.err
-```
+### 2.28 public-fund-estimation —— 已退役 2026-12-25(#437b,保留占位不再生成)
+> **已退役 2026-12-25(#437b 用户拍板)**:上游天天基金实时估值 `fund_value_estimation_em` 2026-09 产品级下线,
+> 该任务每天 4 次 exit=0 但写 0 行、前端/导出零消费。云上 `trade-public-fund-estimation.timer/.service`
+> 已由主控停用(`systemctl disable --now` + `daemon-reload`)。
+> **本段已从生成源移除该对 unit**:不再出现在 `gen_systemd_units` 解析结果 / `systemd-units-cloud-snapshot.txt` /
+> `gen_schedule_stats.UNIT_REGISTRY`(=「应存在」清单 47→46);退役登记见 `gen_schedule_stats.RETIRED_UNITS`。
+> 脚本 `scripts/public_fund_estimation.sh` 与采集函数 `public_fund.fetch_estimation()` 保留供 git 回滚;
+> 数据表 `fund_estimation_nav`(双端 0 行)不 DROP,备份见 `~/backups/fund_estimation_nav_20261225.sql`。
 
 ### 2.29 public-fund-full(22:00)
 - 脚本:`public_fund_full.sh` | ExitTimeOut=21600
@@ -1773,7 +1743,7 @@ StandardError=append:/home/ubuntu/code/trade-data/data/logs/freeze_cleanup_launc
 > 追加于 2026-11-02(#333 批1,用户 2026-11-01 拍板方案 A 独立采集器走历史 API 止漏):非迁移批新增(无 launchd 源)。生成源模板见 `docs/ops/333-systemd-unit-template.md`,四副本纪律 L54/L55。
 > **2026-11-17 相位拆分(用户拍板 A+B,依据 `/tmp/fof-budget-rca-20261117.md`)**:21:10 单元只跑 recent 增量扫(硬承诺 T-1 新鲜度,预算耗尽仍 rc=1),回补改由 21:22 的 `trade-fof-nav-backfill` 单元独立预算跑(见 §2.41b)。
 > - script:`scripts/run_fof_nav_collect.sh`(交易日闸门 `is_trading_day` + `run_to 480` + STAMP 日志 `data/logs/fof_nav_collect_*.log`)→ 调 `python -m scripts.collect_fof_nav --phase recent`(只补 NULL,幂等不覆盖)
-> - 时点依据(§14):每日 21:10 盘后;21:00 backup-db 写 sentiment.db、21:10 turnover-backfill 写 sentiment.db、21:15 ab-direction-anchor 写 sentiment.db——均不撞 public_fund.db(本任务唯一写入对象);public_fund.db 写入任务(2026-11-02 云上 `systemctl cat` 实查):`trade-public-fund-daily.timer` 16:20+17:00(写 fund_daily_nav 净值表)、`trade-public-fund-estimation.timer` 10:00/11:00/13:30/14:30(写 fund_estimation_nav 估算表)、`trade-public-fund-full.timer` 22:00、`trade-public-fund-quarterly.timer` 03:00/04:00/07:00;21:10 无重叠
+> - 时点依据(§14):每日 21:10 盘后;21:00 backup-db 写 sentiment.db、21:10 turnover-backfill 写 sentiment.db、21:15 ab-direction-anchor 写 sentiment.db——均不撞 public_fund.db(本任务唯一写入对象);public_fund.db 写入任务(2026-11-02 云上 `systemctl cat` 实查):`trade-public-fund-daily.timer` 16:20+17:00(写 fund_daily_nav 净值表)、`trade-public-fund-full.timer` 22:00、`trade-public-fund-quarterly.timer` 03:00/04:00/07:00;21:10 无重叠(注:`trade-public-fund-estimation.timer` 10:00/11:00/13:30/14:30 已于 2026-12-25 #437b 退役停用,不再写 fund_estimation_nav)
 > - `Persistent=true` 保证宕机错过当日补跑;宕机跨日补跑若落在非交易日会被 `is_trading_day` 闸门拦住,靠 `--days 7` 默认窗口在下个交易日自然拾回(只补 NULL,幂等)
 > - 预算(内外层成对 L55,按相位拆分后最坏路径复算):recent 相位只扫一轮 500 只增量窗口,代码内预算 `PHASE_BUDGET_CAPS['recent']=200s`;内层 `run_to 480`(余量 280s);外层 `TimeoutStartSec=600`(梯度 120s,外>内留梯度)。回补预算见 §2.41b(内 600/run_to 720/外 900)。
 > - 云上首次部署(2026-11-02):`systemctl show -p TimeoutStartUSec`=`15min`、is-enabled=enabled、next=21:10;手动小样 `--limit 5 --days 5` written=8(冲突 no-op,5 只 nulls=0 无 NULL 可补)、0 覆盖(60 行 presnap 逐位零覆盖、计数/max_date 不变)

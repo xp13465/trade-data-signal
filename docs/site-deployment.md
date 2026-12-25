@@ -386,7 +386,7 @@ PURGE_SECRET=<R2 缓存清除密码>
 |---|---|
 | `fund_basic` | 基金基本信息（21列） |
 | `fund_daily_nav` | 每日净值 |
-| `fund_estimation_nav` | 估值净值 |
+| `fund_estimation_nav` | 估值净值（已退役 #437b 2026-12-25，上游下线/0 行，空表保留） |
 | `fund_performance` | 业绩 |
 | `fund_hold_structure` | 持仓结构 |
 | `fund_holding_stock` | 重仓股 |
@@ -639,7 +639,7 @@ s.sugas.site 有 300MB 总大小限制。`static-site/data/` 已移出 git（走
 | 公募阶段0-概览 | com.trade.pf-stage0-overview | 周日 02:17 | stage0_overview.sh | 基金概览采集 | 否（写 DB） |
 | 公募阶段0-风险 | com.trade.pf-stage0-risk | 每月15日 02:33 | stage0_risk.sh | 基金风险指标采集 | 否（写 DB） |
 | 公募日更 | com.trade.public-fund-daily | 16:20, 17:00 | public_fund_daily.sh | 公募基金每日数据 | 是（deploy.sh） |
-| 公募估值 | com.trade.public-fund-estimation | 10:00, 11:00, 13:30, 14:30 | public_fund_estimation.sh | 盘中基金估值 | 否（写 DB） |
+| 公募估值 | com.trade.public-fund-estimation | ~~10:00, 11:00, 13:30, 14:30~~ | public_fund_estimation.sh | 盘中基金估值（**已退役 #437b 2026-12-25**：上游下线/0 行，云上 timer 已停用） | 否（写 DB） |
 | 公募全量 | com.trade.public-fund-full | 22:00 | public_fund_full.sh | 公募基金全量采集 | 否（写 DB） |
 | 公募季报 | com.trade.public-fund-quarterly | 03:00, 04:00, 07:00 | public_fund_quarterly.sh | 季报数据采集 | 否（写 DB） |
 | 两融回填 | com.trade.rzhb-backfill | 08:00, 19:15 | rzhb_backfill.sh | 融资融券数据补采 | 是（deploy.sh） |
