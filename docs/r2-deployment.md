@@ -246,7 +246,7 @@ upload_r2.py 上传新数据后调 POST /api/purge-cache
 | `upload-industry` | data/industry-* | `industry/` | 行业数据（拆分目录+单文件） |
 | `upload-public-fund` | data/public_fund* | `public_fund/` | 公募基金数据 |
 | `upload-offshore-fund` | data/offshore_fund* | `offshore_fund/` | 场外基金数据 |
-| `upload-fund-score` | data/fund_score* | `fund_score/` | 基金评分 |
+| `upload-fund-score` | data/fund_score* | `fund_score/` + `data/`(双写,#438) | 基金评分(规范源 + 前端第三级兜底) |
 | `upload-etf-score` | data/etf_score_list_*.json | `data/` | ETF 评分（buy/sell/hold） |
 | `upload-data-large` | data/ 顶层 >=1MB 或大 range .json | `data/` | 大 JSON（all/5y/3y 等） |
 | `upload-all-data` | data/ 全量小 .json | `data/` | 全量小文件双写（排除已走独立命令的） |

@@ -124,6 +124,12 @@ industry_meta_counts/d1_sync_freshness + mustreach 17 内容下限
                       旧 date 被 touch 均判健康)。
                       阈值来源: 云上 2026-12-24/12-25 实测 + 本机 2026-11-05/11-06 实测(见常量注释);
                       复用 22:35 挂载 + run_alerts 每日一发+恢复; 四元组: warn/severe 分层, 86400, data-gap。
+fund_score_dual      fund_score 兜底前缀 data/ 与规范前缀 fund_score/ 同日对账(checker 25, #438,
+                      2026-12-25, 依据 docs/ops/cf-fallback-staleness-20261225.md): 两前缀
+                      fund_score_top.json 的 date 不等 → severe(data_gap:fund_score_dual, 不带日期);
+                      任一读不到/缺 date → 独立 unobservable warn。补三站一致性审计抓不到的盲区
+                      (同 key 旧对象三腿恒一致通过; 本项比两个不同前缀)。写侧由 cmd_upload_fund_score
+                      双写(唯一写者)保证同日; 四元组: severe/86400/data-gap/首报必达。
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
@@ -166,12 +172,21 @@ import json
 import os
 os.environ.setdefault("NOTIFY_SOURCE", os.path.basename(__file__))  # #245 批2 W1: 台账 source 溯源
 import sqlite3
+import ssl
 import statistics
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+
+# checker 25(#438)HTTP 拉两前缀用: macOS 自带证书链不全, 有 certifi 用 certifi, 无则系统证书
+try:
+    import certifi
+    _HTTP_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+except Exception:
+    _HTTP_SSL_CTX = ssl.create_default_context()
 
 # 供 import app.collector.nav_placeholder_defense(判定单一来源, F2 根治: 三处防御共用)
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))  # trade/scripts/
@@ -2416,6 +2431,21 @@ D1_SYNC_DB = "trade-fund-score"
 D1_SYNC_MAX_LAG_TDAYS = 1
 D1_SYNC_TIMEOUT_SEC = 90
 
+# ── checker 25: fund_score 双前缀一致性(#438, 2026-12-25, docs/ops/cf-fallback-staleness-20261225.md) ──
+# 背景: 规范源 fund_score/ 是主数据源; data/ 前缀是前端 fetchJSON 第三级兜底(worker 600s TTL)。
+# 2026-08-29 一次性上传后 data/ 副本零写入, 停 20260828 却因 smoke 只看 count==100 假绿 4 个月。
+# 三站一致性审计(check_r2_consistency)抓不到: 它比对同一 key 的三条到达路径, 同 key 旧对象恒一致。
+# 本 checker 专门比对**两个不同前缀**的同名对象, 补这条盲区。
+FUND_SCORE_DUAL_URLS = (
+    # (标签, URL): 兜底前缀 data/ 在前, 便于报「兜底落后规范源」方向
+    ("data", "https://ss.fx8.store/data/fund_score_top.json"),
+    ("canonical", "https://ss.fx8.store/r2/fund_score/fund_score_top.json"),
+)
+FUND_SCORE_DUAL_TIMEOUT_SEC = 25
+# CF WAF 对默认 UA 返回 403(memory cf-waf-default-ua-403), 必须用浏览器 UA
+FUND_SCORE_DUAL_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                      "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122 Safari/537.36")
+
 
 
 def _median_counts(counts: dict, trade_days: list[str], upto: str, n: int | None = None):
@@ -2931,6 +2961,91 @@ def check_d1_sync_freshness(repo: Path, today: datetime,
     return []
 
 
+def _fetch_fund_score_dual() -> tuple[dict | None, str]:
+    """拉两前缀 fund_score_top.json, 返回 ({标签: 对象}, "") 或 (None, 错误串)。只读 GET。"""
+    out: dict = {}
+    for label, url in FUND_SCORE_DUAL_URLS:
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": FUND_SCORE_DUAL_UA,
+                              "Accept-Encoding": "gzip"})
+            with urllib.request.urlopen(req, timeout=FUND_SCORE_DUAL_TIMEOUT_SEC,
+                                        context=_HTTP_SSL_CTX) as resp:
+                raw = resp.read()
+                if (resp.headers.get("Content-Encoding", "") or "").lower() == "gzip":
+                    raw = gzip.decompress(raw)
+                obj = json.loads(raw.decode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            return None, f"{label} 拉取失败({type(e).__name__}: {e})"
+        if not isinstance(obj, dict):
+            return None, f"{label} 内容非对象({type(obj).__name__})"
+        out[label] = obj
+    return out, ""
+
+
+def check_fund_score_dual(repo: Path, today: datetime, fetch=None) -> list[Finding]:
+    """checker 25: fund_score 兜底前缀 data/ 与规范前缀 fund_score/ 同日对账(#438, 2026-12-25)。
+
+    判据: 两前缀 `fund_score_top.json` 的 `date` 必须相等, 且同日 count/data 条数一致
+    (内容级二次对账; 不用 HTTP ETag —— 边缘 br/gzip 重编码会改 ETag 致假阳)。
+      - 不等 → **severe**(键 data_gap:fund_score_dual, 不带日期防伪恢复)。方向=兜底落后规范源
+        时最危险: 规范源读取失败而兜底可读 → 前端 200 拿到旧 Top100 当成功渲染(假成功兜底)。
+      - 任一前缀读不到/结构异常 → 独立 unobservable warn(键 data_gap:fund_score_dual:unobservable,
+        L60: 稳定键, 判不了≠健康)。
+    为什么三站一致性审计抓不到: check_r2_consistency 比对同一 key 的三条到达路径, 同 key 旧对象
+    三腿恒一致通过; 本项比对的是**两个不同 R2 前缀**, 是专门补的盲区。
+    写侧契约: cmd_upload_fund_score 双写两前缀(唯一写者), 由 smoke P0-18 date 断言 + 本 checker 双保险。
+    交易日/非交易日都可跑(两前缀恒应同日; 非交易日不刷新则保持同日, 不误报)。
+    四元组: severe / 86400(同 key 每自然日一发) / data-gap 聚合域 / 首报必达。
+    """
+    _ = repo, today  # 与其它 checker 同签名; 本项只依赖 R2 两前缀, 不读库/本地文件
+    key = "data_gap:fund_score_dual"
+    got, why = (fetch or _fetch_fund_score_dual)()
+    if got is None:
+        return [Finding(
+            f"{key}:unobservable", "warn",
+            "fund_score 双前缀对账读不到",
+            f"读 fund_score_top.json 两前缀失败: {why}。<br>"
+            f"影响: data/ 兜底副本是否与规范源同日**无法判定**(判不了≠健康)。"
+            f"<br>复现: curl -s {FUND_SCORE_DUAL_URLS[0][1]} / curl -s {FUND_SCORE_DUAL_URLS[1][1]}")]
+    d_date = _d8((got.get("data") or {}).get("date"))
+    c_date = _d8((got.get("canonical") or {}).get("date"))
+    if not d_date or not c_date:
+        return [Finding(
+            f"{key}:unobservable", "warn",
+            "fund_score 双前缀缺 date 字段",
+            f"两前缀 fund_score_top.json 缺 date: data={got.get('data', {}).get('date')!r} "
+            f"canonical={got.get('canonical', {}).get('date')!r}。无法判定同日, 需查生成器产物结构。")]
+    d_cnt = (got.get("data") or {}).get("count")
+    c_cnt = (got.get("canonical") or {}).get("count")
+    d_len = len((got.get("data") or {}).get("data") or [])
+    c_len = len((got.get("canonical") or {}).get("data") or [])
+    # 内容级二次对账用「count + data 条数」而非 HTTP ETag: 边缘对 JSON 会做 br/gzip 重编码,
+    # 压缩与否会改变响应 ETag(弱校验), 拿它比会假阳; count/data_len 是产物结构指纹, 稳定可判。
+    if d_date == c_date and (d_cnt, d_len) == (c_cnt, c_len):
+        return []
+    if d_date == c_date:
+        return [Finding(
+            key, "severe",
+            f"fund_score 双前缀同日({d_date})但内容规模不同",
+            f"两前缀 date 同为 {d_date}, 但 data/ count={d_cnt}/条数={d_len} 与规范前缀 "
+            f"count={c_cnt}/条数={c_len} 不同(疑似只写了一侧/写一半)。<br>"
+            f"影响: 兜底副本与规范源内容不一致, 兜底触发时 Top100 可能与主源不同。"
+            f"<br>处置: 重跑 bash scripts/upload_r2.py upload-fund-score 补双写。"
+            f"<br>复现: curl {FUND_SCORE_DUAL_URLS[0][1]} 与 {FUND_SCORE_DUAL_URLS[1][1]} 比对 count/len(data)")]
+    direction = "兜底副本落后规范源" if d_date < c_date else "兜底副本超前规范源"
+    return [Finding(
+        key, "severe",
+        f"fund_score 双前缀不同日(data {d_date} ≠ 规范 {c_date})",
+        f"data/ 兜底前缀 date={d_date}(count={d_cnt}), 规范前缀 fund_score/ date={c_date}"
+        f"(count={c_cnt}), {direction}。<br>"
+        f"影响: 前端 fetchJSON 第三级兜底指向 /data/fund_score_top.json; 规范源读取失败而兜底可读时"
+        f"会返回 {d_date[:4]}-{d_date[4:6]}-{d_date[6:]} 的旧 Top100 当成功渲染(仅一行小字数据日期, 假成功)。"
+        f"<br>生产链: cmd_upload_fund_score 双写两前缀(唯一写者), 正常应逐日同日。"
+        f"<br>处置: 手动重跑 bash scripts/upload_r2.py upload-fund-score 补双写; 若仍不一致查上传失败日志。"
+        f"<br>复现: 分别 curl {FUND_SCORE_DUAL_URLS[0][1]} 与 {FUND_SCORE_DUAL_URLS[1][1]} 比对 date")]
+
+
 # ── 出口: dedup + ack + notify(复用 notify.py 既有通道) ──
 
 def _load_json(p: Path, default):
@@ -3129,6 +3244,8 @@ def run(repo: Path, dry_run: bool, now: datetime | None = None) -> int:
     # checker 23/24: 业务数据巡逻 P1(2026-12-25, inventory §4.2 P1-1/P1-7)
     findings += check_industry_meta_volume(repo, today)
     findings += check_d1_sync_freshness(repo, today)
+    # checker 25: fund_score 兜底前缀 vs 规范前缀同日对账(#438, 2026-12-25)
+    findings += check_fund_score_dual(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "
@@ -4183,6 +4300,35 @@ def self_test() -> int:
         if not any(f.key == "data_gap:d1_sync:unobservable" and f.level == "warn" for f in un):
             fails.append(f"case D1c 读不到应 unobservable warn, 实得 {[(f.key, f.level) for f in un]}")
 
+    # case S1(fund_score 双前缀纯函数: 同日零命中 / 不同日 severe 且键稳定 / 读不到 unobservable warn)
+    s_eq = check_fund_score_dual(
+        Path("."), _now,
+        fetch=lambda: ({"data": {"date": _T, "count": 100},
+                        "canonical": {"date": _T, "count": 100}}, ""))
+    if s_eq:
+        fails.append(f"case S1a 两前缀同日不应命中: {[(f.key, f.level) for f in s_eq]}")
+    s_bad = check_fund_score_dual(
+        Path("."), _now,
+        fetch=lambda: ({"data": {"date": "20260828", "count": 100},
+                        "canonical": {"date": _T, "count": 100}}, ""))
+    if not any(f.key == "data_gap:fund_score_dual" and f.level == "severe" for f in s_bad):
+        fails.append(f"case S1b 兜底 0828≠规范 1224 应 severe, 实得 {[(f.key, f.level) for f in s_bad]}")
+    if not any("20260828" in f.title and _T in f.title for f in s_bad):
+        fails.append("case S1b severe 标题应含两前缀日期(便于人工定位)")
+    s_un = check_fund_score_dual(Path("."), _now, fetch=lambda: (None, "data 拉取失败(超时)"))
+    if not any(f.key == "data_gap:fund_score_dual:unobservable" and f.level == "warn" for f in s_un):
+        fails.append(f"case S1c 读不到应 unobservable warn, 实得 {[(f.key, f.level) for f in s_un]}")
+    s_nodate = check_fund_score_dual(
+        Path("."), _now, fetch=lambda: ({"data": {}, "canonical": {"date": _T}}, ""))
+    if not any(f.key == "data_gap:fund_score_dual:unobservable" for f in s_nodate):
+        fails.append(f"case S1d 缺 date 应 unobservable, 实得 {[(f.key, f.level) for f in s_nodate]}")
+    s_content = check_fund_score_dual(
+        Path("."), _now,
+        fetch=lambda: ({"data": {"date": _T, "count": 100, "data": [{}] * 100},
+                        "canonical": {"date": _T, "count": 100, "data": [{}] * 99}}, ""))
+    if not any(f.key == "data_gap:fund_score_dual" and f.level == "severe" for f in s_content):
+        fails.append(f"case S1e 同日但条数不同应 severe, 实得 {[(f.key, f.level) for f in s_content]}")
+
     if fails:
         for x in fails:
             print(f"[self-test] FAIL: {x}")
@@ -4210,7 +4356,9 @@ def self_test() -> int:
           " / P1-Y1 行业数量30/90→checker23 severe+日期旧由checker22报(不双报) / Y2 正常31/91零命中"
           " / Z1 news空数组/旧date(mtime新)warn+正常零命中 / Z2 brief正文空warn+400字符零命中"
           " / Z2c brief date=T-1(正文正常)内容warn"
-          " / D1 score_date=T-1通过 / 落后3日warn / 读不到unobservable warn)")
+          " / D1 score_date=T-1通过 / 落后3日warn / 读不到unobservable warn"
+          " / S1 fund_score 双前缀同日零命中 / 0828≠1224 severe(标题带两日期)"
+          " / 同日条数不同 severe / 读不到+缺date unobservable warn)")
     return 0
 
 
