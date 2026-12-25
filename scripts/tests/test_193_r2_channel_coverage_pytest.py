@@ -58,6 +58,14 @@ def test_r2_channel_coverage_gate():
 
     if str(SCRIPTS) not in sys.path:
         sys.path.insert(0, str(SCRIPTS))
+    # 会话卫生(L56 顺序污染根治): 原脚本 main() 为「跑完即 exit」的进程式设计, 若干模块属性
+    # 打桩后未还原(purge_cache/_guard_upload_intraday 等), 会毒化同一 pytest 会话内后续用例
+    # (2026-12-25 #441 实测: test_193 之后的真实 ur.purge_cache 用例拿到 None-returning 假函数)。
+    # 这里在执行前快照、执行后无条件还原, 让 193 的进程式副作用不外溢。
+    import upload_r2 as ur
+    _UR_ATTRS = ("purge_cache", "_guard_upload_intraday", "s3_head", "_upload_glob",
+                 "_notify_channel_upload_fail")
+    saved_ur = {name: getattr(ur, name) for name in _UR_ATTRS if hasattr(ur, name)}
     try:
         import test_193_r2_channel_coverage as t193  # 薄包装: 复用原自验, 不重复实现
         rc = None
@@ -78,3 +86,6 @@ def test_r2_channel_coverage_gate():
             sys.modules["notify"] = saved_notify
             if saved_send is not None:
                 saved_notify.send = saved_send  # 还原被挂陷阱的真实 send
+        # 还原原脚本打桩后未回滚的 upload_r2 模块属性(见上 _UR_ATTRS 注释)。
+        for _name, _val in saved_ur.items():
+            setattr(ur, _name, _val)
