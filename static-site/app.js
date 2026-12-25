@@ -28885,6 +28885,18 @@ function _fundScoreStaleHTML() {
   return '<span class="fund-score-stale" role="alert" title="数据日期 ' + _esc(dateStr) + ',已 ' + n
     + ' 天未更新">⚠ ' + _esc(_t("fund_score_stale_warn")) + '</span>';
 }
+// #439 返修 F2(§22 三展示位一致): 工具栏「数据日期」span 的唯一内容来源。
+function _fundScoreUpdatedSpanHTML() {
+  return _t("fund_score_data_label") + ' ' + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || '-')
+    + (_fundScoreState.meta && _fundScoreState.meta.method ? ' · ' + _esc(_fundScoreState.meta.method) : '')
+    + _fundScoreStaleHTML();
+}
+// #439 返修 F2: 工具栏 span 只在进 tab 时建一次, 而筛选器降级/翻页等路径只重渲 body →
+// 旧实现会出现「统计条已换旧日期+红条, 工具栏仍显示旧日期且无红字」。每次 body 重渲幂等回填 span。
+function _fundScoreRefreshUpdatedSpan() {
+  const el = document.querySelector(".fund-score-updated");
+  if (el) el.innerHTML = _fundScoreUpdatedSpanHTML();
+}
 
 function _fundScorePages() {
   // api/screener 模式: 服务端返回的 pages（按 total/size 算）; static 模式: 本地 filtered 算
@@ -29070,6 +29082,7 @@ function _renderFundScorePager(page, pages, total) {
 }
 
 function _renderFundScoreBody() {
+  _fundScoreRefreshUpdatedSpan();   // #439 F2: 统计条/工具栏/弹窗三展示位同源(降级/翻页也回填)
   const body = document.getElementById("fund-score-body");
   if (!body) return;
   const st = _fundScoreState;
@@ -29696,7 +29709,7 @@ async function renderOffshoreFund(container) {
     + '</select>'
     // #266 一期: 筛选入口（默认收起, 不点不改列表来源 → 默认视图逐位一致）
     + '<button id="fund-screener-toggle" class="fund-screener-toggle" type="button" aria-expanded="false" title="' + _esc(_t("fund_screener_toggle_tip")) + '">' + _t("fund_screener_toggle") + '</button>'
-    + '<span class="fund-score-updated">' + _t("fund_score_data_label") + ' ' + _esc((_fundScoreState.meta && _fundScoreState.meta.date) || '-') + (_fundScoreState.meta && _fundScoreState.meta.method ? ' · ' + _esc(_fundScoreState.meta.method) : '') + _fundScoreStaleHTML() + '</span>';
+    + '<span class="fund-score-updated">' + _fundScoreUpdatedSpanHTML() + '</span>';
   _c.appendChild(bar);
 
   // 搜索（防抖）

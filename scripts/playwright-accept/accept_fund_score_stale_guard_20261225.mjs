@@ -40,6 +40,49 @@ function ymd(offsetDays) {
   return "" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate());
 }
 
+// #439 F1(对比度防复发): 元素文字色 vs 有效背景(自身半透明底逐层合成到首个不透明祖先) 的 WCAG 对比度
+async function measureContrast(page, selector) {
+  return page.evaluate((sel) => {
+    const parse = (s) => {
+      const m = s.match(/rgba?\(([^)]+)\)/);
+      if (!m) return { r: 0, g: 0, b: 0, a: 0 };
+      const p = m[1].split(",").map(Number);
+      return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
+    };
+    const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    const lum = (c) => 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+    const effBg = (el) => {
+      const layers = [];
+      let base = { r: 255, g: 255, b: 255 };
+      let n = el;
+      while (n) {
+        const c = parse(getComputedStyle(n).backgroundColor);
+        if (c.a > 0.001) {
+          if (c.a >= 0.999) { base = c; break; }
+          layers.push(c);
+        }
+        n = n.parentElement;
+      }
+      let out = base;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const c = layers[i];
+        out = { r: c.r * c.a + out.r * (1 - c.a), g: c.g * c.a + out.g * (1 - c.a), b: c.b * c.a + out.b * (1 - c.a) };
+      }
+      return out;
+    };
+    const el = document.querySelector(sel);
+    if (!el) return null;
+    const fg = parse(getComputedStyle(el).color);
+    const bg = effBg(el);
+    const l1 = lum(fg), l2 = lum(bg);
+    return {
+      ratio: (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05),
+      fg: getComputedStyle(el).color,
+      bg: "rgb(" + Math.round(bg.r) + ", " + Math.round(bg.g) + ", " + Math.round(bg.b) + ")",
+    };
+  }, selector);
+}
+
 // 最小可用基金行(_renderFundScoreRow / 详情弹窗所需字段的子集, 缺失字段前端自行显 '-')
 const ROW = {
   fund_code: "000001", fund_name: "验收测试基金", fund_type: "混合型",
@@ -75,6 +118,10 @@ const CASES = [
   { id: "D API 正常(date=今天) → 不出警示且零兜底请求", api: "ok_0", r2: "ok_8", cf: "ok_8", expectWarn: false, expectNoTopReq: true },
   { id: "E 兜底+date 缺失 → 不警示不崩溃", api: "fail", r2: "ok_none", cf: "ok_none", expectWarn: false },
   { id: "F 第三级兜底(CF ./data) date=8天前 → 出警示", api: "fail", r2: "fail", cf: "ok_8", expectWarn: true },
+  // G(返修 F2): 筛选器降级后 工具栏/统计条/红字 三展示位一致(§22)
+  { id: "G 筛选器降级 → 工具栏日期/红字与统计条一致", api: "ok_0", r2: "ok_8", cf: "ok_8", expectWarn: true, degradeProbe: true },
+  // H(返修 F1): 四皮肤红条/红字对比度 ≥4.5:1
+  { id: "H 四皮肤警示对比度 ≥4.5:1", api: "fail", r2: "ok_8", cf: "ok_8", expectWarn: true, contrastProbe: true },
 ];
 
 const browser = await chromium.launch();
@@ -134,6 +181,21 @@ for (const c of CASES) {
     await page.click('button[data-subtab="offshore"]');
     await page.waitForSelector("#fund-score-body .fund-score-row", { timeout: 20000 });
 
+    // G: 先以 API 正常(date=今天)渲染(工具栏=today) → 触发筛选器请求 500 → 降级到陈旧兜底
+    if (c.degradeProbe) {
+      await page.evaluate(() => {
+        _fundScreenerState.open = true;   // _fundScreenerStale 要求面板处于打开态才认响应
+        _fundScreenerState.filters.nums = { composite_score: { min: "60" } };
+        _fundScreenerApply();
+      });
+      await page.waitForFunction(() => !!document.querySelector(".fund-score-updated .fund-score-stale"), null, { timeout: 20000 });
+      const oldDate = ymd(8);
+      const barTxt = (await page.locator(".fund-score-updated").first().textContent()) || "";
+      const statTxt = (await page.locator(".fund-score-stat").first().textContent()) || "";
+      assert(c.id + " | 工具栏日期已同步为降级数据日期", barTxt.includes(oldDate), "bar=" + barTxt);
+      assert(c.id + " | 统计条日期同为降级数据日期", statTxt.includes(oldDate), "stat=" + statTxt);
+    }
+
     const bannerN = await page.locator(".fund-score-stale-banner").count();
     const tagN = await page.locator(".fund-score-updated .fund-score-stale").count();
     if (c.expectWarn) {
@@ -149,6 +211,29 @@ for (const c of CASES) {
     }
     if (c.expectNoTopReq) {
       assert(c.id + " | API 正常路径零兜底请求", topReqCount === 0, "topReq=" + topReqCount);
+    }
+    // F1: 四皮肤对比度(正文 13/12px 加粗 → 阈值 4.5:1)
+    if (c.contrastProbe) {
+      const THEMES = [
+        { id: "", name: "浅色" }, { id: "dark", name: "深色" },
+        { id: "redgold", name: "红金" }, { id: "morandi", name: "莫兰迪" },
+      ];
+      for (const th of THEMES) {
+        await page.evaluate((t) => {
+          if (t) document.documentElement.setAttribute("data-theme", t);
+          else document.documentElement.removeAttribute("data-theme");
+        }, th.id);
+        await page.waitForTimeout(80);
+        const b = await measureContrast(page, ".fund-score-stale-banner");
+        const g = await measureContrast(page, ".fund-score-updated .fund-score-stale");
+        log("   " + th.name + ": 红条 " + (b ? b.ratio.toFixed(2) + " (" + b.fg + " on " + b.bg + ")" : "missing")
+          + " / 红字 " + (g ? g.ratio.toFixed(2) : "missing"));
+        assert(c.id + " | " + th.name + " 红条对比度≥4.5", !!b && b.ratio >= 4.5,
+          b ? b.ratio.toFixed(2) + " fg=" + b.fg + " bg=" + b.bg : "banner missing");
+        assert(c.id + " | " + th.name + " 日期红字对比度≥4.5", !!g && g.ratio >= 4.5,
+          g ? g.ratio.toFixed(2) + " fg=" + g.fg + " bg=" + g.bg : "tag missing");
+      }
+      await page.evaluate(() => document.documentElement.removeAttribute("data-theme"));
     }
     if (c.clickRow) {
       await page.locator('.fund-score-row[data-fund-code="000001"]').first().click();
