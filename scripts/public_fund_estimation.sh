@@ -1,4 +1,9 @@
 #!/bin/bash
+# ⚠️ 已退役(2026-12-25 #437b 用户拍板): 上游天天基金实时估值 fund_value_estimation_em 2026-09 下线,
+#    本任务每天 4 次 exit=0 但写 0 行、前端零消费。云上 trade-public-fund-estimation.timer 待主控停用
+#    (disable --now + 删 unit 文件 + daemon-reload; 详见 docs/deploy/systemd-units-20260912.md §2.28 停用手法)。
+#    本脚本保留(不删)供 git 回滚; 保留期不自动运行。
+#
 # public_fund_estimation.sh - 公募基金盘中实时估算采集（launchd 10:00/11:00/13:30/14:30 定时）
 #
 # 调 python -m app.collector.public_fund fetch-estimation（fund_value_estimation_em 盘中实时估算, ~5s）

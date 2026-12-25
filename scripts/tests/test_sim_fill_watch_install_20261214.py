@@ -11,7 +11,7 @@
      **无 SuccessExitStatus**(rc 2/3/4 fail-visible 进 08:27 巡检);
   3. gen_schedule_stats.CLOUD_MANAGED_UNITS 含这一对 service+timer(登记 19→21);
   4. 新 unit 与 UNIT_REGISTRY 无重叠(ops_schedule_contract S3 同款口径);
-  5. doc 生成源计数 115 unit = 54 service + 61 timer(2026-12-14 起, 独立复核
+  5. doc 生成源计数 113 unit = 53 service + 60 timer(2026-12-25 #437b 退役后, 独立复核
      test_exec_timer_watch_install 的同款断言, 防只改安装包/只改登记表的单边漂移)。
 
 云上快照 parity(systemd-units-cloud-snapshot.txt)2026-12-14 轮3 已钉: 照 exec-timer-watch
@@ -97,7 +97,7 @@ def test_no_overlap_with_unit_registry():
 
 
 def test_doc_services_timers_derivation_consistent():
-    """doc 生成源 .service/.timer 集与登记侧派生一致(2026-12-14 起 54/61)。"""
+    """doc 生成源 .service/.timer 集与登记侧派生一致(2026-12-25 #437b 退役后 53/60)。"""
     order, _ = gsu.parse_units(str(DOC))
     services = {u for u in order if u.endswith(".service")}
     timers = {u for u in order if u.endswith(".timer")}
@@ -106,4 +106,4 @@ def test_doc_services_timers_derivation_consistent():
     reg_units = {r["unit"] for r in gss.UNIT_REGISTRY}
     assert services == reg_units | cloud_services, "doc .service 集 != UNIT_REGISTRY ∪ cloud"
     assert timers == {u.removesuffix(".service") + ".timer" for u in reg_units} | cloud_timers
-    assert len(services) == 54 and len(timers) == 61
+    assert len(services) == 53 and len(timers) == 60

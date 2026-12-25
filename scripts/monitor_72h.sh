@@ -318,7 +318,7 @@ def check_recovery(dedup_key):
 
 PF_LABELS = [
     "com.trade.public-fund-daily",
-    "com.trade.public-fund-estimation",
+    # "com.trade.public-fund-estimation",  # #437b 2026-12-25 退役(上游下线)
     "com.trade.public-fund-full",
     "com.trade.public-fund-quarterly",
     "com.trade.pf-stage0-manager",
@@ -366,7 +366,7 @@ for _label in PF_LABELS:
 if _is_today_trading:
     _pf_daily_schedules = [
         ("public_fund_daily", ["1630", "1700"]),
-        ("public_fund_estimation", ["1000", "1100", "1330", "1430"]),
+        # ("public_fund_estimation", ["1000", "1100", "1330", "1430"]),  # #437b 2026-12-25 退役
     ]
     _now_hm = NOW.strftime("%H%M")
     for _task_name, _scheds in _pf_daily_schedules:

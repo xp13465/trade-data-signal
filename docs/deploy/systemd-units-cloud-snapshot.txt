@@ -1119,36 +1119,6 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
-@@@FILE:trade-public-fund-estimation.service
-[Unit]
-Description=Trade public-fund-estimation (源 com.trade.public-fund-estimation)
-
-[Service]
-User=ubuntu
-Type=oneshot
-WorkingDirectory=/home/ubuntu/code/trade-data
-Environment=GIT_REPO=/home/ubuntu/code/trade-data-signal
-Environment=REPO=/home/ubuntu/code/trade-data
-Environment=MAIN_REPO=/home/ubuntu/code/trade-data
-ExecStart=/bin/bash /home/ubuntu/code/trade-data/scripts/public_fund_estimation.sh
-Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-EnvironmentFile=/home/ubuntu/code/trade-data/.env
-TimeoutStartSec=600
-StandardOutput=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.log
-StandardError=append:/home/ubuntu/code/trade-data/data/logs/public_fund_estimation_launchd.err
-@@@FILE:trade-public-fund-estimation.timer
-[Unit]
-Description=Trade public-fund-estimation 4 points (源 com.trade.public-fund-estimation)
-
-[Timer]
-OnCalendar=*-*-* 10:00:00
-OnCalendar=*-*-* 11:00:00
-OnCalendar=*-*-* 13:30:00
-OnCalendar=*-*-* 14:30:00
-Persistent=true
-
-[Install]
-WantedBy=timers.target
 @@@FILE:trade-public-fund-full.service
 [Unit]
 Description=Trade public-fund-full (源 com.trade.public-fund-full)

@@ -3,14 +3,16 @@
 (#309/#310 收尾 A, 2026-10-31)
 
 【为什么需要它(病灶)】
-  `gen_schedule_stats.py` 的 `UNIT_REGISTRY` 硬编码 47 个 unit(44 业务+基础 + 3 自监控)。
+  `gen_schedule_stats.py` 的 `UNIT_REGISTRY` 硬编码 46 个 unit(43 业务+基础 + 3 自监控;
+  2026-12-25 #437b 退役盘中估值后 47→46, 退役 unit 记在 `gen_schedule_stats.RETIRED_UNITS`,
+  真值侧若复现该退役 unit 会判「真实侧多」漂移)。
   `schedule_monitor.sh:_coverage_text` 用 `len(stats)+3` 算覆盖数 ⇒ 缺行时仍可能显示 43/43
   「OK 所有任务按计划执行」(假 OK, #309)。新增/改名 timer 若不进登记表 → 静默退出监控
   范围(#310: 24 个 timer 不在巡检范围的同类根因)。本脚本 = 把「登记表 vs 真实 unit 集」
   的漂移做成可机检闸门, 任一侧多/少一个 unit ⇒ 非零退出 + 明列差异。
 
 【口径(单事实源复用, 不新造第三份清单)】
-  - 登记表侧: `gen_schedule_stats.UNIT_REGISTRY`(47 个 `.service`, 含 3 个自监控)
+  - 登记表侧: `gen_schedule_stats.UNIT_REGISTRY`(46 个 `.service`, 含 3 个自监控)
     ∪ `gen_schedule_stats.CLOUD_MANAGED_UNITS` 的 `.service`(7 个云上专属, 以常量
     `len` 为准: sim-trade 模板 `trade-sim-trade@.service` / 执行器模板
     `trade-nextday-exec@.service` / 到期提醒 `trade-sell-due-reminder.service` /
@@ -21,7 +23,7 @@
     / 仿真交易成交看门狗 `trade-sim-fill-watch.service`(2026-12-14 登记, #391,
     尚未装云上——第二轮派单安装; 真实侧=静态 doc ∪ 动态 systemctl, 登记与 doc
     §2.48 同批 ⇒ 不构成漂移告警);
-    2026-12-14 起现共 **54 个** `.service` 参与对称差);
+    2026-12-25 #437b 退役盘中估值后现共 **53 个** `.service` 参与对称差);
   - 真实侧: 仿 `check_failed_units.collect_real_units()` = 静态(`docs/deploy/systemd-units-*.md`
     经 `gen_systemd_units.parse_units` 枚举) ∪ 动态(`systemctl list-unit-files` 现状);
   - 动态取不到(dev/CI 无 systemd)⇒ 回退静态集合 + 打 INFO(不崩、不因此放行);
