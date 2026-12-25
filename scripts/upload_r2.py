@@ -29,11 +29,15 @@
   3) upload-large-json --dry-run(或 async 侧 STATICDATA_BACKUP_SKIP_R2_UPLOAD=1)—— 只打印将上传清单与计划动作,
      不 PUT / 不 DELETE / 不重写 manifest / 不跑 prune, 全程零 R2 接触。
 
---dry-run 契约(#116, 2026-09-27): 只对消费它的通道有效(见 _DRY_RUN_CONSUMERS: 增量引擎通道 + upload-large-json)。
-对其余命令(含 upload-db / upload-decommissioned / upload-claude-backup / upload / delete / clean-data-backup /
-upload-intraday / upload-data-files / purge-low-freq 等不消费它的 R2 写命令)传 --dry-run → 硬报错非零退出
-(2026-09-26 教训: --dry-run 被 __main__ 静默移除后这些命令仍真写生产桶)。这些私有桶/公共桶写命令的**唯一
-隔离手段 = R2_BACKUP_BUCKET=<不存在的桶名>**(实测 404 零污染), 别指望 --dry-run。
+--dry-run 契约(#116 2026-09-27, #441 2026-12-25 修复「假演练」): 只对 _DRY_RUN_CONSUMERS 白名单内的通道
+有效; 白名单外的命令传 --dry-run → 硬报错非零退出(2026-09-26 教训: --dry-run 被 __main__ 静默移除后
+这些命令仍真写生产桶)。
+  · #441 前病史: 白名单把 upload-offshore-fund / upload-fund-score 等列为 dry-run 消费方, 但它们走
+    _upload_glob / s3_request 均无 _DRY_RUN 分支 ⇒ --dry-run 仍真写生产桶(#438 又把 fund_score 扩到两前缀)。
+  · #441 修复: 在**统一写出口**三重短路——s3_request 写方法(PUT/DELETE/POST)、_upload_glob 全通道、
+    purge_cache 的 POST /api/purge-cache 都在 _DRY_RUN 下只打印将执行动作(prefix/key)并返回成功, 零网络写;
+    读(GET/HEAD)不短路。白名单内全部命令由此真正零写; 白名单外命令仍硬报错(行为不变)。
+  · 隔离手段: 对不消费 --dry-run 的命令(白名单外)仍只能靠 R2_BACKUP_BUCKET=<不存在的桶名>(实测 404 零污染)。
 """
 import os, sys, re, io, gzip, hashlib, hmac, http.client, datetime, ssl, json, time, threading, fcntl
 from pathlib import Path
@@ -105,11 +109,12 @@ _A_CLASS = {"list", "upload", "upload-claude-backup", "upload-decommissioned", "
 # B 类 design 合法回退:生成器按 __file__ 写 trade 树,trade-data 侧天然缺/滞后(update_lab.sh rsync 补偿)→ 白名单放行
 _TRADE_FALLBACK_OK = {"upload-lab", "upload-trade-sim", "upload-trade-sim-json"}
 
-# --dry-run 消费命令白名单(#116, 2026-09-27): 只有这些命令真有 dry-run 语义(增量引擎 _incremental_upload
-# 的 dry_run 分支 + upload-large-json)。其余命令传 --dry-run = 用户/测试 agent 误用 → __main__ 硬报错非零退出,
-# 防「flag 被静默移除 + 命令仍真写生产桶」(2026-09-26 集成测试真写过生产 R2 的教训)。
-# 注意 upload-intraday / upload-data-files 走 _upload_glob(无 dry_run 分支), 不算消费者;
-# 新增命令若实现了 dry-run 必须加进本集合, 否则会被拒。
+# --dry-run 消费命令白名单(#116, 2026-09-27): 只有这些命令接受 --dry-run。其余命令传 --dry-run = 用户/测试
+# agent 误用 → __main__ 硬报错非零退出, 防「flag 被静默移除 + 命令仍真写生产桶」(2026-09-26 集成测试真写过生产 R2 的教训)。
+# #441(2026-12-25 修复「假演练」): 白名单内全部命令的零写由三重统一出口保证——s3_request 写方法(PUT/DELETE/POST)、
+# _upload_glob 全通道、purge_cache 的 POST; 不再依赖每个命令各自实现 dry_run 分支(旧注释「upload-intraday/upload-data-files
+# 走 _upload_glob 无 dry_run 分支」已过时——_upload_glob 现有 _DRY_RUN 短路, 但这两条命令仍不在白名单、传 --dry-run 照旧硬报错)。
+# 新增命令若要实现 dry-run 必须加进本集合, 否则会被拒。
 _DRY_RUN_CONSUMERS = {
     "upload-lab", "upload-trade-sim", "upload-trade-sim-json", "upload-index", "upload-etf-hist",
     "upload-fund-nav", "upload-accum-nav", "upload-industry", "upload-public-fund",
@@ -909,6 +914,18 @@ def s3_request(method, key, payload=b"", query="", bucket=None, content_type=Non
       2026-10-30(#364 S3) 起 GET 也认这个参数: 非 None 时响应体改分块读(_read_with_progress),
       Content-Length >= _PROGRESS_PUT_MIN 才按「[label] ↓ 下载中 x/y MiB (NB)」打点。
     """
+    # #441(2026-12-25 dry-run 假演练修复): 统一上传出口的 --dry-run 短路。
+    # 病史: __main__ 把 --dry-run 列进 _DRY_RUN_CONSUMERS 白名单后即从 argv 移除标志、置 _DRY_RUN=True,
+    # 但 _upload_glob / s3_request / purge_cache 均无 _DRY_RUN 分支 ⇒ upload-offshore-fund /
+    # upload-fund-score(#438 又扩到 fund_score/ + data/ 两前缀)在 --dry-run 下仍真写生产桶。
+    # 此处在**唯一写出口**对写方法(PUT/DELETE/POST)短路: 只打印将要执行的动作(argv=method/key/bucket),
+    # 返回成功, 零网络写。读(GET/HEAD)不短路 —— dry-run 允许读, 且 multipart 分片读/对账依赖真实响应。
+    # 非白名单命令永远不会 _DRY_RUN=True(__main__ 白名单外传 --dry-run 硬报错), 行为不受影响。
+    # globals().get(默认 False) 而非裸 _DRY_RUN: 兼容 ast 抽函数在受限命名空间 exec 的既有源码测试。
+    if globals().get("_DRY_RUN", False) and method in ("PUT", "DELETE", "POST"):
+        print(f"[dry-run] 将 {method} {bucket or BUCKET}/{key}"
+              + (f"?{query}" if query else ""), file=sys.stderr)
+        return (200, b"", {}) if with_headers else (200, b"")
     if content_type is None:
         ext = os.path.splitext(key)[1].lower()
         content_type = _CONTENT_TYPE_MAP.get(ext, "application/octet-stream")
@@ -2065,6 +2082,19 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
     if not files:
         print(f"⚠ {local_dir} 下 {glob_patterns} 无匹配文件")
         return 0, 0, [], []
+    # #441(2026-12-25 dry-run 假演练修复): --dry-run 下 _upload_glob 全通道零写短路。
+    # 病史: 白名单把它列为 dry-run 消费方, 但它此前无 _DRY_RUN 分支 ⇒ upload-offshore-fund /
+    # upload-fund-score(#438 双前缀)在 --dry-run 下仍真 PUT。此处打印将上传清单后直接返回成功
+    # (ok=total, failed=[], uploaded_keys=[]——keys 留空使下游 purge_cache 天然空转, 零网络写),
+    # 不再进 SafeWriter/pair 锁/线程池。多文件 PUT/大文件 multipart 分支全部不触达。
+    # globals().get 而非裸 _DRY_RUN: 既有源码形状测试(test_r2_purge_delivery / test_codex_r2_alert_delivery)
+    # 会 ast 抽出单个函数在**受限命名空间** exec, 其中没有 _DRY_RUN; 用 globals().get(默认 False) 兼容
+    # 这两种运行环境(真实模块 globals 有 _DRY_RUN; 受限命名空间缺省即非 dry-run), 不误伤既有测试。
+    if globals().get("_DRY_RUN", False):
+        print(f"[dry-run] {local_dir} -> {PUBLIC}/{r2_prefix}/ 将 PUT {len(files)} 个文件(零网络写):")
+        for f in files:
+            print(f"  - {r2_prefix}/{f.relative_to(local_dir)}")
+        return len(files), len(files), [], []
     from r2_safe_write import SafeWriter, UnsafeWrite, protected as _protected_key, PAIR as _OVERFIT_PAIR
     safe = SafeWriter(globals()) if any(_protected_key(f"{r2_prefix}/{p.relative_to(local_dir)}") for p in files) else None
     pair_payloads, pair_rows, pair_error = {}, {}, None
@@ -4155,6 +4185,16 @@ def purge_cache(r2_keys, cache_prefix="/", *, failed_keys=None):
         failed_keys = []
     if not cache_keys:
         print("ℹ 无需 purge 的 cache keys（空列表）")
+        return True
+    # #441(2026-12-25 dry-run 假演练修复): --dry-run 下 purge 也零网络外发。
+    # purge_cache 走裸 http.client POST /api/purge-cache(非 s3_request), 不受上面 s3_request 短路覆盖,
+    # 故此处单点短路: 打印将 purge 的 cache key(前缀+路径)后返回成功, 不发任何 POST。
+    # globals().get 而非裸 _DRY_RUN: test_r2_purge_delivery 会 ast 抽出本函数在受限命名空间 exec(无 _DRY_RUN),
+    # 见 _upload_glob 同款注释。缺省视为非 dry-run, 不误伤既有测试。
+    if globals().get("_DRY_RUN", False):
+        print(f"[dry-run] 将 purge {len(cache_keys)} 个 cache key(前缀 {cache_prefix}, 零网络写):")
+        for k in cache_keys:
+            print(f"  - {k}")
         return True
     secret = os.environ.get("PURGE_SECRET", "")
     if not secret:
