@@ -1389,8 +1389,7 @@ Environment=REPO=/home/ubuntu/code/trade-data
 Environment=MAIN_REPO=/home/ubuntu/code/trade-data
 Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=TZ=Asia/Shanghai
-# 安全期:样本为 EXEC_ALERTS_ENABLED=1(真发);本次安装按任务要求保持 0,
-# 默认不真发,只打 [alert][off] 日志;需要真实提醒时人工改 1。
+# 2026-12-25 #430: 卖出提醒业务结果直达(send_custom bypass_switch),EXEC_ALERTS_ENABLED=0 不再静音;静音须停本 timer
 Environment=EXEC_ALERTS_ENABLED=0
 ExecStart=/home/ubuntu/code/trade-data/.venv/bin/python /home/ubuntu/code/trade-data/scripts/check_sell_due_reminder.py
 @@@FILE:trade-sell-due-reminder.timer
