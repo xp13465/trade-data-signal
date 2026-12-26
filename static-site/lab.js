@@ -6460,6 +6460,20 @@ const _labAiscoreState = {
 // buyExpanded 从 localStorage 恢复(记忆用户偏好)
 try { if (localStorage.getItem("lab_aiscore_buy_expanded") === "1") _labAiscoreState.buyExpanded = true; } catch (e) {}
 
+// #442 场内ETF评分陈旧护栏(lab 侧): 与 app.js 场内ETF评分同源同数据(etf_score_list_buy/sell/hold.json)、
+// 同判定、同阈值(common.js _TDS_STALE_DAYS.etfScore=12 天, 实测交易日最大间隔 11 天), 保证两页 §22 一致。
+// 三清单(买/卖/持有)共用顶部红条 + 各展示日期旁红字; 日期缺失/非法 → 零输出不崩。
+function _labAiscoreStaleTagHTML(dateStr) {
+  const n = window._staleDaysSince(dateStr);
+  if (n == null || n <= ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 12)) return "";
+  return window._staleTagHTML(n, _t("etf_score_stale_warn"), dateStr);
+}
+function _labAiscoreStaleBannerHTML(dateStr) {
+  const n = window._staleDaysSince(dateStr);
+  if (n == null || n <= ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 12)) return "";
+  return window._staleBannerHTML(n, _t("etf_score_stale_warn"), dateStr);
+}
+
 // 分页器HTML(复用 .etf-page-btn 全局样式; scope="buy"/"hold" 区分)
 function _labAiscorePager(scope, page, pages, total) {
   let html = '<div class="etf-score-pager">';
@@ -6595,6 +6609,9 @@ async function renderAIScoreListLab() {
   // 日期字符串(用于 section-head)
   const date = data.date || "";
   const dateStr = date && date.length === 8 ? `${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6,8)}` : date;
+  // #442: 数据日期超阈值 → 三清单区上方统一红条(与 app.js 场内ETF评分同阈值同判定, §22)
+  const _aiscoreStaleBanner = _labAiscoreStaleBannerHTML(date);
+  if (_aiscoreStaleBanner) gridHost.insertAdjacentHTML("beforebegin", _aiscoreStaleBanner);
 
   // === 买清单渲染(折叠Top20+展开50/页, 参照 app.js ETF评分模式) ===
   _renderLabAiscoreBuySection(buyHost, buyListRaw, codeToIid, dateStr);
@@ -6713,7 +6730,7 @@ function _renderLabAiscoreBuySection(buyHost, buyList, codeToIid, dateStr) {
   }
   buyHost.innerHTML =
     `<div class="lab-aiscore-section-head">` +
-      `<div class="lab-aiscore-section-title">📈 AI买清单 <span class="lab-aiscore-date">📅 ${dateStr || "未注明日期"}</span></div>` +
+      `<div class="lab-aiscore-section-title">📈 AI买清单 <span class="lab-aiscore-date">📅 ${dateStr || "未注明日期"}</span>${_labAiscoreStaleTagHTML(dateStr)}</div>` +
       `<div class="lab-aiscore-section-sub">按低位机会降序 · 手数 3/2/1 建议关注量 · 0手不入清单</div>` +
     `</div>` +
     `<div class="lab-aiscore-table-wrap">` +
@@ -6995,7 +7012,7 @@ function _renderAIScoreQuerySection(host, codeToIid, etfList, dateStr) {
         scoreBadgeHTML +
         `<div class="lab-aiscore-sell-head">` +
           `<div class="lab-aiscore-sell-title">${data.target_name || matchedCode} <span class="lab-aiscore-sell-code">${matchedCode}</span> <span class="lab-aiscore-sell-iid">iid(指数ID)=${iid}</span></div>` +
-          `<div class="lab-aiscore-sell-date">📅 ${alert.date || dateStr || ""}</div>` +
+          `<div class="lab-aiscore-sell-date">📅 ${alert.date || dateStr || ""}${_labAiscoreStaleTagHTML(alert.date || dateStr)}</div>` +
         `</div>` +
         `<div class="lab-aiscore-sell-grid">` +
           `<div class="lab-aiscore-sell-cell ${highCls}">` +
@@ -7043,7 +7060,7 @@ function _buildEtfScoreOnlyCardHTML(item, dateStr, warnMsg) {
   return `<div class="lab-aiscore-sell-card">` +
     `<div class="lab-aiscore-sell-head">` +
       `<div class="lab-aiscore-sell-title">${name} <span class="lab-aiscore-sell-code">${code}</span> <span class="lab-aiscore-sell-iid">无iid(指数ID,评分降级)</span></div>` +
-      `<div class="lab-aiscore-sell-date">📅 ${dateStr || ""}</div>` +
+      `<div class="lab-aiscore-sell-date">📅 ${dateStr || ""}${_labAiscoreStaleTagHTML(dateStr)}</div>` +
     `</div>` +
     `<div class="lab-aiscore-sell-grid">` +
       `<div class="lab-aiscore-sell-cell">` +
@@ -10599,6 +10616,13 @@ function _labKellyEvoModalHTML(idx) {
     _lagDays = Math.round((Date.UTC(_dy, _dm - 1, _dd) - Date.UTC(_my, _mm - 1, _md)) / 86400000);
   }
   const lagWarn = latest && _lagDays > 3 ? `<div class="lab-kelly-evo-warn">⚠ max_signal_date=${latest.m} 落后快照日 ${latest.d} ${_lagDays} 日(超过正常 T+1/周末错位窗口, 交易记录可能停滞, 见 check_data_integrity 信号滞后告警)</div>` : "";
+  // #442 凯利快照索引陈旧护栏: 最新快照日 d 距今超 common.js 阈值(2 天) → 顶部红条。
+  // 阈值依据(实测线上 index.json): 索引每日 05:03 生成, 114 个快照日 113 个相邻间隔全为 1 天 ⇒ 正常最多落后 1 天;
+  // 取 2 天 = 容忍 1 次延迟/漏跑, 连续 2 天未生成才警示(防把停更曲线当最新演进)。
+  const _snapDays = window._staleDaysSince(latest && latest.d);
+  const snapStaleWarn = (_snapDays != null && _snapDays > ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.kellySnapshot) || 2))
+    ? window._staleBannerHTML(_snapDays, _t("kelly_snapshot_stale_warn") + "（最新快照 " + String(latest.d) + "，已 " + _snapDays + " 天）", latest && latest.d)
+    : "";
   const modeKeys = ["A", "B", "C", "D", "E", "K", "F", "J", "G", "H", "I"];
   const modeBtns = modeKeys.map((m) =>
     `<button type="button" class="lab-kelly-evo-mode${m === "G" ? " active" : ""}" data-evo-mode="${m}">${m}</button>`
@@ -10612,6 +10636,7 @@ function _labKellyEvoModalHTML(idx) {
     `<div class="lab-kelly-evo-meta">版本 v${(idx && idx.version) || "-"} · 更新 ${(idx && idx.updated_at) || "-"} · 共 ${days.length} 个快照日</div>` +
     _dmNote +
     lagWarn +
+    snapStaleWarn +
     `<div class="lab-kelly-evo-tabs">` +
       `<button type="button" class="lab-kelly-evo-tab active" data-evo-tab="curve">📊 曲线</button>` +
       `<button type="button" class="lab-kelly-evo-tab" data-evo-tab="table">📋 表格(按日快照)</button>` +
@@ -13963,7 +13988,8 @@ async function _openEtfTrendPinModal(code, name, trades, eliminated, fields, src
   const ohlc = hist.ohlc; // [[YYYYMMDD, o, h, l, c], ...]
 
   // 需求2(2026-08-30): 弹窗顶部固定 info 条(不跟随鼠标、不遮挡走势/pin); 图表内容区每次切区整块重渲染
-  body.innerHTML = "";
+  // #442: 走势数据末日超 12 天 → 顶部红条(与 app.js 模拟交易 pin 弹窗同判定 §22); 新鲜/缺日期为空串
+  body.innerHTML = _etfTrendStaleBannerHTML(ohlc);
   const infoBar = document.createElement("div");
   infoBar.className = "lab-etf-pin-infobar";
   body.appendChild(infoBar);
@@ -15521,7 +15547,8 @@ async function _atOpenEtfChart(code, name) {
     return;
   }
   const ohlc = hist.ohlc; // [[YYYYMMDD, o, h, l, c], ...]
-  body.innerHTML = '<div class="lab-etf-pin-wrap">' + _etfTrendLiteHTML(ohlc) + '</div>';
+  // #442: 走势数据末日超 12 天 → 顶部红条(同 app.js/lab.js pin 弹窗判定); 新鲜/缺日期为空串
+  body.innerHTML = _etfTrendStaleBannerHTML(ohlc) + '<div class="lab-etf-pin-wrap">' + _etfTrendLiteHTML(ohlc) + '</div>';
   const svg = body.querySelector("svg.etf-trend-lite");
   if (svg) _etfTrendLiteBind(svg, ohlc, { panZoom: true });
 }

@@ -152,6 +152,11 @@
       fund_screener_degraded: "筛选服务暂不可用（{msg}），已降级为 Top100 榜单，筛选条件暂不生效",
       fund_score_data_label: "数据日期",
       fund_score_stale_warn: "历史快照，非最新评分",
+      // #442 同模式陈旧护栏二批(场内ETF评分/公募报告期/ETF走势图/凯利快照)
+      etf_score_stale_warn: "评分数据已过期，非最新结果",
+      public_fund_stale_warn: "报告期已长期未更新，数据可能停更",
+      etf_trend_stale_warn: "走势数据未更新到最新交易日",
+      kelly_snapshot_stale_warn: "快照索引已停更",
       fund_score_sort_dir_suffix: "排序",
       fund_score_empty: "未命中基金，换个代码或名称试试",
       fund_score_sort_composite: "综合评分 高->低",
@@ -298,6 +303,11 @@
       fund_screener_degraded: "筛选服务暂不可用（{msg}），已降级为 Top100 榜单，筛选条件暂不生效",
       fund_score_data_label: "数据日期",
       fund_score_stale_warn: "历史快照，非最新评分",
+      // #442 同模式陈旧护栏二批(场内ETF评分/公募报告期/ETF走势图/凯利快照)
+      etf_score_stale_warn: "评分数据已过期，非最新结果",
+      public_fund_stale_warn: "报告期已长期未更新，数据可能停更",
+      etf_trend_stale_warn: "走势数据未更新到最新交易日",
+      kelly_snapshot_stale_warn: "快照索引已停更",
       fund_score_sort_dir_suffix: "排序",
       fund_score_empty: "未命中基金，换个代码或名称试试",
       fund_score_sort_composite: "综合评分 高->低",

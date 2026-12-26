@@ -85,6 +85,65 @@ window._tdsSsdUrlFor = function (u) {
 // 用 || 保留: index.html 的 boot 预取在本文件之前执行, 备站场景可能已置过值(不能覆盖回 0)。
 window._tdsSsdPreferredUntil = window._tdsSsdPreferredUntil || 0;
 
+// === 数据陈旧护栏公共工具(#442, 2026-12-26) ===
+// 起因: #439 为「场外基金评分兜底(static)数据」写了「数据日期距今超 N 天 → 显著红字」的判定与样式;
+//   二批把这个模式铺到 场内ETF评分 / 公募报告期 / ETF走势图 / 凯利快照索引 四处, 判定与展示抽到本文件复用
+//   (common.min.js 加载早于 app.min.js / lab.min.js), 避免每个调用点各写一份日期差、各写一份红字 HTML 而漂移。
+// 判定口径 = 自然日(正午锚定, 规避时区/夏令时边界): 只表达「这份数据摆在页面上多久没更新」。
+// 样式复用 #439 的 .fund-score-stale / .fund-score-stale-banner(单一样式源, 四皮肤对比度已由 style.css 覆盖)。
+// 阈值集中本对象(单一事实源, app.js/lab.js 同读, 防两处各写一个数漂移), 每个数都带实测依据:
+window._TDS_STALE_DAYS = {
+  // 场内ETF评分 etf_score_list_{buy,sell,hold}.json: 每个交易日收盘后生成。
+  //   实测 510300-all.json 2025-01~2026-11 相邻交易日最大自然日间隔 = 11 天(2026 春节 02-13→02-24),
+  //   取 12 = 长假空窗再留 1 天, 长假不误报、真停更约两周显性告警。
+  etfScore: 12,
+  // etf/{code}-all.json 走势图: 同交易日夜频, 沿用 12(同上实测依据)。
+  etfTrend: 12,
+  // 公募基金报告期 summary.report_date: 季报节奏。季报披露窗口=季末+22 天(app/collector/public_fund.py:179),
+  //   相邻报告期最大间隔=季长 ~92 天+22 天=114 天(实测 2026-06-30→10-22=114、2026-09-30→2027-01-22=114);
+  //   取 120 = 正常节奏留 6 天缓冲, 漏采/停更一整季度才警示。
+  publicFundReport: 120,
+  // 凯利快照索引 signal_kelly_snapshots/index.json: 每日 05:03 生成(实测线上 114 个快照日日期连续,
+  //   113 个相邻间隔全部为 1 天); 取 2 = 容忍 1 次延迟/漏跑, 连续 2 天未生成(差>2 天)视为停更。
+  kellySnapshot: 2
+};
+window._staleDaysSince = function (dateStr) {
+  var s = String(dateStr == null ? "" : dateStr).replace(/[^0-9]/g, "");
+  if (s.length < 8) return null;
+  var y = +s.slice(0, 4), mo = +s.slice(4, 6) - 1, d = +s.slice(6, 8);
+  var t = new Date(y, mo, d, 12, 0, 0);
+  // 拦截 20260231 这类溢出日期(合法化后会变成 3 月), 以及非法值
+  if (isNaN(t.getTime()) || t.getMonth() !== mo || t.getDate() !== d) return null;
+  var now = new Date();
+  var today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
+  return Math.round((today - t) / 86400000);
+};
+// ohlc=[[YYYYMMDD,o,h,l,c],...](升/降序都可)→ 最大日期; 空/异常返回 ""(调用点据此 fail-safe 不警示)
+window._lastOhlcDate = function (ohlc) {
+  if (!Array.isArray(ohlc) || !ohlc.length) return "";
+  var max = "";
+  for (var i = 0; i < ohlc.length; i++) {
+    var v = (ohlc[i] && ohlc[i][0] != null) ? String(ohlc[i][0]) : "";
+    if (v > max) max = v;
+  }
+  return max;
+};
+// 陈旧红字标签(days=null → 空串, 即日期缺失/非法时零输出); label 由调用点给(过 _t 或中文字面量)
+window._staleTagHTML = function (days, label, dateStr) {
+  if (days == null) return "";
+  // 日期只保留数字/短横(数据源字段, 防属性注入); 可见文案 label 由调用点给(中文字面量或 _t)
+  var d = String(dateStr == null ? "" : dateStr).replace(/[^0-9-]/g, "");
+  return '<span class="fund-score-stale" role="alert" title="数据日期 ' + d + '，已 ' + days + ' 天未更新">⚠ '
+    + String(label == null ? "" : label) + '</span>';
+};
+// 陈旧红条(days=null → 空串); 用于列表/弹窗顶部显著警示。样式同 #439。
+window._staleBannerHTML = function (days, label, dateStr) {
+  if (days == null) return "";
+  var d = String(dateStr == null ? "" : dateStr).replace(/[^0-9-]/g, "");
+  return '<div class="fund-score-stale-banner" role="alert" title="数据日期 ' + d + '，已 ' + days
+    + ' 天未更新">⚠ ' + String(label == null ? "" : label) + '</div>';
+};
+
 // === 40 个预生成 iid + 中文名(与 app/alert_match.py PREGEN_TARGETS 对齐) ===
 var _LAB_CUSTOM_BROAD = [
   { iid: "sh", name: "上证指数" },
