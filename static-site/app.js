@@ -5258,6 +5258,16 @@ function _simObsInfo(buyDate, hd, cal, lastDate) {
 // ====================================================================================
 const _SIM_ETF_PIN_URL = (code) => `https://ss.fx8.store/r2/etf/${code}-all.json`;
 const _SIM_ETF_PIN_FALLBACK = (code) => `./data/etf/${code}-all.json`;
+// #442 走势图陈旧护栏: etf/{code}-all.json 末日(收盘日)距今天数超该阈值 → 弹窗顶部红条。
+// 阈值=12 天(同场内ETF评分实测依据, 见 common.js _TDS_STALE_DAYS.etfTrend)。
+// 三处消费点共用: app.js 模拟交易 pin 弹窗 / lab.js 凯利 pin 弹窗 / lab.js 实操步骤走势弹窗(§22 同源同判定)。
+const ETF_TREND_STALE_DAYS = (window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfTrend) || 12;
+function _etfTrendStaleBannerHTML(ohlc) {
+  const last = window._lastOhlcDate(ohlc);
+  const n = window._staleDaysSince(last);
+  if (n == null || n <= ETF_TREND_STALE_DAYS) return "";
+  return window._staleBannerHTML(n, _t("etf_trend_stale_warn") + "（最新 " + last + "，已 " + n + " 天）", last);
+}
 let _simEtfTrendPinReqSeq = 0;
 
 // 收集指定 ETF 在当前视图内的所有交易事件 → [{date, kind, price, navMissing?, t, _fIdx, _calc}]
@@ -5381,7 +5391,8 @@ async function _openSimEtfTrendPinModal(code, name, events, srcRow, srcKey) {
   const ohlc = hist.ohlc;
 
   // 顶部信息条 + 走势区
-  body.innerHTML = "";
+  // #442: 走势数据末日超 12 天 → 顶部红条(复用 #439 样式); 新鲜/末日缺失时为空串, 零变化
+  body.innerHTML = _etfTrendStaleBannerHTML(ohlc);
   const infoBar = document.createElement("div");
   infoBar.className = "lab-etf-pin-infobar";
   body.appendChild(infoBar);
@@ -22642,6 +22653,21 @@ async function _loadManufSubindFundMap() {
   return _manufSubindFundMapCache;
 }
 
+// #442 公募基金报告期陈旧护栏: summary.report_date(=季报报告期) 距今超过该自然日数 → 显著警示。
+// 阈值=120 天(季报披露窗口 22 天+季长 ~92 天=最大合法 114 天, 详见 common.js _TDS_STALE_DAYS.publicFundReport)。
+const PUBLIC_FUND_REPORT_STALE_DAYS = (window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.publicFundReport) || 120;
+function _publicFundReportStaleHTML(reportDate) {
+  const n = window._staleDaysSince(reportDate);
+  if (n == null || n <= PUBLIC_FUND_REPORT_STALE_DAYS) return "";
+  return window._staleTagHTML(n, _t("public_fund_stale_warn") + "（报告期已 " + n + " 天）", reportDate);
+}
+function _publicFundReportStaleBannerHTML(reportDate) {
+  const n = window._staleDaysSince(reportDate);
+  if (n == null || n <= PUBLIC_FUND_REPORT_STALE_DAYS) return "";
+  return window._staleBannerHTML(n, _t("public_fund_stale_warn") + "（报告期 " + String(reportDate || "-")
+    + "，已 " + n + " 天，超过季报正常披露窗口）", reportDate);
+}
+
 async function renderPublicFund(container) {
   _disposeContainerCharts(container);
   renderLoadingState(container);
@@ -22787,6 +22813,8 @@ async function renderPublicFund(container) {
   banner.className = "pf-banner";
   banner.innerHTML = `⚠️ 本数据截止 <b>${_pfFmtDate(reportDate)}</b>（季报披露滞后约 15 天），仅作辅助参考，不作主信号`;
   container.appendChild(banner);
+  // #442: 报告期超季报正常窗口(>120 天) → 追加红条, 不再只靠「约 15 天」这句话让用户误以为只是常规滞后
+  container.insertAdjacentHTML("beforeend", _publicFundReportStaleBannerHTML(reportDate));
 
   // ── 板块帮助说明（可折叠，复用 details+summary 模式，参考 hint-kelly-explain）──
   const helpBox = document.createElement("details");
@@ -24825,7 +24853,7 @@ async function _renderPublicFundHomeCard(host, r, snap, opts) {
     '</h3>' +
     `<div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:6px 0 8px">
        ${badgeHtml}
-       <span class="pf-home-stale">📊 数据截止 ${_pfFmtDate(reportDate)}（季报滞后约 15 天）</span>
+       <span class="pf-home-stale">📊 数据截止 ${_pfFmtDate(reportDate)}（季报滞后约 15 天）${_publicFundReportStaleHTML(reportDate)}</span>
      </div>` +
     `<div class="pf-sig-list">${_sigListHtml}</div>` +
     `<div class="pf-resonance">
@@ -24955,7 +24983,7 @@ function _pfSignalModalHtml(sig, data) {
       '<div class="pf-sig-text"><b>' + sig.title + '</b><div class="pf-sig-desc">' + sig.desc + '</div></div>' +
     '</div>' +
     '<div class="pf-help-body" style="margin-bottom:12px">' +
-      '<div><b>当前仓位</b>：' + (data.avgPosVal != null ? data.avgPosVal.toFixed(2) + '%' : '-') + '（数据截止 ' + (data.reportDate || '-') + '，季报滞后约15天）</div>' +
+      '<div><b>当前仓位</b>：' + (data.avgPosVal != null ? data.avgPosVal.toFixed(2) + '%' : '-') + '（数据截止 ' + (data.reportDate || '-') + '，季报滞后约15天）' + _publicFundReportStaleHTML(data.reportDate) + '</div>' +
       '<div class="pf-help-warn">⚠ 本信号为辅助参考维度，滞后性强不作主信号；88魔咒为历史规律未必未来应验。研究参考，不构成投资建议。</div>' +
     '</div>' +
     '<div class="pf-modal-tip">💡 点击卡片标题/仓位角标可跳转公募基金页查看完整持仓。</div>';
@@ -27203,6 +27231,20 @@ const ETF_TIER_LABEL = {
 // P0-2: holdLoaded/holdLoading 跟踪 hold JSON 懒加载状态; holdLoading 缓存进行中 promise 防重复 fetch
 const _etfScoreState = { all: [], filtered: [], page: 1, pageSellHold: 1, search: "", meta: null, holdingOnly: false, buyExpanded: false, sideFilter: "all", sortKey: "score", sortDir: "desc", dedup: false, holdLoaded: false, holdLoading: null, holdError: null };
 
+// #442 场内ETF评分陈旧护栏: 数据日期(date, 后台每个交易日收盘后生成)距今超过该自然日数 → 列表顶部红条 + 工具栏红字。
+// 阈值=13 天(实测口径见 common.js _TDS_STALE_DAYS.etfScore 注释), 单一事实源在 common.js。
+const ETF_SCORE_STALE_DAYS = (window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 13;
+// 陈旧天数(meta.date 缺失/非法 → null, 不警示不崩); 与其它数据源共用 common.js 日期差口径。
+function _etfScoreDaysSince() {
+  return window._staleDaysSince(_etfScoreState.meta && _etfScoreState.meta.date);
+}
+// 红字标签(工具栏「更新 …」旁); 不陈旧 → 空串
+function _etfScoreStaleHTML() {
+  const n = _etfScoreDaysSince();
+  if (n == null || n <= ETF_SCORE_STALE_DAYS) return "";
+  return window._staleTagHTML(n, _t("etf_score_stale_warn"), _etfScoreState.meta && _etfScoreState.meta.date);
+}
+
 // ============ B4 持仓: localStorage 读写（纯前端本地存，不传后端） ============
 // 存储格式: localStorage["etf_holdings"] = JSON.stringify(["510300","159915",...]) 6位ETF代码数组
 function _getEtfHoldings() {
@@ -28002,7 +28044,9 @@ async function _renderEtfTrendSection(modal, code, period) {
   }
 
   const _liteTrend = !!siteCfg("charts.lightweight", true);
-  sec.innerHTML = '<div class="lab-custom-score-card lab-custom-block-gap"><div class="lab-custom-section-title">📈 ' + meta[2]
+  // #442 返修 F1: 本消费位(ETF 评分详情长历史/30日走势)与其余三处同源同判定:
+  //   ohlc 末日超 _TDS_STALE_DAYS.etfTrend 天 → 区块顶部红条(评分列表新鲜但历史停更时也必须可见, §22)
+  sec.innerHTML = _etfTrendStaleBannerHTML(ohlc) + '<div class="lab-custom-score-card lab-custom-block-gap"><div class="lab-custom-section-title">📈 ' + meta[2]
     + (period !== "30d" ? ' <span style="font-weight:400;font-size:11px;color:var(--text-3)" title="数据源: etf_daily 表全史前复权日K(accum_nav 因子)">' + _esc(histName) + ' · ' + ohlc.length + ' 个交易日</span>' : '')
     + '</div>'
     + (_liteTrend
@@ -28307,6 +28351,13 @@ function _renderEtfScoreBody() {
     + (holdingInList > 0 ? ' · <b class="etf-stat-hold">我的持仓 ' + holdingInList + '</b>' : '')
     + (st.search ? ' · 搜索命中 ' + filtered.length : '')
     + (st.holdingOnly ? ' · 只看持仓' : '') + '</div>';
+
+  // #442 场内ETF评分陈旧护栏: 数据日期超 ETF_SCORE_STALE_DAYS 天 → 列表顶部显著红条(复用 #439 样式;
+  // 筛选/翻页/加载 hold 每次重渲 body 都幂等重建, 与工具栏红字同源同判定 §22)
+  const _staleN = _etfScoreDaysSince();
+  if (_staleN != null && _staleN > ETF_SCORE_STALE_DAYS) {
+    html = window._staleBannerHTML(_staleN, _t("etf_score_stale_warn"), st.meta && st.meta.date) + html;
+  }
 
   if (filtered.length === 0 && !(st.sideFilter === "hold" && !st.holdLoaded)) {
     html += '<div class="etf-score-empty">未命中任何 ETF，换个代码或名称试试</div>';
@@ -28669,7 +28720,7 @@ async function renderEtfScore(container) {
     + '<option value="high_alert-desc"' + (sortVal === "high_alert-desc" ? " selected" : "") + '>高位预警 高→低</option>'
     + '<option value="low_alert-desc"' + (sortVal === "low_alert-desc" ? " selected" : "") + '>低位机会 高→低</option>'
     + '</select>'
-    + '<span class="etf-score-updated">更新 ' + (m && m.updated_at ? _esc(m.updated_at.slice(0, 16)) : '-') + (m && m.full_market ? ' · 全市场' : ' · 代表性') + '</span>';
+    + '<span class="etf-score-updated">更新 ' + (m && m.updated_at ? _esc(m.updated_at.slice(0, 16)) : '-') + (m && m.full_market ? ' · 全市场' : ' · 代表性') + _etfScoreStaleHTML() + '</span>';
   _c.appendChild(bar);
   const input = bar.querySelector("#etf-score-search");
   let _searchTimer = null;
@@ -28861,15 +28912,9 @@ function _fundScoreColor(score) {
 }
 
 // #439: dateStr(YYYYMMDD / YYYY-MM-DD)距今自然日数; 无法解析/非法日期返回 null
+// #442: 实现收口到 common.js 公共 helper(场内ETF/公募/走势图/凯利快照同源), 本函数保留旧名兼容既有调用点。
 function _fundScoreDaysSince(dateStr) {
-  const s = String(dateStr == null ? "" : dateStr).replace(/[^0-9]/g, "");
-  if (s.length < 8) return null;
-  const y = +s.slice(0, 4), mo = +s.slice(4, 6) - 1, d = +s.slice(6, 8);
-  const t = new Date(y, mo, d, 12, 0, 0);   // 正午锚定, 规避夏令时/时区边界误差
-  if (isNaN(t.getTime()) || t.getMonth() !== mo || t.getDate() !== d) return null;   // 拦截 20260231 这类溢出日期
-  const now = new Date();
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0);
-  return Math.round((today - t) / 86400000);
+  return window._staleDaysSince(dateStr);
 }
 // #439: 兜底(static)数据是否陈旧; 非兜底模式/日期缺失/未超阈值一律 false（正常路径零变化）
 function _fundScoreIsStale() {
