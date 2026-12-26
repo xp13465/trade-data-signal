@@ -95,3 +95,8 @@ parent 的一次完整 suite。
 未编辑 `_chmod_like_target`、`_replace_latest` 或其他作者文件。digest state 的独立严格
 fchmod 原子写与 Claude `feat/notify-p2-fixes-20261105` 的 strict chmod 目标一致；基于
 `56e9fd8ff` 的兼容性检查单独记录。尚无 overlap ACK，不复制整文件、不合并未完成草稿。
+
+> 补注(2026-12-26 #444):上述 strict chmod 语义已按**当前** notify.py 重放落地到
+> `feat/notify-p2-strict-20261226`(`_chmod_like_target` stat/chmod 故障上抛 → 调用方
+> best-effort 接管 → 跳过 replace → 旧 bytes+mode 保持,发送主链不阻塞),两条路径语义
+> 现已一致,兼容性顾虑闭合。详见 `docs/ops/notify-p2-01-strict-20261226.md`。
