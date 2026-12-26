@@ -2408,8 +2408,12 @@ ETF_DAILY_FLOOR_ABS = 1500    # 云30d: etf_daily 完整日 1569-1671 / med20 16
 #   于 1130 起停发被剔,属结构性一步,median 已自适应收敛到 148。全量 total 157(12-25 因海外圣诞
 #   休市海外仅剩 1 只 → total 149)。海外集枚举来源=云上 index_daily 近 30 日逐 id 出现频次(非全量
 #   出现的即浮动);已核对 hsi/hscei 等港股在稳定组、无遗漏海外指数被误判为稳定。
-#   维护:新增/下架任一海外指数 → 同步增删 INDEX_OVERSEAS_IDS;境内指数(csi/sh/sz/gz/cyb/hs300/
-#   hsi/hscei/cgb/caic… 等)一律不得纳入海外集(纳入=永久误报「稳定组缺项」)。
+#   归组判据(量化):枚举时先按「近 30 交易日逐 id 出现频次」筛,出现 <30/30 的候选再多判一步 ——
+#   **仅结构性「非每日存在」的 id 可入浮动集**(节假日驱动的海外/跨境、或周/季频指标);平日的临时缺项
+#   不得纳入。⚠️ 把「每日存在」的 id 误纳入浮动集, 后果不是误报, 而是**该 id 的缺项被永久从稳定组剔除
+#   = 对它永久漏报/失明**(实测把 sh 加入后回放零误报, 但 sh 自身缺项从此静默)。境内指数(csi/sh/sz/gz/
+#   cyb/hs300/hsi/hscei/cgb/caic… 等)默认均每日存在, 不得纳入海外集。
+#   维护:新增/下架任一海外指数 → 同步增删 INDEX_OVERSEAS_IDS。
 INDEX_OVERSEAS_IDS = ("us_dji", "us_ixic", "us_ndx", "us_spx",
                       "dax", "ftse100", "cac40", "nikkei225", "kospi")
 INDEX_STABLE_WARN_ABS = 133    # med=None 兜底(=round(0.9×148));有 median 时 warn 用稳定组严格中位线
@@ -2423,6 +2427,11 @@ INDEX_STABLE_SEVERE_ABS = 121  # severe 保底(=round(0.82×148));须 > 真塌�
 #     a_fund_north / hk_south / cn_us_spread / us10y —— 跨境,源侧 T+1 或节假日缺(28~29/30)。
 #   真塌陷锚:21:10 turnover 回补未跑 → ind_turn_sw_*(31)整批缺 → 它们属稳定组,stable 从 194
 #     掉到 163(<severe 保底 165)→ severe(故 ind_turn 必须留在稳定组计数内,不可剔除)。
+#   归组判据(量化,同 index):近 30 交易日出现 <30/30 只作候选, 再多判一步 —— **结构性非每日存在**的
+#   (海外/跨境节假日驱动、或周/季频指标)才归浮动集;平日的临时缺项、新增初期/中途下架的**每日指标**
+#   都不得纳入(纳入=该 id 缺项被永久从稳定组剔除=永久漏报)。结构性下架的每日指标留在稳定组 ⇒ 留约
+#   9~10 个交易日 warn 尾巴(稳定组计数 −1 低于 20 日中位, 中位窗口滑过后自愈;如境内 csi_000813
+#   于 2026-11-30 下架), 属预期——结构变更值得人审。
 #   维护:指标池新增/下架任一浮动成员 → 同步增删 DAILY_METRIC_FLOATING_IDS;新增「恒在」指标勿纳入。
 DAILY_METRIC_FLOATING_IDS = ("a_fund_margin", "a_fund_north",
                              "cn_us_spread", "hk_south", "us10y")
@@ -2576,7 +2585,7 @@ def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
           (海外组只影响浮动, 不进稳定组计数、缺项不报警)
       daily_metric 稳定组 distinct(#450 分组计数, 全量 − 浮动组 5 项, D*=T 21:10 turnover 后;
         稳定组近 30 交易日恒定 194):
-          稳定组 < 0.82×med20(≈163 或 165 保底) → severe 疑似塌陷;
+          稳定组 < 0.82×med20(≈159, 但保底 165 生效 → 实际 severe=165)→ severe 疑似塌陷;
           稳定组 < med20(严格中位线, 缺 1 项即报) → warn 稳定组缺项
           (浮动组缺项不报警; ind_turn_sw_* 属稳定组, 整批缺会从 194 掉到 163 → severe)
       ind_turn_sw_* : D*=T; 当日有数据但<31→warn(重算不全; 0 行/停更由 checker 15 报, 不重复)
