@@ -1,6 +1,6 @@
 """DRAFT tests-first closeout; pair with Claude's business fix before merging.
 
-At base 6c1493aea the 20 metadata-error cases must fail, without xfail/skip.
+At base a91435d70 the 16 metadata-error cases must fail, without xfail/skip.
 Each test loads a fresh real notify module after installing temporary isolation.
 Importing this test module does not change env, sys.path, or notify globals.
 """
@@ -155,10 +155,6 @@ def _writer(mod, root, name):
             with mod._dedup_state_lock():
                 return mod._save_warning_dedup_state(obj)
         return mod.WARNING_DEDUP_STATE_FILE, write_warning, obj
-    assert name == "digest_state"
-    _seed(mod, [OLD])
-    return (mod.ALERT_DIGEST_STATE_FILE, mod.flush_digest,
-            {"last_sent_day": mod.datetime.now().strftime("%Y-%m-%d")})
 
 
 def _assert_content(target, expected):

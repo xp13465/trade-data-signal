@@ -19,7 +19,7 @@
 ## 二、根因定位(§5.9 三验 ②)
 
 - 缺陷点:`scripts/notify.py` `_chmod_like_target` —— stat/chmod 的 `OSError` 吞错后 `replace` 照跑。
-- 影响面:`_chmod_like_target` 的**全部 5 条调用路径**:`_write_result_file`、`_replace_latest`、`_write_state_obj`、`_save_warning_dedup_state`(digest state 已由 main 重构为独立 `_write_digest_delivery_state`,不走本函数)。
+- 影响面:`_chmod_like_target` 的**全部 4 条调用路径**:`_write_result_file`、`_replace_latest`、`_write_state_obj`、`_save_warning_dedup_state`(digest state 已由 main 重构为独立 `_write_digest_delivery_state`,不走本函数)。
 
 ## 三、修复机制(§5.9 三验 ③)
 

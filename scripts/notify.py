@@ -788,7 +788,7 @@ def _chmod_like_target(tmp_path, target_path) -> None:
     _mirror_latest_entry 等 best-effort except 兜住)。
 
     与 _atomic_write_digest 的 fchmod(fd) 同精神; 此处统一用 os.chmod(path) 是
-    因为 5 条调用路径中 4 条用 Path.write_text 创建 tmp(无 fd 可用), 改写为 open()
+    因为 4 条调用路径中 3 条用 Path.write_text 创建 tmp(无 fd 可用), 改写为 open()
     会漂移各路径业务语义(任务约束: 不允许整体改写), 故走路径形态。mkstemp 路径
     在 fdopen with 块外调用(tmp 文件已落盘存在)。
     """
