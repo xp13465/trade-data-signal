@@ -27232,15 +27232,11 @@ const ETF_TIER_LABEL = {
 const _etfScoreState = { all: [], filtered: [], page: 1, pageSellHold: 1, search: "", meta: null, holdingOnly: false, buyExpanded: false, sideFilter: "all", sortKey: "score", sortDir: "desc", dedup: false, holdLoaded: false, holdLoading: null, holdError: null };
 
 // #442 场内ETF评分陈旧护栏: 数据日期(date, 后台每个交易日收盘后生成)距今超过该自然日数 → 列表顶部红条 + 工具栏红字。
-// 阈值=12 天(实测交易日最大间隔 11 天, 详见 common.js _TDS_STALE_DAYS.etfScore 注释), 单一事实源在 common.js。
-const ETF_SCORE_STALE_DAYS = (window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 12;
+// 阈值=13 天(实测口径见 common.js _TDS_STALE_DAYS.etfScore 注释), 单一事实源在 common.js。
+const ETF_SCORE_STALE_DAYS = (window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 13;
 // 陈旧天数(meta.date 缺失/非法 → null, 不警示不崩); 与其它数据源共用 common.js 日期差口径。
 function _etfScoreDaysSince() {
   return window._staleDaysSince(_etfScoreState.meta && _etfScoreState.meta.date);
-}
-function _etfScoreIsStale() {
-  const n = _etfScoreDaysSince();
-  return n != null && n > ETF_SCORE_STALE_DAYS;
 }
 // 红字标签(工具栏「更新 …」旁); 不陈旧 → 空串
 function _etfScoreStaleHTML() {
@@ -28048,7 +28044,9 @@ async function _renderEtfTrendSection(modal, code, period) {
   }
 
   const _liteTrend = !!siteCfg("charts.lightweight", true);
-  sec.innerHTML = '<div class="lab-custom-score-card lab-custom-block-gap"><div class="lab-custom-section-title">📈 ' + meta[2]
+  // #442 返修 F1: 本消费位(ETF 评分详情长历史/30日走势)与其余三处同源同判定:
+  //   ohlc 末日超 _TDS_STALE_DAYS.etfTrend 天 → 区块顶部红条(评分列表新鲜但历史停更时也必须可见, §22)
+  sec.innerHTML = _etfTrendStaleBannerHTML(ohlc) + '<div class="lab-custom-score-card lab-custom-block-gap"><div class="lab-custom-section-title">📈 ' + meta[2]
     + (period !== "30d" ? ' <span style="font-weight:400;font-size:11px;color:var(--text-3)" title="数据源: etf_daily 表全史前复权日K(accum_nav 因子)">' + _esc(histName) + ' · ' + ohlc.length + ' 个交易日</span>' : '')
     + '</div>'
     + (_liteTrend

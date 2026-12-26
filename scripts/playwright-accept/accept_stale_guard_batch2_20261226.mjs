@@ -3,8 +3,8 @@
  * #442 前端同模式陈旧护栏二批验收(2026-12-26)
  *
  * 被测行为(全部复用 #439 的判定与样式, 阈值单一事实源 common.js _TDS_STALE_DAYS):
- *   ① 场内ETF评分(etf_score_list_{buy,sell,hold}.json): 数据日期距今 >12 天 → 列表顶部红条 + 工具栏日期红字
- *      (app.js 基金评分 tab; lab.js 策略实验 > AI评分 三清单上方红条 + 各日期旁红字)
+ *   ① 场内ETF评分(etf_score_list_{buy,sell,hold}.json): 数据日期距今 >13 天 → 列表顶部红条 + 工具栏日期红字
+ *      (app.js 基金评分 tab + 详情弹窗长历史; lab.js 策略实验 > AI评分 三清单上方红条 + 各日期旁红字)
  *   ② 公募基金报告期(public_fund_*.json summary.report_date): >120 天 → 公募 tab 红条 + 首页卡/信号弹窗红字
  *   ③ ETF 走势图(etf/{code}-all.json 末日): >12 天 → 走势弹窗顶部红条(模拟交易 pin / 凯利 pin / 实操步骤 三消费者共用)
  *   ④ 凯利快照索引(signal_kelly_snapshots/index.json 最新 d): >2 天 → 演进弹窗顶部红条
@@ -160,7 +160,7 @@ async function newCtx(browser, opts) {
   await ctx.route("**/style.min.css*", (route) => serveWorking(route, path.join(STATIC_DIR, "style.css"), "text/css"));
   await ctx.route("**/lab.min.css*", (route) => serveWorking(route, path.join(STATIC_DIR, "lab.css"), "text/css"));
   // 场内ETF评分三件
-  for (const [name, listKey] of [["buy", "buy_list"], ["sell", "sell_list"], ["hold", "hold_list"]]) {
+  for (const name of ["buy", "sell", "hold"]) {
     await ctx.route("**/r2/data/etf_score_list_" + name + ".json*", (route) => route.fulfill({
       status: 200, contentType: "application/json",
       body: JSON.stringify(etfScoreStub(opts.etfScoreDate)),
@@ -208,8 +208,8 @@ const browser = await chromium.launch();
 // ========== ① 场内ETF评分(app.js 基金评分 tab) ==========
 {
   const CASES = [
-    { id: "ETF评分 A 陈旧(date=13天前) → 红条+工具栏红字", off: 13, warn: true, contrast: true },
-    { id: "ETF评分 B 边界(date=12天前=阈值) → 不警示", off: 12, warn: false },
+    { id: "ETF评分 A 陈旧(date=14天前) → 红条+工具栏红字", off: 14, warn: true, contrast: true },
+    { id: "ETF评分 B 边界(date=13天前=阈值) → 不警示", off: 13, warn: false },
     { id: "ETF评分 C 新鲜(date=今天) → 不警示", off: 0, warn: false },
     { id: "ETF评分 D date 缺失 → 不警示不崩溃", off: null, warn: false },
   ];
@@ -252,11 +252,42 @@ const browser = await chromium.launch();
   }
 }
 
+// ========== ①b ETF 评分详情弹窗长历史(返修 F1: 评分列表新鲜 + 3月历史陈旧 → 弹窗红条) ==========
+{
+  const id = "ETF详情 F1 评分新鲜+3月历史陈旧 → 弹窗红条";
+  log("\n===== " + id + " =====");
+  const { ctx, pageErrors } = await newCtx(browser, { etfScoreDate: ymd(0), etfHistDate: ymd(13) });
+  const page = await ctx.newPage();
+  page.on("pageerror", (e) => pageErrors.push(String(e)));
+  try {
+    await openFundEtf(page);
+    assert(id + " | 前提: 列表本身新鲜无红条", (await page.locator("#etf-score-body .fund-score-stale-banner").count()) === 0,
+      "list banner=" + (await page.locator("#etf-score-body .fund-score-stale-banner").count()));
+    await page.locator('.etf-score-row-clickable[data-etf-code="510300"]').first().click();
+    await page.waitForSelector(".etf-detail-content #etfTrendSection .etf-trend-lite", { timeout: 25000 });
+    assert(id + " | 默认30日(评分自带 ohlc 新鲜)无红条",
+      (await page.locator(".etf-detail-content #etfTrendSection .fund-score-stale-banner").count()) === 0,
+      "30d banner=" + (await page.locator(".etf-detail-content #etfTrendSection .fund-score-stale-banner").count()));
+    await page.click('#etfScoreDetailModal .lab-signal-period-btn[data-period="3m"]');
+    await page.waitForSelector(".etf-detail-content #etfTrendSection .fund-score-stale-banner", { timeout: 25000 });
+    const bannerN = await page.locator(".etf-detail-content #etfTrendSection .fund-score-stale-banner").count();
+    assert(id + " | 3月长历史红条出现", bannerN === 1, "banner=" + bannerN);
+    const txt = await page.locator(".etf-detail-content #etfTrendSection .fund-score-stale-banner").first().textContent();
+    assert(id + " | 文案含「走势数据未更新」", (txt || "").includes("走势数据未更新"), "txt=" + txt);
+    assert(id + " | 长历史走势图正常渲染", (await page.locator(".etf-detail-content #etfTrendSection .etf-trend-lite").count()) >= 1,
+      "chart missing");
+  } catch (e) {
+    assert(id + " | 执行未抛异常", false, String(e && e.message ? e.message : e));
+  }
+  assert(id + " | 无页面级 JS 异常", pageErrors.length === 0, pageErrors.slice(0, 3).join(" | "));
+  await ctx.close();
+}
+
 // ========== ② lab 策略实验 > AI评分(同一数据源另一展示页) ==========
 {
   const CASES = [
-    { id: "LabAI评分 A 陈旧(13天前) → 红条+日期红字", off: 13, warn: true },
-    { id: "LabAI评分 B 边界(12天前) → 不警示", off: 12, warn: false },
+    { id: "LabAI评分 A 陈旧(14天前) → 红条+日期红字", off: 14, warn: true, contrast: true },
+    { id: "LabAI评分 B 边界(13天前) → 不警示", off: 13, warn: false },
     { id: "LabAI评分 C 新鲜(今天) → 不警示", off: 0, warn: false },
     { id: "LabAI评分 D date 缺失 → 不警示不崩溃", off: null, warn: false },
   ];
@@ -278,6 +309,8 @@ const browser = await chromium.launch();
         assert(c.id + " | 无日期红字", tagN === 0, "tag=" + tagN);
       }
       assert(c.id + " | AI评分清单正常渲染", rowN >= 1, "rows=" + rowN);
+      // D3: lab 红字/红条选择器固化进对比度探针
+      if (c.contrast) await contrastAll(page, c.id, [".lab-aiscore-wrap .fund-score-stale-banner", ".lab-aiscore-section-title .fund-score-stale"]);
     } catch (e) {
       assert(c.id + " | 执行未抛异常", false, String(e && e.message ? e.message : e));
     }
@@ -330,7 +363,7 @@ const browser = await chromium.launch();
 // ========== ④ ETF 走势图(app.js 模拟交易 pin 弹窗) ==========
 {
   const CASES = [
-    { id: "走势 A 末日 13 天前 → 红条", off: 13, warn: true },
+    { id: "走势 A 末日 13 天前 → 红条", off: 13, warn: true, contrast: true },
     { id: "走势 B 边界 12 天前(=阈值) → 不警示", off: 12, warn: false },
     { id: "走势 C 末日今天 → 不警示", off: 0, warn: false },
     { id: "走势 D 末日缺失 → 不警示不崩溃", off: null, warn: false },
@@ -358,6 +391,8 @@ const browser = await chromium.launch();
       }
       const chartN = await page.locator("#sim-etf-pin-overlay .etf-trend-lite").count();
       assert(c.id + " | 走势图正常渲染", chartN >= 1, "chart=" + chartN);
+      // D3: 走势红条选择器固化进对比度探针
+      if (c.contrast) await contrastAll(page, c.id, ["#sim-etf-pin-overlay .fund-score-stale-banner"]);
     } catch (e) {
       assert(c.id + " | 执行未抛异常", false, String(e && e.message ? e.message : e));
     }
@@ -369,7 +404,7 @@ const browser = await chromium.launch();
 // ========== ⑤ 凯利快照索引 + lab 两个走势消费者(共用同一 helper) ==========
 {
   const CASES = [
-    { id: "凯利快照 A 最新 d=3天前 → 红条", off: 3, warn: true },
+    { id: "凯利快照 A 最新 d=3天前 → 红条", off: 3, warn: true, contrast: true },
     { id: "凯利快照 B 边界 d=2天前(=阈值) → 不警示", off: 2, warn: false },
     { id: "凯利快照 C d=今天 → 不警示", off: 0, warn: false },
     { id: "凯利快照 D d 缺失 → 不警示不崩溃", off: null, warn: false },
@@ -392,6 +427,8 @@ const browser = await chromium.launch();
         assert(c.id + " | 无红条", bannerN === 0, "banner=" + bannerN);
       }
       assert(c.id + " | 演进弹窗正常渲染", (await page.locator("#labKellyEvoOverlay .lab-kelly-evo-meta").count()) === 1, "meta missing");
+      // D3: 凯利红条选择器固化进对比度探针
+      if (c.contrast) await contrastAll(page, c.id, ["#labKellyEvoOverlay .fund-score-stale-banner"]);
     } catch (e) {
       assert(c.id + " | 执行未抛异常", false, String(e && e.message ? e.message : e));
     }

@@ -93,10 +93,12 @@ window._tdsSsdPreferredUntil = window._tdsSsdPreferredUntil || 0;
 // 样式复用 #439 的 .fund-score-stale / .fund-score-stale-banner(单一样式源, 四皮肤对比度已由 style.css 覆盖)。
 // 阈值集中本对象(单一事实源, app.js/lab.js 同读, 防两处各写一个数漂移), 每个数都带实测依据:
 window._TDS_STALE_DAYS = {
-  // 场内ETF评分 etf_score_list_{buy,sell,hold}.json: 每个交易日收盘后生成。
-  //   实测 510300-all.json 2025-01~2026-11 相邻交易日最大自然日间隔 = 11 天(2026 春节 02-13→02-24),
-  //   取 12 = 长假空窗再留 1 天, 长假不误报、真停更约两周显性告警。
-  etfScore: 12,
+  // 场内ETF评分 etf_score_list_{buy,sell,hold}.json: 每个交易日收盘后生成, 但 payload date 不是生成日——
+  //   scripts/export_etf_score_list.py:664-666 的 payload_date 取「第一只 ETF 的 alert.date」(alert 维度末日=T-1),
+  //   即生成日 20261105 的 date 20261104(线上实测 2026-11-05T18:52→20261104)。
+  //   因此长假回来正常最大 age = 节前最后交易日 2026-02-12(T-1) → 节后首日 2026-02-24 = 12 天;
+  //   阈值取 13 = 该 12 天再留 1 天缓冲, 长假不误报、真停更约两周显性告警。
+  etfScore: 13,
   // etf/{code}-all.json 走势图: 同交易日夜频, 沿用 12(同上实测依据)。
   etfTrend: 12,
   // 公募基金报告期 summary.report_date: 季报节奏。季报披露窗口=季末+22 天(app/collector/public_fund.py:179),

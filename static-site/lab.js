@@ -6465,12 +6465,12 @@ try { if (localStorage.getItem("lab_aiscore_buy_expanded") === "1") _labAiscoreS
 // 三清单(买/卖/持有)共用顶部红条 + 各展示日期旁红字; 日期缺失/非法 → 零输出不崩。
 function _labAiscoreStaleTagHTML(dateStr) {
   const n = window._staleDaysSince(dateStr);
-  if (n == null || n <= ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 12)) return "";
+  if (n == null || n <= ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 13)) return "";
   return window._staleTagHTML(n, _t("etf_score_stale_warn"), dateStr);
 }
 function _labAiscoreStaleBannerHTML(dateStr) {
   const n = window._staleDaysSince(dateStr);
-  if (n == null || n <= ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 12)) return "";
+  if (n == null || n <= ((window._TDS_STALE_DAYS && window._TDS_STALE_DAYS.etfScore) || 13)) return "";
   return window._staleBannerHTML(n, _t("etf_score_stale_warn"), dateStr);
 }
 
