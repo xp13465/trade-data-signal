@@ -8,7 +8,7 @@
 
 - **不用三点 diff 判独有**（memory `git-three-dot-diff-false-novelty`）：差集用 `git diff --name-status $(git merge-base origin/main <br>) <br>`。
 - **「main 是否已有等价内容」三路交叉**：① `git cherry -v origin/main <br>`（patch-id 判等价补丁）② 逐文件 `git rev-parse <br>:<path>` vs `git rev-parse origin/main:<path>`（blob 逐位）③ 功能串/函数名/行号 grep main 实物。
-- **实测验证一处**（notify P2-01）：把 `origin/main:scripts` 全量导出到 `/tmp` 镜像，在镜像里跑分支自带测试；**不写仓库工作区**。命令见 §7 第 7 支。
+- **实测验证一处**（notify P2-01）：把 `origin/main:scripts` 全量导出到 `/tmp` 镜像，在镜像里跑分支自带测试；**不写仓库工作区**。命令见 §2.7 与 §4。
 
 ## 1. 一句话结论
 
