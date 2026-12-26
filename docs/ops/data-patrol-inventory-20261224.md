@@ -249,6 +249,7 @@
 - **告警级别/去重**：`etf_daily` / `index_daily` / `daily_metric` / `signal_daily` / `score_daily` / `fund_daily_nav` 缺失 → **severe**（直发）；`index_daily` 22:35 缺但 02:00 还有回补槽 → 先 **warn**，次日 22:35 仍缺升 severe；每 key `data_gap:volume_floor:{table}|{D*}`，`run_alerts` 每日一发 + 恢复。
 - **误报风险**：① 在飞（用 D* 表级 SLO 和 22:35 截止，避免拿 T 日半成品）；② 品种池收缩（用 20 日中位数 + 绝对 floor，季度 review）；③ 节假日（`.sh` 交易日闸门已跳过）；④ ETF 完整日 T+1 语义（固定 D*=T-1，不按 max(date)）。
 - **实现落点**：`check_data_gap_alerts.py` 新增 `check_volume_floors`（checker 20），注册进 `run()`（`:2451-2495`）；复用 22:35 timer，不新建 unit。证据用例：fixture 造 T-1 行数 12 → severe；1660 → 0 finding。
+- **后续修正（2026-12-26 #443，活判据回填到 `docs/ops/alert-checker-registry-20261015.md` §2.8）**：`index_daily` 下限贴边误报调优——上方表格 `>= max(150, 0.90 × 中位)` 与本节末尾「阈值按 12-23 完整日 157 设计」为设计当时值，实测 12-25 22:35=149（海外圣诞休市结构性）后改为三档：MAX 未推进→severe；<0.82×med20（≈129）→severe 疑似塌陷；<max(140,0.9×med20)（≈141）→warn 回补未完成。原文数字保留作历史对照，以 registry §2.8 为准。
 
 #### P0-2 首页核心字段非空（checker 21，同文件）
 
