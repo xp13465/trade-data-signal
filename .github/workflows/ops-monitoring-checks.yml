@@ -169,7 +169,22 @@ jobs:
       - run: npm ci --no-audit --no-fund
       # Match the main quality gate numerical dependencies for full scripts regression.
       - run: python3 -m pip install pytest pyyaml certifi numpy==2.4.6 pandas==3.0.5 pyarrow==25.0.1
-      - run: python3 -m pytest -q ops/monitoring/tests scripts/tests/test_ops_monitor.py scripts/tests/test_ops_monitor_registry.py
+      # 失败可诊断(2026-12-26 补): 本步是独立断言面(ops/monitoring/tests 不在 scripts/tests 全量范围内),
+      #   过去一旦红, 拿失败用例名只能靠登录网页看日志 —— 匿名 API 下载 job 日志 403("Must have admin
+      #   rights"), 无 token/无 gh 的环境彻底看不到, 只能靠猜(实例: run 228 红因无法定案)。
+      #   现改为输出落 RUNNER_TEMP + 失败时作为 artifact 上传; `-rf` 让 short summary 直接列出失败用例 id。
+      - name: ops 断言面 pytest
+        run: |
+          set -o pipefail
+          python3 -m pytest -q -rf ops/monitoring/tests scripts/tests/test_ops_monitor.py scripts/tests/test_ops_monitor_registry.py 2>&1 \
+            | tee "$RUNNER_TEMP/ops-local-only-pytest.log"
+      - name: 上载失败日志(仅失败时)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ops-local-only-pytest-log
+          path: ${{ runner.temp }}/ops-local-only-pytest.log
+          if-no-files-found: warn
       - run: node --test ops/monitoring/tests/worker*.test.mjs
       - run: node --test ops/monitoring/tests/schedule-recovery.test.mjs
       - name: Validate frontend source syntax
@@ -204,6 +219,14 @@ jobs:
             python3 -m pytest -q scripts/tests/ ops/monitoring/tests/ --tb=short --junitxml="$RUNNER_TEMP/ops-scripts-tests.xml" || ops_test_status=$?
           python3 ops/monitoring/report_ci_tests.py "$RUNNER_TEMP/ops-scripts-tests.xml"
           exit "$ops_test_status"
+      - name: 上载全量回归报告(仅失败时)
+        # 同上一步的诊断诉求: junit xml 含失败用例 id 与断言原文, 失败时留 artifact, 免去「无 token 看不到日志」。
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ops-full-regression-junit
+          path: ${{ runner.temp }}/ops-scripts-tests.xml
+          if-no-files-found: warn
 
   fx-browser:
     runs-on: ubuntu-latest

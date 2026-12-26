@@ -348,7 +348,12 @@ def test_atomic_failure_preserves_previous_and_cleans_temporary(private_dir, mon
 def test_output_cannot_overwrite_source_or_leave_tmp(private_dir):
     source = private_dir / "source.jsonc"
     source.write_text('{}')
-    for path in [Path("relative.jsonc"), MONITORING / "production.jsonc", source]:
+    # 非 /tmp 绝对路径用与仓库位置无关的固定路径(/opt/…)而非 `MONITORING / "production.jsonc"`:
+    #   后者只在「仓库不在 /tmp 下」时被 private_tmp_output 拒绝;仓库若被检出到 /tmp 下
+    #   (例如 Linux 上 clone 到 /tmp 做隔离复现),它自身就落在 /tmp 内 ⇒ 该断言假红
+    #   (2026-12-26 实测: Linux + /tmp 检出 = "DID NOT RAISE ConfigurationError")。
+    #   守卫语义是「输出必须在 /tmp 下」, 任一非 /tmp 绝对路径即可覆盖, 无需依赖仓库位置。
+    for path in [Path("relative.jsonc"), Path("/opt/production.jsonc"), source]:
         with pytest.raises(config.ConfigurationError):
             config.private_tmp_output(path, forbidden=[source])
     link = private_dir / "link.jsonc"
