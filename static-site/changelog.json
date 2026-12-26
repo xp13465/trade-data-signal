@@ -399,5 +399,8 @@
   ],
   "20261225-a694": [
     "docs(pending): #439 \u5ba1\u67e5 PASS \u767b\u8bb0"
+  ],
+  "20261226-a695": [
+    "merge(feat/stale-guard-batch2-20261226): docs(#442 \u8fd4\u4fee F2): \u6ce8\u91ca\u6807\u660e payload_date=\u7b2c\u4e00\u53eaETF\u7684 alert.date \u800c\u975e\u6240\u6709E"
   ]
 }
