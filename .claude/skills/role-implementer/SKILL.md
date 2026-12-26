@@ -59,7 +59,7 @@ description: 实施 agent 专属规范 — 由 .claude/agents/implementer.md 的
 - **触发**:任何改 track_score/评分/权重/分段函数/匹配规则等算法逻辑的改动(build_board_etf_map.py/queries.py/simulate_trade.py 等后端算法),必须 grep 前端算法公示文案同步更新
 - **算法公示文案位置**:app.js/lab.js 中 track_score/跟踪分/算法/TE/R²/IR/权重/百分位/match_method 等相关说明文字(弹窗/tooltip/策略实验室公式展示)。实施 agent 须 grep 这些关键词找全所有公示点(调研 agent 产出位置清单落档 docs/ 供查)
 - **验收口径**:算法改动 agent 自验须含「grep 确认公示文案已更新为新规则」,reviewer 须查公示同步。算法改了公示没改=验收不通过
-- ⚠️ **已复发 2 次强化款(2026-08-10 教训 L18 / 2026-08-11 教训 L25;遵 §19 历史对照优化:复发不新开条,强化原条款)**:条款存在但 fresh context agent 仍不主动读(同会话降亏4toggle agent c818fddd3 做对了、费率 agent 963ba3881 没做——不能因"别的 agent 做过"假定本 agent 会主动做)。**防重犯:主控 prompt 每次都要显式列 grep 动作+文件名**(purpose-notes.js + app.js/lab.js 所有算法说明),不只引用"见§21";修一个数值要 grep 全站同一数值所有出现处同步改(同 §22 数据一致性铁律),不只 tooltip 实施点;漏=验收不过
+- ⚠️ **已复发 2 次强化款(L18+L25 合并,2026-08-10 / 2026-08-11 两次复发事实保留;遵 §19 历史对照优化:复发不新开条,强化原条款)**:条款存在但 fresh context agent 仍不主动读(同会话降亏4toggle agent c818fddd3 做对了、费率 agent 963ba3881 没做——不能因"别的 agent 做过"假定本 agent 会主动做)。**防重犯:主控 prompt 每次都要显式列 grep 动作+文件名**(purpose-notes.js + app.js/lab.js 所有算法说明),不只引用"见§21";修一个数值要 grep 全站同一数值所有出现处同步改(同 §22 数据一致性铁律),不只 tooltip 实施点;漏=验收不过
 - **历史教训**:曾算法改了公示没改用户看老规则,修复需重新定位所有公示点+更新+重新上线,成本高
 
 ## 3. 上线操作细节(原 §8 操作层,摘要见根共享核心)

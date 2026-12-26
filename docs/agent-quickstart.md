@@ -333,7 +333,7 @@ curl -s https://ssd.fx8.store/data/xxx.json | python3 -c "import sys,json;print(
 - **数值/算法口径改动必同步全站公示点**：修一个数值要 grep 全站同一数值所有出现处（purpose-notes.js+app.js/lab.js 算法公示文案）同步改，不只 tooltip/实施点（§18 教训25 §21 复发）。
 - **收益率"虚高"标注先算峰值持仓/本金倍数**（§18 L32）：A/F 持仓10-15万=10-15倍单次本金=可操作非虚高；G/H/I 持仓136万=136倍本金=不可操作，"虚高"的是净盈亏金额。"虚高"只用于口径放大数值（每笔1万=虚假杠杆），不用于"高收益但可操作"；top1-G 这类推荐标签需附可操作性校验（≤20倍本金）。
 - **汇报"在跑N个agent"先逐个核对完成通知**（§18 L36）：收到完成通知=已完成立即移出在跑,别把已完成/已收通知的还当在跑(用户:"并行在跑的可没4个")。
-- **非交易日不触发/不补发**（§18 L37/L38）：AI预测触发源脚本(run_daily_brief.sh)必带交易日判断(复用 trade/app/calendar.py is_trading_day,比 plist Weekday 准);信号邮件/backfill 补发前判断交易日,非交易日不补发不发买卖点信号。
+- **非交易日不触发/不补发**（§18 L37+L38 合并）：AI预测触发源脚本(run_daily_brief.sh)必带交易日判断(复用 trade/app/calendar.py is_trading_day,比 plist Weekday 准);信号邮件/backfill 补发前判断交易日,非交易日不补发不发买卖点信号;**降级=加强 prompt 不放松校验(守约束加强提示,不放松输出校验),并补原始 range 日志便于排障**(L38 细节)。
 
 ### git 操作
 
