@@ -2398,30 +2398,51 @@ def check_trade_calendar_horizon(repo: Path, today: datetime) -> list[Finding]:
 VOLUME_FLOOR_MED_MULT = 0.90  # 「近20日中位数 × 0.9」比例下限: 30日实测日间波动极小(min/median≈0.99),0.9 留余量防品种池季度收缩误报
 VOLUME_FLOOR_MED_N = 20       # 中位数窗口(近20个完整交易日, 排除当日 T 的盘在飞)
 ETF_DAILY_FLOOR_ABS = 1500    # 云30d: etf_daily 完整日 1569-1671 / med20 1663 → floor=max(1500,0.9×med); D*=T-1(完整 T 日数据 T+1 20:07 才齐)
-# index_daily distinct 分层下限(#443, 2026-12-26;云上权威库只读实测):
-#   近 30 交易日终态 min 149 / median 157 / max 158(sorted: 149,154,156,157×16,158×8);
-#   149 = 2026-12-25 海外(美/欧/韩)圣诞休市 —— 拆组实测 **A股+港非海外组恒定 145**,
-#   海外组 4~12 浮动(12-22/23=12, 12-24=11, 12-25=4), 故 149 属结构性正常带下沿。
-#   回补中态实测两锚点: 12-24 20:59(21:00 回补前)127 → 终态 156;12-25 22:35 149 即终态。
-# 阈值: n < max(140, 0.90×med20)=141 → warn「回补未完成」;n < 0.82×med20(≈129) → severe「疑似塌陷」。
-#   0.82 的来源: 证据用例要求 127→severe、130→warn,而 0.80×157=126 覆盖不到 127,取 0.82(=128.7,
-#   round 后 129);127 与终态差 29 个 ≈ 18.5%,属「21:00 回补批量失败/只写零头」级别,与 1 个抖动(149-150)区分。
-INDEX_DAILY_FLOOR_ABS = 140   # warn 档绝对下限(原 150 贴边误报: 149/150 属正常带, 见上)
-INDEX_DAILY_WARN_MED_MULT = 0.90    # warn 档: < 0.9×med20(157)=141
-INDEX_DAILY_SEVERE_MED_MULT = 0.82  # severe 档: < 0.82×med20=129
-# daily_metric distinct 分层下限(#447, 2026-12-26; 云上近 30 交易日终态只读实测):
-#   正常带 total 195-199(median 199; min 195=12-25 圣诞海外休市);22:35 实况 12-25=194
-#   (a_fund_margin 次日 T+1 才补, 故当刻比终态少 1)。结构性缺项恒为海外/跨境 5 个
-#   {a_fund_margin,a_fund_north,cn_us_spread,hk_south,us10y}(30 日逐日出现 28~30/30);
-#   去掉这 5 个后稳定组恒定 194(30 日逐日零波动), 海外组 1~5 浮动(见 #447 分组评估)。
-#   真塌陷锚: 21:10 turnover 回补未跑 → 22:35 仅 ~158-160(在飞值), 属真塌陷。
-#   阈值(同 #443 index 的 0.90/0.82 同法):
-#     n < max(175, 0.90×med20=179)=179 → warn「回补不全」;n < max(165, 0.82×med20=163)=165 → severe。
-#   179 比最差节假下沿 194 低 15(彻底消除「贴边 1 抖动误报」);165 与塌陷 158 差 7、与节假 194 差 29。
-DAILY_METRIC_WARN_ABS = 175        # warn 档绝对下限(保底, med=None 时用)
-DAILY_METRIC_WARN_MED_MULT = 0.90  # warn 档: < 0.9×med20(≈179)
-DAILY_METRIC_SEVERE_ABS = 165      # severe 档绝对下限(保底;须 > 在飞塌陷 158-160 才抓得住)
-DAILY_METRIC_SEVERE_MED_MULT = 0.82  # severe 档: < 0.82×med20(≈163)
+# ── checker 20 分组计数升级(#450, 2026-12-26;云上权威库近 30 交易日只读实测 20261116..20261225)──
+# 背景(#447 审查建议):单 floor 用「全量 distinct」判量级,浮动项(海外休市/跨境 T+1)使全量逐日
+#   抖动,只能把下限放宽(如总量 warn<179),于是「稳定组缺 1~20 项」完全静默。分组后稳定组按
+#   定义逐日恒定、零抖动,可把 warn 收紧到严格中位线 → 「缺 1 项即报」,浮动组缺项不参与计数不报警。
+#
+# index_daily 稳定组 = 全量 − 海外集 INDEX_OVERSEAS_IDS(下表 9 只) ⇒ 近 30 交易日实测:
+#   min 148 / median 148 / max 149(近 20 交易日恒定 148);149 段(20261116..1127)=境内 csi_000813
+#   于 1130 起停发被剔,属结构性一步,median 已自适应收敛到 148。全量 total 157(12-25 因海外圣诞
+#   休市海外仅剩 1 只 → total 149)。海外集枚举来源=云上 index_daily 近 30 日逐 id 出现频次(非全量
+#   出现的即浮动);已核对 hsi/hscei 等港股在稳定组、无遗漏海外指数被误判为稳定。
+#   归组判据(量化):枚举时先按「近 30 交易日逐 id 出现频次」筛,出现 <30/30 的候选再多判一步 ——
+#   **仅结构性「非每日存在」的 id 可入浮动集**(节假日驱动的海外/跨境、或周/季频指标);平日的临时缺项
+#   不得纳入。⚠️ 把「每日存在」的 id 误纳入浮动集, 后果不是误报, 而是**该 id 的缺项被永久从稳定组剔除
+#   = 对它永久漏报/失明**(实测把 sh 加入后回放零误报, 但 sh 自身缺项从此静默)。境内指数(csi/sh/sz/gz/
+#   cyb/hs300/hsi/hscei/cgb/caic… 等)默认均每日存在, 不得纳入海外集。
+#   维护:新增/下架任一海外指数 → 同步增删 INDEX_OVERSEAS_IDS。
+INDEX_OVERSEAS_IDS = ("us_dji", "us_ixic", "us_ndx", "us_spx",
+                      "dax", "ftse100", "cac40", "nikkei225", "kospi")
+INDEX_STABLE_WARN_ABS = 133    # med=None 兜底(=round(0.9×148));有 median 时 warn 用稳定组严格中位线
+INDEX_STABLE_SEVERE_ABS = 121  # severe 保底(=round(0.82×148));须 > 真塌陷在飞值才分得开
+#
+# daily_metric 稳定组 = 全量 − 浮动组 DAILY_METRIC_FLOATING_IDS(下表 5 项) ⇒ 近 30 交易日实测:
+#   min = median = max = 194(逐日零波动)。总 total 199(12-25 因海外休市 → 195)。
+#   浮动组 5 项(按「当刻是否恒在」归组,非按地域):
+#     a_fund_margin —— **语义是境内两融(非海外)**;T+1 才补,故 T 日 22:35 当刻恒缺 1。
+#                      必须归浮动组排除,否则稳定组当刻恒比历史中位少 1 → 每天误报。
+#     a_fund_north / hk_south / cn_us_spread / us10y —— 跨境,源侧 T+1 或节假日缺(28~29/30)。
+#   真塌陷锚:21:10 turnover 回补未跑 → ind_turn_sw_*(31)整批缺 → 它们属稳定组,stable 从 194
+#     掉到 163(<severe 保底 165)→ severe(故 ind_turn 必须留在稳定组计数内,不可剔除)。
+#   归组判据(量化,同 index):近 30 交易日出现 <30/30 只作候选, 再多判一步 —— **结构性非每日存在**的
+#   (海外/跨境节假日驱动、或周/季频指标)才归浮动集;平日的临时缺项、新增初期/中途下架的**每日指标**
+#   都不得纳入(纳入=该 id 缺项被永久从稳定组剔除=永久漏报)。结构性下架的每日指标留在稳定组 ⇒ 留约
+#   9~10 个交易日 warn 尾巴(稳定组计数 −1 低于 20 日中位, 中位窗口滑过后自愈;如境内 csi_000813
+#   于 2026-11-30 下架), 属预期——结构变更值得人审。
+#   维护:指标池新增/下架任一浮动成员 → 同步增删 DAILY_METRIC_FLOATING_IDS;新增「恒在」指标勿纳入。
+DAILY_METRIC_FLOATING_IDS = ("a_fund_margin", "a_fund_north",
+                             "cn_us_spread", "hk_south", "us10y")
+DAILY_METRIC_STABLE_WARN_ABS = 175    # med=None 兜底(=round(0.9×194));有 median 时用严格中位线
+DAILY_METRIC_STABLE_SEVERE_ABS = 165  # severe 保底(须 > 在飞塌陷 ~158-160 才抓得住)
+# 稳定组 severe 档比例(参照 #447): stable < 0.82×med → severe「疑似塌陷」。
+# ⚠️ 行为变更诚实标注(#450):warn 档由 #447 的「< 0.9×med」收紧为**严格中位线 stable < med**
+#   (等价比例 1.0)。原因:稳定组按定义逐日恒定(30/30、零抖动),0.9 余量是给「含浮动抖动的
+#   总量口径」留的;分组后若仍用 0.9,则「缺 1~19 项」仍静默,违背本任务「缺 1 项即报」目标。
+#   零抖动 ⇒ 严格中位线不引入误报。severe 档仍保留 0.82 比例 + 绝对保底(#447 同法)。
+STABLE_SEVERE_MED_MULT = 0.82
 IND_TURN_EXPECT = 31          # 申万一级 31 行业(精确); 换手率 ind_turn_* 与 industry-all-meta
                               # 的 index_ids 同一口径 —— 共用本常量, 不另立同值常量(§22 单一登记点)
 SIGNAL_DAILY_FLOOR = 3        # 云30d: signal_daily rows 5-104 / med20 9 → ≥3; 1-2 行 warn, 0 行 severe
@@ -2516,6 +2537,37 @@ def _patrol_query_counts(db: Path, sql: str, params: tuple = ()) -> dict | None:
         return None
 
 
+def _patrol_query_scalar(db: Path, sql: str, params: tuple = ()):
+    """只读标量(如 MAX(date));库缺失/读失败/空返回 None(环境异常由其他 checker 报)。"""
+    if not db.exists():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+        try:
+            row = conn.execute(sql, params).fetchone()
+            return None if not row or row[0] is None else str(row[0])
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
+def _stable_group_floors(med, warn_abs: int, severe_abs: int) -> tuple[int, int]:
+    """稳定组 warn/severe 阈值(#450 分组计数)。
+
+    med = 近 20 交易日的「稳定组逐日计数」中位(已在查询层排除浮动组, 并排除今日在飞)。
+    - warn: 有 median → **严格中位线** stable < med 即报(等价比例 1.0)——稳定组按定义逐日
+      恒定(零抖动), 正因如此才能「缺 1 项即报」而不误报;#447 的 0.9 余量是给含浮动抖动的
+      总量口径留的, 分组后不再适用(见常量区行为变更标注)。
+    - severe: < 0.82×med 或绝对保底 severe_abs(参照 #447 比例)。
+    - med=None(无历史): 退回绝对保底 warn_abs / severe_abs(判不了≠健康)。
+    返回 (warn_floor, sev_floor), 调用方按 `n < sev_floor → severe; elif n < warn_floor → warn`。
+    """
+    if med is None:
+        return warn_abs, severe_abs
+    return med, max(int(round(STABLE_SEVERE_MED_MULT * med)), severe_abs)
+
+
 def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
     """checker 20: 市场数据每日量级下限(业务结果型: 应产出 N vs 实际多少)。
 
@@ -2525,12 +2577,17 @@ def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
 
     D* 与告警档(依据 inventory §4.1 P0-1 + 云 30d 实测):
       etf_daily 行数/accum_nav 非空: D*=T-1(完整 T 日数据 T+1 20:07 才齐), severe
-      index_daily distinct: D*=T(21:00 回补后); 三档(#443, 正常带 149-158):
-        MAX 未推进到 T → severe;当日 < 0.82×med20 → severe(疑似塌陷);
-        < max(140, 0.9×med20) → warn(回补未完成, 可能在飞)
-      daily_metric distinct: D*=T(21:10 turnover 后); 三档(#447, 正常带 195-199):
-        < 0.82×med20(≈165)→severe 疑似塌陷; < max(175, 0.9×med20)(≈179)→warn 回补不全;
-        海外休市日结构性下沿 194 不报(彻底消除「194 vs 190 余量 4」贴边误报)
+      index_daily 稳定组 distinct(#450 分组计数, 全量 − 海外集 9 只, D*=T 21:00 回补后;
+        稳定组近 20 交易日恒定 148):
+          MAX(date) 未推进到 T → severe;
+          稳定组 < 0.82×med20(≈121 或 121 保底) → severe 疑似塌陷;
+          稳定组 < med20(严格中位线, 缺 1 项即报) → warn 稳定组缺项
+          (海外组只影响浮动, 不进稳定组计数、缺项不报警)
+      daily_metric 稳定组 distinct(#450 分组计数, 全量 − 浮动组 5 项, D*=T 21:10 turnover 后;
+        稳定组近 30 交易日恒定 194):
+          稳定组 < 0.82×med20(≈159, 但保底 165 生效 → 实际 severe=165)→ severe 疑似塌陷;
+          稳定组 < med20(严格中位线, 缺 1 项即报) → warn 稳定组缺项
+          (浮动组缺项不报警; ind_turn_sw_* 属稳定组, 整批缺会从 194 掉到 163 → severe)
       ind_turn_sw_* : D*=T; 当日有数据但<31→warn(重算不全; 0 行/停更由 checker 15 报, 不重复)
       signal_daily 行数: D*=T; 0→severe, 1..2→warn(>=3)
       score_daily 行数: D*=T; <9→severe
@@ -2592,75 +2649,81 @@ def check_volume_floors(repo: Path, today: datetime) -> list[Finding]:
                 f"etf_daily date={t1} accum_nav IS NOT NULL 行数 {n}, 低于 {fl}。云30d 完整日 1662-1670。"
                 f"<br>影响: 累计净值缺价成片(净值占位/回填坏)。建议查 accum_nav 回填链(既有 checker 2/3 兜底)。"))
 
-    # index_daily distinct(D*=T; 分层: 塌陷 severe / 回补未完成 warn / MAX 未推进 severe, #443)
-    idx = _patrol_query_counts(sent, "select date,count(distinct index_id) from index_daily where date>=? group by date", (lo,))
+    # index_daily 稳定组 distinct(#450 分组计数: 全量 − 海外集;D*=T 21:00 回补后)
+    #   稳定组近 20 交易日恒定 148;海外组只影响浮动, 不进稳定组计数(缺项不报警)。
+    idx_ph = ",".join("?" * len(INDEX_OVERSEAS_IDS))
+    idx = _patrol_query_counts(
+        sent,
+        f"select date,count(distinct index_id) from index_daily where date>=? "
+        f"and index_id not in ({idx_ph}) group by date",
+        (lo, *INDEX_OVERSEAS_IDS))
+    idx_dmax = _patrol_query_scalar(sent, "select max(date) from index_daily")
     if idx is not None:
         med = _median_counts(idx, ds, t1)  # 基线排除当日 T 在飞
-        warn_floor = max(INDEX_DAILY_FLOOR_ABS,
-                         int(round(INDEX_DAILY_WARN_MED_MULT * (med or 0))))
-        # med 缺失(历史全空)时退回绝对下限换算, 不让 severe 档消失(判不了≠健康)
-        sev_floor = max(int(round(INDEX_DAILY_SEVERE_MED_MULT * (med or 0))),
-                        int(round(INDEX_DAILY_SEVERE_MED_MULT * INDEX_DAILY_FLOOR_ABS)))
-        dmax = max(idx) if idx else ""
+        warn_floor, sev_floor = _stable_group_floors(
+            med, INDEX_STABLE_WARN_ABS, INDEX_STABLE_SEVERE_ABS)
+        dmax = idx_dmax or ""
         if dmax < t:
             out.append(Finding(
                 "data_gap:volume_floor:index_daily", "severe",
                 f"index_daily 未推进到最近交易日 {t}(最新 {dmax or '零行'})",
                 f"index_daily MAX(date)={dmax or '空'}, 落后最近交易日 {t}。<br>"
-                f"影响: 指数日线停更, 宽度/情绪分/回测基准全读旧值。云30d distinct 149-158(149=海外休市日)。"
+                f"影响: 指数日线停更, 宽度/情绪分/回测基准全读旧值。"
                 f"<br>建议查 21:00 指数回补槽 + 02:00 兜底槽日志。"))
         else:
             n = idx.get(t, 0)
             if n < sev_floor:
                 out.append(Finding(
                     "data_gap:volume_floor:index_daily", "severe",
-                    f"index_daily 当日疑似塌陷: {t} 仅 {n} 个 index(<塌陷下限 {sev_floor}, 中位 {med})",
-                    f"index_daily date={t} distinct index_id={n}, 低于 0.82×近20日中位={sev_floor}"
-                    f"(中位 {med or '不可用'})。<br>"
-                    f"实测锚: 12-24 21:00 回补前中间态 127 → 当日终态 156;正常带 149-158"
-                    f"(A股+港 145 恒定, 海外 4-12 浮动;12-25=149 为海外圣诞休市, 属正常)。<br>"
-                    f"影响: 当日指数大面积未回补, 宽度/情绪分/回测基准读残缺池。"
-                    f"<br>建议立即查 21:00 指数回补槽日志(02:00 兜底槽前若仍如此, 属批量失败)。"))
+                    f"index_daily 稳定组(境内+港)疑似塌陷: {t} 仅 {n} 个(<塌陷下限 {sev_floor}, 中位 {med})",
+                    f"index_daily date={t} 稳定组(全量 − 海外 {len(INDEX_OVERSEAS_IDS)} 只)distinct={n}, "
+                    f"低于 0.82×近20日中位={sev_floor}(中位 {med or '不可用'})。"
+                    f"稳定组近 20 交易日恒定 148(海外休市只影响浮动组)。<br>"
+                    f"真塌陷锚: 21:00 回补未跑时境内指数成片缺(12-24 21:00 回补前中间态)。"
+                    f"影响: 宽度/情绪分/回测基准读残缺池。建议立即查 21:00 指数回补槽日志"
+                    f"(02:00 兜底槽前若仍如此, 属批量失败)。"))
             elif n < warn_floor:
                 out.append(Finding(
                     "data_gap:volume_floor:index_daily", "warn",
-                    f"index_daily 当日回补未完成: {t} 仅 {n} 个 index(<下限 {warn_floor})",
-                    f"index_daily date={t} distinct index_id={n}, 低于 {warn_floor}(0.9×近20日中位 {med or '不可用'}, "
-                    f"绝对下限 {INDEX_DAILY_FLOOR_ABS})。<br>"
-                    f"正常带 149-158(海外休市日可至 149, 如 12-25 圣诞);{n} 个已越过 warn 带下沿但未到塌陷档"
-                    f"(<{sev_floor} 才 severe)。多为 21:00 回补未完成(02:00 还有兜底槽, 届时可能补齐)。"
+                    f"index_daily 稳定组(境内+港)缺项: {t} 仅 {n} 个(<中位 {warn_floor})",
+                    f"index_daily date={t} 稳定组 distinct={n}, 低于近20日稳定组中位 {warn_floor}"
+                    f"(稳定组按定义逐日恒定, 缺 1 项即报)。海外指数休市只影响浮动组, 不进此计数。<br>"
+                    f"{n} 个已越过中位线但未到塌陷档(<{sev_floor} 才 severe)。"
+                    f"多为 21:00 回补未完成(02:00 还有兜底槽), 但也可能是境内指数个别停更。"
                     f"<br>建议核 update_all core 指数段 + 21:00 回补日志。"))
 
-    # daily_metric distinct(D*=T; 分层: 塌陷 severe / 回补不全 warn / 节假结构性下沿不报, #447)
-    dm = _patrol_query_counts(sent, "select date,count(distinct metric_id) from daily_metric where date>=? group by date", (lo,))
+    # daily_metric 稳定组 distinct(#450 分组计数: 全量 − 浮动组 5 项;D*=T 21:10 turnover 后)
+    #   稳定组近 30 交易日恒定 194;浮动组缺项不报警;ind_turn_sw_* 属稳定组, 整批缺会掉到 163→severe。
+    dm_ph = ",".join("?" * len(DAILY_METRIC_FLOATING_IDS))
+    dm = _patrol_query_counts(
+        sent,
+        f"select date,count(distinct metric_id) from daily_metric where date>=? "
+        f"and metric_id not in ({dm_ph}) group by date",
+        (lo, *DAILY_METRIC_FLOATING_IDS))
     dm_bad = False
     if dm is not None:
         med = _median_counts(dm, ds, t1)  # 基线排除当日 T 在飞
-        warn_floor = max(DAILY_METRIC_WARN_ABS,
-                         int(round(DAILY_METRIC_WARN_MED_MULT * (med or 0))))
-        # med 缺失(历史全空)时退回绝对保底, 不让 severe 档消失(判不了≠健康)
-        sev_floor = max(int(round(DAILY_METRIC_SEVERE_MED_MULT * (med or 0))),
-                        DAILY_METRIC_SEVERE_ABS)
+        warn_floor, sev_floor = _stable_group_floors(
+            med, DAILY_METRIC_STABLE_WARN_ABS, DAILY_METRIC_STABLE_SEVERE_ABS)
         n = dm.get(t, 0)
         if n < sev_floor:
             dm_bad = True
             out.append(Finding(
                 "data_gap:volume_floor:daily_metric", "severe",
-                f"daily_metric 当日疑似塌陷: {t} 仅 {n} 个 metric(<塌陷下限 {sev_floor}, 中位 {med})",
-                f"daily_metric date={t} distinct metric_id={n}, 低于 0.82×近20日中位={sev_floor}"
-                f"(中位 {med or '不可用'})。<br>"
-                f"真塌陷锚: 21:10 turnover 回补未跑时 22:35 仅 ~158-160(在飞值);正常带 195-199,"
-                f"海外休市日下沿 194(12-25 圣诞)。<br>"
-                f"影响: 宽度/资金面/换手率等成族指标大面积缺失。"
+                f"daily_metric 稳定组疑似塌陷: {t} 仅 {n} 个(<塌陷下限 {sev_floor}, 中位 {med})",
+                f"daily_metric date={t} 稳定组(全量 − 浮动 {len(DAILY_METRIC_FLOATING_IDS)} 项)distinct={n}, "
+                f"低于 0.82×近20日中位={sev_floor}(中位 {med or '不可用'})。稳定组近 30 交易日恒定 194。<br>"
+                f"真塌陷锚: 21:10 turnover 回补未跑 → ind_turn_sw_*(31 属稳定组)整批缺 → 194 掉到 163;"
+                f"或 core 采集面大缺。影响: 宽度/资金面/换手率等成族指标大面积缺失。"
                 f"建议立即查 17:50 core 采集 + 21:10 turnover_backfill 日志(02:00 兜底槽前)。"))
         elif n < warn_floor:
             out.append(Finding(
                 "data_gap:volume_floor:daily_metric", "warn",
-                f"daily_metric 当日回补不全: {t} 仅 {n} 个 metric(<下限 {warn_floor})",
-                f"daily_metric date={t} distinct metric_id={n}, 低于 {warn_floor}"
-                f"(0.9×近20日中位 {med or '不可用'}, 绝对下限 {DAILY_METRIC_WARN_ABS})。<br>"
-                f"正常带 195-199(海外休市日下沿 194, 如 12-25 圣诞);{n} 个已越过 warn 带下沿但未到塌陷档"
-                f"(<{sev_floor} 才 severe)。多为 21:10 turnover_backfill 未跑完(02:00 还有兜底槽)。"
+                f"daily_metric 稳定组缺项: {t} 仅 {n} 个(<中位 {warn_floor})",
+                f"daily_metric date={t} 稳定组 distinct={n}, 低于近20日稳定组中位 {warn_floor}"
+                f"(稳定组按定义逐日恒定, 缺 1 项即报)。浮动组 5 项缺项不进此计数、不报警。<br>"
+                f"{n} 个已越过中位线但未到塌陷档(<{sev_floor} 才 severe)。多为 21:10 turnover_backfill "
+                f"未跑完(若缺的是 ind_turn_sw_* 子集另见 ind_turn 键;02:00 还有兜底槽)。"
                 f"建议核 17:50 core 采集 + turnover_backfill 日志。"))
 
     # ind_turn_sw_* 当日覆盖(D*=T; 仅当总量正常但子集不全时报, 0行/停更交 checker 15 不重复)
@@ -4099,8 +4162,11 @@ def self_test() -> int:
     _T, _T1 = "20261224", "20261223"
     _now = datetime(2026, 12, 24, 22, 35)
 
-    def _patrol_build(base_p: Path, trade_days, *, idx, dm_total, dm_itturn, sig, sc,
+    def _patrol_build(base_p: Path, trade_days, *, idx_stable, idx_ov, dm_stable,
+                      dm_itturn, dm_float, sig, sc,
                       etf_rows, etf_nn, fund_rows, fund_nn, jf):
+        # #450 分组计数 fixture: index/daily_metric 分别注入「稳定组 id」与「浮动组 id(真实常量)」,
+        #   使被检的稳定组 distinct = stable 行数(浮动行被 where not in 排除),真实模拟分组判据。
         d = base_p / "data"
         s = base_p / "static-site" / "data"
         d.mkdir(parents=True, exist_ok=True)
@@ -4111,13 +4177,22 @@ def self_test() -> int:
         c.execute("CREATE TABLE daily_metric(date TEXT, metric_id TEXT, value REAL, source TEXT, updated_at TEXT)")
         c.execute("CREATE TABLE signal_daily(date TEXT, index_id TEXT, signal TEXT)")
         c.execute("CREATE TABLE score_daily(date TEXT, score_id TEXT, value REAL)")
-        for dt, n in idx.items():
-            c.executemany("INSERT INTO index_daily VALUES(?,?,?)", [(dt, f"i{i}", 1.0) for i in range(n)])
-        for dt, n in dm_total.items():
-            nit = dm_itturn.get(dt, 0)
-            rows = [(dt, f"ind_turn_sw_{i}", 1.0, "t", "t") for i in range(nit)]
-            rows += [(dt, f"m_{i}", 1.0, "t", "t") for i in range(max(0, n - nit))]
-            c.executemany("INSERT INTO daily_metric VALUES(?,?,?,?,?)", rows)
+        for dt, n in idx_stable.items():
+            c.executemany("INSERT INTO index_daily VALUES(?,?,?)",
+                          [(dt, f"i{i}", 1.0) for i in range(n)])
+        for dt, n in idx_ov.items():
+            for k in range(min(n, len(INDEX_OVERSEAS_IDS))):
+                c.execute("INSERT INTO index_daily VALUES(?,?,?)", (dt, INDEX_OVERSEAS_IDS[k], 1.0))
+        for dt, n in dm_stable.items():
+            c.executemany("INSERT INTO daily_metric VALUES(?,?,?,?,?)",
+                          [(dt, f"m_{i}", 1.0, "t", "t") for i in range(n)])
+        for dt, n in dm_itturn.items():
+            c.executemany("INSERT INTO daily_metric VALUES(?,?,?,?,?)",
+                          [(dt, f"ind_turn_sw_{i}", 1.0, "t", "t") for i in range(n)])
+        for dt, n in dm_float.items():
+            for k in range(min(n, len(DAILY_METRIC_FLOATING_IDS))):
+                c.execute("INSERT INTO daily_metric VALUES(?,?,?,?,?)",
+                          (dt, DAILY_METRIC_FLOATING_IDS[k], 1.0, "t", "t"))
         for dt, n in sig.items():
             c.executemany("INSERT INTO signal_daily VALUES(?,?,?)", [(dt, f"c{i}", "buy_special") for i in range(n)])
         for dt, n in sc.items():
@@ -4142,9 +4217,12 @@ def self_test() -> int:
             (s / name).write_text(json.dumps(obj, ensure_ascii=False), encoding="utf-8")
 
     def _patrol_defaults():
+        # 默认态 = 云上真实结构: index 稳定 148 + 海外 9 = 157;daily_metric 稳定 163 + ind_turn 31
+        #   + 浮动 5 = 199。稳定组被检值 = 148 / (163+31=194),与实测一致。
         return dict(
-            idx={d: 157 for d in _tdays}, dm_total={d: 199 for d in _tdays},
-            dm_itturn={d: 31 for d in _tdays}, sig={d: 13 for d in _tdays},
+            idx_stable={d: 148 for d in _tdays}, idx_ov={d: 9 for d in _tdays},
+            dm_stable={d: 163 for d in _tdays}, dm_itturn={d: 31 for d in _tdays},
+            dm_float={d: 5 for d in _tdays}, sig={d: 13 for d in _tdays},
             sc={d: 11 for d in _tdays}, etf_rows={d: 1665 for d in _tdays},
             etf_nn={d: 1660 for d in _tdays}, fund_rows={d: 26000 for d in _tdays[:-1]},
             fund_nn={d: 24500 for d in _tdays[:-1]},
@@ -4190,7 +4268,8 @@ def self_test() -> int:
         kw = _patrol_defaults()
         kw["etf_rows"][_T1] = 12; kw["etf_nn"][_T1] = 0
         kw["fund_rows"][_T1] = 1000; kw["fund_nn"][_T1] = 100
-        kw["sig"][_T] = 0; kw["sc"][_T] = 5; kw["dm_total"][_T] = 100
+        kw["sig"][_T] = 0; kw["sc"][_T] = 5
+        kw["dm_stable"][_T] = 100  # stable_n = 100 + ind_turn 31 = 131 < severe 保底 165
         _patrol_build(b, _tdays, **kw)
         lv = _levels(_patrol_run(b, which="vol"))
         expectV2 = ["data_gap:volume_floor:etf_daily_rows", "data_gap:volume_floor:etf_daily_accum_nav",
@@ -4201,88 +4280,104 @@ def self_test() -> int:
             if "severe" not in lv.get(k, set()):
                 fails.append(f"case V2(量级塌陷)期望 {k}=severe, 实得 {sorted(lv.get(k, set()))}")
 
-    # case V2b(index 当日 127 → severe 疑似塌陷; 实测 12-24 21:00 回补前中间态 127 vs 终态 156, #443)
-    with tempfile.TemporaryDirectory(prefix="patrol_idx_warn_") as td:
-        b = Path(td); kw = _patrol_defaults(); kw["idx"][_T] = 127
+    # ── #450 分组计数证据用例:index 稳定组(全量 − 海外 9)与 daily_metric 稳定组(全量 − 浮动 5)──
+    # index 稳定组 med=148(默认) → warn=严格中位 148(缺 1 即报), sev=max(round(0.82×148)=121, 121)=121
+    # daily_metric 稳定组 med=194(=163 m_* + 31 ind_turn) → warn=194, sev=max(round(0.82×194)=159,165)=165
+
+    # case V2b(index 稳定组塌陷 → severe;在飞批缺)
+    with tempfile.TemporaryDirectory(prefix="patrol_idx_sev_") as td:
+        b = Path(td); kw = _patrol_defaults(); kw["idx_stable"][_T] = 100
         _patrol_build(b, _tdays, **kw)
         lv = _levels(_patrol_run(b, which="vol"))
         if lv.get("data_gap:volume_floor:index_daily") != {"severe"}:
-            fails.append(f"case V2b index 当日 127 应 severe(塌陷), 实得 {lv.get('data_gap:volume_floor:index_daily')}")
+            fails.append(f"case V2b index 稳定组 100(<121)应 severe, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
 
-    # case V2b2(index 当日 130 → warn 回补未完成, 不升级 severe; #443 分层)
+    # case V2b2(index 稳定组缺 1 项(147) → warn:分组后「缺 1 即报」核心证据)
     with tempfile.TemporaryDirectory(prefix="patrol_idx_warn2_") as td:
-        b = Path(td); kw = _patrol_defaults(); kw["idx"][_T] = 130
+        b = Path(td); kw = _patrol_defaults(); kw["idx_stable"][_T] = 147
         _patrol_build(b, _tdays, **kw)
         lv = _levels(_patrol_run(b, which="vol"))
         if lv.get("data_gap:volume_floor:index_daily") != {"warn"}:
-            fails.append(f"case V2b2 index 当日 130 应仅 warn, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
+            fails.append(f"case V2b2 index 稳定组 147(缺1)应仅 warn, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
 
-    # case V2i(index 149/150 → 0: 正常带下沿, 海外休市日 12-25 实测 149, #443 贴边不误报)
-    for _n in (149, 150):
+    # case V2i(index 海外浮动组逐档缺失 → 0:浮动组不层层报警;含全缺 _v=0)
+    for _v in (9, 4, 1, 0):
         with tempfile.TemporaryDirectory(prefix="patrol_idx_edge_") as td:
-            b = Path(td); kw = _patrol_defaults(); kw["idx"][_T] = _n
+            b = Path(td); kw = _patrol_defaults(); kw["idx_ov"][_T] = _v
             _patrol_build(b, _tdays, **kw)
             lv = _levels(_patrol_run(b, which="vol"))
             if lv.get("data_gap:volume_floor:index_daily"):
-                fails.append(f"case V2i index 当日 {_n}(正常带)不应告警, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
+                fails.append(f"case V2i index 海外={_v}(稳定组 148 不变)不应告警, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
 
-    # case V2c(index MAX 未推进→severe)
+    # case V2c(index MAX 未推进→severe;今日无任何 index 行)
     with tempfile.TemporaryDirectory(prefix="patrol_idx_stale_") as td:
-        b = Path(td); kw = _patrol_defaults(); kw["idx"] = {d: 157 for d in _tdays[:-1]}
+        b = Path(td); kw = _patrol_defaults()
+        kw["idx_stable"] = {d: 148 for d in _tdays[:-1]}
+        kw["idx_ov"] = {d: 9 for d in _tdays[:-1]}
         _patrol_build(b, _tdays, **kw)
         lv = _levels(_patrol_run(b, which="vol"))
         if "severe" not in lv.get("data_gap:volume_floor:index_daily", set()):
             fails.append(f"case V2c index 未推进应 severe, 实得 {lv.get('data_gap:volume_floor:index_daily')}")
 
-    # case V2h(ind_turn 当日 30/31→warn, 总量正常时不重复 severe)
+    # case V2h(ind_turn 30/31:ind_turn 属稳定组 → 同时触发稳定组 warn(缺1即报)+ ind_turn 专项 warn)
     with tempfile.TemporaryDirectory(prefix="patrol_itturn_") as td:
         b = Path(td); kw = _patrol_defaults(); kw["dm_itturn"][_T] = 30
         _patrol_build(b, _tdays, **kw)
         lv = _levels(_patrol_run(b, which="vol"))
         if lv.get("data_gap:volume_floor:ind_turn") != {"warn"}:
             fails.append(f"case V2h ind_turn 30/31 应 warn, 实得 {lv.get('data_gap:volume_floor:ind_turn')}")
+        # 稳定组 stable_n=163+30=193 < 194 → 稳定组 warn 也响(设计:ind_turn⊂稳定组,缺项即报)
+        if lv.get("data_gap:volume_floor:daily_metric") != {"warn"}:
+            fails.append(f"case V2h ind_turn 缺1 应同时触发稳定组 warn, 实得 {lv.get('data_gap:volume_floor:daily_metric')}")
 
-    # ── #447 补充边界用例(index 精确边界 128/129、140/141;daily_metric 贴边/塌陷/节假下沿;两表 med=None)──
-    # index: med20=157(默认) → warn_floor=max(140,0.9×157=141)=141; sev_floor=max(0.82×157=129,0.82×140=115)=129
-    #   128<129→severe; 129<129 假→不 severe, <141→warn; 140<141→warn; 141/142→0
-    for _n, _exp in ((128, {"severe"}), (129, {"warn"}), (140, {"warn"}), (141, set()), (142, set())):
+    # case V2j(index 精确边界:120<121 severe;121/122 warn;147 缺1 warn;148=med 0)
+    for _n, _exp in ((120, {"severe"}), (121, {"warn"}), (122, {"warn"}),
+                     (147, {"warn"}), (148, set())):
         with tempfile.TemporaryDirectory(prefix="patrol_idx_bound_") as td:
-            b = Path(td); kw = _patrol_defaults(); kw["idx"][_T] = _n
+            b = Path(td); kw = _patrol_defaults(); kw["idx_stable"][_T] = _n
             _patrol_build(b, _tdays, **kw)
             got = _levels(_patrol_run(b, which="vol")).get("data_gap:volume_floor:index_daily", set())
             if got != _exp:
-                fails.append(f"case V2j index 当日 {_n} 期望 {sorted(_exp) or '0'}, 实得 {sorted(got) or '0'}")
+                fails.append(f"case V2j index 稳定组 {_n} 期望 {sorted(_exp) or '0'}, 实得 {sorted(got) or '0'}")
 
-    # index med=None(无历史, 仅当日一行): 退回绝对保底 sev_floor=max(0, 0.82×140=115)=115, warn_floor=140
-    for _n, _exp in ((100, {"severe"}), (130, {"warn"})):
+    # case V2k(index med=None:仅当日) → 退回绝对保底 warn=133/sev=121;100 severe,130 warn,140 0
+    for _n, _exp in ((100, {"severe"}), (130, {"warn"}), (140, set())):
         with tempfile.TemporaryDirectory(prefix="patrol_idx_mednone_") as td:
-            b = Path(td); kw = _patrol_defaults(); kw["idx"] = {_T: _n}
+            b = Path(td); kw = _patrol_defaults(); kw["idx_stable"] = {_T: _n}; kw["idx_ov"] = {_T: 9}
             _patrol_build(b, _tdays, **kw)
             got = _levels(_patrol_run(b, which="vol")).get("data_gap:volume_floor:index_daily", set())
             if got != _exp:
-                fails.append(f"case V2k index med=None 当日 {_n} 期望 {sorted(_exp)}, 实得 {sorted(got) or '0'}")
+                fails.append(f"case V2k index med=None {_n} 期望 {sorted(_exp)}, 实得 {sorted(got) or '0'}")
 
-    # daily_metric: med20=199(默认) → warn_floor=max(175, 0.9×199=179)=179; sev_floor=max(0.82×199=163,165)=165
-    #   节假结构性下沿 194/195(12-25 实测)→0; 179 下沿(>=179 不 warn); 178/165→warn; 164/158→severe
-    for _n, _exp in ((194, set()), (195, set()),
-                     (179, set()),
-                     (178, {"warn"}), (165, {"warn"}),
-                     (164, {"severe"}), (158, {"severe"})):
+    # case V2m(daily_metric 精确边界, stable_n=dm_stable+31:133→164 severe;134→165/162→193 warn;163→194 0)
+    for _s, _exp in ((133, {"severe"}), (134, {"warn"}),
+                     (162, {"warn"}),   # 缺 1 项核心证据
+                     (163, set())):
         with tempfile.TemporaryDirectory(prefix="patrol_dm_bound_") as td:
-            b = Path(td); kw = _patrol_defaults(); kw["dm_total"][_T] = _n
+            b = Path(td); kw = _patrol_defaults(); kw["dm_stable"][_T] = _s
             _patrol_build(b, _tdays, **kw)
             got = _levels(_patrol_run(b, which="vol")).get("data_gap:volume_floor:daily_metric", set())
             if got != _exp:
-                fails.append(f"case V2m daily_metric 当日 {_n} 期望 {sorted(_exp) or '0'}, 实得 {sorted(got) or '0'}")
+                fails.append(f"case V2m daily_metric dm_stable {_s}(稳定组{_s+31}) 期望 {sorted(_exp) or '0'}, 实得 {sorted(got) or '0'}")
 
-    # daily_metric med=None(无历史): 退回绝对保底 sev_floor=max(0,165)=165, warn_floor=175
-    for _n, _exp in ((158, {"severe"}), (170, {"warn"})):
+    # case V2n(daily_metric med=None:仅当日) → 退回绝对保底 warn=175/sev=165;n+31=131 severe,171 warn,181 0
+    for _s, _exp in ((100, {"severe"}), (140, {"warn"}), (150, set())):
         with tempfile.TemporaryDirectory(prefix="patrol_dm_mednone_") as td:
-            b = Path(td); kw = _patrol_defaults(); kw["dm_total"] = {_T: _n}
+            b = Path(td); kw = _patrol_defaults()
+            kw["dm_stable"] = {_T: _s}; kw["dm_itturn"] = {_T: 31}; kw["dm_float"] = {_T: 5}
             _patrol_build(b, _tdays, **kw)
             got = _levels(_patrol_run(b, which="vol")).get("data_gap:volume_floor:daily_metric", set())
             if got != _exp:
-                fails.append(f"case V2n daily_metric med=None 当日 {_n} 期望 {sorted(_exp)}, 实得 {sorted(got) or '0'}")
+                fails.append(f"case V2n daily_metric med=None dm_stable {_s} 期望 {sorted(_exp)}, 实得 {sorted(got) or '0'}")
+
+    # case V2o(daily_metric 浮动组逐档缺失 → 0:浮动组不报警只影响自己;含全缺 _v=0)
+    for _v in (5, 2, 0):
+        with tempfile.TemporaryDirectory(prefix="patrol_dm_float_") as td:
+            b = Path(td); kw = _patrol_defaults(); kw["dm_float"][_T] = _v
+            _patrol_build(b, _tdays, **kw)
+            got = _levels(_patrol_run(b, which="vol")).get("data_gap:volume_floor:daily_metric", set())
+            if got:
+                fails.append(f"case V2o daily_metric 浮动={_v}(稳定组 194 不变)不应告警, 实得 {sorted(got)}")
 
     # case V2f(库不可判定→warn; 判不了≠健康, F2 审查建议: public_fund 独缺不再静默)
     with tempfile.TemporaryDirectory(prefix="patrol_unread_") as td:
@@ -4469,10 +4564,12 @@ def self_test() -> int:
           " / E7 最新日全NULL+前一日有值(lag=1)零命中 / E8 取已发布净值日(lag=2)→severe"
           " / Q1 应到Q3实际Q2→季报severe / Q2 已到季末零命中 / Q3 披露窗口未过零命中"
           " / Q4 表缺失→warn / Q5 滞后<=15交易日仅info"
-          " / V1 巡逻正常态零命中 / V2 量级塌陷多表severe / V2b index当日127→severe塌陷"
-          " / V2b2 index当日130→warn / V2i index149/150正常带零告警 / V2c index未推进severe"
-          " / V2h ind_turn 30/31 warn / V2j index边界128/129/140/141/142 / V2k index med=None 100severe·130warn"
-          " / V2m daily_metric 194/195/179零报·178/165warn·164/158severe / V2n daily_metric med=None 158severe·170warn"
+          " / V1 巡逻正常态零命中 / V2 量级塌陷多表severe / V2b index稳定组100→severe"
+          " / V2b2 index稳定组147缺1→warn / V2i index海外浮动9/4/1/0全缺静默 / V2c index未推进severe"
+          " / V2h ind_turn 30/31→ind_turn warn+稳定组 warn(缺1即报) / V2j index稳定组边界120severe·121/122/147warn·148零"
+          " / V2k index med=None 100severe·130warn·140零"
+          " / V2m daily_metric 稳定组边界133severe·134/162warn(缺1)·163零 / V2n daily_metric med=None 131severe·171warn·181零"
+          " / V2o daily_metric 浮动5/2/0全缺静默"
           " / V2f 公募库缺失unreadable warn / W 首页核心空severe / X1 signal日期落后severe"
           " / X2 nextday_plan停更severe / X3 kelly快照停更severe / X4 22:35在飞不报 vs 23:00硬窗severe"
           " / P1-Y1 行业数量30/90→checker23 severe+日期旧由checker22报(不双报) / Y2 正常31/91零命中"
