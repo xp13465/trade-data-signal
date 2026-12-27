@@ -13,6 +13,8 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+# 子进程超时只兜死锁，不用来断言耗时（满载时 python 启动可能被拖到数秒）。
+CHILD_TIMEOUT = 30
 ADAPTER = r'''
 import ast,hashlib,importlib.util,json,os,sys,time,types
 from pathlib import Path
@@ -133,7 +135,7 @@ class PendingHandoffTest(unittest.TestCase):
         self.temp.cleanup()
     def producer(self,run,extra='none',file_run=None):
         env=dict(self.env,R2_EXPORT_PROOF_PATH=str(self.p/f'proof-{run}/proof.json'),R2_EXPORT_RUN_ID=run)
-        subprocess.run([str(self.py),'test-producer',run,extra]+([file_run] if file_run else []),env=env,check=True,capture_output=True,timeout=5)
+        subprocess.run([str(self.py),'test-producer',run,extra]+([file_run] if file_run else []),env=env,check=True,capture_output=True,timeout=CHILD_TIMEOUT)
         return env
     def worker(self,env=None,**extra):
         env=dict(self.env if env is None else env,**extra);log=(self.p/f'worker-{len(self.children)}.log').open('w');self.logs.append(log)
@@ -150,7 +152,7 @@ class PendingHandoffTest(unittest.TestCase):
     def records(self):
         directory=Path(str(self.p/'pending')+'.contexts');return [json.loads(q.read_text()) for q in directory.glob('*.json')]
     def helper(self,env,action,*args,check=True):
-        return subprocess.run([str(self.py),str(self.s/'scripts/r2_pending_context.py'),action,*args],env=env,capture_output=True,text=True,check=check,timeout=5)
+        return subprocess.run([str(self.py),str(self.s/'scripts/r2_pending_context.py'),action,*args],env=env,capture_output=True,text=True,check=check,timeout=CHILD_TIMEOUT)
 
     def test_local_parser_executes_real_json_and_identity_validation(self):
         env=self.producer('parser-run','hk-3m.json')
@@ -163,9 +165,9 @@ class PendingHandoffTest(unittest.TestCase):
             {'run_id':'other-run'},{'static_dir':str(self.p/'wrong-root')},{'proof_sha256':'not-a-hash'})]
         for value,expected in samples:
             with self.subTest(expected=expected,value=value):
-                result=subprocess.run([str(self.py),'-c',code],input=json.dumps(value),env=env,capture_output=True,text=True,timeout=5)
+                result=subprocess.run([str(self.py),'-c',code],input=json.dumps(value),env=env,capture_output=True,text=True,timeout=CHILD_TIMEOUT)
                 self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(result.stdout.strip(),expected)
-        invalid=subprocess.run([str(self.py),'-c',code],input='{invalid json',env=env,capture_output=True,text=True,timeout=5)
+        invalid=subprocess.run([str(self.py),'-c',code],input='{invalid json',env=env,capture_output=True,text=True,timeout=CHILD_TIMEOUT)
         self.assertEqual(invalid.returncode,0,invalid.stderr);self.assertEqual(invalid.stdout.strip(),'invalid_result')
         self.assertTrue(Path(env['R2_EXPORT_PROOF_PATH']).exists()) # Classification alone never retires source.
 
@@ -181,12 +183,12 @@ class PendingHandoffTest(unittest.TestCase):
         ]
         for code in probes:
             with self.subTest(code=code):
-                result=subprocess.run([str(self.py),'-c',code],env=self.env,capture_output=True,text=True,timeout=5)
+                result=subprocess.run([str(self.py),'-c',code],env=self.env,capture_output=True,text=True,timeout=CHILD_TIMEOUT)
                 self.assertNotEqual(result.returncode,0);self.assertIn('ForbiddenParser',result.stderr)
         self.assertFalse(outside.exists())
         # Positive control: the same guard permits actual isolated local work.
         local=self.p/'parser-accepted.json'
-        result=subprocess.run([str(self.py),'-c','from pathlib import Path; Path('+repr(str(local))+').write_text("{}")'],env=self.env,capture_output=True,text=True,timeout=5)
+        result=subprocess.run([str(self.py),'-c','from pathlib import Path; Path('+repr(str(local))+').write_text("{}")'],env=self.env,capture_output=True,text=True,timeout=CHILD_TIMEOUT)
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(json.loads(local.read_text()),{})
 
     def test_two_actual_shell_producers_capture_new_proof_before_wait(self):
@@ -263,9 +265,9 @@ class PendingHandoffTest(unittest.TestCase):
         # Execute the real finalize_verify shell function, using the same safe interpreter adapter.
         source=(self.s/'scripts/r2_upload_async.sh').read_text();a=source.index('finalize_verify() {');b=source.index('\n}\n',a)+3;body=source[a:b]
         sh=self.p/'check-finalize.sh';sh.write_text('PY='+shlex_quote(str(self.py))+'\nREPO='+shlex_quote(str(self.s))+'\nLOG='+shlex_quote(str(self.p/'finalize.log'))+'\nR2_FAIL=" upload-lab"\nR2_KILLED=""\nR2_KILL_CTX=""\n'+body+'\nfinalize_verify\n')
-        subprocess.run(['/bin/bash',str(sh)],env=self.env,check=True,capture_output=True,timeout=5)
+        subprocess.run(['/bin/bash',str(sh)],env=self.env,check=True,capture_output=True,timeout=CHILD_TIMEOUT)
         self.assertFalse((self.p/'notifications.jsonl').exists())
-        subprocess.run(['/bin/bash',str(sh)],env=dict(self.env,TEST_LIGHT_PENDING='1'),check=True,capture_output=True,timeout=5)
+        subprocess.run(['/bin/bash',str(sh)],env=dict(self.env,TEST_LIGHT_PENDING='1'),check=True,capture_output=True,timeout=CHILD_TIMEOUT)
         messages=[json.loads(line) for line in (self.p/'notifications.jsonl').read_text().splitlines()]
         self.assertEqual(messages[0][0],'[告警] R2上传失败');self.assertIn('LIGHT_CHECK_PENDING',messages[0][1]);self.assertIn('轻量对账未通过，待核查',messages[0][1]);self.assertNotIn('轻量对账确认有缺口',messages[0][1]);self.assertIn('--dedup-key',messages[0]);self.assertIn('deploy_r2_upload_fail',messages[0])
 

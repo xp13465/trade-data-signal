@@ -242,7 +242,7 @@ def test_binding_candidate_requires_new_natural_receipt_not_old_rewrite(tmp_path
     commit='b'*40;assert e.assess(tmp_path,'overfit',at,commit,live)[0]=='unknown'
     result=subprocess.run([sys.executable,str(Path(d.__file__)),'binding-candidate','--data-root',str(tmp_path),
                            '--code-sha',commit,'--receipt',str(receipt),hashlib.sha256(original).hexdigest()],
-                          text=True,capture_output=True,timeout=5,check=True)
+                          text=True,capture_output=True,timeout=30,check=True)  # 超时只兜死锁,不断言耗时
     candidate=json.loads(result.stdout);assert candidate['reviewed'] is False
     assert candidate['loaded_module_sha256']==[r['code_identity']['module_sha256']]
     assert not (d.receipt_root(tmp_path)/'producer-identity.json').exists()
