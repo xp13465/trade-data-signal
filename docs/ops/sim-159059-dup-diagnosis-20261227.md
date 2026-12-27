@@ -348,7 +348,7 @@ GROUP BY f.fill_date, s.etf_code ORDER BY f.fill_date;
 ## 7. 已排除的「同日两次」假阳性来源(避免下次误判)
 
 1. **raw fill 的 provisional→confirmed 两条**:12-23 和 12-03 都各有 2 条 raw fill,但 `supersedes_fill_id` 链 + `v_sim_fill_effective` 后只有 1 条有效买入。看 raw 行数会误以为「两笔」。
-2. **`auto_trade_steps.json` 的 seq1/seq2/seq3**:同一计划日有 3 条 buy 行(默认档/竞价档/尾盘兜底),seq2 常是「查 today_trades 已成交」的确认,seq1+seq2 可能都显示 done,但底层是**同一笔委托**。12-25 的 steps 就是 seq1 done + seq2 done(同一 entrust_no / 同一 actual_price 0.984),不是两次买入。
+2. **`auto_trade_steps.json` 的 seq1/seq2/seq3**:同一计划日有 3 条 buy 行(默认档/竞价档/尾盘兜底),seq2 常是「查 today_trades 已成交」的确认,seq1+seq2 可能都显示 done,但底层是**同一笔委托**。12-25 的 steps 就是 seq1 done(entrust_no `MB202612250002`、actual_price 0.984)+ seq2 done(history=`confirm: 查 today_trades 已成交`,同 actual_price/actual_shares,无独立 entrust_no),不是两次买入。
 3. **操作计划链 vs 仿真账本链是两套账**:nextday_exec 用 `data/mock_broker_state.json`,sim_trade 用 `data/sim_trade.db.mock_broker.json`,两者互不共享持仓。12-25 nextday_exec 的 mock 买入(0.984)与 sim_trade 的 settle 补写(0.985)是两套账各记各的,不能相加为「3 份」。
 
 ## 8. 「是不是 bug」的最终判定
@@ -505,7 +505,7 @@ curl -s -A "Mozilla/5.0 ... Chrome/120 Safari/537.36" \
 - 云上权威账本 `sim_trade.db`:5 张表 + 4 视图,只读 SQL 全量扫描(8 signal / 8 有效买入 / 22 raw fill)
 - 线上产物 `https://ss.fx8.store/data/simtrade.json` 与云上 `static-site/data/simtrade.json`:positions 2 行一致,generated_at 12-25 22:55
 - 计划生成日志 `nextday_plan_launchd.log`:12-22/12-23/12-24 三段 main + 回填段原文
-- 步骤文件 `auto_trade_steps.json`:204 行,159059 12 行(含 12-23 skip 假涨停、12-25 seq1/seq2 done、13 个 backfilled (B,code))
+- 步骤文件 `auto_trade_steps.json`:204 行,其中 159059 共 12 行(含 12-23 skip、12-25 seq1/seq2 done);全文件另有 13 个 backfilled (B,code) 候选(供 #411 首跑观察)
 - `signal_daily`:12-22/12-24 csi_H30199 buy_aux,12-23 无,12-25 sell_stop_loss
 - `etf_daily`:12-22~12-25 OHLC/accum_nav
 - 5 分钟 bar 源(生产同一函数复拉):12-23 有 09:50 bar、12-24 有 09:50 bar、12-25 无 09:50 bar(09:45→09:55)
