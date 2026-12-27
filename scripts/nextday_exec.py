@@ -72,6 +72,7 @@ import sim_file_lock  # noqa: E402  (批 3b ⑤:执行器单写者文件锁)
 from exec_risk import (  # noqa: E402
     DEFAULT_BREAKER_DAYS,
     DEFAULT_FAIL_THRESHOLD,
+    ETF_OPEN_CAP,
     check_amount,
     check_cash,
     check_min_balance,
@@ -105,6 +106,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "fail_threshold": DEFAULT_FAIL_THRESHOLD,
     "limit_pct": 0.10,
     "min_balance": 1000,
+    # 单 ETF 未平仓累计买入金额上限(元):2 万 = 2 笔 × 1 万,持有 1 万可加仓、超过才拒。
+    # 来源 docs/kelly/analysis/same-etf-consecutive-signal-20261228.md + 2026-12-27 用户拍板。
+    "etf_open_cap": ETF_OPEN_CAP,
     # 卖出历史划断日(YYYYMMDD,持久配置):启用日写入后每次 sell 都生效。
     # 早于该日的卖出行永远不执行/不改写(见 stage_sell);缺失时写模式 sell fail-closed。
     "sell_cutoff": None,
@@ -172,7 +176,7 @@ def shares_planned(amount: float, price: float) -> int:
 
 # ---------------------------------------------------------------- 配置/状态
 _NUMERIC_CONFIG_KEYS = ("daily_amount_cap", "max_orders_per_day", "breaker_days",
-                        "fail_threshold", "limit_pct", "min_balance")
+                        "fail_threshold", "limit_pct", "min_balance", "etf_open_cap")
 
 
 def _normalize_cutoff(value: Any, *, source: str) -> str | None:
@@ -679,6 +683,7 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
     max_orders = int(config.get("max_orders_per_day") or 0)
     limit_pct = float(config.get("limit_pct") or 0.10)
     min_balance = float(config.get("min_balance") or 1000)
+    etf_open_cap = float(config.get("etf_open_cap") or ETF_OPEN_CAP)
     inserted = 0
 
     for entry in entries:
@@ -721,7 +726,10 @@ def stage_place(args, config, today, doc, plan, broker, prices, *, write: bool) 
             checks.append(check_order_count(len(broker.today_entrusts()), max_orders))
             balance = broker.balance()
             checks.append(check_cash(balance.available_cash, notional))
-            checks.append(check_no_open_position(broker.positions(), etf))
+            # #458:同 ETF 未平仓累计买入 + 本笔 ≤ 2 万允许加仓(修订 #451 的一律拒)。
+            checks.append(check_no_open_position(broker.positions(), etf,
+                                                 incoming_amount=amount or notional,
+                                                 cap=etf_open_cap))
             checks.append(check_min_balance(balance.available_cash, min_balance=min_balance))
         checks.append(check_unfillable_open(mkt.get("open") or mkt.get("current"), prev_close, "buy",
                                             limit_pct=limit_pct))

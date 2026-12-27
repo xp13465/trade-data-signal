@@ -75,10 +75,13 @@
      "max_orders_per_day": 1,
      "breaker_days": 3,
      "min_balance": 1000,
+     "etf_open_cap": 20000,
      "sell_cutoff": "20261203"
    }
    ```
 
+   `etf_open_cap` 是单 ETF 未平仓累计买入金额上限(元,默认 20000 = 2 笔×1 万;2026-12-28 #458):
+   同一 ETF 已持有 1 万可再买 1 万,累计超过 2 万才拒绝加仓(`duplicate_position`)。省略即用默认值。
    `sell_cutoff` 是**持久配置**(YYYYMMDD):启用日写入一次,**每次 sell 都生效**,不是启用日一次性参数。
    早于该日的卖出行永不执行/不改写;写模式 sell 若缺该配置会 fail-closed(exit 2)。
 3. 先跑历史过期卖出行基线:

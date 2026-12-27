@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""仿真账本「同 ETF 不重复建仓」守卫(#451, 2026-12-27 用户拍板)证据用例。
+"""仿真账本「同 ETF 单标的上限 2 万」守卫(#451 初版 / #458 口径修订)证据用例。
 
-口径(用户拍板):仿真账本与实盘执行链同口径——同一 ETF 已有未平仓持仓或当日已买时,
-新信号不再买入,记 skipped / duplicate_position。历史已成交的 159059 两笔保留不追改。
+口径(2026-12-27 用户拍板方案 D,2026-12-28 #458 定稿):仿真账本与实盘执行链同口径——
+同一 ETF **未平仓累计买入金额 + 本笔 > 2 万(2 笔×1 万)才跳过**;持有 1 万时仍可再买
+1 万(累计 2 万),第三笔起记 skipped / duplicate_position。当日已买(不同信号)仍不重买
+(同日同标的多笔是 D1 硬闸门禁止形态)。依据
+docs/kelly/analysis/same-etf-consecutive-signal-20261228.md。历史已成交的 159059 两笔保留不追改。
 
 逐条对应派单证据用例:
   ① 同 signal 重跑走幂等/异价 supersede,不被误判成重复建仓;
-  ② 新信号同 ETF 有未平仓持仓 → skip(带 reason=duplicate_position);
+  ② 持仓 1 万 → 再买 1 万(累计 2 万)允许;持仓 2 万 → 第三笔 skip(带 held/cap/incoming);
   ③ 无持仓 → 正常买入;
   ④ 不同 ETF → 互不影响;
-  ⑤ #411 catchup 追补建的 backfill signal 自动同守;
-  ⑥ settle 漏跑补写同守 + 已跳过信号终态不回头补写;
+  ⑤ #411 catchup 追补建的 backfill signal 自动同守(累计已 2 万 → skip);
+  ⑥ settle 漏跑补写同守(补到累计 2 万为止)+ 已跳过信号终态不回头补写;
   ⑦ D1-D3 硬机检:构造脏数据 → 非 0 → check_no_duplicate_buys 报错 + 闸门 exit 1。
 
 日期/价格全注入(args.date / trade_dates / prices_json),无 today() 依赖,禁时敏(L51)。
@@ -103,24 +106,41 @@ def _rows(db_path: str, sql: str, params=()) -> list:
 
 
 # --------------------------------------------------------------- ①②③ 主守卫
-def test_open_position_skips_new_signal(tmp_path):
-    """① 同 ETF 有未平仓持仓 → 新信号(不同 signal_id)记 skipped/duplicate_position,不建 order/fill。"""
+def _settle(a: Namespace, date: str) -> dict:
+    a.date = date
+    a.prices_json = None
+    return trig.run_settle(a)
+
+
+def test_cap_allows_second_buy_then_blocks_third(tmp_path):
+    """② 持仓 1 万 → 再买 1 万(累计 2 万)允许;持仓 2 万 → 第三笔 skip 且带 held/cap/incoming。
+
+    逐日 settle 复核,让「持仓金额」在次日判定时是 confirmed 口径(与生产夜间 settle 同序)。
+    """
     a = _make_env(tmp_path)
     _insert_signal(a.db, "sigA", "20260105", "20260106", "510300")
     _insert_signal(a.db, "sigB", "20260106", "20260107", "510300")
+    _insert_signal(a.db, "sigC", "20260107", "20260108", "510300")
 
     r1 = _run_buy(a, "20260106")
     assert r1["fills"] == 1 and r1["duplicate_skipped"] == 0, r1
+    assert _settle(a, "20260106")["buy_confirmed"] == 1
 
+    # 旧口径(#451)此处会 skip;新口径(2 万上限)持仓 1 万 → 允许再买 1 万。
     r2 = _run_buy(a, "20260107")
-    assert r2["fills"] == 0, r2
-    assert r2["duplicate_skipped"] == 1, r2
-    # 信号 B 从未下单/成交
-    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigB'") == []
+    assert r2["fills"] == 1 and r2["duplicate_skipped"] == 0, r2
+    assert _settle(a, "20260107")["buy_confirmed"] == 1
+
+    # 累计 2 万 + 本笔 1 万 > 2 万 → 第三笔 skip(旧口径同样 skip,新口径边界正确)。
+    r3 = _run_buy(a, "20260108")
+    assert r3["fills"] == 0, r3
+    assert r3["duplicate_skipped"] == 1, r3
+    # 信号 C 从未下单/成交
+    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigC'") == []
     assert _rows(a.db, "SELECT f.* FROM sim_trade_fill f JOIN sim_trade_order o"
-                       " ON o.order_id=f.order_id WHERE o.signal_id='sigB'") == []
-    # 触发器/事件留证据
-    trigs = _rows(a.db, "SELECT * FROM sim_trade_trigger WHERE signal_id='sigB'")
+                       " ON o.order_id=f.order_id WHERE o.signal_id='sigC'") == []
+    # 触发器/事件留证据 + 新 payload 字段
+    trigs = _rows(a.db, "SELECT * FROM sim_trade_trigger WHERE signal_id='sigC'")
     assert len(trigs) == 1 and trigs[0]["status"] == "skipped", trigs
     assert trigs[0]["reason"] == "duplicate_position", trigs
     assert trigs[0]["order_id"] is None, "跳过的信号不应挂不存在的 order_id(引用完整性)"
@@ -129,6 +149,38 @@ def test_open_position_skips_new_signal(tmp_path):
     assert len(ev) == 1, ev
     payload = json.loads(ev[0]["payload"])
     assert payload["blocked_by_signal_id"] == "sigA" and payload["etf_code"] == "510300", payload
+    assert payload["held_amount"] == 20000.0, payload
+    assert payload["cap"] == 20000.0, payload
+    assert payload["incoming"] == 10000.0, payload
+
+
+def test_same_day_second_signal_still_blocked(tmp_path):
+    """② 当日已买(不同信号)仍不重买:同日同标的多笔是 D1 硬闸门禁止形态,与上限规则独立。"""
+    a = _make_env(tmp_path)
+    _insert_signal(a.db, "sigA", "20260105", "20260106", "510300")
+    _insert_signal(a.db, "sigB", "20260105", "20260106", "510300")
+    r = _run_buy(a, "20260106")
+    assert r["fills"] == 1 and r["duplicate_skipped"] == 1, r
+    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigB'") == []
+
+
+def test_provisional_other_signal_counts_toward_cap(tmp_path):
+    """② 其他信号尚未 settle 的 provisional 按「已买入」计入上限(防 settle 延迟漏计)。
+
+    不跑 settle:A/B 均为 provisional;第三笔仍应按累计 2 万被挡(本实现口径,设计文档边界④⑤)。
+    """
+    a = _make_env(tmp_path)
+    for sid, sig_date, exec_date in (("sigA", "20260105", "20260106"),
+                                     ("sigB", "20260106", "20260107"),
+                                     ("sigC", "20260107", "20260108")):
+        _insert_signal(a.db, sid, sig_date, exec_date, "510300")
+    assert _run_buy(a, "20260106")["fills"] == 1
+    assert _run_buy(a, "20260107")["fills"] == 1
+    r = _run_buy(a, "20260108")
+    assert r["fills"] == 0 and r["duplicate_skipped"] == 1, r
+    ev = _rows(a.db, "SELECT * FROM sim_trade_event"
+                     " WHERE event_type='buy_skipped_duplicate_position'")
+    assert json.loads(ev[0]["payload"])["held_amount"] == 20000.0
 
 
 def test_same_signal_rerun_not_dup_skipped(tmp_path):
@@ -173,19 +225,27 @@ def test_different_etf_unaffected(tmp_path):
 
 # --------------------------------------------------------------- ⑤ catchup 同守
 def test_catchup_backfill_signal_also_guarded(tmp_path):
-    """⑤ #411 回填追补建出的 backfill signal, 同 ETF 已有未平仓 → 也 skip。"""
-    a = _make_env(tmp_path, date="20260107")
+    """⑤ #411 回填追补建出的 backfill signal, 同 ETF 累计已 2 万 → 也 skip。
+
+    先建满 2 万(两笔 confirmed),再让 catchup 追补第三笔,验证上限口径同守
+    (旧口径在只持 1 万时也会 skip;新口径只在超 2 万时 skip,见主用例)。
+    """
+    a = _make_env(tmp_path, date="20260108")
     _insert_signal(a.db, "sigA", "20260105", "20260106", "510300")
-    _run_buy(a, "20260106")  # 510300 建仓
-    # 回填行 buy_date == 今天(窗内), 触发 catchup 建 backfill signal(exec_date=20260107)
-    steps = [{"date": "20260107", "etf_code": "510300", "etf_name": "ETF510300",
+    _insert_signal(a.db, "sigB", "20260106", "20260107", "510300")
+    _run_buy(a, "20260106")
+    _settle(a, "20260106")
+    _run_buy(a, "20260107")
+    _settle(a, "20260107")  # 累计 2 万 confirmed
+    # 回填行 buy_date == 今天(窗内), 触发 catchup 建 backfill signal(exec_date=20260108)
+    steps = [{"date": "20260108", "etf_code": "510300", "etf_name": "ETF510300",
               "amount": 10000, "shares_planned": 2500, "order_price": 4.0,
               "signal": "buy_aux", "track_score": 70.0, "seq": 1, "action": "buy",
               "backfilled": True, "status": "pending"}]
     (Path(a.data_dir) / "auto_trade_steps.json").write_text(
         json.dumps({"schema_version": "v1", "steps": steps}, ensure_ascii=False),
         encoding="utf-8")
-    r = _run_buy(a, "20260107")
+    r = _run_buy(a, "20260108")
     assert r["catchup_inserted"] == 1, r
     assert r["duplicate_skipped"] == 1, r
     # backfill signal 建立但未被买入
@@ -198,23 +258,25 @@ def test_catchup_backfill_signal_also_guarded(tmp_path):
 
 # --------------------------------------------------------------- ⑥ settle 1a 同守 + 终态
 def test_settle_backfill_guarded_and_terminal(tmp_path):
-    """⑥ settle 漏跑补写同守: 同 ETF 已有持仓 → 第二笔漏跑信号记 skip; 次日 settle 不再回头补写。"""
-    a = _make_env(tmp_path, date="20260107")
+    """⑥ settle 漏跑补写同守: 三笔同 ETF 全漏跑 → 补到累计 2 万为止,第三笔 skip; 再跑不回补。"""
+    a = _make_env(tmp_path, date="20260108")
     _insert_signal(a.db, "sigA", "20260105", "20260106", "510300")
     _insert_signal(a.db, "sigB", "20260106", "20260107", "510300")  # 同 ETF 漏跑, 无成交
-    _run_buy(a, "20260106")  # A 建仓(provisional)
-    # settle 20260107: A 的 provisional 复核 + 510300 有持仓 ⇒ B 记 duplicate skip
-    a.date = "20260107"
-    a.prices_json = None
+    _insert_signal(a.db, "sigC", "20260107", "20260108", "510300")  # 第三笔, 超 2 万
+    # settle 20260108: 1a 按 exec_date 先后补 A(1 万)、B(累计 2 万),C 超上限 ⇒ duplicate skip
     s = trig.run_settle(a)
-    assert s["duplicate_skipped"] == 1, s
-    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigB'") == []
-    # 再跑一次 settle:B 因已有 duplicate_position 跳过触发器被终态排除,不重复处理、不回补
+    assert s["buy_backfilled"] == 2 and s["duplicate_skipped"] == 1, s
+    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigC'") == []
+    assert _rows(a.db, "SELECT * FROM sim_trade_trigger WHERE signal_id='sigC'"
+                       " AND reason='duplicate_position'"), "缺 settle 侧 skip 触发器"
+    ev = _rows(a.db, "SELECT * FROM sim_trade_event"
+                     " WHERE event_type='buy_skipped_duplicate_position'")
+    payload = json.loads(ev[0]["payload"])
+    assert payload["held_amount"] == 20000.0 and payload["incoming"] == 10000.0, payload
+    # 再跑一次 settle:C 因已有 duplicate_position 跳过触发器被终态排除,不重复处理、不回补
     s2 = trig.run_settle(a)
     assert s2["duplicate_skipped"] == 0 and s2["buy_backfilled"] == 0, s2
-    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigB'") == []
-    assert _rows(a.db, "SELECT * FROM sim_trade_trigger WHERE signal_id='sigB'"
-                       " AND reason='duplicate_position'"), "缺 settle 侧 skip 触发器"
+    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigC'") == []
 
 
 # --------------------------------------------------------------- ⑦ D1-D3 硬机检
