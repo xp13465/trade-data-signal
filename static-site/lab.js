@@ -2452,12 +2452,13 @@ function _labWarningEssayHTML(status) {
 function _labTopDisclaimerHTML() {
   const _isMobile = window.matchMedia("(max-width:760px)").matches;
   const _openAttr = _isMobile ? "" : " open";
-  // HC22 P0-1/P0-2(仅移动端注入, 桌面 DOM 逐字不变): lab 页移动端隐藏全局 risk-banner 与 essay 重复免责段(见 lab.css),
+  // HC22 P0-1/P0-2: lab 页移动端隐藏全局 risk-banner 与 essay 重复免责段(见 lab.css),
   //   其独有子句并入本声明 body, 保证合规信息零丢失——
   //   banner 独有「不荐股 / 数据可能存在延迟」+ essay 独有「理想化模拟·滑点·流动性冲击·极端行情」。
-  const _mobileExtra = _isMobile
-    ? `另：<b>不荐股</b>；<b>数据可能存在延迟</b>。回测基于历史数据理想化模拟，未考虑实盘<b>滑点</b>、<b>流动性冲击</b>与<b>极端行情</b>。`
-    : "";
+  // HC22 B1(2026-12-27): 承接句改为「常驻 DOM + CSS 视口门控」——桌面 .lab-mobile-extra{display:none} 隐藏(不占布局/不进 innerText, 桌面零回归),
+  //   移动端(≤760)显示。根因: 原实现只在 render 时按 matchMedia 注入, 桌面渲染后窗口收窄到 ≤760(无重渲染)会丢承接句。
+  //   常驻 DOM 后任何视口状态(含跨断点 resize)都保留承接, 不依赖 matchMedia 重渲染。
+  const _mobileExtra = `<span class="lab-mobile-extra">另：<b>不荐股</b>；<b>数据可能存在延迟</b>。回测基于历史数据理想化模拟，未考虑实盘<b>滑点</b>、<b>流动性冲击</b>与<b>极端行情</b>。</span>`;
   return `<details class="lab-top-disclaimer"${_openAttr}>` +
     `<summary class="lab-top-title">📚 教育研究工具声明</summary>` +
     `<div class="lab-top-disclaimer-body">` +

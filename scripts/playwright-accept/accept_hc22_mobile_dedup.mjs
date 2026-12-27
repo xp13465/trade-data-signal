@@ -3,9 +3,11 @@
 //
 // 覆盖:
 //   手机端(390×844): #lab?sub=sigkelly 与 #lab 的
-//     ① 合规句清单全部可达(展开处可达也算) ② 说明条高度下降 ③ 操作计划/通知/紧凑控件保留仍在首屏 ④ 无横向溢出/无脚本错误
-//   桌面端(1280×900 与 761×900): 与「改前基线(HEAD 源码)」逐值 rect + outerHTML diff,必须零差异;
-//     1280 另对文档记录的改前基线(§5.4)逐值核对。
+//     ① 合规句清单全部可达(展开处可达也算) + 逐句完整串映射(S4) ② 说明条高度下降 ③ 操作计划/通知/紧凑控件保留仍在首屏 ④ 无横向溢出/无脚本错误
+//   桌面端(1280×900 与 761×900): 与「改前基线(HEAD 源码)」逐值 rect + lab 声明可见文本 diff,必须零差异;
+//     1280 另对文档记录的改前基线(§5.4)逐值核对(改前/改后两侧各自独立复核)。
+//   B1 跨断点 resize(不刷新): 1280→390 承接句不丢 + banner 隐藏; 390→1280 banner 恢复 + 隐藏承接句不占桌面布局。
+//   S1 手机端弹窗详情: 弹窗内 essay 免责段可见(隐藏规则 scope 到 #content)。
 //
 // 运行(本地源码树 + 真实导出数据,不是线上部署/真机验收):
 //   NODE_PATH=/path/to/scripts/playwright-accept/node_modules \
@@ -28,6 +30,21 @@ const results = []; let failures = 0;
 function rec(name, pass, detail) { results.push({ name, pass, detail }); if (!pass) failures++; }
 
 const COMPLIANCE = ['非持牌', '不荐股', '不构成任何投资建议', '不代表未来收益', '投资有风险', '幸存者偏差', '过拟合', '实盘收益', '低于回测', '滑点', '流动性冲击', '极端行情', '数据可能存在延迟'];
+
+// S4(2026-12-27): 关键词级 substring 可能「整句被改写/截断但关键词仍在」假绿, 升级为逐句映射断言——
+//   每条隐藏句的关键子句必须以「逐字完整串」出现在移动端可达文本里(基于审查报告 §1.2 逐句映射表)。
+const COMPLIANCE_EXACT = [
+  '非持牌证券投资咨询机构',
+  '所有策略与信号均为历史数据回测统计与技术分析参考',
+  '不构成任何投资建议或交易指令',
+  '所有收益/胜率/年化均为历史回测结果',
+  '不代表未来收益，非投资建议或收益承诺',
+  '投资有风险，决策需谨慎',
+  '以下为历史回测统计，含幸存者偏差与过拟合风险，实盘收益通常低于回测',
+  '不荐股',
+  '数据可能存在延迟',
+  '回测基于历史数据理想化模拟，未考虑实盘滑点、流动性冲击与极端行情',
+];
 
 // 文档 §5.4 记录的 1280×900 改前基线(选择器 -> [top, bottom, height])
 const DOC_BASELINE_1280 = {
@@ -88,6 +105,7 @@ async function measure(page, kind) {
       bannerVisible: vis('.risk-banner') ? vis('.risk-banner').visible : null,
       disclaimerOpen: (() => { const d = document.querySelector('.lab-top-disclaimer'); return d ? d.hasAttribute('open') : null; })(),
       disclaimerOuter: (() => { const e = document.querySelector('.lab-top-disclaimer'); return e ? e.outerHTML : null; })(),
+      disclaimerText: (() => { const e = document.querySelector('.lab-top-disclaimer-body'); return e ? e.innerText : null; })(),
       purposeTag: purposeEl ? purposeEl.tagName : null,
       purposeTopLevel: !!purposeEl,
       nestedPurposeCount: document.querySelectorAll('.lab-newbie-guide-body > .purpose-note').length,
@@ -129,7 +147,7 @@ async function run(kind, width, height, sourceRoot) {
 
 // 展开 lab 声明/嵌套 purpose 后读串, 用于「合规句可达」核验(仅把真实可见或可展开处计入)
 async function complianceReachable(page) {
-  return await page.evaluate((COMPLIANCE) => {
+  return await page.evaluate(([COMPLIANCE, COMPLIANCE_EXACT]) => {
     const d = document.querySelector('.lab-top-disclaimer');
     if (d) d.open = true;
     const bodies = [...document.querySelectorAll('.lab-top-disclaimer-body')].map((e) => e.innerText);
@@ -137,8 +155,9 @@ async function complianceReachable(page) {
     const bannerText = (banner && getComputedStyle(banner).display !== 'none') ? banner.innerText : '';
     const all = bodies.join('\n') + '\n' + bannerText;
     const missing = COMPLIANCE.filter((k) => all.indexOf(k) < 0);
-    return { missing, sample: all.slice(0, 240) };
-  }, COMPLIANCE);
+    const missingExact = COMPLIANCE_EXACT.filter((k) => all.indexOf(k) < 0);
+    return { missing, missingExact, sample: all.slice(0, 240) };
+  }, [COMPLIANCE, COMPLIANCE_EXACT]);
 }
 
 async function purposeBodyText(page) {
@@ -188,6 +207,7 @@ try {
       await pg.locator('.lab-sigkelly-grid').first().waitFor({ state: 'visible', timeout: 60000 });
       const cr = await complianceReachable(pg);
       rec('M2 sigkelly: 合规句清单全部可达', cr.missing.length === 0, cr.missing);
+      rec('M2 sigkelly: 合规逐句完整串存在(S4 逐句映射)', cr.missingExact.length === 0, cr.missingExact);
       const pb = await purposeBodyText(pg);
       rec('M3 sigkelly: 嵌套 purpose 全文可展开(长度>1000)', pb.len > 1000, pb.len);
     } finally { await ctx.close(); }
@@ -203,7 +223,9 @@ try {
     rec('M5 list: purpose 折叠为 details 一行(≤62px)', i.purposeTag === 'DETAILS' && i.rects['.purpose-note'] && i.rects['.purpose-note'].height <= 62, { tag: i.purposeTag, h: i.rects['.purpose-note'] && i.rects['.purpose-note'].height });
     rec('M5 list: essay 重复免责段隐藏', i.essayDisclaimerVisible === false, i.essayDisclaimerVisible);
     rec('M5 list: essay 头部/介绍/联系方式保留', i.essayText.indexOf('候选/实验中策略非生产信号') >= 0 && i.essayText.indexOf('抖音号') >= 0, { head: i.essayText.indexOf('候选/实验中策略非生产信号') >= 0, contact: i.essayText.indexOf('抖音号') >= 0 });
-    rec('M5 list: 分区 tab 进入首屏(top<844)', i.rects['.lab-zone-tabs'] && i.rects['.lab-zone-tabs'].top < 844, i.rects['.lab-zone-tabs'] && i.rects['.lab-zone-tabs'].top);
+    // S3(2026-12-27): 「进首屏」按可用高度判——可用高度 = 844 - 底部固定栏 61px = 783(见清点文档 §5.2)。
+    //   原阈值 <844 对本次收益无判别力(改前实测 top=828 也已满足 <844, 但 783~844 被底栏遮挡不属可见首屏)。
+    rec('M5 list: 分区 tab 进入可见首屏(top<可用高度783)', i.rects['.lab-zone-tabs'] && i.rects['.lab-zone-tabs'].top < 783, i.rects['.lab-zone-tabs'] && i.rects['.lab-zone-tabs'].top);
     rec('M5 list: 说明条高度 ≤360px(期待约311)', i.explanationHeight <= 360 && i.explanationHeight >= 250, i.explanationHeight);
     rec('M5 list: 通知入口可见', i.notifyVisible === true, i.notifyVisible);
     rec('M12 list: 无横向溢出', i.overflow <= 1, i.overflow);
@@ -220,6 +242,7 @@ try {
       await pg.locator('.lab-zone-tabs').first().waitFor({ state: 'visible', timeout: 60000 });
       const cr = await complianceReachable(pg);
       rec('M2 list: 合规句清单全部可达', cr.missing.length === 0, cr.missing);
+      rec('M2 list: 合规逐句完整串存在(S4 逐句映射)', cr.missingExact.length === 0, cr.missingExact);
       const pb = await purposeBodyText(pg);
       rec('M5 list: purpose 全文可展开且含关键内容', pb.len > 50 && pb.text.indexOf('怎么解读') >= 0, { len: pb.len });
     } finally { await ctx.close(); }
@@ -311,8 +334,9 @@ try {
         }
       }
       rec(prefix + 'rect 逐值等于 HEAD 基线(容差0.5px)', diffs.length === 0 && maxDiff <= 0.5, { maxDiff, diffs: diffs.slice(0, 6) });
-      // outerHTML 逐字 diff
-      rec(prefix + 'lab 声明 outerHTML 与基线逐字一致', a.info.disclaimerOuter === b.info.disclaimerOuter, a.info.disclaimerOuter === b.info.disclaimerOuter ? 'equal' : 'diff');
+      // lab 声明「可见文本」与基线逐字一致(B1 修法: 承接句改常驻 DOM + 桌面 display:none 隐藏, 故桌面 outerHTML 会多一个隐藏 span,
+      //   改为比 innerText —— 隐藏文本不进 innerText, 这才是「桌面用户可见内容零变化」的真断言; 见审查报告 B1 建议)。
+      rec(prefix + 'lab 声明可见文本与基线逐字一致(隐藏承接句不计)', a.info.disclaimerText === b.info.disclaimerText, a.info.disclaimerText === b.info.disclaimerText ? 'equal' : { after: a.info.disclaimerText, base: b.info.disclaimerText });
       rec(prefix + 'purpose outerHTML 与基线逐字一致', a.info.purposeOuter === b.info.purposeOuter, a.info.purposeOuter === b.info.purposeOuter ? 'equal' : 'diff');
       if (a.kind === 'list') rec(prefix + 'essay 免责段 outerHTML 与基线逐字一致', a.info.essayNoteOuter === b.info.essayNoteOuter, a.info.essayNoteOuter === b.info.essayNoteOuter ? 'equal' : 'diff');
     }
@@ -320,17 +344,143 @@ try {
 
   // 1280 sigkelly 对文档记录基线逐值核对(改前基线本身也核一次,证明测量方法对齐文档)
   {
-    const tgt = afters['sigkelly@1280'];
-    const src = (baselineRoot && desk['sigkelly@1280']) || tgt;
-    let ok = true; const bad = [];
-    for (const [s, [t, bot, h]] of Object.entries(DOC_BASELINE_1280)) {
-      const r = src.info.rects[s];
-      if (!r) { ok = false; bad.push({ s, got: null }); continue; }
-      if (Math.abs(r.top - t) > 4 || Math.abs(r.bottom - bot) > 4 || Math.abs(r.height - h) > 4) { ok = false; bad.push({ s, got: [r.top, r.bottom, r.height], want: [t, bot, h] }); }
+    // S2(2026-12-27): 原第 2 条断言直接复用第 1 条的 ok(空转, 声称「双证」实为同一结果)。
+    //   改为 checkDoc 分别对「改前基线 rects」与「改后 rects」两侧独立复算 —— 改后侧是真正独立的断言。
+    const checkDoc = (rects) => {
+      let ok = true; const bad = [];
+      for (const [s, [t, bot, h]] of Object.entries(DOC_BASELINE_1280)) {
+        const r = rects[s];
+        if (!r) { ok = false; bad.push({ s, got: null }); continue; }
+        if (Math.abs(r.top - t) > 4 || Math.abs(r.bottom - bot) > 4 || Math.abs(r.height - h) > 4) { ok = false; bad.push({ s, got: [r.top, r.bottom, r.height], want: [t, bot, h] }); }
+      }
+      return { ok, bad: bad.slice(0, 6) };
+    };
+    if (baselineRoot && desk['sigkelly@1280']) {
+      const b = checkDoc(desk['sigkelly@1280'].info.rects);
+      rec('D 1280 sigkelly: 改前基线复现文档 §5.4(容差4px)', b.ok, b.bad);
+    } else {
+      rec('D 1280 sigkelly: 改前基线复现文档 §5.4(容差4px)', true, 'skip: 未提供 BASELINE_SOURCE_ROOT');
     }
-    rec('D 1280 sigkelly: 改前基线复现文档 §5.4(容差4px)', ok, bad.slice(0, 6));
-    rec('D 1280 sigkelly: 改后与改前基线一致(已由上 rect diff 覆盖,双证)', ok, 'see rect diff');
+    const a2 = checkDoc(afters['sigkelly@1280'].info.rects);
+    rec('D 1280 sigkelly: 改后 rect 复现文档 §5.4(容差4px)', a2.ok, a2.bad);
   }
+
+  // ---------- B1(2026-12-27): 跨断点 resize(不刷新) —— 承接句不丢 + 桌面布局不受隐藏文本影响 ----------
+  // 根因: 原实现只在 render 时按 matchMedia 注入承接句, 桌面渲染后收窄到 ≤760(无重渲染)会丢承接; 修法=承接句常驻 DOM + CSS 门控。
+  async function runResize(kind, fromW, fromH, toW, toH, sourceRoot) {
+    process.env.SOURCE_ROOT = sourceRoot;
+    const ctx = await browser.newContext({ viewport: { width: fromW, height: fromH }, isMobile: fromW <= 760, hasTouch: fromW <= 760, serviceWorkers: 'block' });
+    const pg = await ctx.newPage();
+    const errors = []; pg.on('pageerror', (e) => errors.push(String(e)));
+    try {
+      await installSources(pg);
+      await pg.goto(base + (kind === 'sigkelly' ? '/#lab?sub=sigkelly' : '/#lab'), { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await dismissIntro(pg);
+      if (kind === 'sigkelly') await pg.locator('.lab-sigkelly-grid').first().waitFor({ state: 'visible', timeout: 60000 });
+      else await pg.locator('.lab-zone-tabs').first().waitFor({ state: 'visible', timeout: 60000 });
+      await pg.setViewportSize({ width: toW, height: toH });
+      // 等媒体查询随新视口生效(≤760 时承接句应显示, >760 时应隐藏)
+      await pg.waitForFunction((narrow) => {
+        const ex = document.querySelector('.lab-mobile-extra');
+        if (!ex) return true;
+        const disp = getComputedStyle(ex).display;
+        return narrow ? disp !== 'none' : disp === 'none';
+      }, toW <= 760, { timeout: 8000 }).catch(() => {});
+      const probe = await pg.evaluate(([COMP, EX]) => {
+        const d = document.querySelector('.lab-top-disclaimer');
+        if (d) d.open = true; // 展开声明 body, 承接文案才计入 innerText
+        const banner = document.querySelector('.risk-banner');
+        const bannerVis = banner ? (getComputedStyle(banner).display !== 'none' && banner.getBoundingClientRect().height > 0) : null;
+        const bannerText = (banner && getComputedStyle(banner).display !== 'none') ? banner.innerText : '';
+        const extra = document.querySelector('.lab-mobile-extra');
+        const extraDisp = extra ? getComputedStyle(extra).display : null;
+        const bodyText = d ? d.innerText : '';
+        const all = bodyText + '\n' + bannerText;
+        const missing = COMP.filter((k) => all.indexOf(k) < 0);
+        const missingExact = EX.filter((k) => all.indexOf(k) < 0);
+        const hasDelay = bodyText.indexOf('数据可能存在延迟') >= 0;
+        const hasLiq = bodyText.indexOf('回测基于历史数据理想化模拟，未考虑实盘滑点、流动性冲击与极端行情') >= 0;
+        const essay = document.querySelector('#content .lab-warning-essay .lab-backtest-disclaimer');
+        const essayDisp = essay ? getComputedStyle(essay).display : null;
+        // 桌面态: 移除隐藏承接句节点, 关键块 rect 应完全不变(证明隐藏文本不贡献布局)
+        const rectOf = (sel) => { const e = document.querySelector(sel); if (!e) return null; const r = e.getBoundingClientRect(); return { top: +r.top.toFixed(1), bottom: +r.bottom.toFixed(1), height: +r.height.toFixed(1) }; };
+        const keys = ['.lab-top-disclaimer', '.lab-top-disclaimer-body', '.lab-newbie-guide', '.purpose-note', '.lab-sigkelly-grid', '.lab-zone-tabs', '.lab-warning-essay'];
+        const before = {}; keys.forEach((s) => { before[s] = rectOf(s); });
+        const ex = document.querySelector('.lab-mobile-extra');
+        if (ex && ex.parentNode) ex.parentNode.removeChild(ex);
+        const after = {}; keys.forEach((s) => { after[s] = rectOf(s); });
+        let removalMaxDiff = 0; const rdiffs = [];
+        for (const s of keys) {
+          const a = before[s], b = after[s];
+          if (!a || !b) { if (!!a !== !!b) { rdiffs.push({ s, before: a, after: b }); removalMaxDiff = 999; } continue; }
+          for (const k of ['top', 'bottom', 'height']) { const dd = Math.abs(a[k] - b[k]); if (dd > removalMaxDiff) removalMaxDiff = dd; if (dd > 0.5) rdiffs.push({ s, k, before: a[k], after: b[k] }); }
+        }
+        return { bannerVis, extraDisp, hasDelay, hasLiq, missing, missingExact, essayDisp, removalMaxDiff, rdiffs: rdiffs.slice(0, 6), width: window.innerWidth, bodySample: bodyText.slice(0, 160) };
+      }, [COMPLIANCE, COMPLIANCE_EXACT]);
+      probe.errors = errors;
+      return probe;
+    } finally { await ctx.close(); }
+  }
+  try {
+    const f = await runResize('sigkelly', 1280, 900, 390, 844, afterRoot);
+    rec('B1 resize sigkelly 1280→390: banner 隐藏', f.bannerVis === false, f.bannerVis);
+    rec('B1 resize sigkelly 1280→390: 承接句「数据可能存在延迟」可达', f.hasDelay, f.bodySample);
+    rec('B1 resize sigkelly 1280→390: 承接句「理想化模拟·滑点·流动性冲击·极端行情」可达', f.hasLiq, f.bodySample);
+    rec('B1 resize sigkelly 1280→390: .lab-mobile-extra 窄窗可见(display≠none)', f.extraDisp !== 'none' && f.extraDisp !== null, f.extraDisp);
+    rec('B1 resize sigkelly 1280→390: 合规 13 关键词+逐句全部可达', f.missing.length === 0 && f.missingExact.length === 0, { kw: f.missing, exact: f.missingExact });
+    rec('B1 resize sigkelly 1280→390: 无脚本错误', f.errors.length === 0, f.errors);
+  } catch (e) { rec('B1 resize sigkelly 1280→390', false, String(e)); }
+  try {
+    const f = await runResize('list', 1280, 900, 390, 844, afterRoot);
+    rec('B1 resize list 1280→390: banner 隐藏', f.bannerVis === false, f.bannerVis);
+    rec('B1 resize list 1280→390: 承接句「数据可能存在延迟」可达', f.hasDelay, f.bodySample);
+    rec('B1 resize list 1280→390: 承接句「理想化模拟·滑点·流动性冲击·极端行情」可达', f.hasLiq, f.bodySample);
+    rec('B1 resize list 1280→390: .lab-mobile-extra 窄窗可见(display≠none)', f.extraDisp !== 'none' && f.extraDisp !== null, f.extraDisp);
+    rec('B1 resize list 1280→390: 合规 13 关键词+逐句全部可达', f.missing.length === 0 && f.missingExact.length === 0, { kw: f.missing, exact: f.missingExact });
+    rec('B1 resize list 1280→390: 无脚本错误', f.errors.length === 0, f.errors);
+  } catch (e) { rec('B1 resize list 1280→390', false, String(e)); }
+  for (const kind of ['sigkelly', 'list']) {
+    try {
+      const r = await runResize(kind, 390, 844, 1280, 900, afterRoot);
+      rec(`B1 resize ${kind} 390→1280: banner 恢复可见`, r.bannerVis === true, r.bannerVis);
+      rec(`B1 resize ${kind} 390→1280: .lab-mobile-extra 桌面隐藏(display:none)`, r.extraDisp === 'none', r.extraDisp);
+      rec(`B1 resize ${kind} 390→1280: 移除隐藏承接句后桌面关键块 rect 不变(隐藏文本不占布局)`, r.removalMaxDiff <= 0.5, { maxDiff: r.removalMaxDiff, diffs: r.rdiffs });
+    } catch (e) { rec(`B1 resize ${kind} 390→1280`, false, String(e)); }
+  }
+
+  // ---------- S1(2026-12-27): 手机端弹窗详情 essay 免责段可见(隐藏规则已 scope 到 #content, 弹窗在 #content 外) ----------
+  async function modalDisclaimerProbe(sourceRoot) {
+    process.env.SOURCE_ROOT = sourceRoot;
+    const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block' });
+    const pg = await ctx.newPage();
+    const errors = []; pg.on('pageerror', (e) => errors.push(String(e)));
+    try {
+      await installSources(pg);
+      await pg.goto(base + '/#lab', { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await dismissIntro(pg);
+      await pg.locator('.lab-zone-tabs').first().waitFor({ state: 'visible', timeout: 60000 });
+      await pg.locator('.lab-strategy-card').first().click();
+      await pg.locator('#labSignalDetailOverlay .lab-warning-essay .lab-backtest-disclaimer').first().waitFor({ state: 'attached', timeout: 60000 });
+      return await pg.evaluate(() => {
+        const vis = (e) => { if (!e) return null; const cs = getComputedStyle(e); const r = e.getBoundingClientRect(); return { display: cs.display, height: +r.height.toFixed(1), visible: cs.display !== 'none' && cs.visibility !== 'hidden' && r.height > 0 }; };
+        const modal = document.querySelector('#labSignalDetailOverlay');
+        const modalDisc = modal && modal.querySelector('.lab-warning-essay .lab-backtest-disclaimer');
+        const pageDisc = document.querySelector('#content .lab-warning-essay .lab-backtest-disclaimer');
+        return {
+          modalDisc: vis(modalDisc),
+          modalDiscText: modalDisc ? modalDisc.innerText.slice(0, 60) : null,
+          pageDiscDisplay: pageDisc ? getComputedStyle(pageDisc).display : 'absent',
+          errors: [],
+        };
+      });
+    } finally { await ctx.close(); }
+  }
+  try {
+    const md = await modalDisclaimerProbe(afterRoot);
+    rec('S1 弹窗 390: 弹窗内 essay 免责段可见', md.modalDisc && md.modalDisc.visible === true, md.modalDisc);
+    rec('S1 弹窗 390: 弹窗内免责段含回测口径正文', md.modalDiscText && md.modalDiscText.indexOf('回测') >= 0, md.modalDiscText);
+    rec('S1 弹窗 390: 页面级 essay 免责段仍隐藏(#content scope 生效)', md.pageDiscDisplay === 'none', md.pageDiscDisplay);
+  } catch (e) { rec('S1 弹窗 390', false, String(e)); }
 } finally {
   await browser.close();
   const passed = results.filter((r) => r.pass).length;

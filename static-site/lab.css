@@ -2782,6 +2782,10 @@ td.lab-sigkelly-elim-reason { text-decoration: none; color: var(--text-2); font-
 [data-theme="redgold"] .auto-trade-steps-d10-pop-days { color: var(--text-4); }
 @media (max-width: 760px) { .auto-trade-steps-d10-pop { width: min(250px, calc(100vw - 16px)); font-size: 11px; padding: 7px 9px; } }
 
+/* HC22 B1(2026-12-27): 合规承接句常驻 DOM —— 桌面隐藏(display:none, 不占布局/不进 innerText), 移动端(≤760)由下方媒体查询显式显示。
+   从此承接句不依赖 render 时 matchMedia 注入, 桌面渲染后窗口收窄到 ≤760(无重渲染)也不会丢「数据可能存在延迟 / 理想化模拟·滑点·流动性冲击·极端行情」。 */
+.lab-mobile-extra { display: none; }
+
 /* === 移动端「数据优先 + 说明折叠」sigkelly 段(2026-09-19, §1-§4) ===
    作用域红线: 全部只写在 @media(max-width:760px) 内, 桌面端(>760px)零回归。
    对应评测: docs/codex-reviews/site-review-sigkelly-mobile-ux-impl-20260918.md */
@@ -2800,12 +2804,17 @@ td.lab-sigkelly-elim-reason { text-decoration: none; color: var(--text-2); font-
   .lab-top-disclaimer .lab-top-title { font-size: 12px; margin-bottom: 0; }
   .lab-top-disclaimer-body { font-size: 12px; line-height: 1.6; }
 
+  /* HC22 B1: 合规承接句常驻 DOM(.lab-mobile-extra), 桌面 display:none、移动端(≤760)显示。
+     详见 lab.js _labTopDisclaimerHTML。桌面隐藏文本不占布局, 跨断点 resize(桌面→窄窗)也保留承接。 */
+  .lab-mobile-extra { display: inline; }
+
   /* HC22 P0-1/P0-2(仅移动端, 仅 lab 页): 全局风险横幅与 lab 声明同讲一套合规信息, lab 页内二合一避免首屏重复。
      :has 门控「仅当页面存在 lab-top-disclaimer 时」隐藏——其他 tab / 策略详情页(无 lab 声明)横幅保持原样;
      :has 不支持的旧浏览器选择器不匹配 ⇒ 自动回退为「横幅仍显示」, 不破版。
-     essay 内与 lab 声明重复的回测免责段同规隐藏(仅 lab 页); 其独有句(不荐股/数据延迟/理想化模拟·滑点·流动性冲击·极端行情)已并入 lab 声明 body(lab.js _labTopDisclaimerHTML 移动端注入), 合规信息零丢失。 */
+     essay 内与 lab 声明重复的回测免责段同规隐藏(仅 lab 页); 其独有句(不荐股/数据延迟/理想化模拟·滑点·流动性冲击·极端行情)已并入 lab 声明 body(lab.js _labTopDisclaimerHTML), 合规信息零丢失。
+     S1(2026-12-27): essay 隐藏规则 scope 到页面级 #content——弹窗详情(挂 document.body, 在 #content 之外)保留自己的免责段, 避免承接文案被困在弹窗背后不可见。 */
   body:has(.lab-top-disclaimer) .risk-banner { display: none; }
-  body:has(.lab-top-disclaimer) .lab-warning-essay .lab-backtest-disclaimer { display: none; }
+  body:has(.lab-top-disclaimer) #content .lab-warning-essay .lab-backtest-disclaimer { display: none; }
 
   /* HC22 P1-2: sigkelly 移动端把 purpose 说明嵌套进「新手引导」展开体内, 顶级只留一个「怎么用」入口 */
   .lab-newbie-guide-body > .purpose-note { margin-top: 8px; margin-bottom: 4px; }
