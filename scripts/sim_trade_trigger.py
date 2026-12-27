@@ -294,6 +294,48 @@ def _position_snapshot(con: sqlite3.Connection) -> dict:
             "as_of": db.now_iso()}
 
 
+def _duplicate_buy_blocker(con: sqlite3.Connection, etf_code: str, signal_id: str, date: str):
+    """同 ETF 重复建仓守卫(2026-12-27 用户拍板「仿真账本与实盘执行链同口径」,任务 #451)。
+
+    实盘 nextday_exec 用 ``exec_risk.check_no_open_position`` 拒「该 etf 已有未平仓持仓 /
+    当日已买」(docs/auto-trade/next-day-buy-prd-20260910.md:223;exec_risk.py:97-101)。
+    仿真账本此前只按信号逐笔建仓(与 A 模式回测同构),自本批起同守这条:同一 ETF 已有
+    未平仓持仓,或执行日 ``date`` 已买入,新信号不再买入,记 skipped / ``duplicate_position``。
+    历史已成交的两笔(159059 12-23 / 12-25)按事实保留不追改。
+
+    **调用约束(必须遵守,否则会误伤同信号重跑)**:
+      · 只在 ``run_buy_fill`` 的 confirmed 幂等检查**之后**、``run_settle`` 漏跑补写**之前**调用;
+      · 必须排除 ``signal_id`` 本信号自己的 provisional 持仓 —— 同信号重跑仍走幂等/异价
+        supersede,不被误判成重复建仓;
+      · 不同 ETF 各自独立,互不影响;#411 回填追补建出的 backfill signal 会在 buy_fill 循环里
+        走同一守卫(自动同守)。
+
+    返回 ``(blocking_signal_id, 说明文字)``;无可挡持仓返回 ``None``。
+    """
+    # ① 同 ETF 仍有未平仓持仓(排除本 signal 自己的 provisional/confirmed 持仓)。
+    # 必须带 buy_fill_id IS NOT NULL:视图里每个 signal 都有一行,未买入的空 signal 行
+    # (os.fill_id 为空 ⇒ closed=0)不是持仓,不能当遮挡(否则同日多信号互相误判)。
+    row = con.execute(
+        "SELECT signal_id, signal_date, buy_fill_date FROM v_sim_trade_position"
+        " WHERE etf_code=? AND closed=0 AND buy_fill_id IS NOT NULL AND signal_id<>?"
+        " ORDER BY buy_fill_date, signal_date LIMIT 1", (etf_code, signal_id)).fetchone()
+    if row:
+        return (row["signal_id"],
+                f"{etf_code} 已有未平仓持仓(信号日 {row['signal_date']} / 买入日 "
+                f"{row['buy_fill_date']}), 不重复建仓")
+    # ② 当日已买(不同 signal;覆盖「当日买过但已平/仅剩估值标记」等①漏网的极端情况)
+    row = con.execute(
+        "SELECT s.signal_id, s.signal_date FROM v_sim_fill_effective f"
+        " JOIN sim_trade_order o ON o.order_id=f.order_id"
+        " JOIN v_sim_signal_effective s ON s.signal_id=o.signal_id"
+        " WHERE f.side='buy' AND f.fill_date=? AND s.etf_code=? AND s.signal_id<>?"
+        " ORDER BY s.signal_date LIMIT 1", (date, etf_code, signal_id)).fetchone()
+    if row:
+        return (row["signal_id"],
+                f"{etf_code} 当日({date})已买入(信号日 {row['signal_date']}), 不重买")
+    return None
+
+
 def make_trigger_emitter(con: sqlite3.Connection, stage: str, business_date: str, buffer: list,
                          executor: str = db.EXECUTOR_SIM):
     """返回 emit(triggered_at, **fields): 写一条触发器行; 新插入的行进 buffer 供 JSONL 镜像。
@@ -1024,6 +1066,15 @@ def _catchup_backfilled_buys(con: sqlite3.Connection, args, date: str,
                     "AND source='backfill' LIMIT 1", (code, b)).fetchone():
                 stats["catchup_already"] += 1
                 continue
+            # 幂等 4(#451, 2026-12-27): 同 exec_date(=date) 同 code 已有任何 source 的 signal
+            # (含本次循环早先为同标的另一回填日 B 建的 backfill signal)⇒ 不再插入。根治点:
+            # 若步骤文件同标的在 {today, 前一交易日} 各有一回填行,两条会算出同一 exec_date=date,
+            # 造成 D2(同 exec_date 同 ETF 多条有效 signal)违反 → 发布闸门 FAIL。此处单点挡掉。
+            if con.execute(
+                    "SELECT 1 FROM sim_trade_signal WHERE etf_code=? AND exec_date=? LIMIT 1",
+                    (code, date)).fetchone():
+                stats["catchup_already"] += 1
+                continue
             # 窗口判定: B==今天 或 B==前一交易日 才补, 否则超窗不补(记一次事件)
             if b != date and b != in_window_day:
                 note = f"backfill_catchup_skipped:{b}:{code}"
@@ -1096,7 +1147,7 @@ def run_buy_fill(args) -> dict:
     con = _open_db(args)
     stats = {"stage": "buy_fill", "date": date, "signals": 0, "orders": 0,
              "fills": 0, "fill_failed": 0, "confirmed_existing": 0, "skipped": 0,
-             "superseded": 0, "triggers": 0, "alerts": [],
+             "superseded": 0, "triggers": 0, "alerts": [], "duplicate_skipped": 0,
              "catchup_inserted": 0, "catchup_skipped_window": 0, "catchup_already": 0}
     trigger_buffer: list = []
     emit = make_trigger_emitter(con, "buy_fill", date, trigger_buffer,
@@ -1170,6 +1221,36 @@ def run_buy_fill(args) -> dict:
                               decision=_decision_snapshot(s), snapshot=_position_snapshot(con),
                               note=f"已有 confirmed 买入成交({confirmed[0]}) , 重跑跳过")
                 stats["triggers"] += int(ins)
+                continue
+            # 2026-12-27 用户拍板(#451):仿真账本与实盘执行链同口径——同一 ETF 已有未平仓
+            # 持仓或当日已买时,新信号不再买入,记 skipped/duplicate_position。必须排在上面
+            # confirmed 幂等检查之后,且排除本 signal 自己的 provisional 持仓(同信号重跑仍走
+            # 上方幂等或下方异价 supersede,不被误判成重复建仓)。#411 回填追补建的 backfill
+            # signal 也进本循环,自动同守。历史已成交的两笔按事实保留,不追改。
+            blocker = _duplicate_buy_blocker(con, code, s["signal_id"], date)
+            if blocker:
+                stats["duplicate_skipped"] += 1
+                if not args.dry_run:
+                    db.record_event(
+                        con, "buy_skipped_duplicate_position", signal_id=s["signal_id"],
+                        payload={"stage": "buy_fill", "date": date, "etf_code": code,
+                                 "blocked_by_signal_id": blocker[0],
+                                 "reason": "duplicate_position", "detail": blocker[1]},
+                        source="sim_trade_trigger")
+                    # 不建 order、不带 order_id:本信号从未下单,触发器引用完整性只允许能解析的
+                    # order_id(空 = 允许);attempt_key 用 signal_id 确定性派生,重跑幂等。
+                    _, ins = emit(t0, action="buy", status="skipped", reason="duplicate_position",
+                                  attempt_key=f"duplicate_position:{date}:{code}:{s['signal_id']}",
+                                  signal_id=s["signal_id"], etf_code=code, etf_name=s["etf_name"],
+                                  side="buy",
+                                  action_time=iso_at(date, STAGE_ACTION_TIME["buy_fill"]),
+                                  qty=float(int((s["amount"] or 10000)
+                                                / (s["plan_prev_close"] or 1) / 100) * 100),
+                                  amount=s["amount"], signal_source=s["trigger_source"],
+                                  signal_type=s["signal"], track_score=s["track_score"],
+                                  decision=_decision_snapshot(s), snapshot=_position_snapshot(con),
+                                  note=blocker[1])
+                    stats["triggers"] += int(ins)
                 continue
             if args.dry_run:
                 stats["orders"] += 1
@@ -1822,7 +1903,8 @@ def run_settle(args) -> dict:
     mode = resolve_mode(args)
     stats = {"stage": "settle", "date": date, "buy_confirmed": 0, "buy_backfilled": 0,
              "buy_backfill_failed": 0, "buy_infeasible": 0, "sell_settled": 0,
-             "no_bar": 0, "skipped": 0, "triggers": 0, "exec_mode": mode}
+             "no_bar": 0, "skipped": 0, "triggers": 0, "exec_mode": mode,
+             "duplicate_skipped": 0}
     trigger_buffer: list = []
     emit = make_trigger_emitter(con, "settle", date, trigger_buffer,
                                 executor=ledger_executor(args))
@@ -1843,12 +1925,44 @@ def run_settle(args) -> dict:
             "  SELECT 1 FROM sim_trade_order o JOIN v_sim_fill_effective f"
             "  ON f.order_id=o.order_id AND f.side='buy'"
             "  WHERE o.signal_id=s.signal_id AND o.side='buy') "
+            # #451:已判定 duplicate_position 跳过的信号不再由 settle 漏跑补写回头买入
+            # (跳过决定是终态;否则当日 09:50 正确跳过的信号会在 22:50 被补一笔,守卫失效)。
+            "AND NOT EXISTS (SELECT 1 FROM sim_trade_trigger t"
+            "  WHERE t.signal_id=s.signal_id AND t.status='skipped'"
+            "  AND t.reason='duplicate_position') "
             "ORDER BY s.exec_date, s.signal_id", (date,)).fetchall()
         for s in missing:
             t0 = db.now_iso()
             exec_date = s["exec_date"]
             order_id = order_id_for(ledger_executor(args), s["signal_id"], "buy", "0930",
                                     s["amount"], "market", s["plan_prev_close"])
+            # #451 同口径守卫:settle 漏跑补写也不能绕开「同 ETF 已有未平仓/当日已买不重买」。
+            # 多个漏跑信号同标的时按 exec_date 先后处理:最早一笔补上后,后面同标的持仓未平
+            # ⇒ 记 skipped/duplicate_position,后续 settle 因上面的 NOT EXISTS 不再重算(终态)。
+            blocker = _duplicate_buy_blocker(con, s["etf_code"], s["signal_id"], exec_date)
+            if blocker:
+                stats["duplicate_skipped"] += 1
+                if not args.dry_run:
+                    db.record_event(
+                        con, "buy_skipped_duplicate_position", signal_id=s["signal_id"],
+                        payload={"stage": "settle_backfill", "date": exec_date,
+                                 "etf_code": s["etf_code"],
+                                 "blocked_by_signal_id": blocker[0],
+                                 "reason": "duplicate_position", "detail": blocker[1]},
+                        source="sim_trade_trigger")
+                    _, ins = emit(t0, action="buy_backfill", status="skipped",
+                                  reason="duplicate_position", trace_date=exec_date,
+                                  attempt_key=(f"duplicate_position:{exec_date}:"
+                                               f"{s['etf_code']}:{s['signal_id']}"),
+                                  signal_id=s["signal_id"], etf_code=s["etf_code"],
+                                  etf_name=s["etf_name"], side="buy",
+                                  action_time=iso_at(exec_date, STAGE_ACTION_TIME["buy_fill"]),
+                                  amount=s["amount"], signal_source=s["trigger_source"],
+                                  signal_type=s["signal"], track_score=s["track_score"],
+                                  decision=_decision_snapshot(s), snapshot=_position_snapshot(con),
+                                  note=blocker[1])
+                    stats["triggers"] += int(ins)
+                continue
             bar = etf_bar(etf, s["etf_code"], exec_date)
             day_open = float(bar["open"]) if (bar and bar.get("open")) else None
             # quote/limit 模式: 按当前生效模式 bar 重放(独立于 buy_fill 当时是否跑了)

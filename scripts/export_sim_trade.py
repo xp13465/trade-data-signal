@@ -149,6 +149,17 @@ def export_positions(con, etf_con=None) -> list[dict]:
             _buy_select += ", execution_mode"
         else:
             _buy_select += ", NULL AS execution_mode"
+        # 2026-12-27(#451): 顺带回查 fill_rule / feasibility_status, 供持仓表标注
+        # 「开盘价兜底(09:50 无 bar)」角标(quote_at_action 下 settle 用 etf_daily 开盘价兜底
+        # 的成交 fill_rule=backfill_etf_open、feasibility=unverified_no_bar;旧库无列 → NULL)。
+        if _has_column(con, "sim_trade_fill", "fill_rule"):
+            _buy_select += ", fill_rule"
+        else:
+            _buy_select += ", NULL AS fill_rule"
+        if _has_column(con, "sim_trade_fill", "feasibility_status"):
+            _buy_select += ", feasibility_status"
+        else:
+            _buy_select += ", NULL AS feasibility_status"
         buy_fee_row = con.execute(
             "SELECT " + _buy_select + " FROM sim_trade_fill WHERE fill_id=?",
             (r["buy_fill_id"],)).fetchone()
@@ -174,6 +185,10 @@ def export_positions(con, etf_con=None) -> list[dict]:
             # 买入成交口径(2026-12-11): legacy 行(open/execution_mode NULL)=开盘价旧口径, UI 标注
             "buy_price_kind": (buy_fee_row["price_kind"] if buy_fee_row else None),
             "buy_execution_mode": (buy_fee_row["execution_mode"] if buy_fee_row else None),
+            # 2026-12-27(#451): fill_rule=backfill_etf_open + feasibility=unverified_no_bar
+            # ⇒ quote_at_action 下 settle 用开盘价兜底(09:50 无 bar), UI 挂角标说明
+            "buy_fill_rule": (buy_fee_row["fill_rule"] if buy_fee_row else None),
+            "buy_feasibility_status": (buy_fee_row["feasibility_status"] if buy_fee_row else None),
             "shares": shares or None, "buy_cost": r["buy_cost"],
             "latest_price": price, "latest_date": latest["date"] if latest else None,
             "market_value": market_value, "profit": profit, "profit_pct": profit_pct,

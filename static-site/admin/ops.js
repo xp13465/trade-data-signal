@@ -829,6 +829,11 @@
   const LEGACY_FILL_NOTE = '旧口径：当时按开盘价记账，与那一刻实际能成交的价格有偏差（已核实 5 笔合计偏乐观约 714 元，另 1 笔未核；依据 2026-12-11 审计），仅作历史参考，保留不重算。';
   const LEGACY_COST_NOTE = '旧口径：该笔买入按开盘价记成本，与当时实际可成交的价格有偏差（整体偏乐观），仅作历史参考。';
   const legacyBadge = note => { const b = badge('warning', '旧口径·开盘价'); b.title = note; return b; };
+  // 开盘价兜底(2026-12-27 #451): quote_at_action 下 09:50 没有该标的 5 分钟 bar 时, 22:50 settle
+  // 用当日 etf_daily 开盘价兜底(显式标 fill_rule=backfill_etf_open / feasibility=unverified_no_bar),
+  // 这不是 09:50 那一刻的可成交价, 与显示成本价并排挂角标说清, 不冒充时点价(L65)。
+  const OPEN_FALLBACK_NOTE = '开盘价兜底：该笔买入在 09:50 没有可成交的 5 分钟 bar，22:50 结算用当日开盘价补记（标记为未核验，不等于 09:50 可成交价），仅作参考。';
+  const openFallbackBadge = note => { const b = badge('warning', '开盘价兜底(09:50无bar)'); b.title = note; return b; };
 
   function showTriggerChain(trade) {
     const all = list(object(state.simtrade) ? state.simtrade.triggers : []);
@@ -1006,6 +1011,22 @@
       return fill ? isLegacyFill(fill.execution_mode, fill.price_kind) : false;
     };
     const legacyPosCount = positions.filter(isLegacyPos).length;
+    // 开盘价兜底持仓(2026-12-27 #451): 非 legacy 但买入价是 open(quote_at_action 下 settle
+    // 用当日开盘价补记, 09:50 无 bar)→ 与 legacy 区分, 单独角标说清不是时点可成交价。
+    const isOpenFallbackPos = p => !isLegacyPos(p) && p.buy_price_kind === 'open';
+    // 同标的多笔(2026-12-27 #451): 同一 ETF 在不同信号日各买一笔是设计内形态(各自到期日卖出),
+    // 不是重复买入; 出现多行时给一行口径说明, 避免用户把两行误读成同日买两次。
+    const sameEtfCounts = positions.reduce((acc, p) => {
+      const k = p.etf_code || 'unknown';
+      acc[k] = (acc[k] || 0) + 1;
+      return acc;
+    }, {});
+    const sameEtfMulti = Object.keys(sameEtfCounts).filter(k => sameEtfCounts[k] > 1);
+    const sameEtfNote = sameEtfMulti.length
+      ? node('p', 'count-note', '同标的多笔：'
+        + sameEtfMulti.map(k => k + ' 共 ' + sameEtfCounts[k] + ' 笔').join('、')
+        + '（不同信号日各一笔，每笔按各自到期日卖出，不是同一天重复买入）。')
+      : null;
     const positionRows = positions.map(p => {
       const name = append(node('div', 'inline-pair'), node('span', 'mono', p.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', p.etf_name || ''));
       const price = p.latest_price !== null && p.latest_price !== undefined
@@ -1019,14 +1040,18 @@
           node('span', (p.profit > 0 ? 'pnl-gain ' : p.profit < 0 ? 'pnl-loss ' : '') + 'num-amount', signed(p.profit) + ' 元'),
           node('span', 'num-sep', '·'),
           node('span', 'num-pct', pct(p.profit_pct)));
-      // legacy 买入的持仓: 成本价按开盘价旧口径记, 挂角标说明偏差(hover 看全文)
+      // legacy 买入的持仓: 成本价按开盘价旧口径记, 挂角标说明偏差(hover 看全文);
+      // 开盘价兜底(非 legacy, 09:50 无 bar 由 settle 开盘价补记)单独挂角标, 不冒充时点价。
       const buyCost = isLegacyPos(p)
         ? append(node('div', 'inline-pair'), node('span', 'mono', money(p.buy_price)), legacyBadge(LEGACY_COST_NOTE))
-        : money(p.buy_price);
+        : (isOpenFallbackPos(p)
+          ? append(node('div', 'inline-pair'), node('span', 'mono', money(p.buy_price)), openFallbackBadge(OPEN_FALLBACK_NOTE))
+          : money(p.buy_price));
       return [name, p.buy_date || 'unknown', buyCost, money(p.shares), price, money(p.market_value), profit, p.sell_due_date || 'unknown', triggerLink(p.buy_trigger_id)];
     });
-    $('simtrade-positions').replaceChildren(...[(legacyPosCount
-      ? node('p', 'count-note', '旧口径提醒：' + legacyPosCount + ' 笔持仓的买入成本按开盘价旧口径记账（12-03 及以前）。' + LEGACY_COST_NOTE) : null),
+    $('simtrade-positions').replaceChildren(...[sameEtfNote,
+      (legacyPosCount
+        ? node('p', 'count-note', '旧口径提醒：' + legacyPosCount + ' 笔持仓的买入成本按开盘价旧口径记账（12-03 及以前）。' + LEGACY_COST_NOTE) : null),
       table(['标的', '买入日', '成本价', '份额', '最新价', '市值', '浮动盈亏', '到期卖出日', '触发器'], positionRows, '当前没有未平仓持仓', [2, 3, 4, 5, 6])].filter(Boolean));
 
     // 成交口径标签(2026-12-05 仿真保真度: 价格列必须说清依据, 历史行明确标「开盘价」)
