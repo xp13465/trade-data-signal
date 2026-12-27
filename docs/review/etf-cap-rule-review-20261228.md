@@ -128,3 +128,70 @@
 1. **本分支可过**(PASS):P1-1 当前不可触发,不构成上线风险;P2 三项均为留档/一句话修复。
 2. P1-1 + P2-1 建议合并为一个小修批次(sim 侧去掉 row 短路;exec 侧 cost<=0 视为缺失),P2-2 文档一句话,可随下批顺带。
 3. **向用户明示**:159059 存量两笔已顶满 2 万上限,该标的后续新信号将全部按 duplicate_position 跳过(设计内)。
+
+
+---
+
+# 复审段:#458 修复增量审查(2026-12-28,第二轮独立 reviewer)
+
+- **审查对象**:本分支增量 `7ffa6855a→f15c16a59`(diff 6 文件 +70/-10:sim_trade_trigger.py / exec_risk.py / 2 测试文件 / 2 文档),复审上一轮 1 P1 + 2 P2 的修复
+- **结论**:**PASS**(4/4 项修复正确且实测验真;边界独立复核差集 3 条全部处置无缺陷;0 个 ≥80 分新 finding;另 2 个 <80 低分项已滤)
+
+## R1 逐项修复验证(全部实测)
+
+### P1-1 sim 侧零持仓单笔超 cap 修复 PASS
+
+- **代码**:`scripts/sim_trade_trigger.py` 拦截条件 `if held + incoming > float(cap) + 1e-9:` 与 row 解耦,row 仅用于文案(blocked_by / held_note);held 查询 SQL(`signal_id<>?` 排除自己)未动。
+- **直调实测 9 断言**(复用测试 fixture 建真实账本,其中一笔经 run_buy_fill 实跑产生 1 万持仓):零持仓+3万→拦(blocked_by=None / held=0 / cap=20000 / incoming=30000,文案「当前无其他未平仓持仓, 单笔即超上限」)/ 零持仓+2万=cap→放行 / 零持仓+1.5万→放行 / 有持仓1万+3万→拦(blocked_by=sigA,「信号日…起累计」旧文案形态保留)/ 同信号重跑(自己持仓不计)+1.5万→放行 / 同信号重跑+单笔3万→拦(排除自己仍超 cap,幂等语义正确)/ 有持仓1万+1万=2万顶格→放行。全部 PASS。
+- ①「排除自己」语义未改坏:held/row 两条 SQL 均含 `signal_id<>?` 未动,直调第 7/8 两条断言验证;②零持仓单笔超 cap 确实拦:直调 + 新增测试 `test_zero_position_single_buy_exceeds_cap_blocked` 双证;③有持仓加仓边界不回归:45 批全绿(含 `test_cap_allows_second_buy_then_blocks_third`);④消费方零误判(grep 实证):`blocked_by` 全仓(scripts/ + static-site/admin/)仅 sim_trade_trigger.py:1274/:1990 两处**写入**、零读取;check_sim_trade_result.py 仅 `json.loads(payload).get("etf_code")`(:428)+ LIKE `'"date": "{date}"'`(:417),不碰 detail 文案;check_sell_due_reminder / check_sim_trade_trigger_consistency / ops.js 对 blocked_by/held_amount/incoming 零引用;attempt_key=`duplicate_position:{date}:{code}:{signal_id}`(:1278)与 trigger_id 派生均不含 blocker[0] → None 不影响幂等键。
+- **settle 终态闭环(差集补充项,实测)**:构造零持仓+3万被拦信号,实跑 run_settle → buy_backfilled=0、该信号零 order/零 fill——settle 漏跑补写的 NOT EXISTS(`reason='duplicate_position'` 终态排除,:1964-1967)对零持仓形态同样生效,被拦信号不会被 22:50 回头补买。
+
+### P2-1 exec 侧 cost=0 fail-open 修复 PASS
+
+- **直调实测 12 断言**:cost=0+market=20001→拦(走市值)/ cost=0+market=19999→放行 / cost=0+缺market→拒(「无法核」fail-closed)/ cost=0+market=0→拒 / cost=None→拒(既有 fail-closed 回归)/ cost=-5+market=20001→拦(负 cost 不再拉低 held)/ cost=-5+market=-100→拒 / 正常 cost(20025)→拦(回归)/ 零持仓+3万→拒(P1-1 对齐面)/ 零持仓+2万=cap→放行 / 混合持仓 15000+1000=16000→放行 / 15000+6000=21000→拦。全部 PASS。
+- **误伤判断**:「cost=0 但 market 正常」形态修复后走市值判定不误伤;mock 初始 seed cost_price=0.0(mock_client.py:268)+ 市值=amount×close(正)同样走市值→正确。新被拒形态仅「cost 非正 + market 缺/≤0」(数据全坏),fail-closed 是设计意图——旧代码该形态 held+=0 静默放行(fail-open)反而是洞。**结论:无误伤面**;字段真实性已对照两客户端源码(easytrader_client.py:598-600 / mock_client.py:342-356,cost_price/market_value 字段实存,Position.market_value 缺失为 None 非 0)。
+
+### P2-2 / P2-3 文档 PASS
+
+- P2-2:doc :388 改为「同 ETF 未平仓累计买入 + 本笔 > 单 ETF 上限 2 万才跳过/当日已买不重买 #458 修订 #451」——与代码口径(sim_trade_trigger.py:315「累计买入金额 + 本笔金额 > cap(默认 2 万)才跳过」)逐字对齐。
+- P2-3:pending-features-index.md:744 末列追加「已知边界:cap 显式配 0 无法表达全拦…负数生效恒拒(fail-closed 方向)」留档;与两个回退点代码(sim_trade_trigger.py:308 `float(cap) if cap else ETF_OPEN_CAP` / nextday_exec.py:686 `or ETF_OPEN_CAP`)一致。
+
+## R2 边界完整性独立复核(§10.8 对账)
+
+**独立推导清单**(14 项,先于对账推导):blocked_by=None 下游消费 / attempt_key 幂等键 / settle 终态闭环 / 同信号重跑幂等 / 加仓顶格边界 / 边界相等两侧一致 / cost=0 组合矩阵 / 负 cost / 混合持仓合计 / D1-D3 方向性 / 文案 LIKE 匹配 / fixture amount 默认值 / mock seed 形态 / easytrader 字段缺失形态。
+
+| 分类 | 条目 |
+|---|---|
+| 两边都有 | 拦截解耦、blocked_by=None+消费方零改动、cost 0/负按缺失、market≤0 fail-closed、doc/pending-index、45/240 回归、变异×2 |
+| 实施方有我没有 | (无) |
+| **差集(我有他没有)** | ① attempt_key/trigger_id 不依赖 blocker[0](实施方未声明)→代码实证 :1278;② settle 终态对零持仓形态闭环(新增测试只覆盖 buy 阶段)→**实测补验 PASS**;③ 混合持仓(一笔 cost=0 一笔正常)合计→直调 2 断言 PASS;④ D1-D3 方向性(被拦信号无 fill→D1 触发面只减不增;D2 按 signal 行判与 fill 无关)→代码读确认 |
+
+差集处置:①④代码实证免测;②实测补验通过(P3 建议补 settle 段零持仓断言,不阻断);③直调补测通过。**差集内无缺陷,无未覆盖项需上报主控**。
+
+## R3 变异复跑(判别力关)
+
+| 变异 | 结果 |
+|---|---|
+| 恢复 row 短路 `if row and held+incoming>cap` | test_zero_position_single_buy_exceeds_cap_blocked **1 failed**(15 passed)→还原绿,与实施方自报一致 |
+| exec 去掉 `and float(cost)>0` | zero_cost_price_falls_back + zero_cost_and_nonpositive **2 failed**(27 passed)→还原绿,与实施方自报一致 |
+
+## R4 回归复跑数字(本机实测)
+
+- dup_guard + exec_risk 全跑:**45 passed**(16+29)
+- 全家桶 9 文件(411/426/nextday_exec/batch3b/events/realprice/export/trigger_consistency/trigger_log):**156 passed**
+- nextday_reconcile + sell_due_reminder(+batch3b):**56 passed**
+- sim 结果检查 2 文件(sim_sell_result_check / sim_trade_result_check):**61 passed**
+- 合计 **318 用例全绿** + 直调 22 断言(9 sim + 12 exec + settle 终态组)全 PASS
+
+## R5 尺子验证行(§10.0)
+
+- 探针=pytest 既有套件 + 直调 python 脚本;blocker 直调输入=测试 fixture 建的真实 sim.db 且其中一笔经 run_buy_fill 实跑产生持仓(非人工构造 SQL);exec 直调输入=人工构造 Position dict,但字段形态已对照 easytrader/mock 两客户端源码逐字段确认真实存在(security/amount/cost_price/market_value),非虚构字段;判别力=2 次变异先红后绿(证据 R3);全程 static-only(只读 diff/源码/pytest/临时探针,未 exec 生产脚本、未触生产数据、无真实外发)。
+
+## R6 低分项(<80 已滤,2 项)
+
+1. 新增零持仓用例未覆盖 settle 阶段终态断言(代码路径确定 + 本复审已实测闭环,P3 建议不阻断,置信 50)
+2. doc :388 写死「2 万」而 cap 可经 --etf-open-cap 覆盖(默认值释义,风格级,置信 25)
+
+## 复审结论
+
+**PASS**:4/4 修复项正确;本机复跑 318 用例 + 22 直调断言全绿,变异 1+2 failed 判别力与实施方自报完全吻合;差集 3 条全部处置、无新增 ≥80 分 finding。分支可交主控走 merge 流程;159059 存量顶格 2 万新信号全跳过(设计内)的用户明示义务沿用上一轮报告 §9。
