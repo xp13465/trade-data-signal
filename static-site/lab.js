@@ -2452,10 +2452,18 @@ function _labWarningEssayHTML(status) {
 function _labTopDisclaimerHTML() {
   const _isMobile = window.matchMedia("(max-width:760px)").matches;
   const _openAttr = _isMobile ? "" : " open";
+  // HC22 P0-1/P0-2: lab 页移动端隐藏全局 risk-banner 与 essay 重复免责段(见 lab.css),
+  //   其独有子句并入本声明 body, 保证合规信息零丢失——
+  //   banner 独有「不荐股 / 数据可能存在延迟」+ essay 独有「理想化模拟·滑点·流动性冲击·极端行情」。
+  // HC22 B1(2026-12-27): 承接句改为「常驻 DOM + CSS 视口门控」——桌面 .lab-mobile-extra{display:none} 隐藏(不占布局/不进 innerText, 桌面零回归),
+  //   移动端(≤760)显示。根因: 原实现只在 render 时按 matchMedia 注入, 桌面渲染后窗口收窄到 ≤760(无重渲染)会丢承接句。
+  //   常驻 DOM 后任何视口状态(含跨断点 resize)都保留承接, 不依赖 matchMedia 重渲染。
+  const _mobileExtra = `<span class="lab-mobile-extra">另：<b>不荐股</b>；<b>数据可能存在延迟</b>。回测基于历史数据理想化模拟，未考虑实盘<b>滑点</b>、<b>流动性冲击</b>与<b>极端行情</b>。</span>`;
   return `<details class="lab-top-disclaimer"${_openAttr}>` +
     `<summary class="lab-top-title">📚 教育研究工具声明</summary>` +
     `<div class="lab-top-disclaimer-body">` +
     `本实验室为个人学习/研究用途，<b>非持牌证券投资咨询机构</b>。⚠ 以下为历史回测统计，含<b>幸存者偏差与过拟合风险</b>，实盘收益通常低于回测。所有策略与信号均为历史数据回测统计与技术分析参考，<b>不构成任何投资建议或交易指令</b>。所有收益/胜率/年化均为历史回测结果，<b>不代表未来收益，非投资建议或收益承诺</b>。投资有风险，决策需谨慎。` +
+    _mobileExtra +
     `</div></details>`;
 }
 
@@ -9617,9 +9625,22 @@ async function renderSigKellyLab() {
       const _pnBody = _pnParts.map((p) => "<p>" + p + "</p>").join("");
       const _pnEl = document.createElement("details");
       _pnEl.className = "purpose-note purpose-note-collapse lab-sm";
-      _pnEl.innerHTML = '<summary class="purpose-note-summary">' + _pnSummary + '</summary>' +
+      // HC22 P1-2: 移动端把 purpose 说明嵌套进「新手引导」展开体内, 顶级只留一个「怎么用」入口(-58px);
+      //   桌面端行为不变(仍在 wrapper 内以原长首段 summary 独立展示)。summary 仅在移动端换成短标题。
+      const _pnMobile = window.matchMedia && window.matchMedia("(max-width:760px)").matches;
+      const _pnSummaryHTML = _pnMobile
+        ? "📖 完整说明：这板块是什么 / 口径 / 盘中说明（点开）"
+        : _pnSummary;
+      _pnEl.innerHTML = '<summary class="purpose-note-summary">' + _pnSummaryHTML + '</summary>' +
                         '<div class="purpose-note-body">' + _pnBody + '</div>';
-      wrapper.appendChild(_pnEl);
+      const _newbieBody = _pnMobile ? (typeof content !== "undefined" && content ? content.querySelector(".lab-newbie-guide-body") : null) : null;
+      if (_newbieBody) {
+        // 重入(买入口径切换会再次 renderSigKellyLab, 只移除 .lab-sigkelly-wrap): 先移除上次嵌套, 防累积多个 purpose details
+        Array.prototype.slice.call(_newbieBody.children).forEach((n) => { if (n.classList && n.classList.contains("purpose-note")) n.remove(); });
+        _newbieBody.appendChild(_pnEl);
+      } else {
+        wrapper.appendChild(_pnEl);
+      }
     }
   }
 
@@ -12315,13 +12336,18 @@ document.addEventListener("click", function (e) {
 // 静态建议面板: 数字来自真实回测(复刻 _kellyPassesFadeFilters/_kellyComputeStats 的 Python 管线跑部署数据66,726笔),
 // 详见 docs/kelly/combo/kelly-combo-usage-advice.md; 口径=4组合全开(年末季节+稳健核心+最大化降亏+1月调整), 数据更新需同步
 function _kellyComboAdviceHtml() {
+  // HC22 P2-1(纯文案, 仅移动端): 收起态 summary 与页面顶部 purpose/新手引导同讲口径, 移动端换更短、去重且明确「点开看」的文案;
+  //   桌面端 summary-short 仍为原文(桌面收起态会展示它, 保证桌面逐字不变)。
+  const _adviceShort = (window.matchMedia && window.matchMedia("(max-width:760px)").matches)
+    ? "🎯 全信号操作建议指南（主推 / 口径 / 操作，点开看）"
+    : "🎯 全信号操作建议指南（v1.1.7 起默认基座=S06 动态 · G玩法P≤3d可操作）";
   return (
     `<div class="lab-sigkelly-advice">` +
       `<div class="lab-sigkelly-advice-title">🎯 全信号操作建议指南（真实回测 · 口径=每日资金池等分+top-K，2026-08-14 #48；买入口径=顶部「买入口径」按钮：默认<b>次日开盘</b>，可切<b>当日收盘</b>对比 #91）</div>` +
       (state.labSigKellyMetaHTML || "") +
       `<div class="lab-sigkelly-advice-li lab-sigkelly-advice-note">默认最优组合∅S06 动态为当前默认基座(v1.1.7 起, 见上方 summary)；下方为 v1.1.4 八键历史组合说明(New14 曾为 v1.1.5~v1.1.6 默认, 现为可回选档, §23.7 不删档)：AI降亏过滤=NEW14 十四键=hist6+规则8+1类回测剔除；hist6 = r10 5月+6非5月组合 + Greedy-15组合 + J2 1月中旬+追关注 + K2C5 港股追荡剔除(穷举验证 docs/kelly/analysis/kelly-k2c5-exhaust-interaction.md) + K3 主关注×概念 + 下降期×追关注(全市场)；规则8 = N1北向20日净流出 + T1换手冰点×追关注 + D1股息率低位 + Q1 QVIX低分位 + H1升波×A股 + M1牛主升×两融降温 + P1备买×股息率分位低 + R2b追关注×全球类(T1 族规格单源=scripts/loss_rules.py)；+1=回测/凯利模型层剔除的波动相关/未入样本信号整类（债类cgb_*/情绪s.*/全球商品利率g.*/港股行业hk_*/空数组/结构性移出(细分化工 csi_000813)，_bt_in_universe=false）——虽同属全信号，但被回测剔除，故 AI建议 一律不推荐，以「未入样本」+灰显+删除线表达。信号枯竭提示：NEW14 下历史上年均约 2.4 次 ≥20 个交易日无放行信号的枯竭期，凯利区与首页会出提示 chip(历史上类似枯竭结束后 3 个月约 72% 为正)。另加 AI仓位建议（技术别名：仓位控制过滤，每日只买最优K个，K=1主推，2026-08-14 #BC 默认 K 3→1）。每日池+费率重算口径（2026-08-14 #BC，含最低佣金5元）各模式收益率旧值（A K1 86.60% 等）为 v1.1.4 八键基座历史数字已清理，S06 基座下以本页实时计算为准。旧 fixed 穷举v2（77.36/66.22/68.40，每笔1万）与 #48 每日池(比例法)均为历史决策基准已过时（#BC 改费率重算口径）。其余降亏 toggle 默认关（负边际/过拟合）。⚠J2 带监控（maxSh 0.79，2026 单年主导，每年 1 月后检查）。下方「最后结果」全信号表即按当前组合实时计算。</div>` +
       `<details class="lab-sigkelly-advice-details lab-sigkelly-advice-outer"${state.labSigKellyAdviceOpen ? " open" : ""}>` +
-        `<summary><span class="lab-sigkelly-advice-summary-short">🎯 全信号操作建议指南（v1.1.7 起默认基座=S06 动态 · G玩法P≤3d可操作）</span><span class="lab-sigkelly-advice-summary-full">🎯 全信号操作建议指南（v1.1.7 起默认基座=S06 动态, 快照日切 A进攻王/NEW14 键集；NEW14 为 v1.1.5~v1.1.6 历史可回选档：hist6+规则8 降亏键保留入样 + 1回测剔除波动相关/未入样本信号；G玩法P≤3d「先卖年轻仓」三档可操作）</span></summary>` +
+        `<summary><span class="lab-sigkelly-advice-summary-short">${_adviceShort}</span><span class="lab-sigkelly-advice-summary-full">🎯 全信号操作建议指南（v1.1.7 起默认基座=S06 动态, 快照日切 A进攻王/NEW14 键集；NEW14 为 v1.1.5~v1.1.6 历史可回选档：hist6+规则8 降亏键保留入样 + 1回测剔除波动相关/未入样本信号；G玩法P≤3d「先卖年轻仓」三档可操作）</span></summary>` +
         `<div class="lab-sigkelly-advice-panel">` +
         `<div class="lab-sigkelly-advice-body">` +
           `<div class="lab-sigkelly-advice-section-title">📐 按投资周期选</div>` +
@@ -12531,7 +12557,7 @@ function _sigKellyAllSignalGroupHtml(period) {
   return (
     `<div class="lab-sigkelly-group lab-sigkelly-all-group">` +
       `<div class="lab-sigkelly-group-title">📌 全信号表（最后结果 · 全量信号融合）<span class="lab-sigkelly-all-badge">最后结果</span></div>` +
-      _labFold('📏 回测口径说明（每日资金池+top-K / 买入口径 / 联动）', `<div class="lab-sigkelly-all-desc">总建议口径：全信号都看 + 完全遵守交易页面展示的交易方法（卖出信号 H 模式）。金额口径=每日资金池等分+top-K（2026-08-13 恢复：当日保留前K基笔，每笔=10000/当日保留数，每日总投入恒1万，K档最大持仓恒定）。买入口径=当前顶部「买入口径」按钮所选（默认<b>次日开盘</b>，可切<b>当日收盘</b>对比 #91）。下表实时随上方降亏组合勾选 / 费率档 / 周期切换联动。年份窗口表为全周期口径（非当前周期窗口），<b>各模式各自独立按年增长</b>（2026-08-14 扩展：下方下拉选择 A-G 任一模式查看其各自的按年窗口增长，非混算；H 模式=当前推荐卖出法（满仓不买@5万），与「总建议=遵守H模式卖出」语义对齐）。</div>`) +
+      _labFold('📏 回测口径（同上方操作建议指南，点开看）', `<div class="lab-sigkelly-all-desc">总建议口径：全信号都看 + 完全遵守交易页面展示的交易方法（卖出信号 H 模式）。金额口径=每日资金池等分+top-K（2026-08-13 恢复：当日保留前K基笔，每笔=10000/当日保留数，每日总投入恒1万，K档最大持仓恒定）。买入口径=当前顶部「买入口径」按钮所选（默认<b>次日开盘</b>，可切<b>当日收盘</b>对比 #91）。下表实时随上方降亏组合勾选 / 费率档 / 周期切换联动。年份窗口表为全周期口径（非当前周期窗口），<b>各模式各自独立按年增长</b>（2026-08-14 扩展：下方下拉选择 A-G 任一模式查看其各自的按年窗口增长，非混算；H 模式=当前推荐卖出法（满仓不买@5万），与「总建议=遵守H模式卖出」语义对齐）。</div>`) +
       `<div class="lab-sigkelly-all-main">` +
         _labFold('🏆 最后结果 · TOP1·A 推荐（比较/水印/三态定义）', `<div class="lab-sigkelly-all-card">${cardHtml}</div>`) +
         `<div class="lab-sigkelly-all-yearly lab-sigkelly-all-yearly-block">` +
