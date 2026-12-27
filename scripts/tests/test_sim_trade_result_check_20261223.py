@@ -489,3 +489,64 @@ def test_schedule_monitor_invokes_checker():
     tail = src[idx: idx + 400]
     assert "--notify" in tail
     assert "--repo" in tail
+
+
+# ── #451 审查 P0: 同 ETF 不重复建仓(duplicate_position skip)不算「缺成交」 ──
+def test_duplicate_position_skip_not_reported_missing(tmp_path, capsys):
+    """被 duplicate_position 跳过的信号(有 signal、无 fill、有 skip 事件)→ 0 告警。
+
+    判别力: 如果不把 buy_skipped_duplicate_position 当「已交代」, evaluate() 会判 fill_missing
+    发假 critical(审查实测 sim_result_fill_missing|20261223|510300)。
+    """
+    _steps(tmp_path, [_step(D, CODE)])
+    _plan(tmp_path, [_plan_item(CODE)])
+    d = _db(tmp_path)
+    sid = _add_signal(d, CODE)
+    _add_event(d, "buy_skipped_duplicate_position", signal_id=sid, code=CODE)
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--as-of", NOW_AM)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "kind=fill_missing" not in out
+    assert f"sim_result_fill_missing|{D}|{CODE}" not in out
+
+
+def test_true_missing_without_skip_event_still_critical(tmp_path, capsys):
+    """对照组: 有 signal、无 fill、也没有 skip 事件 → 仍报 fill_missing critical。"""
+    _steps(tmp_path, [_step(D, CODE)])
+    _plan(tmp_path, [_plan_item(CODE)])
+    d = _db(tmp_path)
+    _add_signal(d, CODE)
+    cal = _calendar(tmp_path)
+    rc = _run(tmp_path, d, cal, "--date", D, "--as-of", NOW_AM)
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert f"sim_result_fill_missing|{D}|{CODE}" in out
+
+
+def test_repeated_skip_days_each_no_alert(tmp_path, capsys):
+    """同一 ETF 连续多日持有期每天都 skip → 每天都不告警(防「首日起连续多日假 critical」)。"""
+    d1, d2 = "20261223", "20261224"
+    _steps(tmp_path, [_step(d1, CODE), _step(d2, CODE)])
+    p = tmp_path / "nextday_plan.json"
+    p.write_text(json.dumps({"date": D_PREV, "plan": [
+        _plan_item(CODE, buy_date=d1), _plan_item(CODE, buy_date=d2)]}, ensure_ascii=False),
+        encoding="utf-8")
+    d = _db(tmp_path)
+    _add_signal(d, CODE, exec_date=d1, signal_id="sig_d1")
+    _add_signal(d, CODE, exec_date=d2, signal_id="sig_d2")
+    # 两天的 skip 事件必须 payload 不同(record_event 按 payload 幂等, 同 payload 会被吞成一条)
+    con = db.connect(d)
+    for sid, day in (("sig_d1", d1), ("sig_d2", d2)):
+        db.record_event(con, "buy_skipped_duplicate_position", signal_id=sid,
+                        payload={"stage": "buy_fill", "date": day,
+                                 "reason": "duplicate_position", "etf_code": CODE},
+                        source="test", event_at="2026-12-23T09:51:00+08:00")
+    con.commit()
+    con.close()
+    cal = _calendar(tmp_path, dates=(D_PREV, d1, d2))
+    for day in (d1, d2):
+        rc = _run(tmp_path, d, cal, "--date", day, "--as-of", NOW_AM)
+        out = capsys.readouterr().out
+        assert rc == 0, (day, out)
+        assert f"sim_result_fill_missing|{day}|{CODE}" not in out

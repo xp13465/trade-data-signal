@@ -60,11 +60,37 @@ def _from_ledger(db_path: Path, day: str) -> list[dict]:
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     try:
+        # buy_fill_id IS NOT NULL: 只提醒「真的买到了」的持仓。被「同 ETF 不重复建仓」守卫
+        # (skipped/duplicate_position)跳过的信号也有 signal 行/sell_due_date,但从无买入,
+        # 不是可卖持仓;漏此过滤会在到期日把「从没买到的信号」当持仓催卖(#451 审查 P1)。
         rows = con.execute(
             "SELECT etf_code, etf_name, signal_date, sell_due_date, buy_shares_real "
-            "FROM v_sim_trade_position WHERE sell_due_date=? AND closed=0 ORDER BY etf_code",
+            "FROM v_sim_trade_position WHERE sell_due_date=? AND closed=0"
+            " AND buy_fill_id IS NOT NULL ORDER BY etf_code",
             (day,)).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        con.close()
+
+
+def _unfilled_due_codes(db_path: Path, day: str) -> set[str]:
+    """到期日 D 有 signal 但从未买入(buy_fill_id IS NULL)的标的集合。
+
+    steps 来源的卖出行在买入前一天 22:30 就写好,当时不知道次日会被 duplicate_position
+    跳过(实盘链同现象,见 docs/auto-trade/autoexec-replay-20261209.md:53-55);只给账本
+    查询加 buy_fill_id 过滤不够,还要用本集合把 steps 里「无真实买入」的卖出行交叉排除。
+    """
+    if not Path(db_path).exists():
+        return set()
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        rows = con.execute(
+            "SELECT DISTINCT etf_code FROM v_sim_trade_position"
+            " WHERE sell_due_date=? AND closed=0 AND buy_fill_id IS NULL",
+            (day,)).fetchall()
+        return {str(r[0]) for r in rows if r[0]}
+    except sqlite3.Error:
+        return set()
     finally:
         con.close()
 
@@ -92,12 +118,22 @@ def _from_steps(steps_path: Path, day: str) -> list[dict]:
 
 
 def collect_due(db_path: Path, steps_path: Path, day: str) -> list[dict]:
-    """合并账本 + 步骤表,按 etf 去重(账本为主,步骤表补状态)。"""
+    """合并账本 + 步骤表,按 etf 去重(账本为主,步骤表补状态)。
+
+    steps 的卖出行可能对应「从未买入 / 被 duplicate_position 跳过」的信号(卖出行在买入前
+    一天就写死,不知道次日会被跳)。对这类标的,仅当账本确有该标的的真实持仓时才保留 steps
+    行;否则交叉排除,避免到期日把「没买到的信号」当持仓催卖(#451 审查 P1)。
+    """
     merged: dict[str, dict] = {}
     for row in _from_ledger(db_path, day):
         merged[str(row.get("etf_code"))] = row
+    real_codes = set(merged)  # 账本口径=真买到(buy_fill_id 非空)
+    unfilled = _unfilled_due_codes(db_path, day) - real_codes
     for row in _from_steps(steps_path, day):
-        merged.setdefault(str(row.get("etf_code")), row)
+        code = str(row.get("etf_code") or "")
+        if code in unfilled:
+            continue
+        merged.setdefault(code, row)
     return [merged[k] for k in sorted(merged) if k]
 
 

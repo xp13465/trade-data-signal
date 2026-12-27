@@ -159,7 +159,9 @@ def check_no_duplicate_buys(con: sqlite3.Connection) -> list[str]:
 
     任一查询非空 ⇒ FAIL。只拦「同一笔/同一天被写两遍」;同一 ETF 不同信号日各买一笔是
     正常形态(各自到期日卖出,见 pending #451),不在此拦。
-      D1 同日同 ETF 多笔有效买入
+      D1 同日同 ETF 多笔有效买入(按 active executor 过滤:同库 mock+real 双执行器各一笔
+         是 R4 合法态,仓位视图只算 1 行;不过滤会把合法双执行器误判成重复。见
+         v_sim_signal_executor / test_sim_trade_executor_20261203.py:192)
       D2 同 exec_date 同 ETF 多条有效 signal
       D3 同一 order 多笔有效买入
     """
@@ -168,7 +170,9 @@ def check_no_duplicate_buys(con: sqlite3.Connection) -> list[str]:
          "SELECT f.fill_date, s.etf_code, COUNT(*) n FROM v_sim_fill_effective f"
          " JOIN sim_trade_order o ON o.order_id=f.order_id"
          " JOIN v_sim_signal_effective s ON s.signal_id=o.signal_id"
-         " WHERE f.side='buy' GROUP BY f.fill_date, s.etf_code HAVING COUNT(*)>1"),
+         " JOIN v_sim_signal_executor e ON e.signal_id=s.signal_id"
+         " WHERE f.side='buy' AND COALESCE(f.executor,'sim')=e.executor"
+         " GROUP BY f.fill_date, s.etf_code HAVING COUNT(*)>1"),
         ("D2", "同 exec_date 同 ETF 多条有效 signal",
          "SELECT exec_date, etf_code, COUNT(*) n FROM v_sim_signal_effective"
          " GROUP BY exec_date, etf_code HAVING COUNT(*)>1"),

@@ -1,4 +1,14 @@
 /* Private, dependency-free ops client. Credentials and private responses live in memory only. */
+
+// 开盘价兜底成交判定(2026-12-27 #451;纯函数, 提到 IIFE 外用 node 单测抽取)。
+// quote_at_action 下 09:50 没有该标的 5 分钟 bar 时, 22:50 settle 用当日 etf_daily 开盘价
+// 补记 ⇒ fill_rule='backfill_etf_open' + feasibility_status='unverified_no_bar'。
+// 判据只用 fill_rule: 不能用 buy_price_kind==='open'——open_0930 回切模式(fill_rule=
+// 'open_0930')与 12-03 及以前 legacy 旧账的 price_kind 也是 'open', 会被误标成兜底。
+function isOpenFallbackFillRule(p) {
+  return !!p && p.buy_fill_rule === 'backfill_etf_open';
+}
+
 (() => {
   'use strict';
 
@@ -1013,7 +1023,9 @@
     const legacyPosCount = positions.filter(isLegacyPos).length;
     // 开盘价兜底持仓(2026-12-27 #451): 非 legacy 但买入价是 open(quote_at_action 下 settle
     // 用当日开盘价补记, 09:50 无 bar)→ 与 legacy 区分, 单独角标说清不是时点可成交价。
-    const isOpenFallbackPos = p => !isLegacyPos(p) && p.buy_price_kind === 'open';
+    // 判据=fill_rule==='backfill_etf_open'(服务端 export 的 buy_fill_rule 字段),
+    // 不再用 buy_price_kind==='open' 判(那会把 open_0930 回切模式/legacy 误标, 见上函数注释)。
+    const isOpenFallbackPos = p => !isLegacyPos(p) && isOpenFallbackFillRule(p);
     // 同标的多笔(2026-12-27 #451): 同一 ETF 在不同信号日各买一笔是设计内形态(各自到期日卖出),
     // 不是重复买入; 出现多行时给一行口径说明, 避免用户把两行误读成同日买两次。
     const sameEtfCounts = positions.reduce((acc, p) => {

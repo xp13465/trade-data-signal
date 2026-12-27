@@ -385,7 +385,7 @@ trigger_id = sha1(
 | `filled` | 全额成交 | `buy_fill_ok`、`buy_backfilled`、`buy_confirmed`、`sell_intraday_ok`、`sell_settled_close` |
 | `partial` | 部分成交(本阶段不产生) | 预留:真实客户端部成 |
 | `rejected` | 被规则/客户端拒绝 | `plan_item_invalid`(缺代码/缺买入日)、`broker_rejected`(预留)、`risk_blocked`(预留)、`limit_up_unbuyable` / `limit_down_unsellable`(预留)、`insufficient_funds`(预留) |
-| `skipped` | 条件不满足/无需动作 | `already_confirmed`(已确认重跑)、`no_valid_buy_fill`(没买到不卖)、`duplicate_fill`(同成交重放)、`duplicate_gen`(同信号重放)、`truncated`(测试截断)、`dry_run` |
+| `skipped` | 条件不满足/无需动作 | `already_confirmed`(已确认重跑)、`no_valid_buy_fill`(没买到不卖)、`duplicate_position`(同 ETF 已有未平仓/当日已买,不重复建仓 #451)、`duplicate_fill`(同成交重放)、`duplicate_gen`(同信号重放)、`truncated`(测试截断)、`dry_run` |
 | `error` | 执行失败,可重试 | `fetch_error`、`no_price`、`no_etf_daily_open`、`no_etf_daily_close`、`price_unavailable`、`db_error` |
 
 - 失败原因写 `reason`(code) + `error_detail`(原始异常文本)两栏,页面按 code 分组、按 detail 展示;避免把长报错塞进 reason 导致筛选失效。
@@ -730,7 +730,10 @@ trigger_id = sha1(
   - ②DB↔JSONL 按 `business_date` 计数一致、trigger_id 集合一致;
   - ③DB 内双向一致(fill.trigger_id ↔ trigger.fill_id);
   - ④每条 `fill_id` 非空的 trigger 必须能解析到 fill;每条 `trigger_id` 非空的 fill 必须能解析到 trigger;
-  - ⑤FAIL 非零退出。
+  - ⑤D1-D3 绝不允许的重复买入对账(2026-12-27 #451 第五层):D1 同日同 ETF 多笔有效买入
+    (按 `v_sim_signal_executor` 的 active executor 过滤,同库 mock+real 双执行器各一笔是 R4
+    合法态不判)、D2 同 `exec_date` 同 ETF 多条有效 signal、D3 同一 order 多笔有效买入;任一非 0 ⇒ FAIL;
+  - ⑥任一层 FAIL ⇒ 非零退出。
 - **挂点**:`scripts/simtrade_export_publish.sh` 在 export 之后、upload 之前调用 C7;FAIL → 不上传、exit 1(systemd failed 告警,保留上一份可信 JSON,现有退出码契约 `simtrade_export_publish.sh:26-33` 同风格)。不新增 CI job/timer;如需挂 CI,按 `docs/ops/machine-check-registry.md` 登记。
 
 ### 11.5 测试清单(改动面)
