@@ -1037,7 +1037,8 @@ function isOpenFallbackFillRule(p) {
     const sameEtfNote = sameEtfMulti.length
       ? node('p', 'count-note', '同标的多笔：'
         + sameEtfMulti.map(k => k + ' 共 ' + sameEtfCounts[k] + ' 笔').join('、')
-        + '（不同信号日各一笔，每笔按各自到期日卖出，不是同一天重复买入）。')
+        + '（不同信号日各一笔，每笔按各自到期日卖出，不是同一天重复买入；'
+        + '2026-12-28 起同一 ETF 未平仓累计买入不超过 2 万元，超过后新信号跳过）。')
       : null;
     const positionRows = positions.map(p => {
       const name = append(node('div', 'inline-pair'), node('span', 'mono', p.etf_code || 'unknown'), node('span', 'num-sep', '·'), node('span', 'small muted', p.etf_name || ''));

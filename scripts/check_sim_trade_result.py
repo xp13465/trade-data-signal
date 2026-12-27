@@ -191,7 +191,7 @@ UNOBSERVABLE_DEDUP_WINDOW = 21600  # 6h; 不可判定(rc=2)稳定键窗(P1-2, 20
 UNOBSERVABLE_KEY_PREFIX = "sim_result|unobservable|"
 # 买入侧: 「已交代、不当缺成交」的事件集合 = 失败/在途(fill_failed/limit_pending)
 # + 合法终态跳过(buy_skipped_duplicate_position, 2026-12-27 #451 审查 P0)。
-# 同 ETF 不重复建仓守卫会把「已有未平仓持仓/当日已买」的新信号记 skipped/duplicate_position,
+# 同 ETF 单标的上限守卫会把「未平仓累计买入超 2 万/当日已买」的新信号记 skipped/duplicate_position,
 # 这是设计内终态(不是故障);不纳入集合会被 evaluate() 误判 fill_missing 发假 critical 告警。
 FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending", "buy_skipped_duplicate_position")
 # 卖出侧事件分类(2026-12-24 审查 F1 返修: 「在途」与「终态失败」必须分开):

@@ -385,7 +385,7 @@ trigger_id = sha1(
 | `filled` | 全额成交 | `buy_fill_ok`、`buy_backfilled`、`buy_confirmed`、`sell_intraday_ok`、`sell_settled_close` |
 | `partial` | 部分成交(本阶段不产生) | 预留:真实客户端部成 |
 | `rejected` | 被规则/客户端拒绝 | `plan_item_invalid`(缺代码/缺买入日)、`broker_rejected`(预留)、`risk_blocked`(预留)、`limit_up_unbuyable` / `limit_down_unsellable`(预留)、`insufficient_funds`(预留) |
-| `skipped` | 条件不满足/无需动作 | `already_confirmed`(已确认重跑)、`no_valid_buy_fill`(没买到不卖)、`duplicate_position`(同 ETF 已有未平仓/当日已买,不重复建仓 #451)、`duplicate_fill`(同成交重放)、`duplicate_gen`(同信号重放)、`truncated`(测试截断)、`dry_run` |
+| `skipped` | 条件不满足/无需动作 | `already_confirmed`(已确认重跑)、`no_valid_buy_fill`(没买到不卖)、`duplicate_position`(同 ETF 未平仓累计买入 + 本笔 > 单 ETF 上限 2 万才跳过/当日已买不重买 #458 修订 #451)、`duplicate_fill`(同成交重放)、`duplicate_gen`(同信号重放)、`truncated`(测试截断)、`dry_run` |
 | `error` | 执行失败,可重试 | `fetch_error`、`no_price`、`no_etf_daily_open`、`no_etf_daily_close`、`price_unavailable`、`db_error` |
 
 - 失败原因写 `reason`(code) + `error_detail`(原始异常文本)两栏,页面按 code 分组、按 detail 展示;避免把长报错塞进 reason 导致筛选失效。

@@ -74,6 +74,14 @@ FEE_PRESETS = {
 CALC_FEE_PRESET = "backtest"   # 回测等价口径(锚点 158.40/146.43 同源)
 REAL_FEE_PRESET = "etf_main"   # 真实可执行口径(页面 K=1 卡默认费率)
 
+# 单 ETF 未平仓累计买入金额上限(元):2 万 = 2 笔 × 1 万(K=1 每笔 1 万)。
+# 来源:docs/kelly/analysis/same-etf-consecutive-signal-20261228.md §0.3(方案 D 上限 2 万:
+# A 模式净利 -12.3%/MDD -9%/单 ETF 暴露 20%;G 模式 ≈ 零代价;优于「一律跳过」B 的 -38.3%/
+# -26%)+ 2026-12-27 用户拍板:同一 ETF 未平仓累计买入 ≤2 万允许继续买,超过才跳过
+# (修订任务 #451 的「有未平仓就一律跳过」)。仿真账本与实盘执行链同口径
+# (exec_risk.ETF_OPEN_CAP 同值)。可用 --etf-open-cap 覆盖。
+ETF_OPEN_CAP = 20000.0
+
 
 # ---------------------------------------------------------------------------
 # 基础工具
@@ -294,36 +302,63 @@ def _position_snapshot(con: sqlite3.Connection) -> dict:
             "as_of": db.now_iso()}
 
 
-def _duplicate_buy_blocker(con: sqlite3.Connection, etf_code: str, signal_id: str, date: str):
-    """同 ETF 重复建仓守卫(2026-12-27 用户拍板「仿真账本与实盘执行链同口径」,任务 #451)。
+def _etf_open_cap(args) -> float:
+    """单 ETF 未平仓累计买入上限:``--etf-open-cap`` 覆盖,默认 ``ETF_OPEN_CAP``(2 万)。"""
+    cap = getattr(args, "etf_open_cap", None)
+    return float(cap) if cap else ETF_OPEN_CAP
 
-    实盘 nextday_exec 用 ``exec_risk.check_no_open_position`` 拒「该 etf 已有未平仓持仓 /
-    当日已买」(docs/auto-trade/next-day-buy-prd-20260910.md:223;exec_risk.py:97-101)。
-    仿真账本此前只按信号逐笔建仓(与 A 模式回测同构),自本批起同守这条:同一 ETF 已有
-    未平仓持仓,或执行日 ``date`` 已买入,新信号不再买入,记 skipped / ``duplicate_position``。
-    历史已成交的两笔(159059 12-23 / 12-25)按事实保留不追改。
 
-    **调用约束(必须遵守,否则会误伤同信号重跑)**:
-      · 只在 ``run_buy_fill`` 的 confirmed 幂等检查**之后**、``run_settle`` 漏跑补写**之前**调用;
-      · 必须排除 ``signal_id`` 本信号自己的 provisional 持仓 —— 同信号重跑仍走幂等/异价
-        supersede,不被误判成重复建仓;
-      · 不同 ETF 各自独立,互不影响;#411 回填追补建出的 backfill signal 会在 buy_fill 循环里
-        走同一守卫(自动同守)。
+def _duplicate_buy_blocker(con: sqlite3.Connection, etf_code: str, signal_id: str, date: str,
+                           incoming_amount, cap: float = ETF_OPEN_CAP):
+    """同 ETF 单标的上限守卫(2026-12-27 用户拍板方案 D「上限 2 万」,修订任务 #451)。
 
-    返回 ``(blocking_signal_id, 说明文字)``;无可挡持仓返回 ``None``。
+    规则:同一 ETF 未平仓累计买入金额 + 本笔金额 **> cap(默认 2 万 = 2 笔 × 1 万)才跳过**;
+    持有 1 万时仍可再买 1 万(累计 2 万),第三笔起跳过。依据
+    ``docs/kelly/analysis/same-etf-consecutive-signal-20261228.md``(实测:D 上限 2 万比
+    「一律跳过」A 模式净利 +39,076 元 / G 模式 +33,451 元;比 B 少损失、单 ETF 暴露 20%)。
+    实盘执行链 ``exec_risk.check_no_open_position`` 同口径(exec_risk.ETF_OPEN_CAP 同值);
+    口径出处 docs/auto-trade/next-day-buy-prd-20260910.md「下单前置校验」。
+
+    边界定义(写进注释+设计文档,评审对账用):
+      · 只统计**已成交**的未平仓持仓(v_sim_trade_position.closed=0,buy_fill_id 非空);
+        未买入的空 signal 行不是持仓,不计;
+      · 金额口径 = 各未平仓持仓的委托买入金额之和(视图 `amount`;缺则成交 `gross`),
+        **不含费用/滑点、不是市值**(2 笔 × 1 万 = 2 万整;含费/滑点会把第二笔误挡);
+      · 已卖出(sell confirmed)的持仓 closed=1 不计;估值标记(price_kind='mark')不算卖出;
+      · 其他信号尚未 settle 复核的 provisional 也按已买入计入(provisional = 09:50 已成交、
+        待 22:50 复核;不排它,防 settle 延迟时上限漏计);
+      · **排除本 signal 自己的持仓/成交**(同信号重跑走 confirmed 幂等或异价 supersede);
+      · 不同 ETF 各自独立;#411 回填追补的 backfill signal 走同一守卫(自动同守);
+      · 拦截与「是否存在其他未平仓持仓」解耦:零持仓 + 单笔金额 > cap 同样拦
+        (held(0)+incoming > cap 即累计超上限;#458 复审 P1-1,与
+        ``exec_risk.check_no_open_position`` 同式,不因 row 为空短路放行)。
+
+    **调用约束**:只在 ``run_buy_fill`` confirmed 幂等检查之后、``run_settle`` 漏跑补写之前调用。
+
+    返回 ``(blocking_signal_id, 说明文字, held_amount, cap, incoming)``;不挡返回 ``None``。
     """
-    # ① 同 ETF 仍有未平仓持仓(排除本 signal 自己的 provisional/confirmed 持仓)。
-    # 必须带 buy_fill_id IS NOT NULL:视图里每个 signal 都有一行,未买入的空 signal 行
-    # (os.fill_id 为空 ⇒ closed=0)不是持仓,不能当遮挡(否则同日多信号互相误判)。
+    held = float(con.execute(
+        "SELECT COALESCE(SUM(COALESCE(p.amount, f.gross, 0)), 0) AS held"
+        " FROM v_sim_trade_position p JOIN sim_trade_fill f ON f.fill_id = p.buy_fill_id"
+        " WHERE p.etf_code=? AND p.closed=0 AND p.buy_fill_id IS NOT NULL AND p.signal_id<>?",
+        (etf_code, signal_id)).fetchone()["held"] or 0)
+    incoming = float(incoming_amount or 0)
+    # ① 累计买入 + 本笔超过单 ETF 上限(2 万)→ 跳过(上限内允许继续加仓)。
+    #    拦截条件不依赖 row(row 仅用于排除本信号自己的持仓并给提示文案引用既有持仓信号):
+    #    零持仓 + 单笔 > cap 也拦(#458 复审 P1-1,与 exec 侧同式,不因 row=None 短路放行)。
     row = con.execute(
         "SELECT signal_id, signal_date, buy_fill_date FROM v_sim_trade_position"
         " WHERE etf_code=? AND closed=0 AND buy_fill_id IS NOT NULL AND signal_id<>?"
         " ORDER BY buy_fill_date, signal_date LIMIT 1", (etf_code, signal_id)).fetchone()
-    if row:
-        return (row["signal_id"],
-                f"{etf_code} 已有未平仓持仓(信号日 {row['signal_date']} / 买入日 "
-                f"{row['buy_fill_date']}), 不重复建仓")
-    # ② 当日已买(不同 signal;覆盖「当日买过但已平/仅剩估值标记」等①漏网的极端情况)
+    if held + incoming > float(cap) + 1e-9:
+        held_note = (f"(信号日 {row['signal_date']} 起累计)" if row
+                    else "(当前无其他未平仓持仓, 单笔即超上限)")
+        return (row["signal_id"] if row else None,
+                f"{etf_code} 未平仓累计买入 {held:.2f} 元 + 本笔 {incoming:.0f} 元 > 单 ETF "
+                f"上限 {float(cap):.0f} 元{held_note}, 不再加仓",
+                held, float(cap), incoming)
+    # ② 当日已买(不同 signal)仍不重买:同日同标的多笔有效买入是 D1 硬闸门禁止形态,
+    # 与上限规则相互独立(2026-12-27 调研:同日重复不是本问题来源,维持禁止)。
     row = con.execute(
         "SELECT s.signal_id, s.signal_date FROM v_sim_fill_effective f"
         " JOIN sim_trade_order o ON o.order_id=f.order_id"
@@ -332,7 +367,8 @@ def _duplicate_buy_blocker(con: sqlite3.Connection, etf_code: str, signal_id: st
         " ORDER BY s.signal_date LIMIT 1", (date, etf_code, signal_id)).fetchone()
     if row:
         return (row["signal_id"],
-                f"{etf_code} 当日({date})已买入(信号日 {row['signal_date']}), 不重买")
+                f"{etf_code} 当日({date})已买入(信号日 {row['signal_date']}), 不重买",
+                held, float(cap), incoming)
     return None
 
 
@@ -1222,12 +1258,13 @@ def run_buy_fill(args) -> dict:
                               note=f"已有 confirmed 买入成交({confirmed[0]}) , 重跑跳过")
                 stats["triggers"] += int(ins)
                 continue
-            # 2026-12-27 用户拍板(#451):仿真账本与实盘执行链同口径——同一 ETF 已有未平仓
-            # 持仓或当日已买时,新信号不再买入,记 skipped/duplicate_position。必须排在上面
-            # confirmed 幂等检查之后,且排除本 signal 自己的 provisional 持仓(同信号重跑仍走
+            # 2026-12-27 用户拍板(方案 D「同 ETF 累计上限 2 万」,修订 #451):同一 ETF 未平仓
+            # 累计买入 + 本笔 > 2 万才不再买入,持有 1 万时允许再买 1 万;当日已买仍不重买。
+            # 必须排在上面 confirmed 幂等检查之后,且排除本 signal 自己的持仓(同信号重跑仍走
             # 上方幂等或下方异价 supersede,不被误判成重复建仓)。#411 回填追补建的 backfill
             # signal 也进本循环,自动同守。历史已成交的两笔按事实保留,不追改。
-            blocker = _duplicate_buy_blocker(con, code, s["signal_id"], date)
+            blocker = _duplicate_buy_blocker(con, code, s["signal_id"], date,
+                                             s["amount"] or 10000, cap=_etf_open_cap(args))
             if blocker:
                 stats["duplicate_skipped"] += 1
                 if not args.dry_run:
@@ -1235,6 +1272,8 @@ def run_buy_fill(args) -> dict:
                         con, "buy_skipped_duplicate_position", signal_id=s["signal_id"],
                         payload={"stage": "buy_fill", "date": date, "etf_code": code,
                                  "blocked_by_signal_id": blocker[0],
+                                 "held_amount": round(blocker[2], 2), "cap": round(blocker[3], 2),
+                                 "incoming": round(blocker[4], 2),
                                  "reason": "duplicate_position", "detail": blocker[1]},
                         source="sim_trade_trigger")
                     # 不建 order、不带 order_id:本信号从未下单,触发器引用完整性只允许能解析的
@@ -1936,10 +1975,11 @@ def run_settle(args) -> dict:
             exec_date = s["exec_date"]
             order_id = order_id_for(ledger_executor(args), s["signal_id"], "buy", "0930",
                                     s["amount"], "market", s["plan_prev_close"])
-            # #451 同口径守卫:settle 漏跑补写也不能绕开「同 ETF 已有未平仓/当日已买不重买」。
-            # 多个漏跑信号同标的时按 exec_date 先后处理:最早一笔补上后,后面同标的持仓未平
-            # ⇒ 记 skipped/duplicate_position,后续 settle 因上面的 NOT EXISTS 不再重算(终态)。
-            blocker = _duplicate_buy_blocker(con, s["etf_code"], s["signal_id"], exec_date)
+            # #451/#458 同口径守卫:settle 漏跑补写也不能绕开「同 ETF 累计上限 2 万 / 当日
+            # 已买不重买」。多个漏跑信号同标的时按 exec_date 先后处理:补到累计 2 万为止,
+            # 超过后记 skipped/duplicate_position,后续 settle 因上面的 NOT EXISTS 不再重算(终态)。
+            blocker = _duplicate_buy_blocker(con, s["etf_code"], s["signal_id"], exec_date,
+                                             s["amount"] or 10000, cap=_etf_open_cap(args))
             if blocker:
                 stats["duplicate_skipped"] += 1
                 if not args.dry_run:
@@ -1948,6 +1988,8 @@ def run_settle(args) -> dict:
                         payload={"stage": "settle_backfill", "date": exec_date,
                                  "etf_code": s["etf_code"],
                                  "blocked_by_signal_id": blocker[0],
+                                 "held_amount": round(blocker[2], 2), "cap": round(blocker[3], 2),
+                                 "incoming": round(blocker[4], 2),
                                  "reason": "duplicate_position", "detail": blocker[1]},
                         source="sim_trade_trigger")
                     _, ins = emit(t0, action="buy_backfill", status="skipped",
@@ -2543,6 +2585,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="mock 账户状态文件(默认 <db>.mock_broker.json)")
     ap.add_argument("--notify-dry-run", action="store_true",
                     help="执行告警走 notify.py --dry-run(打桩输出, 不真发)")
+    ap.add_argument("--etf-open-cap", type=float, default=None,
+                    help="单 ETF 未平仓累计买入金额上限(元),默认 20000(2 笔×1 万;"
+                         "docs/kelly/analysis/same-etf-consecutive-signal-20261228.md)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--force", action="store_true", help="跳过 SIM_TRADE_ENABLED=1 生产开关")
     return ap

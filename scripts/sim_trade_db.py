@@ -48,7 +48,9 @@ TRIGGER_REASONS = frozenset({
     "limit_down_unsellable", "insufficient_funds",
     # skipped
     "already_confirmed", "no_valid_buy_fill", "duplicate_fill", "duplicate_gen",
-    "duplicate_position",  # 同 ETF 已有未平仓/当日已买, 新信号不买入(2026-12-27 用户拍板, #451)
+    # 同 ETF 未平仓累计买入超上限(默认 2 万)/当日已买, 新信号不买入
+    # (2026-12-27 用户拍板;2026-12-28 #458 修订为上限 2 万口径)
+    "duplicate_position",
     "truncated", "dry_run",
     # error
     "fetch_error", "no_price", "no_etf_daily_open", "no_etf_daily_close", "no_1455_price",

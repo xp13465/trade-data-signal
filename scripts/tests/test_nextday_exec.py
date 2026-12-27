@@ -869,3 +869,31 @@ def test_place_market_fallback_uses_new_key(tmp_path, capsys, monkeypatch):
     limit_key = nex.idem_key(DATE, ETF, 1)
     assert _order_keys(env) == [f"{limit_key}-mkt"]  # 兜底是新委托,用新键
     assert _order_keys(env)[0] != limit_key
+
+
+# ④ 同 ETF 累计上限 2 万(#458,2026-12-28):配置入口 + place 调用接线
+def test_config_etf_open_cap_default_override_and_invalid(tmp_path):
+    p = tmp_path / "auto_exec.json"
+    assert nex.load_config(p)["etf_open_cap"] == 20000.0  # 文件缺失 → 默认 2 万
+    p.write_text(json.dumps({"etf_open_cap": 30000}), encoding="utf-8")
+    assert nex.load_config(p)["etf_open_cap"] == 30000
+    p.write_text(json.dumps({"etf_open_cap": "2万"}), encoding="utf-8")
+    with pytest.raises(nex.ConfigError):
+        nex.load_config(p)
+
+
+def test_place_passes_cap_and_incoming_to_open_position_check(tmp_path, capsys, monkeypatch):
+    """place 阶段把「本笔金额 + 配置上限」传给 duplicate_position 规则(不再是无参一律拒)。"""
+    env = Env(tmp_path, scenario="low_open")
+    calls = []
+    real = nex.check_no_open_position
+
+    def spy(positions, security, incoming_amount=0.0, *, cap=nex.ETF_OPEN_CAP):
+        calls.append((security, incoming_amount, cap))
+        return real(positions, security, incoming_amount, cap=cap)
+
+    monkeypatch.setattr(nex, "check_no_open_position", spy)
+    assert env.run("place") == 0
+    capsys.readouterr()
+    assert calls and calls[0][0] == ETF
+    assert calls[0][1] == 10000 and calls[0][2] == 20000.0
