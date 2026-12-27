@@ -22,7 +22,7 @@
    - 第 2 笔:信号日 **20261224**(`signal_daily` csi_H30199 再次 `buy_aux`),`buy_date=20261225`;12-25 09:50 quote_at_action 因新浪 5 分钟线**缺 09:50 bar**(09:45 直接跳 09:55)记 `engine_data_missing` 不成交,22:50 settle 第二来源按 etf_daily 当日开盘价 **0.985** 补写(显式标 `price_kind=open / fill_rule=backfill_etf_open / feasibility=unverified_no_bar`)。
 4. **在「sim_trade 账本镜像 A 模式回测」口径下 = 设计内,不是重复写账 bug。** 生成器每日只保留 top-1、**不排除已持有的同 ETF**;A 模式回测对每个 `(信号日,index,signal)` 独立建一笔、允许同标的重叠持仓(`scripts/signal_kelly_backtest.py:2361-2437`;最大同时持仓按重叠区间计数 `:2106-2126`)。两笔各有独立 `signal_id / order_id / fill_id / sell_due_date(20270106 / 20270108)`。
 5. **但发现一个口径分歧(真正需要拍板的点):** 自动执行链 PRD 明确写了下单前置校验「持仓不重复(该 etf 无未卖出持仓/当日已买不重买)」(`docs/auto-trade/next-day-buy-prd-20260910.md:223`),`scripts/exec_risk.py:97-101` 也实现了 `duplicate_position` 风控;但 **sim_trade_trigger 没有这条**。若产品要求仿真账本也守这条,12-25 那笔本应跳过。这不是「同一信号被写两次」,而是「回测口径 vs 实盘执行风控口径」不一致。
-6. **重复执行点排查:未发现。** 全库同日同标的多笔有效买入 = **0 组**;同 `exec_date` 同标的多条有效 signal = **0 组**;每 order / 每 signal 有效买入恒 1 条。`#411 catchup` 在这两笔发生时**尚未跑过**(代码 commit 12-25 19:32/19:52/20:40、云上文件 mtime 12-25 22:25;它只在 buy_fill 调用,下一次 buy_fill=12-28 09:50),全库 `source=backfill` 的 signal = **0**。`#416` 手动补账与常规 trigger 不重复(不同 signal_id / 不同 exec_date)。
+6. **重复执行点排查:未发现。** 全库同日同标的多笔有效买入 = **0 组**;同 `exec_date` 同标的多条有效 signal = **0 组**;每 order / 每 signal 有效买入恒 1 条。`#411 catchup` 在这两笔发生时**尚未跑过**(commit 12-25 19:32/19:52/20:40、merge main 12-25 20:56、云上文件 mtime 12-25 22:25;它只在 buy_fill 调用,12-25 22:50 是 settle 不调用,下一次 buy_fill=12-28 09:50),全库 `source=backfill` 的 signal = **0**。`#416` 手动补账与常规 trigger 不重复(不同 signal_id / 不同 exec_date)。
 
 ## 1. 显示层:用户看到的 2 份是什么
 
@@ -263,7 +263,7 @@ ORDER BY date;
 
 **排除**。证据:
 - `_catchup_backfilled_buys()` 定义在 `scripts/sim_trade_trigger.py:946-1088`,只在 `run_buy_fill()` `:1114` 调用。
-- 该函数代码提交:`d870e8c30 2026-12-25 19:32:46 feat(#411)` / `18c652fd3 2026-12-25 19:52:52` / `c416f3242 2026-12-25 20:40:03`;云上 `scripts/sim_trade_trigger.py` mtime `2026-12-25 22:25:49`。
+- 该函数代码提交:`d870e8c30 2026-12-25 19:32:46 feat(#411)` / `18c652fd3 2026-12-25 19:52:52` / `c416f3242 2026-12-25 20:40:03`;合入 main:`cef7925e0 2026-12-25 20:56:16`;云上 `scripts/sim_trade_trigger.py` mtime `2026-12-25 22:25:49`。(派单背景写「12-26 上线」;实测合入是 12-25 20:56,但结论不变——catchup 只在 buy_fill 调用,12-25 22:50 是 settle,不会跑它。)
 - 两笔买发生在 12-23 17:35 与 12-25 22:50(settle),12-25 的 buy_fill 09:50 时 catchup 代码还不存在;catchup 也**不在 settle 调用**。下一次 buy_fill 是 **12-28 09:50**(12-26/27 周末),所以 #411 **至今一次都没在 buy_fill 跑过**。
 - 全库 `sim_trade_signal WHERE source='backfill' OR backfill_orig_date IS NOT NULL` → **count=0**;`sim_trade_event WHERE event_type LIKE '%backfill_catchup%'` → **0 条**(只有 settle_backfill/manual_backfill)。
 
@@ -510,4 +510,4 @@ curl -s -A "Mozilla/5.0 ... Chrome/120 Safari/537.36" \
 - `etf_daily`:12-22~12-25 OHLC/accum_nav
 - 5 分钟 bar 源(生产同一函数复拉):12-23 有 09:50 bar、12-24 有 09:50 bar、12-25 无 09:50 bar(09:45→09:55)
 - 代码静态核对:`sim_trade_trigger.py`(#411/catchup/幂等/buy_fill/settle)、`nextday_plan_generator.py`(每日 top-1/无持仓过滤/K>1 去重)、`signal_kelly_backtest.py`(逐信号独立建仓/重叠计数)、`exec_risk.py`(duplicate_position)、`export_sim_trade.py`/`ops.js`(持仓显示层)、`simtrade_export_publish.sh`(发布闸门)、`check_sim_trade_trigger_consistency.py`(闸门挂载点)
-- git 版本:云上 HEAD 3f61824f2(main);#411 提交 d870e8c30/18c652fd3/c416f3242(12-25 19:32/19:52/20:40);文件 mtime 12-25 22:25:49
+- git 版本:云上 HEAD 3f61824f2(main);#411 提交 d870e8c30/18c652fd3/c416f3242(12-25 19:32/19:52/20:40),merge main cef7925e0(12-25 20:56:16);文件 mtime 12-25 22:25:49
