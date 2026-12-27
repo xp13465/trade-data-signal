@@ -75,7 +75,7 @@ def render_actual_body(sb, report, pf_rc=0):
     with sb.mp.context() as mp:
         mp.setattr(subprocess, "Popen", _REAL_POPEN)
         result = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True,
-                                cwd=sb.tmp, env=env, timeout=5)
+                                cwd=sb.tmp, env=env, timeout=30)  # 超时只兜死锁,不断言耗时
     assert result.returncode in (0, 1), result.stderr
     return result.returncode, html.unescape(result.stdout)
 

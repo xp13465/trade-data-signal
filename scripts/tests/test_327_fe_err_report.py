@@ -28,7 +28,7 @@ NODE_BIN = os.environ.get("NODE_BIN", "node")
 
 def _node_available() -> bool:
     try:
-        subprocess.run([NODE_BIN, "--version"], capture_output=True, timeout=5, check=False)
+        subprocess.run([NODE_BIN, "--version"], capture_output=True, timeout=30, check=False)
         return True
     except Exception:
         return False

@@ -48,8 +48,9 @@ with open(sys.argv[1], 'a') as f:
     except BlockingIOError:
         sys.exit(2)
 """
+    # 超时只兜死锁,不断言耗时（判据是子进程退出码）。
     return subprocess.run([sys.executable, "-c", program, str(lock_path)],
-                          capture_output=True, text=True, timeout=5).returncode
+                          capture_output=True, text=True, timeout=30).returncode
 
 
 def test_existing_lock_sentinel_preview_keeps_content_db_cursor_and_exclusion(locked_sandbox, monkeypatch):

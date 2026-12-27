@@ -15,6 +15,9 @@ from test_codex_r2_alert_delivery import sandbox  # 复用已有零外发/越界
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "scripts/upload_r2.py"
 
+# 子进程超时只兜死锁，不用来断言耗时（满载时 bash 启动可能被拖到数秒）。
+CHILD_TIMEOUT = 30
+
 
 def functions(*names):
     tree = ast.parse(SOURCE.read_text())
@@ -213,7 +216,7 @@ printf '%s\n' 'R2_LOCK: {"event":"released"}' >> "$EVENTS"
 _mirror_r2_lock_events "$EVENTS"
 '''
     r = subprocess.run(["bash"], input=script, env={**os.environ, "EVENTS": str(events), "LOG": str(log)},
-                       text=True, capture_output=True, timeout=5)
+                       text=True, capture_output=True, timeout=CHILD_TIMEOUT)
     assert r.returncode == 0, r.stderr
     assert log.read_text().splitlines() == ['R2_LOCK: {"event":"wait"}', 'R2_LOCK: {"event":"released"}']
 
@@ -240,7 +243,7 @@ _mirror_r2_lock_events "$EVENTS"
 _mirror_r2_lock_events "$EVENTS"
 '''
     env = {**os.environ, "EVENTS": str(events), "LOG": str(log), "PERIODIC_FIRST": str(int(periodic_first))}
-    r = subprocess.run(["bash"], input=script, env=env, text=True, capture_output=True, timeout=5)
+    r = subprocess.run(["bash"], input=script, env=env, text=True, capture_output=True, timeout=CHILD_TIMEOUT)
     assert r.returncode == 0, r.stderr
     assert [s for s in log.read_text().splitlines() if s.startswith("R2_LOCK: ")] == [event, event]
     assert "business" in log.read_text()
@@ -253,7 +256,7 @@ _dump_kill_tail "$EVENTS" fixture
 _mirror_r2_lock_events "$EVENTS"
 _mirror_r2_lock_events "$EVENTS"
 '''
-    r = subprocess.run(["bash"], input=script, env=env, text=True, capture_output=True, timeout=5)
+    r = subprocess.run(["bash"], input=script, env=env, text=True, capture_output=True, timeout=CHILD_TIMEOUT)
     assert r.returncode == 0, r.stderr
     assert [s for s in log.read_text().splitlines() if s.startswith("R2_LOCK: ")] == [event] * 3
 

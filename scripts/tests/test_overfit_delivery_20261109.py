@@ -16,6 +16,10 @@ import pytest
 
 SOURCE = Path(__file__).resolve().parents[1] / 'overfit_monitor.py'
 
+# 子进程超时只用来兜「挂死/死锁」，不用来断言耗时：全量套件满载时 python/bash 启动
+# 实测会被拖到数秒（2026-12-27 全量两次假红），故给足安全余量；真挂死仍会超时失败。
+CHILD_TIMEOUT = 30
+
 
 def load_functions():
     wanted = {'build_output', '_run_delivery_process', '_delivery_worker', 'publish_overfit', 'main', '_bind_publication_pair',
@@ -38,7 +42,7 @@ def no_network(monkeypatch):
 
 def test_verbose_child_does_not_deadlock():
     fn = load_functions()['_run_delivery_process']
-    assert fn([sys.executable, '-c', "import sys;sys.stdout.write('x'*200000);sys.stderr.write('y'*200000)"], dict(os.environ), 3) == 0
+    assert fn([sys.executable, '-c', "import sys;sys.stdout.write('x'*200000);sys.stderr.write('y'*200000)"], dict(os.environ), CHILD_TIMEOUT) == 0
 
 
 def test_timeout_reaps_own_descendant_and_releases_lock(tmp_path):
@@ -194,7 +198,7 @@ def test_transient_retry_existing_artifact(tmp_path, monkeypatch):
 
 
 def test_child_nonzero_is_preserved():
-    assert load_functions()['_run_delivery_process']([sys.executable, '-c', 'raise SystemExit(9)'], dict(os.environ), 2) == 9
+    assert load_functions()['_run_delivery_process']([sys.executable, '-c', 'raise SystemExit(9)'], dict(os.environ), CHILD_TIMEOUT) == 9
 
 
 @pytest.mark.parametrize('args, expected, computes', [([], 75, True), (['--publish-only'], 75, False), (['--dry-run'], 0, True)])
@@ -284,7 +288,7 @@ def test_wrapper_publish_only_propagates_failure_without_business_execution(tmp_
     code += source[start:end] + '\nprintf "%s\\n" "$RC"\n'
     result = subprocess.run(['bash', '-c', code, 'probe', 'publish-only'],
                             cwd=tmp_path, env=dict(os.environ, PROBE=str(tmp_path/'args')),
-                            capture_output=True, text=True, timeout=3, check=True)
+                            capture_output=True, text=True, timeout=CHILD_TIMEOUT, check=True)
     assert result.stdout.strip() == '75'
     assert (tmp_path/'args').read_text().strip() == 'scripts/overfit_monitor.py --publish-only'
 
@@ -311,7 +315,7 @@ def test_child_log_tail_decoding_preserves_exit_code(capsys, payload, expected, 
     # 真子进程写字节到临时日志；长中文尾部刻意切在UTF-8续字节上。
     program = f'import os; os.write({fd}, {payload!r}); raise SystemExit({rc})'
     actual = load_functions()['_run_delivery_process'](
-        [sys.executable, '-c', program], dict(os.environ), 3)
+        [sys.executable, '-c', program], dict(os.environ), CHILD_TIMEOUT)
     assert actual == rc
     assert capsys.readouterr().out == expected
 
