@@ -247,7 +247,7 @@ ORDER BY date;
 
 - PRD:`docs/auto-trade/next-day-buy-prd-20260910.md:223` 「下单前置校验 … **持仓不重复(该 etf 无未卖出持仓/当日已买不重买)**」
 - 代码:`scripts/exec_risk.py:13`(规则 ④)、`:97-101` `check_no_open_position()` → 命中返回 `duplicate_position`(reason:`{security} 已有未平仓持仓 {amount} 份`)
-- 该规则由 nextday_exec 使用(**操作计划执行链**),sim_trade_trigger **没有调用**。
+- 该规则由 nextday_exec 使用(**操作计划执行链**;调用点 `scripts/nextday_exec.py:78,724`),sim_trade_trigger **没有调用**。
 
 实测旁证:`docs/auto-trade/autoexec-replay-20261209.md:53` 记录历史回放中 5 笔买入因 `duplicate_position` 被 skip(1012/1020 560230、1021/1026 588150、1124 159213),说明这条风控在 nextday_exec 链是真实生效的。
 
