@@ -227,3 +227,64 @@ PY
 
 - 审查分支:`feat/sim-dup-guard-review-20261227`(base=`origin/main` `3f61824f2`,只含本报告)
 - 审查日期:2026-12-27;只读承诺:未改被审分支任何文件;云上 DB 全程 `mode=ro` 只 SELECT;未触发任何真实外发。
+
+---
+
+## 8. 返修复核(2026-12-27;head `748627b7f` → `9aaa404bc`)
+
+> 本节是第一次审查(结论 FAIL)后的返修复核,**不覆盖** §0-§7 原结论;复核范围仅 `748627b7f..9aaa404bc`(13 文件,+346/−17;守卫本体 `sim_trade_trigger.py` 未改)。复核方式:逐项读实文 + 生产同形状临时库探针(真实 collect/evaluate/gate 函数)+ 原审查 fixture 端到端 + 4 条独立变异 + 定向/受影响面/全量 pytest 独立复跑。
+
+**复核结论:PASS**(P0×1 + P1×2 修复成立;非阻断①~④ 已落地;2 条残余边界,非阻断)。
+
+### 8.1 P0 `check_sim_trade_result` 纳入 skip 事件 — PASS
+
+- 改动:`FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending", "buy_skipped_duplicate_position")`(`scripts/check_sim_trade_result.py:196`),fill_missing 提示文案同步。
+- **集合语义独立探针**(直接调生产 `collect_*`/`evaluate`,不采信自述):
+  - A) 同日两个 code:510300 有 skip 事件、510500 有 signal 但无成交也无任何事件 → `alerts=[('fill_missing','510500','sim_result_fill_missing|20260106|510500')]`,510300 不报 ⇒ **skip 事件只解释自己的 code,不会把另一笔真缺成交一并压掉**(coordinator 指定场景)。
+  - B) 跨日期:前一日 skip 事件不解释次日缺成交(仍报)。
+  - C) 残余边界:同 code 同日「旧 signal 被 skip + 新 signal(supersede)无成交」时,code 级归因会把新 signal 的缺成交一并解释(瞬时);该新 signal 会在同/次日 settle 被处理并补事件,属既有 code 级粒度,非永久静默 → 记录残余 R2(非阻断)。
+- **原审查 fixture 端到端复跑**:`SIM_RESULT_OK date=20261228 expected=1 signals=1 fills=0 sell_date=20261228 sells_expected=0 sells_fills=0 as_of=live` / `RC=0`,无 `sim_result_fill_missing`。
+- **变异**:集合回退为 `("fill_failed","limit_pending")` → 新增 2 用例红(`test_duplicate_position_skip_not_reported_missing` / `test_repeated_skip_days_each_no_alert`);复原后绿。
+
+### 8.2 P1 `check_sell_due_reminder` — PASS(附反向残余)
+
+- 改动:`_from_ledger` 加 `buy_fill_id IS NOT NULL`(`:63-69`);新增 `_unfilled_due_codes`(`:76-97`),`collect_due`(`:120-141`)对 steps 卖出行按「到期日无真实买入」交叉排除。
+- **反向误报风险核(coordinator 指定)**:「真持仓但 `buy_fill_id` 为 NULL」在视图语义下**结构上不成立**——有效买入成交存在时 `buy_fill_id` 必非空(supersede 链只留一条有效;构造 supersede 链实测视图取最新有效 fill,`buy_fill_id` 非空)。探针混合三态:510300(被 skip、无买入)排除 / 510500(真持仓)保留 / 159999(账本无记录、仅 steps)保留;DB 缺失时 steps 源全保留(fail-open 宁可提醒)⇒ 账本口径内反向误排除=0。
+- **残余 R1(非阻断)**:同 code 同到期日,若「真实执行链有持仓但不在 sim 账本」且「sim 侧同标的信号未买入」,steps 卖出行会被交叉排除 → 可能漏一条 14:50 提醒(真实链 14:58 的卖出行仍会执行,提醒非唯一安全网)。建议后续按 steps 自身同 `date+etf` 的 seq1 买出行状态(`done`=真买到→保留)做更精确交叉核对;当前按账本推断是近似。
+- **变异**:去掉 `buy_fill_id` 过滤 → 新增 2 用例红(`test_duplicate_position_skip_not_reminded` / `test_skipped_vs_real_mixed_only_real_reminded`)。
+
+### 8.3 P1 D1 active executor — PASS
+
+- 改动:D1 JOIN `v_sim_signal_executor` + `COALESCE(f.executor,'sim')=e.executor`(`:173-174`)。
+- **双向独立探针(7 组)**:同 signal sim+real → 不 FAIL;两 signal 同 sim → FAIL;两 signal 均 legacy NULL → FAIL(`COALESCE`→sim,legacy 兼容);单 legacy NULL → 不 FAIL;sim signal + real signal 同日同 ETF → FAIL(跨执行器真重复);同 signal 两单 → FAIL;legacy + real 同 signal → 不 FAIL(与视图 active executor 同口径)。两 signal 场景 D2 同时报属设计。
+- **变异**:去掉 JOIN/过滤 → `test_d1_dual_executor_same_signal_not_fail` 红;真重复用例保持绿(不误伤)。
+
+### 8.4 非阻断① 角标判据 — PASS
+
+- `ops.js` 顶层纯函数 `isOpenFallbackFillRule`(`:8-10`)只判 `buy_fill_rule==='backfill_etf_open'`;`isOpenFallbackPos`(`:1028`)复用;legacy 分支不变。
+- node 单测 7/7:backfill true / open_0930 false / legacy false / 常规时点 false / 空对象·undefined·null false / 判据来源与 export 字段存在断言。
+- wrapper `scripts/tests/test_ops_open_fallback_badge_20261227.py` 被 pytest 收集(1 collected),CI `quality-gate-static` job 同 job 有 `actions/setup-node@v4 lts/*`(`ci.yml:118-120`)与 `python3 -m pytest -q -rf scripts/tests/`(`:226`)⇒ 真在 CI 跑,非摆设(且仓库已有 node --test wrapper 先例)。
+- **变异**:判据回退 `buy_price_kind==='open'` → wrapper 红;`node --check static-site/admin/ops.js` OK。
+
+### 8.5 非阻断②③④ — PASS
+
+- log-design §4.5 skipped 枚举补 `duplicate_position`(`:388`);§11.4 ⑤=D1-D3、⑥=非零退出(`:733-736`);测试 docstring 改「五层」。
+- `machine-check-registry.md:50` 已补 D1-D3 范围/active executor 过滤/新测试文件/故障形态。
+- 设计文档补 settle 回溯与手动重跑两条边界(`:126`),角标判据改 `fill_rule`(`:267`)。
+- pending `#451` 行尾已补 `【关/证据】当前关=④审查关;证据=docs/ops/sim-dup-guard-review-20261227.md`。
+
+### 8.6 独立复跑(原样末行,L56)
+
+- 定向(5 文件 57 用例)passed;受影响面(25 文件 314 用例)passed;`test_364_work_budget` 单独 34 passed;全量跑中亦未红(gzip 用例组无失败),无需顺序依赖判别。
+- 全量 pytest(同一 worktree @9aaa404bc):`7348 passed, 7 skipped, 1 warning, 176 subtests passed in 1134.80s (0:18:54)`(exit 0)
+- 收集数 7355 = 7348 + 7,与独立复跑末行自洽。实施方 commit message 写「7347 passed 7 skipped」= 7354,比当前收集少 1(疑其全量跑在最后一条用例加入前);以本独立复跑原样末行为准,全绿成立,计数表述 1 条差异属 L56 诚实性小瑕疵(不影响绿,建议 commit/报告口径按原样末行更正)。
+
+### 8.7 残余与低分 —(见下)
+
+- 残余 R1:卖出提醒跨链漏提醒 edge(P3,§8.2)。
+- 残余 R2:同 code 同日 supersede 场景瞬时抑制(P3,§8.1 C,settle 自愈)。
+- 低分(<80)已滤:①`_unfilled_due_codes` 的 `except sqlite3.Error: return set()` 静默兜底(前序 `_from_ledger` 会先抛,基本不可达;方向=宁可提醒);②admin 原因列英文原码(既有风格);③`sim_trade_review.n_open` 含无成交行(无消费方)。
+
+### 8.8 复核结论
+
+**PASS**。P0/P1×2 均经独立探针 + 变异验证成立;非阻断①~④ 实文核对通过;全量 pytest 独立复跑绿。可进入主控 §0 上线验证与 merge 流程;2 条残余边界建议登记后续处理(非阻断)。
