@@ -92,6 +92,28 @@ def test_no_open_position_market_value_fallback():
     assert not check_no_open_position(positions, "159023", incoming_amount=0.0).ok
 
 
+def test_no_open_position_zero_cost_price_falls_back_to_market_value():
+    """cost_price=0 属无效回报形态:按缺失走 market_value 兜底,不再 held+=0 fail-open(#458 复审 P2-1)。"""
+    positions = [{"security": "159023", "amount": 8900, "cost_price": 0.0,
+                  "market_value": 20001.0}]
+    d = check_no_open_position(positions, "159023", incoming_amount=0.0)
+    assert not d.ok and "上限" in d.reason, d
+    positions = [{"security": "159023", "amount": 8900, "cost_price": 0.0,
+                  "market_value": 19999.0}]
+    assert check_no_open_position(positions, "159023").ok
+
+
+def test_no_open_position_zero_cost_and_nonpositive_market_fail_closed():
+    """cost_price=0 且 market_value 缺/≤0 ⇒ 无法核上限 → 保守拒单(fail-closed)。"""
+    positions = [{"security": "159023", "amount": 8900, "cost_price": 0.0}]
+    d = check_no_open_position(positions, "159023")
+    assert not d.ok and "无法核" in d.reason, d
+    positions = [{"security": "159023", "amount": 8900, "cost_price": 0.0,
+                  "market_value": 0.0}]
+    d = check_no_open_position(positions, "159023")
+    assert not d.ok and "无法核" in d.reason, d
+
+
 # ⑤ 委托价在涨跌停内
 def test_price_limit_pass():
     assert check_price_limit(1.123, 1.123).ok

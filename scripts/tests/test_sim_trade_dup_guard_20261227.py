@@ -71,7 +71,7 @@ def _insert_signal(db_path: str, sid: str, sig_date: str, exec_date: str, code: 
                    prev_close: float = 4.0, sell_due: str = "20260119",
                    source: str = "log", trigger_source: str = "nextday_plan.json",
                    backfill_orig_date: str | None = None,
-                   signal: str = "buy") -> None:
+                   signal: str = "buy", amount: int = 10000) -> None:
     now = db.now_iso()
     con = db.init_db(db_path)
     try:
@@ -79,7 +79,7 @@ def _insert_signal(db_path: str, sid: str, sig_date: str, exec_date: str, code: 
             "signal_id": sid, "strategy": "A", "signal_date": sig_date,
             "exec_date": exec_date, "sell_due_date": sell_due, "index_id": code,
             "etf_code": code, "etf_name": f"ETF{code}", "signal": signal,
-            "track_score": 80.0, "amount": 10000, "plan_prev_close": prev_close,
+            "track_score": 80.0, "amount": amount, "plan_prev_close": prev_close,
             "plan_hash": f"h{sid}", "source": source, "trigger_source": trigger_source,
             "backfill_orig_date": backfill_orig_date, "k_cap": 1, "k_rank": 1,
             "signal_accum_nav": prev_close, "signal_close_raw": prev_close,
@@ -210,6 +210,34 @@ def test_no_position_normal_buy(tmp_path):
     r = _run_buy(a, "20260106")
     assert r["fills"] == 1 and r["duplicate_skipped"] == 0, r
     assert len(_rows(a.db, "SELECT * FROM sim_trade_fill WHERE side='buy'")) == 1
+
+
+def test_zero_position_single_buy_exceeds_cap_blocked(tmp_path):
+    """#458 复审 P1-1:零持仓 + 单笔 3 万 > cap → 也拦(held(0)+incoming 同式判定,
+    不因「无其他未平仓持仓」短路放行,与 exec_risk.check_no_open_position 对齐)。"""
+    a = _make_env(tmp_path)
+    _insert_signal(a.db, "sigX", "20260105", "20260106", "510300", amount=30000)
+    r = _run_buy(a, "20260106")
+    assert r["fills"] == 0 and r["duplicate_skipped"] == 1, r
+    # 信号从未下单/成交
+    assert _rows(a.db, "SELECT * FROM sim_trade_order WHERE signal_id='sigX'") == []
+    assert _rows(a.db, "SELECT f.* FROM sim_trade_fill f JOIN sim_trade_order o"
+                       " ON o.order_id=f.order_id WHERE o.signal_id='sigX'") == []
+    ev = _rows(a.db, "SELECT * FROM sim_trade_event"
+                     " WHERE event_type='buy_skipped_duplicate_position'")
+    assert len(ev) == 1, ev
+    payload = json.loads(ev[0]["payload"])
+    assert payload["blocked_by_signal_id"] is None, payload
+    assert payload["held_amount"] == 0.0 and payload["incoming"] == 30000.0, payload
+    assert payload["cap"] == 20000.0, payload
+
+
+def test_zero_position_single_buy_within_cap_allowed(tmp_path):
+    """P1-1 对照面:零持仓 + 单笔 1.5 万 ≤ cap → 放行(超过才跳过)。"""
+    a = _make_env(tmp_path)
+    _insert_signal(a.db, "sigY", "20260105", "20260106", "510300", amount=15000)
+    r = _run_buy(a, "20260106")
+    assert r["fills"] == 1 and r["duplicate_skipped"] == 0, r
 
 
 def test_different_etf_unaffected(tmp_path):

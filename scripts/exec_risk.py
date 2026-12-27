@@ -132,11 +132,14 @@ def check_no_open_position(positions: Iterable[Any], security: str, incoming_amo
             continue
         held_shares += amount
         cost = _position_cost_price(pos)
-        if cost is not None:
+        # 成本价须为正才可信:cost_price=0/负属无效回报形态,按缺失处理,
+        # 否则 held 被算成 0 → fail-open(#458 复审 P2-1);走 market_value 兜底。
+        if cost is not None and float(cost) > 0:
             held += float(amount) * float(cost)
             continue
         market_value = _position_market_value(pos)
-        if market_value is not None:
+        # 市值同理须为正,≤0 按缺失落入 unknown → fail-closed 拒单。
+        if market_value is not None and float(market_value) > 0:
             held += float(market_value)
             continue
         unknown = unknown or pos

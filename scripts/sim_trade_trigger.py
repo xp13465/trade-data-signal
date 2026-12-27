@@ -328,7 +328,10 @@ def _duplicate_buy_blocker(con: sqlite3.Connection, etf_code: str, signal_id: st
       · 其他信号尚未 settle 复核的 provisional 也按已买入计入(provisional = 09:50 已成交、
         待 22:50 复核;不排它,防 settle 延迟时上限漏计);
       · **排除本 signal 自己的持仓/成交**(同信号重跑走 confirmed 幂等或异价 supersede);
-      · 不同 ETF 各自独立;#411 回填追补的 backfill signal 走同一守卫(自动同守)。
+      · 不同 ETF 各自独立;#411 回填追补的 backfill signal 走同一守卫(自动同守);
+      · 拦截与「是否存在其他未平仓持仓」解耦:零持仓 + 单笔金额 > cap 同样拦
+        (held(0)+incoming > cap 即累计超上限;#458 复审 P1-1,与
+        ``exec_risk.check_no_open_position`` 同式,不因 row 为空短路放行)。
 
     **调用约束**:只在 ``run_buy_fill`` confirmed 幂等检查之后、``run_settle`` 漏跑补写之前调用。
 
@@ -341,14 +344,18 @@ def _duplicate_buy_blocker(con: sqlite3.Connection, etf_code: str, signal_id: st
         (etf_code, signal_id)).fetchone()["held"] or 0)
     incoming = float(incoming_amount or 0)
     # ① 累计买入 + 本笔超过单 ETF 上限(2 万)→ 跳过(上限内允许继续加仓)。
+    #    拦截条件不依赖 row(row 仅用于排除本信号自己的持仓并给提示文案引用既有持仓信号):
+    #    零持仓 + 单笔 > cap 也拦(#458 复审 P1-1,与 exec 侧同式,不因 row=None 短路放行)。
     row = con.execute(
         "SELECT signal_id, signal_date, buy_fill_date FROM v_sim_trade_position"
         " WHERE etf_code=? AND closed=0 AND buy_fill_id IS NOT NULL AND signal_id<>?"
         " ORDER BY buy_fill_date, signal_date LIMIT 1", (etf_code, signal_id)).fetchone()
-    if row and held + incoming > float(cap) + 1e-9:
-        return (row["signal_id"],
+    if held + incoming > float(cap) + 1e-9:
+        held_note = (f"(信号日 {row['signal_date']} 起累计)" if row
+                    else "(当前无其他未平仓持仓, 单笔即超上限)")
+        return (row["signal_id"] if row else None,
                 f"{etf_code} 未平仓累计买入 {held:.2f} 元 + 本笔 {incoming:.0f} 元 > 单 ETF "
-                f"上限 {float(cap):.0f} 元(信号日 {row['signal_date']} 起累计), 不再加仓",
+                f"上限 {float(cap):.0f} 元{held_note}, 不再加仓",
                 held, float(cap), incoming)
     # ② 当日已买(不同 signal)仍不重买:同日同标的多笔有效买入是 D1 硬闸门禁止形态,
     # 与上限规则相互独立(2026-12-27 调研:同日重复不是本问题来源,维持禁止)。
