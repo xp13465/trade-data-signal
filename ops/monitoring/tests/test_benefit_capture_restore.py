@@ -523,7 +523,7 @@ print("CAPTURED",flush=True)
         run = subprocess.run([sys.executable, str(MONITORING / "benefit_capture.py"), "--data-root", str(sample.root),
                               "--policy", str(sample.policy_path), "--export-root", str(sample.export),
                               "--max-bytes", "33554432", "--max-sets", "1", "--min-free-bytes", "1"],
-                             env={"PATH": os.defpath, "OPS_DELIVERY_EVIDENCE_ENABLED": "1"}, capture_output=True, text=True, timeout=5)
+                             env={"PATH": os.defpath, "OPS_DELIVERY_EVIDENCE_ENABLED": "1"}, capture_output=True, text=True, timeout=30)  # 超时只兜死锁,不断言耗时
         assert run.returncode == 1 and "capture_already_running" in run.stderr
         output, error = proc.communicate("\n", timeout=5)
         assert proc.returncode == 0 and "CAPTURED" in output and not error
