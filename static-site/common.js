@@ -602,12 +602,23 @@ function _labCustomPositionDetailHTML(pos) {
 //   "home" / undefined -> 基础类 "purpose-note"(home 尺寸:padding 12px16px/font 13.5px/line-height 1.7,3皮肤用主色变量自动适配)
 //   "lab-sm"           -> "purpose-note lab-sm"(lab 小字号修饰:padding 10px14px/font 12.5px/line-height 1.6)
 // 文案由 PURPOSE_NOTES(purpose-notes.js)集中配置,调用方传 PURPOSE_NOTES[key]
-// 返回创建的 div 元素;text 为空/undefined 则不渲染返回 null(防 key 拼错出空框)
+// 返回创建的元素(桌面/非 lab-sm 为 div; 移动端 lab-sm 为折叠用 details);text 为空/undefined 则不渲染返回 null(防 key 拼错出空框)
 function renderPurposeNote(container, text, {variant}={}) {
   if (!text) return null;
-  const el = document.createElement("div");
-  el.className = variant === "lab-sm" ? "purpose-note lab-sm" : "purpose-note";
-  el.innerHTML = text;
+  let el;
+  // HC22 P1-1: 移动端 lab 子页(variant==="lab-sm")的 purpose 说明折叠成一行 details(点开看全文, -72px);
+  //   桌面端(>760px)与 home 等非 lab-sm 调用(variant 为空)继续保持原 <div> 全文展示, 逐字不变。
+  const _mobileCollapse = variant === "lab-sm" && window.matchMedia && window.matchMedia("(max-width:760px)").matches;
+  if (_mobileCollapse) {
+    el = document.createElement("details");
+    el.className = "purpose-note purpose-note-collapse lab-sm";
+    el.innerHTML = '<summary class="purpose-note-summary">💡 这板块有什么用（点开看）</summary>' +
+                   '<div class="purpose-note-body">' + text + '</div>';
+  } else {
+    el = document.createElement("div");
+    el.className = variant === "lab-sm" ? "purpose-note lab-sm" : "purpose-note";
+    el.innerHTML = text;
+  }
   if (container) container.appendChild(el);
   return el;
 }

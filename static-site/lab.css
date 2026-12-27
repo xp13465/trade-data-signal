@@ -2800,6 +2800,16 @@ td.lab-sigkelly-elim-reason { text-decoration: none; color: var(--text-2); font-
   .lab-top-disclaimer .lab-top-title { font-size: 12px; margin-bottom: 0; }
   .lab-top-disclaimer-body { font-size: 12px; line-height: 1.6; }
 
+  /* HC22 P0-1/P0-2(仅移动端, 仅 lab 页): 全局风险横幅与 lab 声明同讲一套合规信息, lab 页内二合一避免首屏重复。
+     :has 门控「仅当页面存在 lab-top-disclaimer 时」隐藏——其他 tab / 策略详情页(无 lab 声明)横幅保持原样;
+     :has 不支持的旧浏览器选择器不匹配 ⇒ 自动回退为「横幅仍显示」, 不破版。
+     essay 内与 lab 声明重复的回测免责段同规隐藏(仅 lab 页); 其独有句(不荐股/数据延迟/理想化模拟·滑点·流动性冲击·极端行情)已并入 lab 声明 body(lab.js _labTopDisclaimerHTML 移动端注入), 合规信息零丢失。 */
+  body:has(.lab-top-disclaimer) .risk-banner { display: none; }
+  body:has(.lab-top-disclaimer) .lab-warning-essay .lab-backtest-disclaimer { display: none; }
+
+  /* HC22 P1-2: sigkelly 移动端把 purpose 说明嵌套进「新手引导」展开体内, 顶级只留一个「怎么用」入口 */
+  .lab-newbie-guide-body > .purpose-note { margin-top: 8px; margin-bottom: 4px; }
+
   /* §3 purpose-note 默认收起: 已折叠(summary 即标题), 但 summary 文案过长撑高 → 移动端截断 2 行, 点开看全文 */
   .purpose-note.lab-sm { padding: 6px 10px; margin-bottom: 8px; font-size: 12px; }
   .purpose-note-summary {
