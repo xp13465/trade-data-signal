@@ -93,6 +93,9 @@ $PY scripts/sim_trade_trigger.py --stage buy_fill --date 20261121 \
   写 `sim_trade_event(type='fill_failed')`,等 22:50 用 etf_daily 复核。
 - 首次写 `status='provisional'`(`price_kind='open'`, `source='realtime'`);22:50 settle 用官方开盘价复核后追加 `confirmed` 行并 supersede 旧的。
 - 同日重跑:同价重跑幂等跳过;异价重跑(如 09:50 抓价后又补跑一次)新 provisional 会 `supersedes_fill_id` 指向旧 provisional 并记 `correction` 事件,任何时刻一单只有 1 条有效买入成交。
+- **同 ETF 不重复建仓(2026-12-27 用户拍板,任务 #451)**:仿真账本与实盘执行链同口径——`run_buy_fill` 在「本信号已有 confirmed 成交」幂等检查**之后**判断:同一 ETF 已有未平仓持仓(排除本信号自己的 provisional),或执行日当日已买入,则**新信号不再买入**,记 `sim_trade_trigger(status=skipped, reason=duplicate_position)` 与 `sim_trade_event(buy_skipped_duplicate_position)`(带 blocked_by_signal_id)。守则排位保证「同信号重跑仍走上面的幂等/下面的异价 supersede、不被误判成重复建仓」;#411 回填追补建的 backfill signal 走同一循环自动同守。不同 ETF 各自独立。
+  - **历史保留**:159059 在 2026-12-23 / 12-25 已成交的两笔(两个不同信号日各一笔)按事实保留不追改;本口径自上线后生效。
+  - **口径后果(诚实标注)**:仿真账本自此与「A 模式回测允许同标的重叠持仓」分叉——回测样本里同 ETF 不同信号日各买一笔的形态,仿真执行会只买第一笔、后续记 skip。这是用户拍板的口径统一,不是 bug 修复。
 - 调试可加 `--prices-json '{"510300":4.02}'` 覆盖价格(不联网)。
 
 ### 阶段 3:sell_order(卖出日 14:55) — 记尾盘实时卖出
@@ -119,6 +122,8 @@ $PY scripts/sim_trade_trigger.py --stage settle --date 20261204 \
 - ②**复核过期 provisional**:对 `exec_date <= 结算日` 仍有有效 provisional 买入的信号,同样用该执行日官方开盘价追加 confirmed 并 supersede 旧行(不再要求复核当天恰好跑到)。
 - ③当天是 D+10:用收盘价追加 confirmed 卖出成交,`net = 10000 + 该口径利润`;无有效买入成交的持仓拒绝结算(只记 `sell_skipped_no_fill`)。
 - 幂等:同一天重跑 `buy_confirmed=0 buy_backfilled=0 sell_settled=0`。
+- **同 ETF 不重复建仓同守(2026-12-27 #451)**:1a 补写前先跑同一守卫——该 ETF 已有未平仓持仓或执行日当日已买,则记 `skipped/duplicate_position` 不补写;多个漏跑信号同标的时按 `exec_date` 先后,最早一笔补上、后续记跳过。已判 `duplicate_position` 跳过的信号由 `missing` 查询的 `NOT EXISTS(... reason='duplicate_position')` 排除,是**终态**(防 09:50 正确跳过的信号在 22:50 又被补一笔,守卫失效)。
+  - **边界(诚实标注,2026-12-27 审查补)**:①**settle 回溯补写的遮挡判定用「补写时点的当前持仓」**,不是「该信号原执行日那一刻的持仓」——历史漏跑的信号可能因后来才出现的持仓被过度跳过;这是回溯补写的固有时序限制,不是 bug。②**`duplicate_position` 终态只保证 settle 漏跑补写这条路径**(防 22:50 回头补写);**手动** `buy_fill --date=<历史日>` 重跑时不走终态排除,仍会按当时的持仓条件重新判定(若遮挡仓已平则可能真买)——重跑历史日需人工确认持仓现状。
 
 ### 生产开关
 
@@ -259,8 +264,11 @@ data/sim_trade.db(append-only 账本)
 - **前端** `static-site/admin/ops.html` 导航新增 `data-tab="simtrade"`;`ops.js` 的 `loadSimTrade()`
   取 `/data/simtrade.json`(404 按「账本运行中,暂无记录」处理,不进全局错误条)。
   四个区块:当前持仓 / 成交流水 / 累计指标双口径 / 每日运行状态;回填对照未配置时显示原因。
+- **持仓表口径角标(2026-12-27 #451,只增不改旧)**:①非 legacy 且 `buy_fill_rule==='backfill_etf_open'`(quote_at_action 下 09:50 无 bar、22:50 settle 用当日开盘价兜底,`feasibility_status=unverified_no_bar`)→ 成本价旁挂「开盘价兜底(09:50无bar)」角标(hover 说明不等于 09:50 可成交价)。**判据只用 `buy_fill_rule`**(`ops.js` 的 `isOpenFallbackFillRule` 纯函数),不用 `buy_price_kind==='open'`——open_0930 回切模式(`fill_rule='open_0930'`)与 12-03 legacy 旧账的 price_kind 也是 open,会被误标;数据由 `export_sim_trade.py` 新增 `buy_fill_rule` / `buy_feasibility_status` 字段提供;②同一 `etf_code` 出现 >1 行时加一行口径说明「同标的多笔=不同信号日各一笔,按各自到期日卖出,不是同日重复买入」(前端按 positions 自行 group,不改账本行)。
 - **测试**:`python -m pytest -q scripts/tests/test_export_sim_trade.py`(空库/原子写/双口径与
-  review 逐字段一致/运行状态合并);前端 `node --check static-site/admin/ops.js` + 浏览器冒烟。
+  review 逐字段一致/运行状态合并);前端 `node --check static-site/admin/ops.js` +
+  `node --test scripts/tests/test_ops_open_fallback_badge_20261227.cjs`(角标判据判别力:
+  backfill_etf_open 真 / open_0930 假 / legacy 假)+ 浏览器冒烟。
 - **回滚**:删 `trade-simtrade-export.timer/service` + daemon-reload 即停止每日导出;
   已生成的 `simtrade.json` 可删(公开产物,不影响账本),前端 tab 退化为空态。
 

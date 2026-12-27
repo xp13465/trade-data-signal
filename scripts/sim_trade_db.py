@@ -48,6 +48,7 @@ TRIGGER_REASONS = frozenset({
     "limit_down_unsellable", "insufficient_funds",
     # skipped
     "already_confirmed", "no_valid_buy_fill", "duplicate_fill", "duplicate_gen",
+    "duplicate_position",  # 同 ETF 已有未平仓/当日已买, 新信号不买入(2026-12-27 用户拍板, #451)
     "truncated", "dry_run",
     # error
     "fetch_error", "no_price", "no_etf_daily_open", "no_etf_daily_close", "no_1455_price",

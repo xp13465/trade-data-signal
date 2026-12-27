@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""check_sim_trade_trigger_consistency.py: 结构/双向/JSONL 镜像/引用四层闸门正反例。"""
+"""check_sim_trade_trigger_consistency.py: 结构/双向/JSONL 镜像/引用/D1-D3 五层闸门正反例。"""
 import json
 import sqlite3
 import sys
@@ -116,3 +116,57 @@ def test_pre_migration_db_passes_as_not_activated(tmp_path):
 def test_missing_db_fails(tmp_path):
     out = gate.run(tmp_path / "nope.db", tmp_path / "logs")
     assert out["pass"] is False and "DB 不存在" in out["failures"][0]
+
+
+# ── #451 审查 P1: D1 按 active executor 过滤(同库 mock+real 双执行器合法态不假 FAIL) ──
+def _add_buy(con, *, order_id, fill_id, signal_id, code, fill_date, executor,
+             created_at="2026-01-06T09:50:00+08:00"):
+    con.execute(
+        "INSERT INTO sim_trade_order (order_id, signal_id, side, action, etf_code, intended_at,"
+        " triggered_at, trigger_source, created_at)"
+        " VALUES (?,?,'buy','open',?,'09:30',?,'test',?)",
+        (order_id, signal_id, code, created_at, created_at))
+    con.execute(
+        "INSERT INTO sim_trade_fill (fill_id, order_id, side, fill_date, price_kind,"
+        " price_raw, source, status, executor, created_at)"
+        " VALUES (?,?,'buy',?,'open',4.0,'test','confirmed',?,?)",
+        (fill_id, order_id, fill_date, executor, created_at))
+
+
+def test_d1_dual_executor_same_signal_not_fail(tmp_path):
+    """同一 signal 下 mock+real 各一笔有效买入(R4 合法态)→ D1 不 FAIL(仓位视图只算 1 行)。"""
+    db_path, _logs = _seed(tmp_path)  # sig_1 的 sim 成交 fill_1
+    con = sqlite3.connect(db_path)
+    _add_buy(con, order_id="ord_real", fill_id="fill_real", signal_id="sig_1",
+             code="510300", fill_date=DATE, executor="real")
+    con.commit()
+    con.close()
+    con2 = db.connect(db_path)
+    try:
+        assert gate.check_no_duplicate_buys(con2) == []
+        rows = con2.execute("SELECT COUNT(*) FROM v_sim_trade_position").fetchone()[0]
+        assert rows == 1  # 同口径: 视图只算 1 行
+    finally:
+        con2.close()
+
+
+def test_d1_true_duplicate_two_signals_still_fails(tmp_path):
+    """两个不同 signal 同一天同 ETF 各买一笔(都是 sim)→ D1 仍 FAIL(真重复没被放过)。"""
+    db_path, _logs = _seed(tmp_path)
+    con = sqlite3.connect(db_path)
+    now = db.now_iso()
+    con.execute(
+        "INSERT INTO sim_trade_signal (signal_id, signal_date, exec_date, sell_due_date,"
+        " index_id, etf_code, source, frozen_at, trigger_source, created_at)"
+        " VALUES ('sig_2','20260105','20260106','20260119','IDX','510300','log',?, 'test',?)",
+        (now, now))
+    _add_buy(con, order_id="ord_2", fill_id="fill_2", signal_id="sig_2",
+             code="510300", fill_date=DATE, executor="sim")
+    con.commit()
+    con.close()
+    con2 = db.connect(db_path)
+    try:
+        fails = gate.check_no_duplicate_buys(con2)
+    finally:
+        con2.close()
+    assert any(f.startswith("D1") for f in fails), fails

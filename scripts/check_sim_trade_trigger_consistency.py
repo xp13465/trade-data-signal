@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """check_sim_trade_trigger_consistency.py - 模拟交易触发器日志一致性闸门。
 
-四层检查(设计 docs/auto-trade/sim-trade-trigger-log-design-20261130.md §11.4):
+五层检查(设计 docs/auto-trade/sim-trade-trigger-log-design-20261130.md §11.4):
   ① 结构: sim_trade_trigger 表存在、10 条 append-only 触发器、6 个索引齐全;
   ② DB 内双向一致: 每条 fill.trigger_id 非空的成交, 存在同 ID 触发器且 trigger.fill_id==fill.fill_id;
      每条 fill_id 非空的触发器, 能解析到成交且 fill.trigger_id 同值;
   ③ DB ↔ JSONL 按 business_date: DB 行数 == JSONL 行数, trigger_id 集合一致(缺镜像文件=FAIL);
-  ④ 引用完整性: 非空 order_id/signal_id 必须能解析到账本行(空 ID 允许, 真实客户端阶段才约束)。
+  ④ 引用完整性: 非空 order_id/signal_id 必须能解析到账本行(空 ID 允许, 真实客户端阶段才约束);
+  ⑤ D1-D3 绝不允许的重复买入对账(同日同 ETF 多笔有效买入 / 同 exec_date 同 ETF 多条
+     有效 signal / 同一 order 多笔有效买入), 任一非 0 ⇒ FAIL(2026-12-27, #451;
+     依据 docs/ops/sim-159059-dup-diagnosis-20261227.md §6.4)。
 
 退出码: 0=全 PASS, 1=任一层 FAIL(打印 failures)。
 用法: python3 scripts/check_sim_trade_trigger_consistency.py --db data/sim_trade.db --log-dir data/logs
@@ -151,6 +154,46 @@ def check_references(con: sqlite3.Connection) -> list[str]:
     return fails
 
 
+def check_no_duplicate_buys(con: sqlite3.Connection) -> list[str]:
+    """D1-D3:绝不允许的重复买入对账(docs/ops/sim-159059-dup-diagnosis-20261227.md §6.4)。
+
+    任一查询非空 ⇒ FAIL。只拦「同一笔/同一天被写两遍」;同一 ETF 不同信号日各买一笔是
+    正常形态(各自到期日卖出,见 pending #451),不在此拦。
+      D1 同日同 ETF 多笔有效买入(按 active executor 过滤:同库 mock+real 双执行器各一笔
+         是 R4 合法态,仓位视图只算 1 行;不过滤会把合法双执行器误判成重复。见
+         v_sim_signal_executor / test_sim_trade_executor_20261203.py:192)
+      D2 同 exec_date 同 ETF 多条有效 signal
+      D3 同一 order 多笔有效买入
+    """
+    checks = (
+        ("D1", "同日同 ETF 多笔有效买入",
+         "SELECT f.fill_date, s.etf_code, COUNT(*) n FROM v_sim_fill_effective f"
+         " JOIN sim_trade_order o ON o.order_id=f.order_id"
+         " JOIN v_sim_signal_effective s ON s.signal_id=o.signal_id"
+         " JOIN v_sim_signal_executor e ON e.signal_id=s.signal_id"
+         " WHERE f.side='buy' AND COALESCE(f.executor,'sim')=e.executor"
+         " GROUP BY f.fill_date, s.etf_code HAVING COUNT(*)>1"),
+        ("D2", "同 exec_date 同 ETF 多条有效 signal",
+         "SELECT exec_date, etf_code, COUNT(*) n FROM v_sim_signal_effective"
+         " GROUP BY exec_date, etf_code HAVING COUNT(*)>1"),
+        ("D3", "同一 order 多笔有效买入",
+         "SELECT o.order_id, COUNT(*) n FROM v_sim_fill_effective f"
+         " JOIN sim_trade_order o ON o.order_id=f.order_id"
+         " WHERE f.side='buy' GROUP BY o.order_id HAVING COUNT(*)>1"),
+    )
+    fails = []
+    for tag, label, sql in checks:
+        try:
+            rows = con.execute(sql).fetchall()
+        except sqlite3.Error as exc:  # 视图缺失/库损坏都算 FAIL(不能静默放过)
+            fails.append(f"{tag}: {label} 对账查询失败: {exc}")
+            continue
+        if rows:
+            sample = ", ".join(str(tuple(r)) for r in rows[:3])
+            fails.append(f"{tag}: {label} 违反 {len(rows)} 组: {sample}")
+    return fails
+
+
 def run(db_path: str | Path, log_dir: str | Path) -> dict:
     p = Path(db_path)
     if not p.exists():
@@ -168,6 +211,7 @@ def run(db_path: str | Path, log_dir: str | Path) -> dict:
         failures += check_bidirectional(con)
         failures += check_jsonl_mirror(con, log_dir)
         failures += check_references(con)
+        failures += check_no_duplicate_buys(con)
     finally:
         con.close()
     return {"db": p.name, "log_dir": str(Path(log_dir).name), "pass": not failures,

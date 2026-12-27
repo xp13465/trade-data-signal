@@ -189,7 +189,11 @@ SETTLE_DONE_AFTER = "23:00"    # settle 22:50 + GRACE 10min(#427 二次返修: �
 DEFAULT_DEDUP_WINDOW = 21600   # 6h: 同一天 10:05 首报后 15:20 复查不再轰炸
 UNOBSERVABLE_DEDUP_WINDOW = 21600  # 6h; 不可判定(rc=2)稳定键窗(P1-2, 2026-12-24)
 UNOBSERVABLE_KEY_PREFIX = "sim_result|unobservable|"
-FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending")
+# 买入侧: 「已交代、不当缺成交」的事件集合 = 失败/在途(fill_failed/limit_pending)
+# + 合法终态跳过(buy_skipped_duplicate_position, 2026-12-27 #451 审查 P0)。
+# 同 ETF 不重复建仓守卫会把「已有未平仓持仓/当日已买」的新信号记 skipped/duplicate_position,
+# 这是设计内终态(不是故障);不纳入集合会被 evaluate() 误判 fill_missing 发假 critical 告警。
+FAILURE_EVENT_TYPES = ("fill_failed", "limit_pending", "buy_skipped_duplicate_position")
 # 卖出侧事件分类(2026-12-24 审查 F1 返修: 「在途」与「终态失败」必须分开):
 #  · 在途(可自愈, 不报) = 14:55 引擎不成交等 settle、限价在途、部分成交;
 #  · sell_order 阶段终态失败(拒单/未成交/异常) = 阶段自身有 _alert 通道, 不重复报;
@@ -506,7 +510,8 @@ def evaluate(expected: set[str], signals: dict[str, dict], fills: dict[str, dict
                 f"业务日 {date} 的 {code} 在仿真账本有定格 signal"
                 f"(或计划要求买入), 但没有买入成交"
                 f"(sim_trade_fill fill_date={date}, side=buy), 且当天没有 fill_failed/"
-                f"limit_pending 等失败或未完成事件 ⇒ 静默未完成。\n"
+                f"limit_pending/buy_skipped_duplicate_position 等失败/在途/合法跳过事件"
+                f" ⇒ 静默未完成。\n"
                 f"期望买入 {len(expected)} 笔, 实际成交 {len(fill_codes)} 笔。\n"
                 f"请查 systemctl status 'trade-sim-trade@buy_fill.service' 与 "
                 f"data/logs/sim_trade_systemd.log。\n"
