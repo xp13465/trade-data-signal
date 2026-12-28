@@ -14,10 +14,16 @@
 """
 import json
 import sqlite3
+from pathlib import Path
 
 import pytest
 
 from scripts import collect_fof_nav as mod
+
+# CWD 无关锚点: 本文件在 scripts/tests/ 下, parents[2] = 仓库根。
+# 用例读仓库入库日历(data/trade_dates.txt)经此拼绝对路径,
+# 避免「从 scripts/ 目录发起 pytest 时相对路径落错」(2026-12-28 CWD 敏感修复)。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 def _resp(rows):
@@ -103,7 +109,7 @@ def test_prev_weekend_adjacent(monkeypatch):
 def test_prev_holiday_adjacent(monkeypatch):
     """跨国庆长假: 10-08 的相邻行是 09-30(10-01~10-07 非交易日), 日历判
     09-30 == 期望前一交易日 ⇒ prev 正常写(旧行为一致)。"""
-    assert "20261008" in open("data/trade_dates.txt", encoding="utf-8").read().split()
+    assert "20261008" in (_REPO_ROOT / "data/trade_dates.txt").open(encoding="utf-8").read().split()
     rows = [
         {"FSRQ": "2026-10-08", "DWJZ": "1.5", "LJJZ": "1.5", "JZZZL": "0.5"},
         {"FSRQ": "2026-09-30", "DWJZ": "1.49", "LJJZ": "1.4", "JZZZL": "0.4"},
