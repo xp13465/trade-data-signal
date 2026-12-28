@@ -32,6 +32,11 @@ from scripts import ops_business_evidence as business
 from scripts import ops_legacy_events
 from scripts.tests.test_collect_fof_nav_333 import _conn, _seed_basic
 
+# CWD 无关锚点: 本文件在 scripts/tests/ 下, parents[2] = 仓库根。
+# 用例读仓库文件(run_fof_nav_collect.sh 等)一律经此拼绝对路径,
+# 避免「从 scripts/ 目录发起 pytest 时相对路径落错」(2026-12-28 CWD 敏感修复)。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
 
 # ── 冻结运行日 / 时钟(注入, 不改标准库全局) ───────────────────────────────
 _FROZEN_DAY = {'date': date(2026, 11, 17), 'now': datetime(2026, 11, 17, 21, 20, 0)}
@@ -340,8 +345,8 @@ def test_case6_all_empty_batch_rc0_but_receipt_not_success(db, clock, evidence_o
 
 def test_case6_wrappers_gate_non_trading_day_and_fix_gradient():
     """非交易日闸门写明 + 相位拆分后的预算字面量(旧 290/两遍混用已清除)。"""
-    recent = Path('scripts/run_fof_nav_collect.sh').read_text()
-    backfill = Path('scripts/run_fof_nav_backfill.sh').read_text()
+    recent = (_REPO_ROOT / 'scripts/run_fof_nav_collect.sh').read_text()
+    backfill = (_REPO_ROOT / 'scripts/run_fof_nav_backfill.sh').read_text()
     assert 'is_trading_day' in recent and '非交易日，跳过' in recent
     assert 'is_trading_day' in backfill and '非交易日，跳过' in backfill
     assert 'run_to 480' in recent and '--phase recent' in recent
