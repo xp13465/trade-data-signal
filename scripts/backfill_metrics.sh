@@ -95,4 +95,13 @@ echo "=== backfill_metrics.sh 结束 $(date '+%Y-%m-%d %H:%M:%S') 退出码=$RC(
 # 的 rsync(95-100) 同步；若 backfill 内部 index_backfill 已触发 deploy（有新数据时），本次刷新值
 # 会在下次 update_all(17:50) 触发的 deploy 中被 rsync 到 trade 并 commit 推送上线。
 "$REPO/.venv/bin/python" "$REPO/scripts/gen_schedule_stats.py" 2>&1 | tee -a "$LOG" || echo "⚠ gen_schedule_stats.py 失败(退出码 $?)，不阻塞 backfill" | tee -a "$LOG"
+
+# 收尾统一推 schedule_stats.json 到 R2（2026-12-28 补挂，调研 docs/ops/alert-triage-20261228.md 条2）：
+# backfill 16:35/21:00/02:00 三槽写完 schedule_stats 后此前无人推 R2 → verify-r2 台账对账
+# 连续多轮脱节告警每晚循环(12-26 同款已报过)。与其他 12 个任务脚本尾部同款挂载(us_stock/
+# rzhb/futures/lhb/etf/update_all/update_lab/public_fund_*/gold_night/overfit)。
+# --skip-if-same 幂等: R2 已是相同字节则跳过 PUT, 不盲推。失败不阻塞 backfill 退出码
+# (缺口由每趟 verify-r2 台账对账自动补传兜底, 下轮任务再推)。
+bash "$REPO/scripts/push_schedule_stats.sh" >> "$LOG" 2>&1 \
+  || echo "⚠ push_schedule_stats 失败(退出码 $?)，不阻塞 backfill" | tee -a "$LOG"
 exit $RC

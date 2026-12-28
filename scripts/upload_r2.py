@@ -2027,7 +2027,8 @@ def _upload_file_to_key(key, path, content_type, bucket=None, extra_headers=None
 
 def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_fn=None,
                  only_files=None, on_success=None, verify_etag=False, payload_validator=None,
-                 on_payload_confirmed=None, verify_before_put=False, gzip_compress=False):
+                 on_payload_confirmed=None, verify_before_put=False, gzip_compress=False,
+                 skip_if_same=False):
     """通用 glob 上传：local_dir 下按 patterns 匹配文件，上传到 R2 r2_prefix/。
 
     R2 key = r2_prefix/{相对 local_dir 的路径}。返回 (ok, total, failed_rels, uploaded_keys)。
@@ -2045,7 +2046,11 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
     include_gz 参数已废弃(.gz 不再生成,CF 自动 br 压缩替代)。
     exclude_fn: 可选回调 (Path) -> bool,返回 True 则跳过该文件(如 upload-all-data 排除
     已在独立命令处理的文件,避免双副本上传)。
-    单文件失败(重试3次仍错)不中断整批,继续上传后续文件。
+    skip_if_same(2026-12-28, 调研 docs/ops/alert-triage-20261228.md 条2 根治): 每文件 PUT 前
+    先 HEAD 比 ETag, 与 R2 现有对象逐位一致(ETag==本地整文件 md5)则跳过 PUT(key 不进
+    uploaded_keys, 调用方据此少 purge 一次)——供「本地多写入方 + 推送频次低」错配的 key
+    (schedule_stats.json)幂等补推, 避免盲推。不一致/HEAD 不到照传(保守不跳); 大于
+    multipart 阈值照传(沿用 verify_before_put 的既有边界)。单文件失败(重试3次仍错)不中断整批,继续上传后续文件。
 
     并发上传(ThreadPoolExecutor 8 线程)：186 文件串行 3-5min -> 并发约 30-60s。
     R2 S3 API 支持并发(AWS SDK 默认 10-20 并发),8 线程保守安全;
@@ -2168,7 +2173,7 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
                 if on_payload_confirmed is not None:
                     on_payload_confirmed(f, str(rel), size, md5_local, hashlib.sha256(payload).hexdigest())
                 return (i, True, rel, size, None, key)
-            if verify_before_put and shared_key and sent_size <= _MULTIPART_THRESHOLD:
+            if ((verify_before_put and shared_key) or skip_if_same) and sent_size <= _MULTIPART_THRESHOLD:
                 hs, he = s3_head(key, keep_alive=True)
                 if hs == 200 and he is not None and he.strip('"') == md5_sent:
                     if os.environ.get("R2_EXPORT_PROOF_PATH"):
@@ -4885,7 +4890,7 @@ def _fmt_name_list(names, cap: int = 50) -> str:
     return ", ".join(names[:cap]) + f", ...(共 {len(names)} 个)"
 
 
-def cmd_upload_data_files(filenames):
+def cmd_upload_data_files(filenames, skip_if_same=False):
     """上传指定文件列表到 R2 data/ 前缀（阶段3：替代各脚本 git push 数据）。
 
     filenames: 文件名列表（如 ["schedule_stats.json", "global-3m.json"]），
@@ -4897,13 +4902,21 @@ def cmd_upload_data_files(filenames):
     #212(2026-10-07): 失败 loud 化(命令级单点 _notify_channel_upload_fail, label="data-files");
     本命令 11 个调用方多数已 severe, 但 fapi_bj_width(print-only)/ intraday 单文件(echo)为静默路径,
     单点补齐覆盖全部调用方 ⇒ 对已有 severe 的调用方形成双告警(既有形态, 非 bug)。
+    skip_if_same(2026-12-28, 调研 docs/ops/alert-triage-20261228.md 条2「收尾统一推」根治):
+    PUT 前逐文件 HEAD 比 ETag, 与 R2 逐位一致(md5)的跳过 PUT+purge 并打印 SKIPPED_SAME
+    标记行(供 push_schedule_stats.sh 判读「R2 已是最新」); 台账登记/失败 loud 化不变。
+    背景: schedule_stats.json 本地写入方多(各任务尾部 gen_stats + monitor 每 15min 刷新)而
+    R2 推送只挂靠 push_schedule_stats 常规任务尾部(一天几轮), backfill 等写入后无人推 ⇒
+    verify-r2 对账连续多轮脱节告警每晚循环。统一收尾推 + 比对跳过 = 消除脱节本身, 不动
+    verify-r2 判别逻辑(真脱节仍要能告警)。
     """
     data_dir = STATIC_DIR / "data"
     existing = [f for f in filenames if (data_dir / f).exists()]
     if not existing:
         print(f"⚠ 无文件: {filenames}")
         return
-    ok, total, failed_rels, _ = _upload_glob(data_dir, existing, "data")
+    ok, total, failed_rels, uploaded_keys = _upload_glob(
+        data_dir, existing, "data", skip_if_same=skip_if_same)
     if ok != total:
         # #212(2026-10-07): 命令级单点 loud 化(照 #193 fund-score 样板)。本命令有 11 个调用方
         # (schedule_stats/feed.xml/北交所宽度/盘中凯利/lab_*/s06/nextday/daily_brief/gold_night/
@@ -4917,10 +4930,22 @@ def cmd_upload_data_files(filenames):
                         "s06 状态/nextday_plan/feed.xml 等, 影响面随调用方而异)")
         sys.exit(1)
     # #188: 登记独立链产物 key(对账仍按 md5/ETag 逐位比, 只是把它们纳入平日对账对象)
+    # (skip_if_same 跳过的文件也登记: 台账只记录「key 可对账」事实, 内容与 R2 一致)
     _record_standalone_keys(f"data/{f}" for f in existing)
-    # 阶段3：上传成功后清 CF 边缘缓存（purge_cache 失败不中断）
-    purge_keys = [f"data/{f}" for f in existing]
-    purge_cache(purge_keys)
+    if skip_if_same:
+        _uploaded = set(uploaded_keys or [])
+        skipped_same = [f for f in existing if f"data/{f}" not in _uploaded]
+        if skipped_same:
+            print(f"⏭ skip-if-same: {len(skipped_same)} 个文件与 R2 一致, 跳过 PUT+purge"
+                  f"(SKIPPED_SAME): {_fmt_name_list(skipped_same)}")
+    # 阶段3：上传成功后清 CF 边缘缓存（purge_cache 失败不中断）。
+    # 2026-12-28: purge 集从 existing 改为 uploaded_keys(本轮真 PUT 的 key)——
+    # skip_if_same 跳过的文件 R2 内容未变, 边缘缓存里的就是正确字节, purge 属纯浪费;
+    # 非 skip 调用方全成功时 uploaded_keys ≡ existing(行为零变化); --dry-run 下
+    # uploaded_keys 为空 ⇒ purge 天然零网络写(顺带修掉 dry-run 仍真 purge 的漏网)。
+    purge_keys = list(uploaded_keys or [])
+    if purge_keys:
+        purge_cache(purge_keys)
 
 
 def _notify_protected_backup_deferred(summary):
@@ -8640,6 +8665,13 @@ if __name__ == "__main__":
         sys.argv = [a for a in sys.argv if a != "--skip-if-locked"]
     else:
         _SKIP_IF_LOCKED = False
+    # --skip-if-same(2026-12-28, 调研 docs/ops/alert-triage-20261228.md 条2): 仅 upload-data-files
+    # 消费——PUT 前 HEAD 比 ETag, 与 R2 逐位一致(md5)的文件跳过 PUT+purge(幂等, 防盲推);
+    # 输出 SKIPPED_SAME 标记供 push_schedule_stats.sh 判读。其他命令传入=误用, 硬报错
+    # (同 #116 --dry-run 被静默忽略的病灶, 不静默失效)。
+    _skip_if_same_requested = "--skip-if-same" in sys.argv
+    if _skip_if_same_requested:
+        sys.argv = [a for a in sys.argv if a != "--skip-if-same"]
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     # #116(2026-09-27): --dry-run 对不消费它的命令静默失效(仍真写生产桶) → 硬报错。
     # 传 --dry-run 但命令不在消费白名单 = 用户/测试 agent 误用(flag 会被静默移除后命令照常写生产 R2)。
@@ -8649,6 +8681,11 @@ if __name__ == "__main__":
             f"✗ 该命令不支持 --dry-run({cmd or '(无命令)'} 不消费该 flag): --dry-run 会被静默忽略, "
             f"命令仍会真写生产 R2 桶 {BACKUP_BUCKET}。\n"
             f"  请改用 R2_BACKUP_BUCKET=<不存在的桶名>(如 demo-nowhere)做隔离, 否则会真写生产桶。"
+        )
+    if _skip_if_same_requested and cmd != "upload-data-files":
+        sys.exit(
+            f"✗ --skip-if-same 仅 upload-data-files 支持({cmd or '(无命令)'} 不消费该 flag): "
+            f"静默忽略会导致调用方误以为已按「一致跳过」语义执行, 已拒绝执行。"
         )
     guard_repo_default(cmd)                     # #75 分级闸:REPO 缺省且非白名单命令 → exit 3
     # ④ R2 上传统一互斥锁: 只读/单文件小命令豁免, 其余 upload_*/verify_*/purge_* 持锁排队。
@@ -8715,12 +8752,14 @@ if __name__ == "__main__":
     elif cmd == "upload-intraday":
         cmd_upload_intraday()
     elif cmd == "upload-data-files":
-        # upload-data-files <file1> [file2] ...  上传指定文件到 R2 data/ 前缀 + purge
+        # upload-data-files [--skip-if-same] <file1> [file2] ...  上传指定文件到 R2 data/ 前缀 + purge
         # 阶段3：替代 push_schedule_stats/gold_night/update_lab 的 git push 数据
+        # --skip-if-same(2026-12-28): 传给 cmd_upload_data_files(PUT 前比 ETag, 一致跳过;
+        # 见该函数 docstring 与 docs/ops/alert-triage-20261228.md 条2)
         files = sys.argv[2:]
         if not files:
-            sys.exit("用法: upload-data-files <file1> [file2] ...")
-        cmd_upload_data_files(files)
+            sys.exit("用法: upload-data-files [--skip-if-same] <file1> [file2] ...")
+        cmd_upload_data_files(files, skip_if_same=_skip_if_same_requested)
     elif cmd == "purge-low-freq":
         # purge-low-freq  deploy 末尾统一 purge 低频文件(决策清单项5, 2026-08-18)
         sys.exit(0 if cmd_purge_low_freq() else 1)
