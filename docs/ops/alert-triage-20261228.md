@@ -116,7 +116,10 @@
 
 ## C. 结构性缺口(单独报)
 
-1. **brief_push.py:199 `_send_email` 绕过 notify.py 直发邮件、不进 alert_ledger**——代码级「发信不走台账」缺口。当前状态:12-23/24/25 日志均「订阅者 0 人,email=0/0」未实际发送(且订阅者均为 gmail 非 QQ),**缺口存在但未活跃**;一旦有 QQ 订阅者且为交易日,每日速递邮件将完全脱离台账可见性。建议:统一走 notify.py 渠道或在 _send_email 内接 _record_ledger。
+1. ~~**brief_push.py:199 `_send_email` 绕过 notify.py 直发邮件、不进 alert_ledger**——代码级「发信不走台账」缺口。当前状态:12-23/24/25 日志均「订阅者 0 人,email=0/0」未实际发送(且订阅者均为 gmail 非 QQ),**缺口存在但未活跃**;一旦有 QQ 订阅者且为交易日,每日速递邮件将完全脱离台账可见性。建议:统一走 notify.py 渠道或在 _send_email 内接 _record_ledger。~~ **初判有误,2026-12-28 更正(实测证伪)**:
+   - **更正结论**:brief_push 的邮件发送**并不绕过告警台账**。运行时 `brief_push.push_email` 内部是 `from notify import _send_email`(brief_push.py:198)——函数内延迟 import,每次调用取 notify 模块**当前属性**;而 notify.py 底部 W1-L1 度量层重绑定 `_send_email = _ledger_email_dispatch`(notify.py:1990)已把它换成台账包装版,直调(depth==0)经 `_record_ledger`(notify.py:883,缺省 tier=notice)记「单渠道」一行——**notice 级,不污染告警统计**;notify.py:829-831 旁路出口注释本就把 brief_push 直调 `_send_email`/`send_feishu` 明列为覆盖对象。
+   - **证据**:打桩实验(零真实外发)——`brief_push.push_email` 实跑 → 台账新增 1 行,tier=notice,channels.email=true。已由 feat/brief-ledger-fix-20261228 的 6 个测试固化(scripts/tests/test_brief_push_ledger_20261228.py;含结构守卫 `test_wrapper_binding_intact` 防重绑定被删、`test_email_subscriber_writes_ledger` 断言台账行字段与真实台账样本逐字段一致)。
+   - **初判为何错(保留供反查)**:原推理只看了 brief_push 侧「未走 notify.send() 统一渠道」的调用字面,漏了 notify.py 底部模块级重绑定对单渠道出口的接管机制——报告与实现的差异本身是教训:判「绕台账」前应先实跑打桩验证,不能只读调用字面下结论(与 §5.9 实施前先验证同精神)。
 2. GitHub 通知/供应商邮件天然在台账外——非项目可控,但用户感知层面会当「系统邮件」;本报告 B 节给出识别方法。
 3. alert_ledger 记账逻辑本身未发现 bug:两棵树(trade-data / trade-data-signal)各有 ledger 文件,路径按 REPO env 推导(notify.py:836-838);所有 systemd 任务 REPO=/home/ubuntu/code/trade-data,活跃台账在该树(第一轮误用 trade-data-signal 树的 1 行旧记录起步,本轮已澄清非漏记而是检索起点错)。
 
