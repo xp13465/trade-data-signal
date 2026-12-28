@@ -12,6 +12,11 @@
 #   - 7 任务脚本（us_stock/rzhb/futures/lhb/etf/update_all/update_lab）结尾 gen_stats 后调本脚本
 #   - intraday_snapshot.sh 选项2：gen_stats 后调本脚本（实时性最佳，当轮 schedule_stats 当轮上线）
 #   - deploy.sh L216 移除 schedule_stats（不再由 deploy.sh push，避免和本脚本双写撞 git lock）
+#   - backfill_metrics.sh 收尾也调本脚本（2026-12-28 补挂：backfill 16:35/21:00/02:00 槽写完
+#     schedule_stats 后此前无人推 R2 → verify-r2 连续脱节告警每晚循环, 调研
+#     docs/ops/alert-triage-20261228.md 条2「收尾统一推」根治）
+#   - 2026-12-28 加 --skip-if-same：上传前 HEAD 比 ETag，R2 已是相同字节则跳过 PUT+purge
+#     （幂等，防「写 schedule_stats 的链比推它的链多」错配下的盲推）
 #
 # 机制（阶段3：R2 上传，替代 git push worktree + deploy.lock + rebase 兜底）：
 #   - gen_stats 刷新本地 schedule_stats.json，upload-data-files 上传到 R2 + purge_cache
@@ -73,7 +78,7 @@ echo "-> 上传 schedule_stats.json 到 R2（upload-data-files + purge, 带 --sk
 # (云上 2026-09-24 21:40:41 日志实证 skip 后仍打 ✓, r2-false-success-rootfix 未收口)。
 # 修: 捕获合并输出 + PIPESTATUS[0] 取 upload_r2 真实退出码, 区分「跳过(下轮重试, 非成功)」
 # 与「真上传成功」, 假成功标记不再出现。
-R2_UPLOAD_OUT=$(env R2_UPLOAD_LOCK_DOMAIN=data R2_UPLOAD_LOCK_TIMEOUT=120 "$PY" "$REPO/scripts/upload_r2.py" --skip-if-locked upload-data-files schedule_stats.json 2>&1 | tee -a "$LOG")
+R2_UPLOAD_OUT=$(env R2_UPLOAD_LOCK_DOMAIN=data R2_UPLOAD_LOCK_TIMEOUT=120 "$PY" "$REPO/scripts/upload_r2.py" --skip-if-locked upload-data-files --skip-if-same schedule_stats.json 2>&1 | tee -a "$LOG")
 _R2_UPLOAD_RC=${PIPESTATUS[0]}
 if [ "$_R2_UPLOAD_RC" -ne 0 ]; then
   echo "✗ schedule_stats R2 上传失败(rc=${_R2_UPLOAD_RC})，发告警邮件" | tee -a "$LOG"
@@ -88,6 +93,15 @@ if echo "$R2_UPLOAD_OUT" | grep -q "SKIPPED_LOCKED"; then
   # 兜底口径订正(2026-12-07, reviewer §7 建议): 同 L62-68 注释——B0-1 后 upload-all-data
   # 结构性跳过台账 key, 旧「deploy 17:50 兜底」表述已失效; 实际兜底 = verify-r2 每趟台账对账补传。
   echo "⚠ schedule_stats R2 上传锁忙, 本轮跳过(SKIPPED_LOCKED, 下轮重试; 缺口由每趟 verify-r2 台账对账自动补传兜底), 非上传成功" | tee -a "$LOG"
+elif echo "$R2_UPLOAD_OUT" | grep -q "SKIPPED_SAME"; then
+  # 2026-12-28 调研(docs/ops/alert-triage-20261228.md 条2)根治配套: --skip-if-same 逐文件
+  # HEAD 比 ETag, R2 已是相同字节则跳过 PUT+purge ⇒ R2 与本地一致 = 本轮推送目标已达成,
+  # 与「真上传成功」同语义处理(补 [恢复] 收口此前失败事件; verify-r2 连续脱节计数随之归零)。
+  echo "✓ schedule_stats.json 与 R2 一致, 跳过上传(SKIPPED_SAME, 幂等省一次盲推)" | tee -a "$LOG"
+  "$PY" "$REPO/scripts/notify.py" --recover-key schedule_stats_r2_fail \
+    "[恢复] schedule_stats_r2_fail 已恢复" \
+    "schedule_stats.json 与 R2 内容一致(本轮 SKIPPED_SAME), R2 已是最新, 此前上传失败事件已恢复。" \
+    --from-prefix "[恢复]" >> "$LOG" 2>&1 || true
 else
   echo "✓ schedule_stats.json R2 上传完成" | tee -a "$LOG"
   # 2026-11-30 体检 P1-3: 真上传成功(非锁跳过) ⇒ 补一条 [恢复] 并入当日摘要。
