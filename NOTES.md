@@ -8697,3 +8697,11 @@ NAV12格/三指数3行恢复与Turing24receipt窄postcheck PASS不外推public�
 3. **验证**:全量测试 7348 绿;线上 Playwright 24/24 断言 PASS(版本串 20261227-a696);云上一致性闸门 D1-D3=0;159059 两笔经核为不同信号。证据 docs/ops/live-verify-20261227.md(随 2026-12-27 收尾合并入 main)。
 4. **遗留**:#452 测试硬编码短超时假红修复(feat/test-timeout-robust-20261227,进行中)、#453 test_364 gzip 大文件读偶发截断观察(低危)、#454 卖出提醒跨链 edge(P3)、#455 同 code 旧信号 skip+新信号无成交告警瞬时抑制(P3,自愈)。
 5. **观察点**:2026-12-28 09:50(仿真买入守卫首跑)/ 22:50(settle 补写守卫)/ 22:55(D1-D3 发布前闸门首跑)。
+
+## 2026-12-28 收尾
+
+1. **#458 同 ETF 加仓上限上线**:方案 D(单 ETF 未平仓累计 ≤2 万允许加仓)23:20 合入 main=7b65d50b9,CI 三绿;复审 1P1+3P2 修后 PASS;首跑实测 159059 持仓恰 20000 卡上限、D1-D3 干净;22:55 首次新代码 export 上线(buy_fill_rule/feasibility_status 字段已见)。验证报告 docs/ops/cap-rule-first-run-verify-20261228.md。
+2. **无风险待办批次(#459~#461)经集成分支合入**:fof 用例 CWD 锚点根治(假红根因非超时)+ brief_push 台账行为测试固化(C.1「绕过台账」初判被打桩实验证伪,按 §5.9 改纯测试) + schedule_stats 脱节根治(收尾统一推+幂等比对);feat/integration-20261228b 合入 main=6e2143bfe,全量 7372 passed 0 failed,CI 两闸门绿;批审 docs/review/batch4-review-20261228.md 全 PASS。
+3. **昨晚告警排查**:3 条合并摘要均为良性(瞬时超时/已根治的 schedule_stats 脱节/瞬时磁盘 87%);用户收到的第二封邮件=GitHub push 通知(staticdata 备份 23:01/23:45 推送),非系统告警;台账 alert_ledger 不是外部发件方的完整邮件记录(四源交叉核对方法已落档 docs/ops/alert-triage-20261228.md,C.1 带划线更正)。
+4. **overfit_monitor 21:58 R2 连接失败补传**:第二回合 23:31 成功 2/2(主 5.95MB+ext 21.37MB,逐字节一致,curl 200);第一回合 rc=75 为与 fund_nav/upload-data-large 锁竞争(23:30:16 一条 exit=75 台账告警为操作副作用非新故障)。
+5. **新登记 #462**:R2 通道质量(12-28 连接错误 27 次+readback_empty 83 条未覆盖告警面+20:54「异源覆盖」告警未闭环)排 12-29 闲时派 researcher;观察点:12-29 09:50 buy 若 159059 来信号将首次触发 2 万上限拦截。
