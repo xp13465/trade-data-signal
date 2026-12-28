@@ -77,3 +77,50 @@
 - data/logs/:schedule_monitor_launchd.log、daily_brief.log、brief_push.log、backfill_20261227_1635.log、r2_upload_async_20261227_*.log、push_schedule_stats_*.log、check_data_gap_launchd.log
 - Resend API(401 受限,反证不可用)
 - 云上 live 实测:df -h(77%)、systemctl list-timers、trade-check-data-gap.timer OnCalendar
+
+---
+
+# 补查轮(用户打回:实收 2 封,台账仅 1 封)
+
+> 用户反馈:昨晚实收至少 2 封——一封「23 点多做完(备份相关)的 R2 备份」告警 + 一封 23:30 的 3 条合并摘要。
+> 本轮动作:换独立证据源(不以 alert_ledger 为唯一依据),穷举全部发信路径。
+
+## A. 发信路径穷举(项目内,云上+本机)
+
+| # | 发信路径 | 是否进台账 | 昨晚窗口内实际发送 |
+|---|---|---|---|
+| 1 | notify.py send()/send_to()/三渠道直调 | 进(send/send_to/直调三路都接 _record_ledger;分片 part 也记) | 仅 23:30 digest 一封 |
+| 2 | notify.py --flush-warnings 批发 | 进 | 23:00 warning 批(磁盘87%)被「并入摘要,未单独外发」(digest 第3条构成注明) |
+| 3 | brief_push.py:199 `_send_email`(smtplib 直发,**绕 notify.py**) | **不进台账** | 未触发:20:45「非交易日,跳过推送」(brief_push.log 原文) |
+| 4 | daily_summary_email.py(smtplib) | 不进 | 已改口径只发飞书(docstring 2026-10-27 拍板「邮件只发告警」),不发邮件 |
+| 5 | backup_claude_self.sh | 无邮件逻辑 | mac launchd 03:17,窗口外;且只推 R2 不发信 |
+| 6 | 系统邮件(postfix/sendmail) | — | 云上未安装(ls /var/log/mail.log 不存在) |
+| 7 | check_signals.py 主信号邮件 | 走 notify.send_to(进台账) | 昨晚未跑(休市);今晨 02:13「无新信号(已去重),不发邮件」(check_signals_20261228_0213.log:9) |
+
+**交叉印证(证明台账没漏项目内的信)**:
+- `data/alerts/latest.md`(send() 告警群镜像,「防旁路出口」,滚动 50 条 severe+30 条非 severe):12-27 新增记录仅 1 条=23:30 digest(grep '2026-12-2[678]' 实测,12-26 有 3 条而 12-27 只此 1 条);
+- 22:55-00:45 间被写入的日志文件仅 3 个(r2_upload_async_20261227_223938.log / purge.json / r2_consistency_launchd.log),逐一翻查:23:34 verify-r2 告警被 24h dedup 拦(22:27 已并入摘要并 update_dedup,upload_r2.py:7907-7921);r2_consistency 12-27 23:20-23:23 PASS 无告警;
+- journalctl 全窗口 `[notify]` 零行 + 23:00-00:40 非常规行逐条人工扫(仅 Cache purge/ops-monitor HTTP 投递/sshd 会话);
+- 两轮 r2_upload_async(21:15→22:27、22:39→23:35)均退出码 0、上传失败记录空、purge 成功,「通道级告警延后」最终消解未发;
+- 21:00-22:52 backup_db(含 22:04-22:52 verify_backup 周日 public_fund 大演练)**全 PASS 退出码 0**,备份链 22:52:31 打印「备份链本轮无告警」(backup_db.sh:326 分支);
+- **结论:项目发信系统昨晚 17:30~00:40 实际外发 = 1 封(23:30 摘要)。**
+
+## B. 用户第 2 封「R2 备份」邮件定位(项目外,证据链)
+
+最强候选:**GitHub push 通知邮件**(发件人为 github.com,不经项目任何系统):
+- staticdata 备份仓(trade-data-signal-staticdata)昨晚 7 个 push,commit 标题全为「data backup」:
+  21:45:41 / 22:01:38 / 22:45:25 [news-fetch] / 22:45:56 [all] / **23:01:29 [news-fetch]** / **23:45:22 [news-fetch]** / 00:01:24;
+- 「23 点多」+「备份(data backup)」与用户描述吻合;云上 push 凭据=**用户本人**(sugasair,云上 git config 实测),机器用本人凭据 push 会触发仓库 watching 者的 GitHub 通知邮件;
+- 次候选已排除:①「[告警] verify_backup R2下载失败」(verify_backup.sh:279,标题同时含 verify_backup+R2)昨晚 PASS 未发;②CI 通知:7b65d50b9 四个 workflow 23:20 CST 全 success(Actions API 实测),不会发 CI 失败邮件;③本机 mac 昨晚无发信进程(main-merge.sh 无 notify 调用;本机 data/logs 最新 mtime 停在 11-12);
+- **待用户确认**:第 2 封邮件的发件人域名(github.com vs hi@fx8.store)与标题原文。若发件人=hi@fx8.store 则需进一步排查(当前服务器侧 smtplib 调用点已穷尽=notify.py+brief_push+daily_summary_email 三处)。
+
+## C. 结构性缺口(单独报)
+
+1. **brief_push.py:199 `_send_email` 绕过 notify.py 直发邮件、不进 alert_ledger**——代码级「发信不走台账」缺口。当前状态:12-23/24/25 日志均「订阅者 0 人,email=0/0」未实际发送(且订阅者均为 gmail 非 QQ),**缺口存在但未活跃**;一旦有 QQ 订阅者且为交易日,每日速递邮件将完全脱离台账可见性。建议:统一走 notify.py 渠道或在 _send_email 内接 _record_ledger。
+2. GitHub 通知/供应商邮件天然在台账外——非项目可控,但用户感知层面会当「系统邮件」;本报告 B 节给出识别方法。
+3. alert_ledger 记账逻辑本身未发现 bug:两棵树(trade-data / trade-data-signal)各有 ledger 文件,路径按 REPO env 推导(notify.py:836-838);所有 systemd 任务 REPO=/home/ubuntu/code/trade-data,活跃台账在该树(第一轮误用 trade-data-signal 树的 1 行旧记录起步,本轮已澄清非漏记而是检索起点错)。
+
+## D. 补查新发现的独立事实(顺带)
+
+- main-merge 云上同步正常:23:20:34-23:20:46 的 12 秒 ssh 会话完成 git pull,云上 trade-data-signal HEAD=7b65d50b9(main);
+- config/subscriptions.json 今晨 10:17 被 touch(2 个 gmail 订阅者,2026-07-28 建,active);与 brief_push 12-25「订阅者 0 人」日志口径存在差异(可能 kind/渠道过滤),未深挖(不在本任务范围)。
