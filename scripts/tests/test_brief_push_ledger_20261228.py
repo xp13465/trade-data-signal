@@ -35,7 +35,7 @@ import notify  # noqa: E402
 # _record_ledger 产出,字段集恒一致)
 REAL_LEDGER_FIELDS = {"ts", "tree", "tier", "key", "subject", "channels", "source", "group"}
 
-DATE = "20261228"  # 固定测试日期(push 流程只校验 date==brief.meta.date,无时敏)
+DATE = "20261228"  # 固定测试日期(push 流程校验 date==brief.meta.date; main 用例须显式传 --date)
 
 
 def _smtp_never_called(*a, **k):  # pragma: no cover - 触发即测试红
@@ -163,7 +163,9 @@ def test_main_no_subscribers_zero_change(smtp_guard, email_stub, ledger_tmp,
     monkeypatch.setattr(brief_push, "push_feishu",
                         lambda b, d, dry_run=False:
                         feishu_calls.append({"d": d}) or True)
-    monkeypatch.setattr(sys, "argv", ["brief_push.py"])
+    # L51(时敏冻结): main 的 --date 默认取真实「今天」, 与固定 DATE 不匹配 ⇒ 次日必红
+    # (12-29 实测: 20261228 != 20261229)。显式传 --date 冻结, 用例与真实运行日解耦。
+    monkeypatch.setattr(sys, "argv", ["brief_push.py", "--date", DATE])
 
     rc = brief_push.main()
 

@@ -58,6 +58,10 @@ os.environ.setdefault("REPO", str(ROOT))
 # 需要测真实机制的用例自行 monkeypatch.delenv 打开(本仓 test_alert_batch1 即如此)。
 os.environ.setdefault("ALERT_EPISODE_DISABLE", "1")
 os.environ.setdefault("FE_ERR_GUARD_DISABLE", "1")
+# #462(2026-12-29, L48): upload_r2.py __main__ 挂了 atexit 的「R2 写入重试轮级汇总」
+# 通知 —— 测试会话(含其派生子进程, env 继承)必须默认关死该真实发送链路; 需要测汇总机制
+# 的用例(test_462)自行 monkeypatch.delenv 打开后用 notify 打桩验证。
+os.environ.setdefault("R2_RETRY_SUMMARY_DISABLE", "1")
 
 # ③ 未安装的第三方库注入 stub(本地已装则保持真库)。
 #   实现已抽到 scripts/tests/_ci_stubs.py(**单一事实源**,2026-10-09 CI #727 红修复):

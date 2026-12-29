@@ -190,12 +190,18 @@ def _run_verify(monkeypatch, capsys, ledger=None, gate_stub=None):
     monkeypatch.setenv("R2_NOW_OVERRIDE", NOW_OVERRIDE)
     calls = _mk_notify_fake(monkeypatch)
 
+    # #462 修②: 补传后复验会再走一轮 _check —— 受保护键(nav_bucket)走 SafeWriter.get
+    # 旧读, 补传桩把内容写进 repaired(旧读可见)模拟「补传真实生效」, 复验归零(不模拟生效
+    # 会触发新增残留告警, 混淆本文件对 lab 门控的既有断言口径)。
+    repaired = {}
+
     class _FakeSafe:
         def __init__(self, *_a, **_k):
             pass
 
         def get(self, key):
-            return None
+            _b = repaired.get(key)
+            return (_b,) if _b is not None else None
 
     monkeypatch.setattr(r2_safe_write, "SafeWriter", _FakeSafe)
     sent = []
@@ -210,6 +216,14 @@ def _run_verify(monkeypatch, capsys, ledger=None, gate_stub=None):
     def _fake_upload(local_dir, patterns, prefix, only_files=None, on_success=None,
                      verify_etag=False, gzip_compress=False):
         files = sorted(Path(f) for f in (only_files or []))
+        # #462 修②: 补传桩同时写 store(模拟补传真实生效), 让补传后复验归零 —— 不模拟生效
+        # 会触发新增的残留告警路径, 混淆本文件对 lab 门控的既有断言口径。
+        # lab 通道 gzip=True: verify 按压缩后 md5 对账, 故存 _gzip_bytes(内容)。
+        for f in files:
+            content = f.read_bytes()
+            _stored = ur._gzip_bytes(content) if gzip_compress else content
+            store[f"{prefix}/{f.name}"] = _stored
+            repaired[f"{prefix}/{f.name}"] = _stored   # 受保护键旧读可见(压缩字节, 与旧读契约一致)
         sent.extend(f.name for f in files)
         return len(files), len(files), [], [f"{prefix}/{f.name}" for f in files]
 
@@ -304,7 +318,7 @@ def test_gate_alerts_when_update_lab_done(tmp_path, monkeypatch, capsys):
     calls, sent, out, err = _run_verify(monkeypatch, capsys)
     assert len(sent) == N_LAB, "已完成场景同样必须全量补传"
     assert len(calls) == 1, f"已完成仍脱节必须发 1 条告警, 实际 {len(calls)}"
-    assert "R2 可能被异源覆盖" in calls[0]["subject"]
+    assert "疑似上传未生效" in calls[0]["subject"]   # #462 修④: 标题已换中性描述
     assert calls[0]["ledger_key"] == "verify_r2_mass_mismatch"
     assert "lab 正主时窗错位" not in out, "已完成时门控静默行不得出现"
 

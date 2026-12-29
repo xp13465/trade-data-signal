@@ -39,7 +39,7 @@
     读(GET/HEAD)不短路。白名单内全部命令由此真正零写; 白名单外命令仍硬报错(行为不变)。
   · 隔离手段: 对不消费 --dry-run 的命令(白名单外)仍只能靠 R2_BACKUP_BUCKET=<不存在的桶名>(实测 404 零污染)。
 """
-import os, sys, re, io, gzip, hashlib, hmac, http.client, datetime, ssl, json, time, threading, fcntl
+import os, sys, re, io, gzip, hashlib, hmac, http.client, datetime, ssl, json, time, threading, fcntl, atexit
 from pathlib import Path
 from urllib.parse import urlparse, quote, unquote
 
@@ -1302,7 +1302,7 @@ def _infer_content_type(key):
 #   两个进程(同一条 deploy/r2_upload_async 链, 同一份 .env/环境变量)。两侧统一走
 #   `_channel_gzip_enabled(label)`(唯一判据 = 通道表 gzip 标记 × 本开关):
 #   只给 upload 开而 verify 没开(或反过来), verify 会把整池判为不一致 → 自动补传回它认为
-#   的编码 = 悄悄把迁移/回滚撤销, 并触发「R2 可能被异源覆盖」误报。
+#   的编码 = 悄悄把迁移/回滚撤销, 并触发「verify-r2 大量不一致」误报(#462 修④ 后标题)。
 def _tradesim_gzip_enabled():
     v = (os.environ.get("R2_TRADESIM_GZIP", "1") or "").strip().lower()
     return v not in ("0", "false", "no", "off")
@@ -2028,7 +2028,7 @@ def _upload_file_to_key(key, path, content_type, bucket=None, extra_headers=None
 def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_fn=None,
                  only_files=None, on_success=None, verify_etag=False, payload_validator=None,
                  on_payload_confirmed=None, verify_before_put=False, gzip_compress=False,
-                 skip_if_same=False):
+                 skip_if_same=False, unverified_out=None):
     """通用 glob 上传：local_dir 下按 patterns 匹配文件，上传到 R2 r2_prefix/。
 
     R2 key = r2_prefix/{相对 local_dir 的路径}。返回 (ok, total, failed_rels, uploaded_keys)。
@@ -2041,6 +2041,9 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
     下次更慢全量→再被 kill」恶性循环)。回调抛异常会中断整批(调用方自行保证幂等)。
     failed_rels = 失败文件的 rel 列表(相对 local_dir 的路径,如 sw_801030-all.json),
     供调用方(cmd_upload_index)打印 FAILED_FILES 行供 intraday_snapshot.sh 抓取引用到告警 body。
+    unverified_out(可选, #462 2026-12-29): set, 非 None 时收集「PUT 200 但 HEAD 未取到
+    ETag(无法确认落地内容)」的 rel —— 详见下方 _upload_one 内注释; 引擎(_incremental_upload)
+    用它做下轮优先对账, 不入账 on_success/checkpoint(防 12-28 158078 假成功固化链复发)。
     uploaded_keys = 成功上传的 R2 key 列表(如 ["industry/industry-all.json"]),
     供调用方调 purge_cache 清 CF edge 缓存。
     include_gz 参数已废弃(.gz 不再生成,CF 自动 br 压缩替代)。
@@ -2058,6 +2061,10 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
     2026-07-24: intraday 频率从 30min 缩 15min,采集需 <7min,R2 串行成瓶颈,改并发。
     """
     from concurrent.futures import ThreadPoolExecutor, as_completed
+    # #462: threading 局部导入(与上行同款) —— 本函数被多个 AST 沙箱测试
+    # (test_codex_r2_alert_delivery / test_overfit_* 等)抽源码进受限 ns 执行,
+    # ns 不含模块级 threading, 函数内局部导入保证沙箱可跑(2026-12-29 全量教训)。
+    import threading
 
     local_dir = Path(local_dir)
     if only_files is not None:
@@ -2127,8 +2134,17 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
             raise
     total = len(files)
 
+    _unv_tls = threading.local()
+
     def _upload_one(idx_f):
+        res = _upload_one_impl(idx_f)
+        # #462: 把 impl 置的线程本地 unverified 标志带出为第 7 元素(impl 与本包装同跑在
+        # 同一个 pool worker 线程, threading.local 天然一一对应, 不受并发 worker 干扰)。
+        return (*res, getattr(_unv_tls, "unverified", False))
+
+    def _upload_one_impl(idx_f):
         i, f = idx_f
+        _unv_tls.unverified = False   # #462: 每文件先清(impl 与包装同跑在一个 worker 线程)
         # #364 拦截点 c: 每个文件开始前查剩余预算 —— 剩余不够再开一个新文件是纯浪费。
         _work_budget_check("upload-file")
         rel = f.relative_to(local_dir)
@@ -2218,6 +2234,14 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
                     if etag is not None and etag.strip('"') != md5_sent:
                         return (i, False, rel, sent_size,
                                 f"ETag对账不一致 etag={etag} 存储md5={md5_sent}", None)
+                    if etag is None:
+                        # #462(2026-12-29, docs/ops/r2-channel-rca-20261229.md §3.1):
+                        # PUT 200 但 HEAD 未取到 ETag ⇒ 不判失败也不假成功。旧代码直接放行
+                        # 记成功 → on_success 入账 → _save_state 固化本地指纹 → 下轮「待传 0」
+                        # 永久跳过(12-28 158078 假成功固化链)。改为: 仍算当轮成功(HEAD 抖动
+                        # 不误报, 09-10 教训保留), 但置 unverified 标志 —— 调用方(引擎)对
+                        # unverified 键不推进 state, 下轮必重传对账; 连续两轮未确认才升级告警。
+                        _unv_tls.unverified = True
                 if os.environ.get("R2_EXPORT_PROOF_PATH"):
                     _record_confirmed_publication(key, payload)
                 if on_payload_confirmed is not None:
@@ -2242,15 +2266,23 @@ def _upload_glob(local_dir, glob_patterns, r2_prefix, include_gz=True, exclude_f
             futures = [pool.submit(_upload_one, (i, f)) for i, f in enumerate(files, 1)]
             done = 0
             for fut in as_completed(futures):
-                i, success, rel, size, err, key = fut.result()
+                i, success, rel, size, err, key, unverified = fut.result()
                 done += 1
                 if success:
                     ok += 1
                     if key is not None:
                         uploaded_keys.append(key)
-                    if on_success is not None:
-                        on_success(local_dir / str(rel), str(rel))
-                    print(f"[{done}/{total}] ✓ {rel} ({size}B)")
+                    if unverified:
+                        # #462: PUT 200 但 HEAD 未确认 ⇒ 不触发 on_success(on_success=已确认
+                        # 成功语义; 触发会把 checkpoint/done_map 固化成「已确认」, kill 后
+                        # 断点续传直接跳过未确认键 = 12-28 假成功链换形态复发)。改记名单。
+                        if unverified_out is not None:
+                            unverified_out.add(str(rel))
+                        print(f"[{done}/{total}] ⚠ {rel} PUT 后 HEAD 未取得 ETag, 记 unverified(下轮优先对账)")
+                    else:
+                        if on_success is not None:
+                            on_success(local_dir / str(rel), str(rel))
+                        print(f"[{done}/{total}] ✓ {rel} ({size}B)")
                 else:
                     print(f"[{done}/{total}] ✗ {rel} {err}")
                     failed_rels.append(str(rel))
@@ -2888,17 +2920,21 @@ force_verify_fn=None, confirmed_out=None,
     #    不符时自动整轮迁移(gzip_compress 两通道专用, 其余通道恒 identity ⇒ 永不触发)。
     old_files = {}
     state_encoding = "identity"
+    old_unverified_rounds = {}   # #462: 上轮遗留的 unverified 连续轮数(rel -> n)
     if state_path.exists():
         try:
             with open(state_path, "r", encoding="utf-8") as f:
                 st = json.load(f)
             if isinstance(st.get("files"), dict):
                 old_files = st["files"]
-            if isinstance(st, dict) and isinstance(st.get("encoding"), str):
+            if isinstance(st.get("encoding"), str):
                 state_encoding = st["encoding"]
+            if isinstance(st.get("unverified_rounds"), dict):
+                old_unverified_rounds = st["unverified_rounds"]
         except (OSError, ValueError):
             print(f"[{label}] ⚠ 状态清单损坏/不可读({state_path}), 退化为全量")
             old_files = {}
+            old_unverified_rounds = {}
     want_encoding = "gzip" if gzip_compress else "identity"
     encoding_mismatch = bool(old_files) and state_encoding != want_encoding
 
@@ -3101,10 +3137,12 @@ force_verify_fn=None, confirmed_out=None,
     # B-0(2026-10-23): 指纹扫描段耗时(纯日志; data-large 之外不输出)
     _phase_timing(label, "fingerprint", t0, f"files={len(all_json)} pending={len(changed)}")
 
-    def _save_state(sig_map, run_mode, changed_rels):
+    def _save_state(sig_map, run_mode, changed_rels, unverified_rounds=None):
         """原子写状态清单(tmp + os.replace); 仅在上传全部成功后调用。
         状态重建为本次扫描全集, 本地已删除条目自然剔除(R2 残留旧 key 无害, 不做删除)。
-        changed 字段记录本次实际待传 rel 清单, 供 verify-r2 平日对账「当日增量通道的 key」。"""
+        changed 字段记录本次实际待传 rel 清单, 供 verify-r2 平日对账「当日增量通道的 key」。
+        #462: unverified_rounds(rel -> 连续未确认轮数)非空时写入 —— verify-r2 平日据此
+        无条件把这些 key 并入对账清单(优先对账); 键被确认后清零不写(正常轮状态文件逐字不变)。"""
         new_state = {
             "version": 1,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -3117,6 +3155,8 @@ force_verify_fn=None, confirmed_out=None,
         # 逐字不变, 且旧状态缺该字段 = 明文(向后兼容)。
         if gzip_compress:
             new_state["encoding"] = "gzip"
+        if unverified_rounds:
+            new_state["unverified_rounds"] = unverified_rounds
         state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = state_path.with_name(state_path.name + ".tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -3131,7 +3171,7 @@ force_verify_fn=None, confirmed_out=None,
         if dry_run:
             print(f"[{label}] [dry-run] 无待传文件")
         else:
-            _save_state(sigs, mode, [])
+            _save_state(sigs, mode, [], unverified_rounds=old_unverified_rounds or None)
             # 本轮完整结束: 清残留 marker; 进度文件此时也无意义(全部已是最新), 一并清掉,
             # 防陈旧进度文件长期滞留(#360: 进度只剩「路由是否有进度」这一个用途)。
             for _p in ((marker_path, ckpt_path) if ckpt_path is not None else (marker_path,)):
@@ -3305,9 +3345,11 @@ force_verify_fn=None, confirmed_out=None,
                 confirmed_out[rel] = {"size": size, "sha256": sha256}
 
     _upload_started_at = time.time()   # B-0(2026-10-23): 上传段耗时起点(纯日志)
+    _unverified = set()   # #462: 本轮「PUT 200 但 HEAD 未确认」的 rel 名单(见 _upload_glob)
     upload_options = {"only_files": changed,
                       "on_success": _on_success if checkpoint_every > 0 else None,
-                      "verify_etag": True}
+                      "verify_etag": True,
+                      "unverified_out": _unverified}
     if gzip_compress:
         upload_options["gzip_compress"] = True
     if any(_protected_key(f"{r2_prefix}/{p.relative_to(local_dir)}") for p in changed):
@@ -3342,7 +3384,7 @@ force_verify_fn=None, confirmed_out=None,
         # 前提 old_files 非空(首次/无状态全量不在此记半份状态 —— 防绕过 export-guard L3;
         # 显式 ALLOW_FULL_UPLOAD=1 人工放行时允许记, 避免每轮都要人工 override)。
         if partial_state_advance and not dry_run and (old_files or os.environ.get("ALLOW_FULL_UPLOAD") == "1"):
-            failed_set = set(failed_rels)
+            failed_set = set(failed_rels) | _unverified   # #462: HEAD 未确认视同失败(不入账, 下轮重传)
             partial = {}
             for rel, sig in sigs.items():
                 if rel in failed_set and _norm_state_val(old_files.get(rel))[1] != sig["md5"]:
@@ -3355,9 +3397,11 @@ force_verify_fn=None, confirmed_out=None,
                 print(f"[{label}] 无任何已确认项可入账, 保留旧 state + marker(下轮全量重试)", file=sys.stderr)
             else:
                 try:
-                    _save_state(partial, mode + "(部分成功, 仅前进已确认项)", changed_rels)
+                    _new_rounds_partial = {r: old_unverified_rounds.get(r, 0) + 1 for r in _unverified}
+                    _save_state(partial, mode + "(部分成功, 仅前进已确认项)", changed_rels,
+                                unverified_rounds=_new_rounds_partial or None)
                     print(f"[{label}] 部分失败但已前进状态: 确认 {len(changed_rels) - len(failed_set)} 个, "
-                          f"状态记录 {len(partial)} 个(失败项 {len(failed_set)} 个下轮重试)")
+                          f"状态记录 {len(partial)} 个(失败/未确认项 {len(failed_set)} 个下轮重试)")
                     try:
                         marker_path.unlink(missing_ok=True)   # 已确认项均已入账, marker 不再需要强制全量
                     except OSError:
@@ -3378,13 +3422,49 @@ force_verify_fn=None, confirmed_out=None,
         sigs.update(confirmed_signatures)
     sigs.update({rel: value for rel, value in confirmed_signatures.items()
                  if _protected_key(f"{r2_prefix}/{rel}")})
+    # ---- #462(2026-12-29): unverified 键不前推 state(根治 PUT 假成功固化链) ----
+    # 本轮 ok==total, 但 _unverified 个 key「PUT 200 而 HEAD 未确认」。旧代码把全部本地新
+    # 指纹写进 state ⇒ 下轮「待传 0」永久跳过(12-28 158078 假成功固化, RCA §3.1)。改为:
+    # 这些键保留旧条目(无旧条目则剔除) ⇒ 下轮本地 md5 != state md5 必重传对账;
+    # 连续轮数 unverified_rounds ≥2 才升级一条告警(单轮 HEAD 抖动零告警, 不误报)。
+    if _unverified:
+        for _uv in _unverified:
+            _old_uv = _norm_state_val(old_files.get(_uv))
+            sigs.pop(_uv, None)
+            if _old_uv[1] is not None:
+                sigs[_uv] = {"size": _old_uv[0], "md5": _old_uv[1]}
+        print(f"[{label}] ⚠ {len(_unverified)} 个 key PUT 后 HEAD 未确认(unverified), "
+              f"state 保留旧指纹, 下轮重传对账: {_fmt_name_list(sorted(_unverified))}", file=sys.stderr)
+    _new_rounds = {r: old_unverified_rounds.get(r, 0) + 1 for r in _unverified}
     if only_rels is None:
-        _save_state(sigs, mode, changed_rels)
+        _save_state(sigs, mode, changed_rels, unverified_rounds=_new_rounds or None)
     else:
         # 失败桶补传成功: 本轮只复核/补传了失败桶, **不把未复核的其他桶一并记为最新**
         # (引擎的全量 state 写只属于「整轮成功」)。下一轮正常增量会再复核一次
         # (宁多传不漏传语义不变); 避免把「只在第一轮成功、本轮未复核」的桶误标成最新。
         print(f"[{label}] 失败桶重传成功; 状态清单本轮不推进(下轮正常增量复核)")
+    if _new_rounds and any(n >= 2 for n in _new_rounds.values()):
+        # 连续≥2轮未确认 = 单纯 HEAD 抖动概率极低, 通道性异常候选 → 升级一条告警(dedup 6h)。
+        _names = ", ".join(f"{r}({n}轮)" for r, n in sorted(_new_rounds.items()) if n >= 2)
+        print(f"[{label}] ⚠ unverified 连续≥2轮未确认: {_names}", file=sys.stderr)
+        try:
+            sys.path.insert(0, str(ROOT / "scripts"))
+            import notify  # noqa: E402
+            _dedup_key = "r2_unverified_persist_" + label
+            if not notify.check_dedup(_dedup_key, 21600):
+                _notify_result = notify.send(
+                    "[告警] R2 上传连续两轮 HEAD 未确认(unverified)",
+                    f"upload_r2.py {label}: 以下 key 连续≥2轮 PUT 返回 200 但 HEAD 对账取不到"
+                    f"ETag: {_names}。\n疑似上传未生效或对账通道异常; 已强制下轮重传对账"
+                    f"(state 保留旧指纹不前推)。连续多轮未确认请人工排查"
+                    f"(见 docs/ops/r2-channel-rca-20261229.md)。",
+                    from_prefix="[告警]",
+                    ledger_key=_dedup_key,
+                )
+                if _verify_r2_notification_handled(_notify_result):
+                    notify.update_dedup(_dedup_key)
+        except Exception as _e:
+            print(f"⚠ notify 告警发送失败(不阻塞): {_e}")
     try:
         marker_path.unlink(missing_ok=True)   # 全量成功 → 上传标记使命结束
     except OSError:
@@ -7644,6 +7724,7 @@ def cmd_verify_r2():
     repaired_total = 0
     repair_failed = []
     repaired_names = []          # #188: 补传涉及的文件名清单(现只打计数→落文件名, 便于反查是谁)
+    post_repair_residual = []   # #462: 补传后复验仍不一致的 key(label/rel), 轮末告警
     stale_standalone_names = []  # #188: 独立链产物中发现 R2 脱节的文件名(层4 外围告警用)
     stale_standalone_bytes = 0   # 2026-10-11 降噪②: 上述脱节文件合计字节(规模阈值判据用)
     gated_standalone_names = []  # #397: 独立链时窗错位对象(正主当日未跑, 只补传不计数不记名)
@@ -7700,6 +7781,7 @@ def cmd_verify_r2():
             # 无 changed 语义 ⇒ changed 恒空, 平日覆盖由「全池抽样 + 独立链台账」(下方)承担。
             state_name = ch.get("state_name")
             changed_rels = set()
+            unverified_rels = set()   # #462: 上轮 PUT 后 HEAD 未确认的 key, 平日无条件并入对账
             if state_name:
                 state_path = STATIC_DIR.parent / "data" / state_name
                 if state_path.exists():
@@ -7707,9 +7789,12 @@ def cmd_verify_r2():
                         with open(state_path, "r", encoding="utf-8") as f:
                             st = json.load(f)
                         changed_rels = set(st.get("changed") or [])
+                        if isinstance(st.get("unverified_rounds"), dict):
+                            unverified_rels = set(st["unverified_rounds"])
                     except (OSError, ValueError):
                         changed_rels = set()
-            to_check = [f for f in files if str(f.relative_to(local_dir)) in changed_rels]
+                        unverified_rels = set()
+            to_check = [f for f in files if str(f.relative_to(local_dir)) in (changed_rels | unverified_rels)]
             # export-guard L6 (2026-10-03): 平日抽样 20 -> 100, 兜「本地没变但 R2 被外部覆盖」存量缺口
             # (事故报告 §8b: 平日抽样 20 兜不住 482/44 大批残留)。
             sample_n = 100
@@ -7717,6 +7802,9 @@ def cmd_verify_r2():
             if sampled:
                 print(f"[verify-r2] {label}: 平日增量 {len(to_check)} 个 + 独立链产物 "
                       f"{len(standalone_files)} 个 + 全池抽样 {len(sampled)} 个")
+            if unverified_rels:
+                print(f"[verify-r2] {label}: 其中 {len(unverified_rels)} 个为上轮 unverified"
+                      f"(PUT 后 HEAD 未确认), 平日无条件对账(#462)", flush=True)
             to_check = sorted(set(to_check) | set(sampled))
             if ch.get("sample") and len(to_check) > ch["sample"]:
                 to_check = to_check[:ch["sample"]]
@@ -7847,6 +7935,26 @@ def cmd_verify_r2():
             repaired_total += ok
             if ok != total:
                 repair_failed.extend(f"{label}/{r}" for r in failed_rels)
+            # ---- #462 修②(2026-12-29, RCA §3.2): 补传后复验 ----
+            # 12-28 铁证: 20:50 verify 补传对 158078 未生效, 但补传后无复验 ⇒ 无人知晓,
+            # 拖到 21:30 轮全量才修。补传 PUT 200 ≠ 落地(与修①同根因: 网关/通道侧假成功,
+            # 且 verify-r2 不写通道 state, unverified 名单兜不住这里) ⇒ 补传完整成功
+            # (ok==total>0)时复用 _check 再 HEAD 对账一轮; 残留差异记名, 轮末发一条告警
+            # (dedup 6h)。部分失败/零补传不复验(已有 repair_failed → FAILED_FILES 硬失败链,
+            # 复验只针对「自称成功」的补传 —— 那才是假成功藏身处)。不改变 exit code。
+            if total > 0 and ok == total:
+                _residual = []
+                with ThreadPoolExecutor(max_workers=8) as _pool2:
+                    for _fut in as_completed([_pool2.submit(_check, f) for f in mismatches]):
+                        _f, _ok = _fut.result()
+                        if not _ok:
+                            _residual.append(_f)
+                if _residual:
+                    _res_names = sorted(str(f.relative_to(local_dir)) for f in _residual)
+                    post_repair_residual.extend(f"{label}/{r}" for r in _res_names)
+                    print(f"[verify-r2] {label}: 补传后复验仍有 {len(_res_names)} 个不一致"
+                          f"(疑似上传未生效, #462): {_fmt_name_list(_res_names)}",
+                          file=sys.stderr, flush=True)
             repaired_names.extend(f"{r2_prefix}/{str(f.relative_to(local_dir))}" for f in mismatches)
         else:
             print(f"[verify-r2] {label}: 共查 {ch_checked} key 全部一致 ✓")
@@ -7855,9 +7963,11 @@ def cmd_verify_r2():
         print(f"FAILED_FILES: {', '.join(repair_failed)}")
         sys.exit(1)
 
-    # ---- export-guard L6 (2026-10-03): 对账发现大量不一致 → 异源覆盖告警 ----
-    # 平日发现 >50 个不一致 key = 强信号「R2 被异源覆盖/本机误跑」(事故报告 Q7 建议 7)。
-    # 周日全量对账是设计内兜底, 若 >50 也提示(措辞标注可忽略场景), 不阻断(只提示)。
+    # ---- export-guard L6 (2026-10-03): 对账发现大量不一致 → 大量不一致告警 ----
+    # 平日发现 >50 个不一致 key = 强信号「R2 与本地指纹脱节」(事故报告 Q7 建议 7)。
+    # #462 修④(2026-12-29, RCA §3.4): 标题去「异源覆盖」—— 12-28 实测根因是 PUT 假成功
+    # (上传未生效), 旧标题误导排查方向; 改为中性事实描述。dedup key/台账键不动(告警
+    # 域连续性)。周日全量对账是设计内兜底, 若 >50 也提示(措辞标注可忽略场景), 不阻断。
     if total_mismatch_found > 50:
         print(f"[verify-r2] ⚠ 本轮待核查 {total_mismatch_found} 个 key(阈值 50)，具体原因和覆盖来源待验。",
               file=sys.stderr)
@@ -7871,7 +7981,7 @@ def cmd_verify_r2():
             # 24h 窗: 首报/超 24h 照发(必达不变), 窗口内不再重复。回退=改回 21600。
             if not notify.check_dedup(_dedup_key, 86400):
                 _notify_result = notify.send(
-                    "[告警] R2 可能被异源覆盖(verify-r2 大量不一致)",
+                    "[告警] verify-r2 大量不一致(R2 内容与本地指纹不一致, 疑似上传未生效)",
                     f"本轮模式={'周日全量对账' if full else '平日增量/抽样对账'}。\n"
                     f"本轮待核查 {total_mismatch_found} 个 key(阈值 50)，"
                     f"按现有补传流程成功 {repaired_total} 个。\n"
@@ -7881,6 +7991,34 @@ def cmd_verify_r2():
                     f"请结合本轮逐 key 对账、产物版本和写入记录排查。",
                     from_prefix="[告警]",
                     # 批次3-C(2026-10-28): 台账键 = 本条 dedup key(可读可反查; 签名恒稳定)。
+                    ledger_key=_dedup_key,
+                )
+                if _verify_r2_notification_handled(_notify_result):
+                    notify.update_dedup(_dedup_key)
+        except Exception as _e:
+            print(f"⚠ notify 告警发送失败(不阻塞): {_e}")
+
+    # ---- #462 修②(2026-12-29, RCA §3.2): 补传后复验残留 → 立即告警 ----
+    # 补传 PUT 200 之后复验(_check)仍不一致 = 补传未生效(RCA: 12-28 158078 拖 40min 才被
+    # 下一轮全量发现)。旧链对这种情况零发声。此处一条告警(dedup 6h)列出全部残留 key,
+    # 人工排查不必等下一轮。不改变 exit code。
+    if post_repair_residual:
+        print(f"[verify-r2] ⚠ 补传后复验残留 {len(post_repair_residual)} 个(疑似上传未生效, #462)",
+              file=sys.stderr)
+        try:
+            sys.path.insert(0, str(ROOT / "scripts"))
+            import notify  # noqa: E402
+            _dedup_key = "verify_r2_post_repair_residual"
+            if not notify.check_dedup(_dedup_key, 21600):
+                _notify_result = notify.send(
+                    "[告警] verify-r2 补传后仍有不一致(疑似上传未生效)",
+                    f"verify-r2 本轮自动补传后复验, 以下 {len(post_repair_residual)} 个 key 仍与"
+                    f"本地指纹不一致(补传 PUT 后 HEAD 仍对不上):\n"
+                    f"{_fmt_name_list(post_repair_residual)}。\n"
+                    f"疑似上传未生效(与 12-28 R2 通道 RCA 同型, 见 docs/ops/r2-channel-rca-20261229.md);"
+                    f"也可能为对账通道抖动。残留 key 的写入路径不受本命令影响, 下轮对账会再次"
+                    f"补传+复验; 若多轮持续出现请人工排查上传链路。",
+                    from_prefix="[告警]",
                     ledger_key=_dedup_key,
                 )
                 if _verify_r2_notification_handled(_notify_result):
@@ -8651,6 +8789,43 @@ def _acquire_lock_for_command(cmd, filenames, skip_if_locked=False):
     return _acquire_r2_upload_lock(skip_if_locked=skip_if_locked)
 
 
+def _retry_round_summary_atexit(cmd):
+    """#462 修③(2026-12-29, RCA §3.3): retry 级事件轮级汇总(进程收尾 atexit 调)。
+
+    r2_safe_write 的重试事件(readback_empty/connection 族)重试后成功 = 旧链全静默
+    (12-28 实测 58 条 readback_empty + 27 次 connection 零汇总零告警, 通道带病运转
+    无人知晓)。收尾把本轮计数汇总打一行 stderr + 发一条 notice(dedup 6h)。
+    L48 安全: env R2_RETRY_SUMMARY_DISABLE=1 ⇒ 只打日志不发通知(scripts/tests/conftest.py
+    setdefault 兜住全部测试会话, 子进程 env 继承; 生产不设照常发)。异常绝不抛出
+    (atexit 内抛错会掩盖主流程退出码)。"""
+    try:
+        import r2_safe_write
+        _line = r2_safe_write.format_retry_summary(cmd or "upload_r2")
+        if not _line:
+            return
+        print(_line, file=sys.stderr, flush=True)
+        if os.environ.get("R2_RETRY_SUMMARY_DISABLE") == "1":
+            return
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import notify  # noqa: E402
+        _dedup_key = "r2_write_retry_summary_" + (cmd or "upload_r2")
+        if not notify.check_dedup(_dedup_key, 21600):
+            _notify_result = notify.send(
+                "[通知] R2 写入重试轮级汇总",
+                _line + "\n均为重试级事件(重试后恢复), 逐条详情见日志 R2_WRITE_RETRY 行; "
+                "偶发抖动无需处置, 高频复发说明跨境通道持续劣化, 请关注。",
+                from_prefix="[通知]",
+                ledger_key=_dedup_key,
+            )
+            if _verify_r2_notification_handled(_notify_result):
+                notify.update_dedup(_dedup_key)
+    except Exception as _e:   # noqa: BLE001
+        try:
+            print(f"⚠ R2 写入重试轮级汇总失败(不阻塞): {_e}", file=sys.stderr)
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     # --dry-run 全局标志(验收自测): 引擎只打印「将传 N/M」不 PUT(不写状态, 不 purgate)。
     _dry_requested = "--dry-run" in sys.argv
@@ -8697,6 +8872,8 @@ if __name__ == "__main__":
         # #364: 内层工作预算**锁拿到之后**才起表(等锁由 R2_UPLOAD_LOCK_TIMEOUT 管, 不占工作预算)。
         # env 未设 ⇒ 空操作, 行为逐字不变。
         _work_budget_begin(cmd)
+        # #462 修③: 进程收尾发 retry 级事件轮级汇总(见 _retry_round_summary_atexit docstring)。
+        atexit.register(_retry_round_summary_atexit, cmd)
     if cmd == "recover-protected":
         cmd_recover_protected()
     elif cmd == "list":

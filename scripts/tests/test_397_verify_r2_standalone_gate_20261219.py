@@ -131,6 +131,10 @@ def _run_verify(monkeypatch, capsys, ledger, *, freeze_date, now_override,
     def _fake_upload(local_dir, patterns, prefix, only_files=None, on_success=None,
                      verify_etag=False, gzip_compress=False):
         files = sorted(Path(f) for f in (only_files or []))
+        # #462 修②: 补传桩同时写 store(模拟补传真实生效), 让补传后复验归零 —— 不模拟生效
+        # 会触发新增的残留告警路径, 混淆本文件对 standalone 门控的既有断言口径。
+        for f in files:
+            store[f"{prefix}/{f.name}"] = f.read_bytes()
         sent.extend(f.name for f in files)
         return len(files), len(files), [], [f"{prefix}/{f.name}" for f in files]
 

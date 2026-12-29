@@ -96,7 +96,10 @@ def worker_fixture(tmp_path, monkeypatch, *, locked=False, fail=False, mismatch=
         _acquire_lock_for_command=lambda *a, **k: events.append(('lock', a, k)) or (sentinel if locked else 12),
         _release_r2_upload_lock=lambda fd: events.append(('release', fd)),
         _work_budget_begin=lambda label: events.append(('budget', label)),
-        _remaining_work=lambda: None, cmd_upload_data_files=upload)
+        _remaining_work=lambda: None, cmd_upload_data_files=upload,
+        # #462 修③(2026-12-29): _delivery_worker 开头会取本属性挂轮级汇总 atexit,
+        # 桩面同步补齐(生产 upload_r2 真模块必带; 沙箱不补则 AttributeError)。
+        _retry_round_summary_atexit=lambda *a, **k: None)
     monkeypatch.setitem(sys.modules, 'upload_r2', fake)
     import urllib.request
     import io

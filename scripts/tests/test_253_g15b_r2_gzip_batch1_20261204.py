@@ -184,7 +184,7 @@ def _fake_engine_bits(monkeypatch):
         return 0, 0, 0, []
 
     def _fake_upload(local_dir, _patterns, prefix, only_files=None, on_success=None,
-                     verify_etag=False, gzip_compress=False):
+                     verify_etag=False, gzip_compress=False, unverified_out=None):
         files = sorted(Path(f) for f in (only_files or []))
         flags.append(gzip_compress)
         for f in files:
@@ -320,6 +320,11 @@ def test_verify_r2_repair_upload_uses_per_channel_gzip_flag(tmp_path, monkeypatc
         files = sorted(Path(f) for f in (only_files or []))
         calls.append({"prefix": prefix, "gzip": gzip_compress,
                       "names": [f.name for f in files]})
+        # #462 修②: 补传桩同时写 store(模拟补传真实生效), 让补传后复验归零 —— 不模拟生效
+        # 会触发新增的残留告警路径, notify 无桩 = 触达真实发送链路(L48)。
+        for f in files:
+            content = f.read_bytes()
+            store[f"{prefix}/{f.name}"] = ur._gzip_bytes(content) if gzip_compress else content
         return len(files), len(files), [], [f"{prefix}/{f.name}" for f in files]
 
     monkeypatch.setattr(ur, "s3_head", _fake_store_head(store))

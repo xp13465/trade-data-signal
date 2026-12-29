@@ -47,7 +47,10 @@ def transport(monkeypatch):
     def backup(keys, label, **kwargs):
         calls['backup'].extend(keys)
         return 0, len(keys), 0, []
-    def upload(local, patterns, prefix, *, only_files, on_success, verify_etag):
+    def upload(local, patterns, prefix, *, only_files, on_success, verify_etag,
+                unverified_out=None):
+        # #462(2026-12-29): 引擎会给 _upload_glob 传 unverified_out 收未确认名单;
+        # 桩照收不处理(本桩的 put 全成功, 无 unverified 语义)。
         assert verify_etag is True
         failed, keys = [], []
         for p in only_files:

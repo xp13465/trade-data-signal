@@ -340,6 +340,17 @@ _run_r2_upload_impl() {
   if [ "$desc" = "verify-r2" ]; then
     grep -E '\[verify-r2\]|FAILED_FILES|^⚠ notify 告警发送失败' "$tmp_log" 2>/dev/null \
       | grep -vE '对账 [0-9]+/[0-9]+' | tee -a "$LOG"
+    # #462 修⑤(2026-12-29, RCA §3.5): 补传明细 [N/M] 行镜像进主日志(封顶 200 行防刷屏,
+    # 超限给截断计数行) —— 此前明细只在 tmp_log, 删除后无法审计「补传到底动了哪些 key」。
+    # 注: 对账进度行同为 [N/M] 形态但已带「对账 N/M」文字, 上面第二段 grep 已剔除;
+    # 此处抓的是 _upload_glob 补传批的明细行(无 [verify-r2] 前缀, 形态如 "[3/51] ✓ nav_007.json")。
+    _detail_n=$(grep -cE '^\[[0-9]+/[0-9]+\]' "$tmp_log" 2>/dev/null || true)
+    if [ "${_detail_n:-0}" -gt 0 ]; then
+      grep -E '^\[[0-9]+/[0-9]+\]' "$tmp_log" 2>/dev/null | head -n 200 | tee -a "$LOG"
+      if [ "$_detail_n" -gt 200 ]; then
+        echo "  ... 补传明细 ${_detail_n} 行, 仅镜像前 200 行(#462)" | tee -a "$LOG"
+      fi
+    fi
   fi
   awk '!/^R2_LOCK: / {last=$0} END {if (last != "") print last}' "$tmp_log" | tee -a "$LOG"
   rm -f "$tmp_log"

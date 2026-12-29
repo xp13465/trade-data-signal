@@ -6,7 +6,8 @@
 每周贡献 2~3 条 verify_r2_mass_mismatch 噪声告警。门控只消灭该时窗噪声:
   · 正主未跑(状态 updated_at 非今日) ⇒ fund-nav mismatch 仅补传不计数(自动补传
     /漂移防护机制不变), mass_mismatch 告警不触发;
-  · 正主已跑(updated_at=今日) ⇒ 照常计数, >50 告警照发 = 真故障判别维度保留
+  · 正主已跑(updated_at=今日) ⇒ 照常计数, >50 告警照发 = 真故障判别维度保留(subject 现为
+    「疑似上传未生效」中性标题, #462 修④)
     (memory: alert-denoise-keep-fault-discriminator);
   · 状态缺失/格式异常 ⇒ fail-open(True) = 按已跑处理, 告警照发, 不弄瞎告警。
 
@@ -130,12 +131,18 @@ def _run_verify(monkeypatch, capsys):
     # nav_bucket 走受保护键成对写(R2 backup_catchup protected-versions 同族):
     # _check 对 protected key 走 SafeWriter.get 真实旧读(old_read GET), 必须打桩
     # (照 test_253 E 段先例); get 返回 None ⇒ 判不一致(=「R2 旧版已不可读」形态)。
+    # #462 修②: 补传后复验会再走一轮 _check —— 补传桩把内容写进 repaired(受保护键旧读
+    # 可见), 模拟「补传真实生效」, 使复验归零(不模拟生效会触发新增残留告警, 混淆本文件
+    # 对门控的既有断言口径)。
+    repaired = {}
+
     class _FakeSafe:
         def __init__(self, *_a, **_k):
             pass
 
         def get(self, key):
-            return None
+            _b = repaired.get(key)
+            return (_b,) if _b is not None else None
 
     monkeypatch.setattr(r2_safe_write, "SafeWriter", _FakeSafe)
     store = {}   # 空 store: 全部 key 404 → 51 个 mismatch(「R2 无此 key」形态)
@@ -149,6 +156,8 @@ def _run_verify(monkeypatch, capsys):
     def _fake_upload(local_dir, patterns, prefix, only_files=None, on_success=None,
                      verify_etag=False, gzip_compress=False):
         files = sorted(Path(f) for f in (only_files or []))
+        for f in files:
+            repaired[f"{prefix}/{f.name}"] = f.read_bytes()   # 补传生效(#462 修② 复验归零)
         sent.extend(f.name for f in files)
         return len(files), len(files), [], [f"{prefix}/{f.name}" for f in files]
 
@@ -214,7 +223,7 @@ def test_gate_alerts_when_primary_ran(tmp_path, monkeypatch, capsys):
     # 正主已跑 + 51 个 mismatch = 真故障候选 → mass_mismatch 告警必须发出
     assert len(sent) == N_FILES, "已跑场景同样必须全量补传"
     assert len(calls) == 1, f"已跑仍脱节必须发 1 条告警, 实际 {len(calls)}"
-    assert "R2 可能被异源覆盖" in calls[0]["subject"]
+    assert "疑似上传未生效" in calls[0]["subject"]   # #462 修④: 标题已换中性描述
     assert calls[0]["ledger_key"] == "verify_r2_mass_mismatch"
     # 门控静默行不得出现
     assert "正主上传链当日未跑" not in out
