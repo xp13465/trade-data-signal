@@ -163,8 +163,13 @@ def test_main_no_subscribers_zero_change(smtp_guard, email_stub, ledger_tmp,
     monkeypatch.setattr(brief_push, "push_feishu",
                         lambda b, d, dry_run=False:
                         feishu_calls.append({"d": d}) or True)
-    # L51(时敏冻结): main 的 --date 默认取真实「今天」, 与固定 DATE 不匹配 ⇒ 次日必红
-    # (12-29 实测: 20261228 != 20261229)。显式传 --date 冻结, 用例与真实运行日解耦。
+    # 时敏冻结(L51/L52,tests-freeze-today-must-inject):main 的 --date 默认取
+    # datetime.now()(真实「今天」),不注入则真实当天≠brief.meta.date 时必红(跨日红,
+    # 12-29 实测: 20261228 != 20261229)。用被测 CLI 自带的注入通道 --date 钉住,
+    # 与 DATE 常量同源,零真实当天依赖。
+    # [integration-20261229 冲突解决记录] r2-channel-fix(cbc41ff96) 与
+    # brief-date-fix(d5fb71994) 各自独立完成同一修复,代码行完全一致,仅注释措辞
+    # 不同;本块合并两侧注释,代码取 brief-date-fix 侧(与冲突块外共用行一致)。
     monkeypatch.setattr(sys, "argv", ["brief_push.py", "--date", DATE])
 
     rc = brief_push.main()
