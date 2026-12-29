@@ -163,7 +163,10 @@ def test_main_no_subscribers_zero_change(smtp_guard, email_stub, ledger_tmp,
     monkeypatch.setattr(brief_push, "push_feishu",
                         lambda b, d, dry_run=False:
                         feishu_calls.append({"d": d}) or True)
-    monkeypatch.setattr(sys, "argv", ["brief_push.py"])
+    # 时敏冻结(L52/tests-freeze-today-must-inject):main 的 --date 默认取
+    # datetime.now(),不注入则真实当天≠brief.meta.date 时必红(跨日红)。
+    # 用被测 CLI 自带的注入通道 --date 钉住,与 DATE 常量同源,零真实当天依赖。
+    monkeypatch.setattr(sys, "argv", ["brief_push.py", "--date", DATE])
 
     rc = brief_push.main()
 
