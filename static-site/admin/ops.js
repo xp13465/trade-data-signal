@@ -82,7 +82,7 @@ function isOpenFallbackFillRule(p) {
     data: {}, errors: {}, records: [], recordMap: new Map(), incidents: [], revisions: [],
     graphFocus: null, selectedRecord: null, edit: null, saving: false, exporting: false, trendDays: 30,
     serverOffset: 0, lastUpdated: null, hasStateError: false, toastTimer: null, exportURLs: new Set(),
-    simtrade: null, simtradeError: '', simtradePlan: null,
+    simtrade: null, simtradeError: '', simtradePlan: null, simtradeLoadedAt: null,
     triggerDay: 'all', triggerStatus: 'all', triggerExecutor: 'all'
   };
 
@@ -282,38 +282,81 @@ function isOpenFallbackFillRule(p) {
     [...groups].sort().forEach(k => $('incident-group').add(new Option(groupLabel(k), k)));
     $('incident-group').value = [...$('incident-group').options].some(o => o.value === old) ? old : 'all';
   }
+  // 公开静态产物统一拉取(#463 2026-12-29): 同源相对路径带 same-origin 凭据, R2 直链(跨源)不带。
+  async function fetchPublicJson(url, signal) {
+    const options = { cache: 'no-store', signal };
+    if (url.startsWith('/')) { options.credentials = 'same-origin'; options.mode = 'same-origin'; }
+    const response = await fetch(url, options);
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    return response.json();
+  }
+
   // 模拟交易账本是公开静态产物(static-site/data/simtrade.json), 不走 /api/ops 私有接口。
-  // 文件尚未生成(404)按「账本运行中, 暂无记录」处理, 不进全局错误条, 不影响私有面板。
+  // #463(2026-12-29) 瞬态清空根治三件(此前: fetch 失败即置 null → renderSimTrade 清空六区块,
+  // R2 瞬态故障 + 30s 自动刷新把一次失败放大成「持仓全部消失」):
+  //   ① 主站 /data/ 失败 → R2 公开桶直链兜底(ssd.fx8.store/data/ 同一产物, 实测 md5 与主站一致;
+  //      参考首页 common.js fetchJSON 的 ssd 兜底同族);
+  //   ② 两路都失败且此前拉到过数据 → 保留上一次成功数据(last-known-good)不置 null 不清屏,
+  //      只记 state.simtradeError, 由 renderSimTrade 的 meta 区并排提示
+  //      「上次拉取失败, 当前显示的是 <时间> 的数据」;
+  //   ③ 文件确实尚未生成(404 且从未拉到过数据)才按「账本运行中, 暂无记录」处理,
+  //      不进全局错误条, 不影响私有面板(与改前行为一致)。
+  // refresh 的未授权早退路径(:353 一带)不受影响——本函数只改 simtrade 数据的失败语义。
+  const PUBLIC_R2_DATA_BASE = 'https://ssd.fx8.store/data/';
   async function loadSimTrade(signal) {
     const requestEpoch = state.epoch;
+    const accept = payload => {
+      if (!object(payload)) return false;
+      state.simtrade = payload;
+      state.simtradeLoadedAt = new Date().toISOString();
+      state.simtradeError = '';
+      return true;
+    };
+    let failure = null;
     try {
-      const response = await fetch('/data/simtrade.json', { cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', signal });
-      if (!response.ok) throw new Error('HTTP ' + response.status);
-      const payload = await response.json();
-      if (state.epoch !== requestEpoch) return;
-      state.simtrade = object(payload) ? payload : null;
-      state.simtradeError = state.simtrade ? '' : '返回内容不是合法 JSON 对象';
+      if (accept(await fetchPublicJson('/data/simtrade.json', signal))) return;
     } catch (error) {
       if (error?.name === 'AbortError' || state.epoch !== requestEpoch) return;
-      state.simtrade = null;
-      state.simtradeError = error?.message === 'HTTP 404' ? '数据尚未生成，等待首次导出' : '数据读取失败（' + (error?.message || '未知') + '）';
+      failure = error;
+    }
+    // ① 主站失败(瞬态 R2 故障/回退 ASSETS 404/网络抖动) → R2 直链兜底
+    try {
+      if (accept(await fetchPublicJson(PUBLIC_R2_DATA_BASE + 'simtrade.json', signal))) return;
+      failure = failure || new Error('返回内容不是合法 JSON 对象');
+    } catch (error) {
+      if (error?.name === 'AbortError' || state.epoch !== requestEpoch) return;
+      failure = failure || error;
+    }
+    // ② 两路都失败: 有上次成功数据则保留不清屏(并排提示), 从未拿到过数据才落入「暂无记录」
+    const message = failure?.message || '未知';
+    if (state.simtrade) {
+      state.simtradeError = '上次拉取失败（' + message + '），当前显示的是 ' + fullTime(state.simtradeLoadedAt) + ' 的数据';
+    } else {
+      state.simtradeError = message === 'HTTP 404' ? '数据尚未生成，等待首次导出' : '数据读取失败（' + message + '）';
     }
   }
 
   // #410(2026-12-22) 仿真交易空计划原因透出: 读公开静态产物 /data/nextday_plan.json(与主站 lab
   // 实操步骤同一数据源同一字段)。取不到(404/网络失败)按无数据静默处理, 不进全局错误条。
+  // #463(2026-12-29) 同型修: 主站失败同样走 R2 直链兜底(loadSimTrade 同族裸 fetch, §23.2 同类
+  // 错误面); 兜底也失败仍按无数据静默, 原语义不变(此失败只是隐藏一行空计划说明, 不清任何数据)。
   // 空因三态文案与 lab.js _atEmptyReasonText 同源同口径——改口径两处同改(§22 一致性)。
   async function loadSimTradePlan(signal) {
     const requestEpoch = state.epoch;
     try {
-      const response = await fetch('/data/nextday_plan.json', { cache: 'no-store', credentials: 'same-origin', mode: 'same-origin', signal });
-      if (!response.ok) throw new Error('HTTP ' + response.status);
-      const payload = await response.json();
+      const payload = await fetchPublicJson('/data/nextday_plan.json', signal);
       if (state.epoch !== requestEpoch) return;
       state.simtradePlan = object(payload) ? payload : null;
     } catch (error) {
       if (error?.name === 'AbortError' || state.epoch !== requestEpoch) return;
-      state.simtradePlan = null;
+      try {
+        const payload = await fetchPublicJson(PUBLIC_R2_DATA_BASE + 'nextday_plan.json', signal);
+        if (state.epoch !== requestEpoch) return;
+        state.simtradePlan = object(payload) ? payload : null;
+      } catch (fallbackError) {
+        if (fallbackError?.name === 'AbortError' || state.epoch !== requestEpoch) return;
+        state.simtradePlan = null;
+      }
     }
   }
   // 空计划原因说明行(仅空计划时返回节点, 有计划/无数据返回 null 保持现状)
@@ -1004,6 +1047,9 @@ function isOpenFallbackFillRule(p) {
       node('span', 'small muted', '账本：' + text(src.db)),
       node('span', 'small muted', '流水总数 ' + text(d.trade_meta?.total) + ' 条')));
     if (src.note) meta.append(node('p', 'small muted', src.note));
+    // #463(2026-12-29): 主站+R2 直链两路拉取都失败但保留旧数据时, meta 区并排提示失败原因与
+    // 当前数据时点(不清屏、不静默——旧数据仍在, 只是让人知道这不是最新一轮的产物)。
+    if (state.simtradeError) meta.append(node('p', 'small muted', state.simtradeError));
     // #410(2026-12-22): 空计划原因行(仅空计划时; 有计划保持现状显示标的, 无 plan 数据不显示)
     const planNote = simTradePlanNote();
     if (planNote) meta.append(planNote);

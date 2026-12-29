@@ -369,7 +369,12 @@ async function dataRewriteHandler(request, env, ctx, url) {
     cacheable = !noEdgeCache;
     const assetsResponse = await env.ASSETS.fetch(request);
     const headers = new Headers(assetsResponse.headers);
-    headers.set('Cache-Control', cc);
+    // #463(2026-12-29) R2 读失败回退 ASSETS 也 404(瞬态故障期的假 404)时, 不再带可缓存
+    // Cache-Control——可缓存 404 会被浏览器/中间层按 TTL 存住, R2 恢复后页面 30s 自动刷新
+    // 仍命中旧 404, 把瞬态失败放大成「持久空数据」(admin 模拟持仓 12-29 瞬态清空事故)。
+    // 对照同族 r2ProxyHandler 的 404/502 响应(不带 Cache-Control): 非 200 回退一律 no-store;
+    // ASSETS 真兜到文件的 200 仍按 cc 缓存, 行为不变。边缘缓存(:384)本就只写 200, 不受影响。
+    headers.set('Cache-Control', assetsResponse.status === 200 ? cc : 'no-store, max-age=0');
     // 2026-08-11 方案A：ASSETS 回退响应同样加 ACAO:*，保证兜底路径跨域一致
     headers.set('Access-Control-Allow-Origin', '*');
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) headers.set(k, v);
