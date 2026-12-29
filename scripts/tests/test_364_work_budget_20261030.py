@@ -94,7 +94,7 @@ def _fake_upload(monkeypatch, *, sleep_per_file=0.0, gate=True):
     sent = []
 
     def _fake(local_dir, _patterns, prefix, only_files=None, on_success=None,
-              verify_etag=False):
+              verify_etag=False, unverified_out=None):
         local_dir = Path(local_dir)
         files = sorted(Path(f) for f in (only_files or []))
         for f in files:

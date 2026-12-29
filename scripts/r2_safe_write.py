@@ -10,6 +10,7 @@ import uuid
 import fcntl
 import shutil
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -44,6 +45,43 @@ TRANSPORT_BACKOFF_SECONDS = (2.0, 8.0)
 # 关键存储文件数预算(2026-11-25 块3 抽为模块常量, 生产值不变 = 原硬编码 8192; 单测可临时
 # monkeypatch 小值以构造「超预算」场景, 不靠造 8000+ 文件拖慢门禁)。
 PROTECTED_FILE_BUDGET = 8192
+
+
+# ---- retry 级事件轮级计数(#462 2026-12-29; 依据 docs/ops/r2-channel-rca-20261229.md §3.3) ----
+# 病灶: readback_empty/connection 这类「重试后成功」的事件只有逐条 R2_WRITE_RETRY 日志、无轮级
+# 汇总 —— 12-28 实测 58 条 readback_empty + 27 次 connection 全静默(重试都成功了, 但通道已
+# 带病运转无人知晓)。本计数器在 _log_retry 单点递增, 进程收尾由调用方(upload_r2 __main__
+# atexit / overfit_monitor main 尾)取走发一条轮级 notice。线程安全: SafeWriter 并发路径共用。
+_RETRY_EVENT_COUNTS = {}
+_RETRY_EVENT_LOCK = threading.Lock()
+
+
+def _record_retry_event(key, error_kind):
+    """每次重试事件按 error_kind 计数(key 只作占位不存明细, 防泄漏/膨胀)。"""
+    with _RETRY_EVENT_LOCK:
+        _RETRY_EVENT_COUNTS[error_kind] = _RETRY_EVENT_COUNTS.get(error_kind, 0) + 1
+
+
+def retry_event_counts():
+    """取本轮(进程内累计)retry 事件计数的快照副本 {error_kind: n}。"""
+    with _RETRY_EVENT_LOCK:
+        return dict(_RETRY_EVENT_COUNTS)
+
+
+def reset_retry_event_counts():
+    """清零(仅测试用; 生产一轮进程只跑一次无需清)。"""
+    with _RETRY_EVENT_LOCK:
+        _RETRY_EVENT_COUNTS.clear()
+
+
+def format_retry_summary(scope):
+    """轮级汇总正文: 「本轮 R2 写入重试 N 次(readback_empty=x, connection=y...)」。"""
+    counts = retry_event_counts()
+    if not counts:
+        return None
+    detail = ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+    total = sum(counts.values())
+    return f"[{scope}] 本轮 R2 写入重试 {total} 次({detail}), 均为重试级事件(逐条详情见日志 R2_WRITE_RETRY 行)。"
 
 
 def retry_wait(attempt):
@@ -328,6 +366,7 @@ class SafeWriter:
     @staticmethod
     def _log_retry(key, attempt, error_kind, elapsed_ms, exhausted):
         """每次重试决策一行可观测日志(key/attempt/error_kind/elapsed_ms), 走 stderr 不污染 stdout。"""
+        _record_retry_event(key, error_kind)
         print('R2_WRITE_RETRY: ' + json.dumps({
             'key': key, 'attempt': attempt, 'error_kind': error_kind,
             'elapsed_ms': elapsed_ms, 'exhausted': exhausted}), file=sys.stderr)

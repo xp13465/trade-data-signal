@@ -302,7 +302,10 @@ def test_d2_repeat_window_24h_boundaries(env, monkeypatch):
 def test_d3_upload_r2_dedup_windows_source_shape():
     src = (SCRIPTS / "upload_r2.py").read_text(encoding="utf-8")
     assert src.count("check_dedup(_dedup_key, 86400)") == 2, "两处 repeat 源都要改 24h"
-    assert "check_dedup(_dedup_key, 21600)" not in src
+    # #462(2026-12-29): R2 通道修复新增三个告警点(unverified_persist / 补传后残留 /
+    # retry 轮级汇总)按登记表(docs/ops/alert-checker-registry) 用 6h(21600)窗,
+    # 属有意的新点; 本守卫收紧为「恰 3 处」, 再多即说明有人把 repeat 告警改回 6h。
+    assert src.count("check_dedup(_dedup_key, 21600)") == 3, "#462 新告警点外不许再添 6h 窗"
 
 
 @pytest.mark.parametrize("mode,legacy,group", [

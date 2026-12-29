@@ -125,7 +125,7 @@ def _ledger_rows(path: Path) -> list[dict]:
 
 SUBJ_STALE = "[告警] 独立上传链产物与 R2 脱节(verify-r2 兜底补传)"
 KEY_STALE = "verify_r2_standalone_stale"
-SUBJ_MASS = "[告警] R2 可能被异源覆盖(verify-r2 大量不一致)"
+SUBJ_MASS = "[告警] verify-r2 大量不一致(R2 内容与本地指纹不一致, 疑似上传未生效)"
 KEY_MASS = "verify_r2_mass_mismatch"
 
 
@@ -397,7 +397,11 @@ def test_d2_signature_formula_drift_guard():
 def test_d3_upload_r2_passes_ledger_key_at_verify_r2_points():
     """配套: verify-r2 三个告警点统一传 ledger_key(台账键=dedup key, 可读可反查)。"""
     src = (SCRIPTS / "upload_r2.py").read_text(encoding="utf-8")
-    assert src.count("ledger_key=_dedup_key") == 2, "两个 verify-r2 主告警点必须传台账键"
+    # #462(2026-12-29): 2 → 5 —— verify-r2 告警点从 2 个扩为 5 个
+    # (新增: 补传后残留 verify_r2_post_repair_residual / 连续两轮 unverified
+    # r2_unverified_persist_<label> / retry 轮级汇总 r2_write_retry_summary_<cmd>,
+    # 见 docs/ops/r2-channel-fix-impl-20261229.md)。全部统一传台账键=dedup key。
+    assert src.count("ledger_key=_dedup_key") == 5, "五个 verify-r2/R2 告警点必须传台账键"
     assert "ledger_key=_dk" in src, "对账台账缺失告警点同族同口径"
 
 

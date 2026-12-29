@@ -2356,7 +2356,12 @@ def _backup_catchup_phase(uploader):
 def _delivery_worker():
     """持原data域/全局屏障锁读当前产物；不暂存旧快照，不计算/发模型预警。"""
     from pathlib import Path
+    import atexit
     import upload_r2 as uploader
+    # #462 修③(2026-12-29, 举一反三): 本进程经 r2_safe_write 写受保护键, retry 级事件
+    # 轮级汇总同款接线(upload_r2 __main__ 同款 atexit; L48: env R2_RETRY_SUMMARY_DISABLE=1
+    # 关死发送, 测试 conftest 已 setdefault)。
+    atexit.register(uploader._retry_round_summary_atexit, "overfit_delivery")
 
     names = ["overfit_monitor.json", "overfit_monitor_ext.json"]
     uploader.guard_repo_default("upload-data-files")

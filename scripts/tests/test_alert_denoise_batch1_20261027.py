@@ -176,7 +176,7 @@ def test_star1_daily_summary_runners_do_not_call_send_email(fn_name):
 
 # ── ★3 E3-1：两个真实 subject 命中 r2_deploy ────────────────────────────────
 R2_SPLIT_SUBJECT = "[告警] 独立上传链产物与 R2 脱节(verify-r2 兜底补传)"
-R2_COVER_SUBJECT = "[告警] R2 可能被异源覆盖(verify-r2 大量不一致)"
+R2_COVER_SUBJECT = "[告警] verify-r2 大量不一致(R2 内容与本地指纹不一致, 疑似上传未生效)"
 
 
 @pytest.mark.parametrize("key,subject", [

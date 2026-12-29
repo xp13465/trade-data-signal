@@ -99,7 +99,7 @@ def _fake_bits(monkeypatch, *, fail=(), on_each=None, backup_out=None):
         return 0, 0, 0, []
 
     def _fake_upload(local_dir, _patterns, prefix, only_files=None, on_success=None,
-                     verify_etag=False):
+                     verify_etag=False, unverified_out=None):
         local_dir = Path(local_dir)
         files = sorted(Path(f) for f in (only_files or []))
         ok, failed, keys = 0, [], []

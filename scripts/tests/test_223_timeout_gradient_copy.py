@@ -79,8 +79,13 @@ def _render_alert_bodies():
                 subj = ast.literal_eval(n.args[0])
             except Exception:
                 continue
-            if isinstance(subj, str) and ("异源覆盖" in subj or "独立上传链产物" in subj):
-                found["mass" if "异源覆盖" in subj else "stale"] = (subj, n.args[1])
+            # #462 修④(2026-12-29): mass 标题改「疑似上传未生效」(旧「异源覆盖」两关键词都认,
+            # 兼容旧版源码回放); 修② 新增的「补传后仍有不一致」残留告警单独归 residual 类。
+            if isinstance(subj, str) and "补传后仍有不一致" in subj:
+                found["residual"] = (subj, n.args[1])
+            elif isinstance(subj, str) and ("异源覆盖" in subj or "疑似上传未生效" in subj
+                                         or "独立上传链产物" in subj):
+                found["mass" if ("异源覆盖" in subj or "疑似上传未生效" in subj) else "stale"] = (subj, n.args[1])
     env = {"total_mismatch_found": 131, "repaired_total": 130, "full": False,
            "stale_standalone_names": ["data/boot.json", "data/hk-1y.json", "data/hk-3m.json", "data/hk-6m.json"],
            "_fmt_name_list": lambda xs: ", ".join(xs),
@@ -90,7 +95,9 @@ def _render_alert_bodies():
            # #397(2026-12-19): 脱节告警正文新增「时窗错位透明段」(gated 非空才拼, 此处给空集)
            "gated_standalone_names": [],
            "_STALE_ALERT_COUNT_THRESHOLD": 3, "_STALE_ALERT_BYTES_THRESHOLD": 1048576,
-           "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 3}
+           "_STALE_ALERT_CONSECUTIVE_THRESHOLD": 3,
+           # #462 修②(2026-12-29): 残留告警正文 env(len + 残留键名单样本)
+           "len": len, "post_repair_residual": ["lab/lab_a.json", "lab/lab_b.json"]}
     out = {}
     for k, (subj, body_node) in found.items():
         body = eval(compile(ast.Expression(body_node), str(F_UPLOAD), "eval"),
@@ -180,8 +187,9 @@ def test_223_timeout_gradient_and_copy():
 
     print("\n[D] A) 文案:AST 抽 notify.send 正文 + 真渲染")
     bodies = _render_alert_bodies()
-    ck(set(bodies) == {"mass", "stale"}, "两处 notify.send 均定位到", f"{set(bodies)}")
-    for k in ("mass", "stale"):
+    # #462(2026-12-29): 新增 residual(补传后复验残留)告警点, 共三处
+    ck(set(bodies) == {"mass", "stale", "residual"}, "三处 notify.send 均定位到", f"{set(bodies)}")
+    for k in ("mass", "stale", "residual"):
         subj, body = bodies[k]
         print(f"\n--- [{k}] subject: {subj}\n--- [{k}] body:\n{body}\n")
         # 2026-11-06 用户新要求：当前事实替代固定10月案例，未证来源不作双因定性。
@@ -195,6 +203,16 @@ def test_223_timeout_gradient_and_copy():
                "mass: 模式来自本轮full=False，不默认解释为周日可忽略")
             ck("未按原因拆分" in body and "覆盖来源待验" in body and "尚不能确认异源覆盖" in body,
                "mass: 保留异常判别，来源及缺失原因不冒充已确认")
+        elif k == "residual":
+            # #462 修②(2026-12-29): 残留告警正文判别
+            ck("以下 2 个 key 仍与本地指纹不一致" in body,
+               "residual: 残留计数动态带出")
+            ck("lab/lab_a.json" in body and "lab/lab_b.json" in body,
+               "residual: 正文为本轮实际残留对象")
+            ck("疑似上传未生效" in body and "r2-channel-rca-20261229.md" in body,
+               "residual: 带中性定性与 RCA 反查锚点")
+            ck("下轮对账会再次补传+复验" in body,
+               "residual: 写明自愈路径与人工排查边界")
         else:
             ck(all(obj in body for obj in ("data/boot.json", "data/hk-1y.json", "data/hk-3m.json", "data/hk-6m.json")),
                "stale: 正文为本轮实际四个对象")
@@ -212,7 +230,8 @@ def test_223_timeout_gradient_and_copy():
     ck('_dedup_key = "verify_r2_mass_mismatch"' in u, "mass dedup key 未动")
     ck('_dedup_key = "verify_r2_standalone_stale"' in u, "stale dedup key 未动")
     ck('"[告警] 独立上传链产物与 R2 脱节(verify-r2 兜底补传)"' in u, "stale subject 未动")
-    ck('"[告警] R2 可能被异源覆盖(verify-r2 大量不一致)"' in u, "mass subject 未动")
+    ck('"[告警] verify-r2 大量不一致(R2 内容与本地指纹不一致, 疑似上传未生效)"' in u,
+       "mass subject 未动(#462 修④ 标题已换, 换后的字面量在此守卫)")
     ck("notify.update_dedup(_dedup_key)" in u, "dedup 写回未动")
 
     print(f"\n===== 汇总: PASS={ck.p} FAIL={ck.f} =====")

@@ -177,7 +177,7 @@ def _fake_engine_bits(monkeypatch):
         return 0, 0, 0, []
 
     def _fake_upload(local_dir, _patterns, prefix, only_files=None, on_success=None,
-                     verify_etag=False, gzip_compress=False):
+                     verify_etag=False, gzip_compress=False, unverified_out=None):
         files = sorted(Path(f) for f in (only_files or []))
         for f in files:
             rel = str(f.relative_to(local_dir))
@@ -351,7 +351,7 @@ def test_checkpoint_records_encoding(tmp_path, monkeypatch):
     seen = {}
 
     def _fake_upload(local_dir, _patterns, prefix, only_files=None, on_success=None,
-                     verify_etag=False, gzip_compress=False):
+                     verify_etag=False, gzip_compress=False, unverified_out=None):
         files = sorted(Path(f) for f in (only_files or []))
         for f in files:
             rel = str(f.relative_to(local_dir))
