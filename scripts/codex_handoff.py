@@ -134,14 +134,25 @@ def inbox_lock(root, create=False, wait=3):
         info = os.fstat(fd)
         require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
                 "inbox must be private (0700)")
-        lock = os.open(".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
-                       0o600, dir_fd=fd)
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                lock = os.open(".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                               0o600, dir_fd=fd)
+                break
+            except FileNotFoundError:
+                # macOS openat(O_CREAT) can spuriously fail with ENOENT when siblings
+                # concurrently create the same still-absent lock file; O_CREAT is
+                # idempotent, so retry within the wait budget. A vanished inbox
+                # keeps raising FileNotFoundError instead of a misleading error.
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
         try:
             info = os.fstat(lock)
             require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                     and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
                     "unsafe lock")
-            deadline = time.monotonic() + wait
             while True:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
