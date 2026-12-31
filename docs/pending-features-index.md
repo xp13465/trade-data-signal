@@ -762,4 +762,10 @@
 
 ## 四十、2026-12-29 main-merge 阻断红修复登记(#468)
 
-| 468 | **codex_handoff `.lock` 并发创建伪 ENOENT 竞态根治(main-merge 阻断红)** | 2026-12-29 集成分支全量在主仓跑红:`test_real_multiprocess_publish_ack_races_do_not_reset_receipts` 8 并行 publish 里 child 报 `FileNotFoundError`(stderr `codex_handoff: FileNotFoundError`);同批代码 worktree 跑全量绿(7390 passed 0 failed)⇒ 非代码差异,是撞率运气。隔离复现(120 轮 harness 第 30 轮复现同签名)+微基准钉死根因:macOS `openat(O_CREAT|O_RDWR, dir_fd)` 多进程**并发首次创建同名文件**时偶发伪 ENOENT(300 轮×8 进程 3 次;POSIX 语义应成功创建),`scripts/codex_handoff.py` `inbox_lock` 的 `.lock` 创建点无容错 ⇒ publish/ack/status 在新 inbox 首次加锁竞态窗内可伪失败 | `inbox_lock` 对 `.lock` open 的 ENOENT 做有界重试(共享既有 wait 预算,超时放行原异常保语义;O_CREAT 幂等重试必收敛);证据:修复前 harness 120 轮 round30 挂→修复后 150 轮 ALL GREEN;单跑 ×5+整文件 53 全绿;同类面(其他 lock 文件 O_CREAT 无 O_EXCL 点:ops_business_evidence.py:96/124、d1_metrics_evidence.py:207、benefit_capture.py:320、standby_sync.py:1094)待主控拍板是否同族加固,未擅改 | feat/codexhandoff-race-fix-20261229(rebase 后 base=0cae89a1d=集成 tip,初版 base=43385b830) | **done**(2026-12-30 报告 docs/ops/codexhandoff-race-fix-20261229.md) |
+> 状态行统一在主表 #468 行维护(编号唯一性由 scripts/check_task_state.py 机检,本段不设编号行);本段保留事发登记要点,全文见 docs/ops/codexhandoff-race-fix-20261229.md:
+
+- 事发:集成分支全量在主仓跑红(`test_real_multiprocess_publish_ack_races_do_not_reset_receipts` 8 并行 publish 里 child 报 FileNotFoundError),同批代码 worktree 全量绿 ⇒ 撞率运气非代码差异
+- 根因(微基准钉死):macOS `openat(O_CREAT|O_RDWR, dir_fd)` 多进程并发首次创建同名文件偶发伪 ENOENT(300 轮×8 进程 3 次;POSIX 语义应成功),`scripts/codex_handoff.py` `inbox_lock` 的 `.lock` 创建点无容错
+- 修复:`inbox_lock` 对 ENOENT 有界重试(共享 wait 预算,超时放行原异常保 inbox 真消失语义);修复前 harness 120 轮 round30 挂 → 修复后 150 轮 ALL GREEN
+- 同族 4 处 lock 点(ops_business_evidence.py:96/124、d1_metrics_evidence.py:207、benefit_capture.py:320、standby_sync.py:1094)无失败证据,待拍板是否加固(§23.7 默认不动)
+- 治理注:2026-12-31 集成合并时此段与主表 #468 行一度双存,致 check_task_state 编号重复 FAIL 阻断 main-merge 一次,去重后恢复(编号唯一性红线见本段头部说明)
