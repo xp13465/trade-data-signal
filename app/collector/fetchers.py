@@ -797,10 +797,63 @@ def _apply_transform(df, metric, date):
 
 # ================ 指数 ================
 
+def _ths_min_start_date(iid, end_date, fallback_start):
+    """#467 P1-2(2026-12-31)按需年份降量: ths 概念年线采集的最小必要起点。
+
+    背景(docs/ops/thsc-silent-fail-rca-20261231.md §1.2/§4-P1): 同花顺年线接口
+    d.10jqka/v4/line/bk 反爬拦截串行连发, 实测通过区间 ~22-30 个年线 GET; 此前恒定
+    date-400 天窗口 ⇒ 每概念 2 个年线 GET(27 概念 54 个)贴着阈值走, 12-24 起被拦。
+
+    规则(最小起点 = 以下候选的最早者, 且不早于 fallback_start/不晚于当年 1/1):
+    ① 当年 1/1 —— 常规日(库已到 T-1, 缺口只在当年)只拉当年 1 个年线 GET, 27 概念
+       共 27 个 GET, 落在实测通过区间之下(12-25 曾通过 30 个);
+    ② 库内最早的合成行缺口日(source=intraday_snapshot/calc, 限 400 天窗口内) ——
+       该年份仍需官方年线整段覆盖自愈(合成行→官方值), 扩到缺口所在年份;
+    ③ 库内最新行日期(限 400 天窗口内)落在上一年 —— 尾部缺口跨年(主链+快照双双
+       停摆的真缺行场景), 从最新行起拉;
+    库内 400 天窗口无任何行(新概念/长期断供) ⇒ 回退 fallback_start 保既有
+    400 天自愈能力(RCA P3: 回补由窗口自动重拉, 不做手工回填)。
+    查询失败不阻断采集(回退 fallback_start, 最多多拉一年数据); 含 app.db #335
+    缺库守卫抛的 SystemExit(BaseException, 非 Exception 子类, 漏接会穿透采集链)。
+    """
+    try:
+        conn = get_conn()
+        try:
+            g = conn.execute(
+                "SELECT MIN(date) FROM index_daily WHERE index_id=? AND date>=? "
+                "AND source IN ('intraday_snapshot','calc')",
+                (iid, fallback_start)).fetchone()
+            gap_day = g[0] if g else None
+            m = conn.execute(
+                "SELECT MAX(date) FROM index_daily WHERE index_id=? AND date>=?",
+                (iid, fallback_start)).fetchone()
+            last_day = m[0] if m else None
+        finally:
+            conn.close()
+    except (Exception, SystemExit) as e:  # noqa: BLE001
+        print(f"[thsc] {iid} 按需起点查询失败(不阻断, 回退400天窗口): "
+              f"{type(e).__name__}: {e}", flush=True)
+        return fallback_start
+    if last_day is None:
+        return fallback_start  # 窗口内无行: 保 400 天全窗口回填
+    cur_year_start = f"{end_date[:4]}0101"
+    cands = [cur_year_start]
+    if gap_day and gap_day < cur_year_start:
+        cands.append(gap_day)     # 上一年份仍有合成行缺口
+    if last_day < cur_year_start:
+        cands.append(last_day)    # 尾部缺口跨到上一年
+    return max(fallback_start, min(cands))
+
+
 def _collect_ths_concept(idx, start_date, end_date):
     """Collect THS concept board index data."""
-    # 2026-08-24 超时保护(同花顺源,60s 总预算防假死永久卡)
-    df = _safe_call_guarded(ak.stock_board_concept_index_ths, timeout=60.0,
+    # #467 P1-1+P1-2(2026-12-31, 反爬修复): ①retries=0 —— 同花顺反爬拦截(签名=
+    # Length mismatch 空df)重试无效且放大 3 倍流量(RCA §1.6: 失败概念各打 ~9 请求
+    # 轰炸, 把拦截窗口顶得更久); 瞬态网络错误的兜底由次日 400 天窗口自动回填承担。
+    # ②start_date 降量 —— 恒定 400 天改按需年份(常规日 1 个年线 GET/概念, 见
+    # _ths_min_start_date)。只改 ths 概念这一处, 其他源 safe_call 默认 retries=2 不动。
+    start_date = _ths_min_start_date(idx["id"], end_date, start_date)
+    df = _safe_call_guarded(ak.stock_board_concept_index_ths, timeout=60.0, retries=0,
                             symbol=idx["symbol"], start_date=start_date, end_date=end_date)
     if isinstance(df, Exception):
         return [], f"ths_concept error: {df}"
