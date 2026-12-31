@@ -285,8 +285,18 @@ def test_e2e_global_first_row_pct_filled(tmp_db, monkeypatch):
     assert got[0] == pytest.approx((7425.5 / 7400.0 - 1.0) * 100.0, abs=1e-9)
 
 
-def test_e2e_thsc_year_gap_warns(monkeypatch, capsys):
-    """E2E-3:thsc 首行比请求起拉日晚 >5 天(分年 chunk 被静默跳过)⇒ 打 warn 日志。"""
+def test_e2e_thsc_year_gap_warns(tmp_db, monkeypatch, capsys):
+    """E2E-3:thsc 首行比请求起拉日晚 >5 天(分年 chunk 被静默跳过)⇒ 打 warn 日志。
+
+    #467 封闭性修复(2026-12-31): #467 给 thsc 采集链加了 `_ths_min_start_date`(fetchers.py
+    按需年份降量), 本用例若不钉库, 其取数随机器上真实 sentiment.db 内容漂移 ——
+    worktree 无库环境: get_conn 查询失败走回退分支, start=20250101, gap=369>5, warn 打出(绿);
+    主仓有库环境: thsc_300816 在 400 天窗口内有 intraday_snapshot 合成行, 候选②把 start
+    推到 2026-01-01 ⇒ stub df 首行 2026-01-05 的 gap=4≤5 ⇒ warn 不打 ⇒ 断言空输出必红。
+    生产行为本身正确(候选②按设计扩到缺口年), 缺陷在测试非封闭。修法 = 用 tmp_db fixture
+    (monkeypatch app.db.DB_PATH 指 tmp 空库, 既有 fixture 模式)钉住库环境: 空库 ⇒
+    `_ths_min_start_date` 确定性走「无行→回退 fallback_start」分支, warn 确定触发, 两环境同绿。
+    """
     from app.collector import fetchers
     import pandas as pd
     df = pd.DataFrame([{"日期": "2026-01-05", "开盘价": 1.0, "最高价": 1.0, "最低价": 1.0,
