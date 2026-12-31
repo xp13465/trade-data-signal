@@ -130,6 +130,12 @@ fund_score_dual      fund_score 兜底前缀 data/ 与规范前缀 fund_score/ �
                       任一读不到/缺 date → 独立 unobservable warn。补三站一致性审计抓不到的盲区
                       (同 key 旧对象三腿恒一致通过; 本项比两个不同前缀)。写侧由 cmd_upload_fund_score
                       双写(唯一写者)保证同日; 四元组: severe/86400/data-gap/首报必达。
+thsc_collect_fail    同花顺概念指数主链采集失败看门狗(checker 26, #467, 2026-12-31, 依据
+                      docs/ops/thsc-silent-fail-rca-20261231.md §4-P2): 当日 collect_log 中
+                      thsc_ 概念最新状态 warn/error 计数 ≥5 → 一条 warn(data_gap:thsc_collect_fail,
+                      不带日期防伪恢复; 每概念取最新一条与前端 collect_health 同口径); 库缺失/
+                      读失败 → 独立 env/unobservable warn 不静默(L60)。补四层守卫全绿的静默退化
+                      盲区; 四元组: warning/86400/data-gap/首报必达。
 
 输入依赖(新增 6/7/8 检查器):
   - {repo}/data/sentiment.db  signal_daily(候选信号源, 与 signal_kelly_backtest.py L1089 同源)
@@ -3171,6 +3177,65 @@ def check_fund_score_dual(repo: Path, today: datetime, fetch=None) -> list[Findi
         f"<br>复现: 分别 curl {FUND_SCORE_DUAL_URLS[0][1]} 与 {FUND_SCORE_DUAL_URLS[1][1]} 比对 date")]
 
 
+# ── checker 26: thsc 概念采集失败看门狗(#467 P2, 2026-12-31) ──
+# 背景(docs/ops/thsc-silent-fail-rca-20261231.md §3): 同花顺年线接口 12-24 起反爬拦截
+# 串行连发, thsc 主链失败此前只 print 不进 collect_log, verify 查行存在性被 15:35 快照
+# 反哺骗绿, 产物/退出码全绿 ⇒ 主源退化静默 5 个交易日。修复配套: runner 侧主链失败
+# (P2-1)与连续 3 失败熔断跳过(P1-3)均写 collect_log warn; 本 checker 汇总当日 thsc_
+# 概念「每概念最新一条状态」为 warn/error 的计数(与前端采集健康度 queries.collect_health
+# 同口径, 失败后同日恢复 ok 不重复计), ≥5(熔断级或多点失败) → 一条告警。
+# 告警四元组(implementer skill §0 登记要求, 与 check_data_gap_alerts 主表同口径):
+#   tier=warning(warn 子项) / dedup window=86400(run_alerts 同 key 每自然日一次,
+#   L60:对象族 thsc 入键, 一日一条) / 聚合域=data-gap / 首报策略=首报必达(run_alerts
+#   新 key 直发)。恢复: 次日主链回绿(计数<5)→ run_alerts 发 [恢复] 并清 key。
+THSC_COLLECT_FAIL_KEY = "data_gap:thsc_collect_fail"
+THSC_COLLECT_FAIL_THRESHOLD = 5   # 当日 thsc_ warn/error 概念数 ≥5 → 告警(P1 修复后正常 ≤2)
+THSC_COLLECT_FAIL_TOPN = 5        # 告警正文样例条数(防超长)
+
+
+def check_thsc_collect_fail(repo: Path, today: datetime) -> list[Finding]:
+    """checker 26: 当日 thsc_ 概念主链采集失败计数看门狗(#467 P2-2)。"""
+    db = repo / "data" / "sentiment.db"
+    if not db.exists():
+        return [Finding(f"{THSC_COLLECT_FAIL_KEY}:env", "warn",
+                        "thsc 采集失败看门狗跳过(主库缺失)",
+                        f"{db} 不存在, thsc collect_log 检查未执行(环境异常)")]
+    day = today.strftime("%Y%m%d")
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30.0)
+        try:
+            rows = conn.execute(
+                "SELECT c.metric_id, c.status, c.message FROM collect_log c "
+                "WHERE c.run_date=? AND c.metric_id LIKE 'thsc\\_%' ESCAPE '\\' "
+                "AND c.id=(SELECT MAX(c2.id) FROM collect_log c2 "
+                "          WHERE c2.run_date=c.run_date AND c2.metric_id=c.metric_id) "
+                "AND c.status IN ('warn','error') ORDER BY c.metric_id",
+                (day,)).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        # L60 家族: 判不了≠健康, 独立 unobservable 键(不带日期防伪恢复), 不静默;
+        # 正文写清期望表结构; 键稳定 ⇒ 同 key 每自然日最多一条, 不轰炸。
+        return [Finding(f"{THSC_COLLECT_FAIL_KEY}:unobservable", "warn",
+                        "thsc 采集失败看门狗不可判定(collect_log 读失败)",
+                        f"sentiment.db collect_log 查询失败: {type(e).__name__}: {e}。"
+                        f"<br>期望格式: 表 collect_log(run_date TEXT 'YYYYMMDD', metric_id TEXT "
+                        f"'thsc_*', status TEXT, message TEXT, run_at TEXT); 建表见 app/db.py SCHEMA。"
+                        f"<br>请人工核对当日 17:50 采集日志 data/logs/update_all_{day}_1750.log。")]
+    if len(rows) < THSC_COLLECT_FAIL_THRESHOLD:
+        return []
+    _sample = "; ".join(f"{r[0]}[{r[1]}] {(r[2] or '')[:80]}" for r in rows[:THSC_COLLECT_FAIL_TOPN])
+    return [Finding(
+        THSC_COLLECT_FAIL_KEY, "warn",
+        f"同花顺概念指数采集失败 {len(rows)} 个(≥{THSC_COLLECT_FAIL_THRESHOLD}, 疑似反爬拦截)",
+        f"当日({day}) collect_log 中 thsc_ 概念最新状态为 warn/error 的共 {len(rows)} 个, "
+        f"正常应为 0(P1 修复后预期 ≤2); ≥{THSC_COLLECT_FAIL_THRESHOLD} = 主链被反爬拦截熔断或多点失败。"
+        f"<br>样例(前{THSC_COLLECT_FAIL_TOPN}): {_sample}"
+        f"<br>数据兜底: 15:35 盘中快照反哺在位(行不缺, source 停留合成行, 官方值待主链恢复覆盖)。"
+        f"<br>排查: data/logs/update_all_{day}_1750.log 搜 [fail]/[skip] thsc_。"
+        f"<br>若连续 3 个交易日 ≥{THSC_COLLECT_FAIL_THRESHOLD}, P1 判失败, 按 RCA §4 升级路径处理。")]
+
+
 # ── 出口: dedup + ack + notify(复用 notify.py 既有通道) ──
 
 def _load_json(p: Path, default):
@@ -3371,6 +3436,8 @@ def run(repo: Path, dry_run: bool, now: datetime | None = None) -> int:
     findings += check_d1_sync_freshness(repo, today)
     # checker 25: fund_score 兜底前缀 vs 规范前缀同日对账(#438, 2026-12-25)
     findings += check_fund_score_dual(repo, today)
+    # checker 26: thsc 概念采集失败看门狗(#467 P2, 2026-12-31, 同花顺反爬静默退化根治)
+    findings += check_thsc_collect_fail(repo, today)
     print(f"[check_data_gap] 检测完成: {len(findings)} 条发现 "
           f"(severe={sum(1 for f in findings if f.level == 'severe')}, "
           f"warn={sum(1 for f in findings if f.level == 'warn')}, "

@@ -274,15 +274,26 @@ def _collect_one_metric(m, date):
 
 
 def _collect_one_index(idx, start, date):
-    """采集单个指数并落库。返回 (iid, st, msg)。ab-#38 indices 并行。"""
+    """采集单个指数并落库。返回 (iid, st, msg)。ab-#38 indices 并行。
+
+    #467 P2-1(2026-12-31): 采集失败写 collect_log warn —— 此前指数主链失败只
+    print + return, 前端采集健康度(queries.collect_health)完全不可见, 12-24~12-30
+    thsc 主源退化 5 个交易日四层守卫全绿零告警(docs/ops/thsc-silent-fail-rca-20261231.md
+    §3 看门狗缺口 1)。口径注意(与 fetchers._collect_ths_concept 内既有决定区分, 不是回归): 那条是
+    「分年 chunk 缺失**观察型** warn, 数据整段仍可用, 当年特意不进 collect_log 怕
+    黄点」; 本条是「**采集失败型**(整段没拿到), 真实故障必须可见」, 两类口径相反
+    是设计使然。warn 而非 error: 数据有 15:35 快照反哺兜底(行不缺), 属降级非断供。
+    """
     iid = idx["id"]
     try:
         rows, msg = fetchers.collect_index(idx, start, date)
         if rows:
             upsert_index_rows(rows, caller="runner")
             return iid, "ok", f"{len(rows)} rows"
+        log_collect(date, iid, "warn", f"指数采集失败: {msg or '(无消息)'}")
         return iid, "fail", msg
     except Exception as e:  # noqa: BLE001
+        log_collect(date, iid, "warn", f"指数采集异常: {type(e).__name__}: {e}")
         return iid, "fail", str(e)
 
 
@@ -354,8 +365,31 @@ def run(date=None, verbose=True, steps=None):
                 details.append((iid, "fail", msg))
 
         # 串行源：sw/ths（反爬敏感，逐源慢拉，复用原循环语义）
+        # #467 P1-3(2026-12-31) thsc 连续失败熔断: 同花顺年线接口 12-24 起反爬拦截
+        # 串行连发(RCA §1.2: 成功集合永远是配置顺序的连续前缀, 截断点 11-15 浮动),
+        # 连续 3 个 thsc 概念失败 ⇒ 视为已被反爬掐断, 跳过当日剩余 thsc(各写一条
+        # collect_log warn 供 P2 看门狗计数 + 前端黄点可见, 剩余标 skip 不发请求),
+        # 不阻断 sw_/后续步骤; 次日自动再试, 数据由 15:35 盘中快照反哺兜底(行不缺,
+        # 只是 source 停在合成行, 官方值待主链恢复覆盖)。防 RCA §1.6 的失败轰炸
+        # (16 失败概念 × ~9 请求 ≈ 144 请求把拦截窗口顶得更久)。
+        _thsc_streak = 0
+        _thsc_broken = False
         for idx in _idx_serial:
+            iid = idx["id"]
+            if _thsc_broken and iid.startswith("thsc_"):
+                log_collect(date, iid, "warn",
+                           "thsc 熔断跳过: 当日已连续 3 个概念失败(反爬拦截), 剩余概念停采, "
+                           "数据由盘中快照反哺兜底, 次日自动再试")
+                details.append((iid, "skip", "熔断跳过(当日已连续 3 个 thsc 失败)"))
+                fail += 1
+                continue
             iid, st, msg = _collect_one_index(idx, start, date)
+            if iid.startswith("thsc_"):
+                _thsc_streak = _thsc_streak + 1 if st == "fail" else 0
+                if _thsc_streak >= 3 and not _thsc_broken:
+                    _thsc_broken = True
+                    print(f"[warn] thsc 连续 {_thsc_streak} 个概念失败(反爬拦截), "
+                          f"当日剩余 thsc 熔断跳过(快照反哺兜底, 次日再试)", flush=True)
             _settle(iid, st, msg)
         # 并行源：sina/csindex/tencent/hk/us/global/etf/futures
         if _idx_par:

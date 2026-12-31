@@ -405,5 +405,8 @@
   ],
   "20261227-a696": [
     "merge(feat/hc22-review-20261227): HC22 \u5ba1\u67e5\u62a5\u544a"
+  ],
+  "20261231-a699": [
+    "fix(#470): SRC_FILES \u589e\u8865 sw.js + \u7edf\u4e00 bump a698 \u4fee\u590d CI \u7248\u672c\u4e00\u81f4\u6027 FAIL"
   ]
 }
