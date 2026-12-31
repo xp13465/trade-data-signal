@@ -8712,3 +8712,9 @@ NAV12格/三指数3行恢复与Turing24receipt窄postcheck PASS不外推public�
 2. **当日三轮 main-merge 拦截史(两闸门立功)**:①首轮被 #468 索引双登记拦(主表+四十段双行致 check_task_state 编号重复 FAIL,3 failed/7387)——冲突并集解决时双保留的锅,去重恢复;②次轮全量绿+push 成功但 CI run #1268 红(quality-gate-static 版本一致性:index a696≠sw a697)——即 #469 审查预警项 #470,reviewer 判「无害自愈」没算 CI 硬闸;根因修=main-merge.sh SRC_FILES 九源+sw.js+统一 bump a698(e7332060b),本地复验 PASS;③末轮 aa4d2437 全绿。教训:审查预警「无害」也要过 CI 硬闸口径;sw.js-only 发版此前从不触发统一 bump 属机制缺口。
 3. **上线生效**:17:50 云上例行部署将带新版上线(SW 版本 a698 激活后自动清用户浏览器旧缓存,无需手工清);部署后验证点=curl https://ss.fx8.store/sw.js 含 v6-20261231-a698 与 _staleGuard。
 4. **遗留队列**:#466 worktree 批量清理(47 可删,mech-runner)、#467 thsc 概念采集静默失败(researcher)、#464 unverified 键提前消费、#470 已随本批 done;intraday/notifications 缓存键膨胀(P2,涉行为变更待拍板)、#469 ④ admin 陈旧提示(未排期)。
+
+### #467 修复合入追加段(12-31 晚,接上收尾段)
+
+5. **#467 同花顺反爬修复两轮合入 main=b85018e339**:①researcher RCA(根因=服务端反爬拦串行连发,报告 @1f524a257)→implementer P1 降量(retries=0/年线 GET 54→27/连败 3 熔断)+P2 看门狗(collect_log warn+checker 26 当日≥5 告警)→reviewer PASS(3 条 P2 不阻断);②第四轮 main-merge 被全量闸拦:7408 中 1 红=test_310 thsc e2e 用例非封闭(无库环境绿/有库主仓必红,#467 新代码在采集路径直连库而用例未钉库),修复=b85018e33 补 tmp_db;③第五轮 main-merge 全量绿+主闸 CI #1270 绿+云上三端同步,17:50 部署带上,明 15:35/17:50 采集首跑见效(需按实施报告 §九 拿 17:50 首跑+次日 22:35 两个数据点回核)。
+6. **CI 次要 workflow Ops run237 红未定位(→#471)**:push b85018e339 命中 Ops 路径(runner.py/scripts/tests/**)→组合回归 step 红;本地真 CI 形态复现(scripts/tests+ops/monitoring/tests 组合 7667 passed)全绿,唯一红=wrangler 测试(本机环境红非 CI 证据);失败用例名不可得(本机无 gh/token,junit 产物要鉴权);部署门禁连带拦了 Pages/CF 两个部署 run(生产三站已由云上 17:50 部署 a699 到位无恙,Workers Builds 侧成功)。三个处置选项见 #471,待用户拍板。
+7. **教训入账 L69**:「无库 worktree 验的全量绿 ≠ 有库主仓的绿」(实施+审查双盲区,主控合并闸兜住)+「伪造 CI 环境注入 TRADE_SENTIMENT_DB 污染测试沙箱致 9 条假失败」(单跑全绿识破,未误报);台账机检 15 项全绿。

@@ -2,7 +2,7 @@
 
 > 本节为 CLAUDE.md §18 犯错积累与防重犯(2026-08-08 起)原文全量快照,由 CLAUDE.md 整理提炼(去重12+提炼8+归档3大件)归档。
 > 原文出处:CLAUDE.md L205-287(归档前版本,commit 见 git log)。CLAUDE.md 现保留索引+防重犯精华,索引能反向追到此原文。
-> 反向追踪:文件末尾附「防重犯锚点索引」块(L01-L68 过错锚点 + E01-E31 经验锚点,每行含归档行号),根 CLAUDE.md §18 索引表逐行对锚点 id,`grep -c '^L[0-9]'` == 68 = 零丢失校验锚(机检 `scripts/check_ledger.py`)。
+> 反向追踪:文件末尾附「防重犯锚点索引」块(L01-L69 过错锚点 + E01-E31 经验锚点,每行含归档行号),根 CLAUDE.md §18 索引表逐行对锚点 id,`grep -c '^L[0-9]'` == 69 = 零丢失校验锚(机检 `scripts/check_ledger.py`)。
 > 归档日期:2026-08-12
 
 ---
@@ -107,11 +107,11 @@
 ## 防重犯锚点索引(2026-08-12 建立,根 CLAUDE.md §18 索引表反向追原文用)
 
 > 用法:命中场景 → 读根 CLAUDE.md §18 索引表 → grep 锚点 id → 读本文件对应行号原文(含根因+场景+防重犯)。
-> 零丢失校验锚:`grep -c '^L[0-9]' docs/archive/CLAUDE-errors-2026-08.md` 应 == 68,一致=零丢失(机检 `python3 scripts/check_ledger.py`)。
+> 零丢失校验锚:`grep -c '^L[0-9]' docs/archive/CLAUDE-errors-2026-08.md` 应 == 69,一致=零丢失(机检 `python3 scripts/check_ledger.py`)。
 > 注意:本文件行号会随未来编辑漂移,追到后若行号对不上按锚点 id 关键词 grep 定位。
 > 「**机检=**」字段(2026-10-18 加,评鉴 P9⑥):每条锚点行尾带 `机检=是(闸门:<脚本/闸门名>)` 或 `机检=否`。判据:**是** = 该条约束**现存可指认的自动拦闸门**(脚本/CI/hook,改名要跟着改);**否** = 目前只靠纪律执行(其中「是否可机检化」留 P5 逐条评估,此字段只表达现状不表达潜力)。**新增/补录锚点必带此字段**,由 `scripts/check_ledger.py` F 维机检(缺字段即 FAIL)。
 
-### 过错锚点(68 条;线性列表,锚点 id 可 `grep` 反查原文,与根 CLAUDE.md §18 滚动窗锚点 id 一致)
+### 过错锚点(69 条;线性列表,锚点 id 可 `grep` 反查原文,与根 CLAUDE.md §18 滚动窗锚点 id 一致)
 
 L01 | 通知丢失不设cron傻等 → 防重犯:§11 cron兜底必设 | archive:L13 | 机检=否
 L02 | DB方案理解反复3次 → 关键决策前复述确认 | archive:L14 | 机检=否
@@ -199,6 +199,8 @@ L65 | 仿真交易「能跑通」≠「真实可成交」：账本价格用了�
 L66 | 主控纯文档直推 main 绕过统一入口 → 漏云上同步 → deploy 停摆告警(2026-12-13):当天 #387 销账/TASKS 拍板记录/#377 销账三笔治理文档(49af891bd/22e06b1bb/7f28fe371)从本机直推 origin/main,未走 main-merge.sh(其内建 push 后 ssh 云上 git pull 同步),云上 trade-data-signal main 停在 c13a02995 落后 origin/main 3 个 commit。deploy.sh 段2 push 前只校验分支不 pull(scripts/deploy.sh:924-943,按 HC21 设计不自动重试),16:41 与 21:15 两轮 deploy 段2 push 均被 non-fast-forward 拒(`! [rejected] main -> main`),连续失败凑满阈值 2(deploy_fail_tracker.py:106)于 21:15:27 发【停摆】告警。实际停摆面远小于告警文案:R2 上传(65/65)/static-site rsync/DB 备份均正常,唯一停的是 staticdata 灾备 git 备份(最后成功 05:13,停 16h+);「整条发布链停摆」为 alert_denoise_rules.py:1803 STALL_IMPACT 硬编码夸大。修复=云上 `git pull --ff-only` 追平(21:48,零冲突)。 → 防再犯:①直推 main(哪怕纯文档)的隐性代价=绕过 main-merge 内建的云上同步+CI 自查链;时间允许一律走 main-merge 统一入口(§8 已同步强化) ②确需直推,push 后必须立即补云上 `git pull --ff-only` 并核 branch=main、HEAD==origin/main(与 L61 手法同源) ③停摆类告警文案必须按实际失败段位生成,禁整链硬编码夸大(改进项 #388-#390 已登记 pending-index) | (2026-12-13 新加;来源:deploy 停摆告警调研 /tmp/deploy-alert-rca-20261213.md + 云上 reflog/journalctl 实证;根因=主控把「治理文档直推」当惯例例外,与 §8「含纯文档一律走本入口」字面冲突) | 机检=否(直推行为与云上同步均不可机检,行为纪律;§8 条款同步强化),复审期限:挂具类 6 个月(push 后自动云上同步 hook / main-merge 强制闸门落地即退役)
 L67 | 未来时点观察误用 15 分钟循环巡检空转(2026-12-25):主控为核 14:50/22:34 两个未来时点,建 15 分钟循环巡检 cron,11:30-13:30 连拍 8 次全部「未到时」空转,打断对话、消耗 token、零信息量;用户原话「巡检疾走是不是太快了。还是和更合理的方式?」。根因=把「盯在跑 agent(状态随时变,15min 合理)」与「等未来时点(时点前不可能变化,轮询必然空转)」两种巡检混用。 → 防再犯:等未来固定时点一律用一次性 cron(recurring:false,cron 钉准点+缓冲,如 14:56/22:43);15min 循环仅用于在跑 agent 兜底;两种巡检目的不可混用。 | (2026-12-25 新加;来源:2026-12-25 主控 11:30-13:30 八拍空转,用户点破) | 机检=否(行为纪律),复审期限:挂具类 6 个月(Claude Code cron 能力变化即复核)
 L68 | 非隔离 agent 在主仓工作区 commit 后切走分支,致 main-merge 首次启动被拒(2026-12-27):诊断调研落档后主仓停在 feat/sim-dup-diag-20261227(非隔离 agent 在主仓 commit 后切走分支未切回);主控执行 main-merge.sh 时脚本检测当前分支非 main 直接拒绝,零损失(未合并、未推送、未产生半完成态),切回 main 重跑成功。根因=researcher/tester 类会 commit/落档的 agent 未走 worktree 隔离,在主仓工作区直接 commit 并切换分支。 → 防再犯:①凡会 commit/落档的 researcher/tester 一律 isolation=worktree(或任务书写明收工 `git checkout main` 并核 branch=main);②主控每次 main-merge 前先核主仓 `git branch --show-current`=main 且工作区干净(与 L61 云上同精神)。 | (2026-12-27 新加;来源:2026-12-27 main-merge 首次启动被拒,切回 main 重跑成功) | 机检=否(行为纪律;worktree 隔离与分支卫生不可全机检),复审期限:挂具类 6 个月(平台自动检测异地 worktree/分支卫生即复核)
+L69 | 测试环境封闭性双坑:无库 worktree 验的全量绿在有库主仓不成立 + 伪造 CI 环境变量污染测试沙箱致假失败清单(2026-12-31):#467 修复(feat/thsc-antibot-fix-20261231)在无本地库的 worktree 跑全量 7408 passed,reviewer 独立复验同环境亦 PASS;合入后 main-merge 全量 pytest 红 1 条(test_310 test_e2e_thsc_year_gap_warns,单独跑也红=确定性非 flaky)——根因=#467 新增 `_ths_min_start_date`(app/collector/fetchers.py:800)在采集路径直连本地库查 index_daily,该 e2e 用例未钉库:无库环境查询失败走回退分支(绿)、主仓真实库环境查到 thsc_300816 快照行(20261028)把起点推到 2026 年,gap=4≤5 告警不打,断言空输出必红。修复=用例补 tmp_db fixture 钉库(b85018e33),先复现红(带真库跑断言原文原样)、修后双环境绿、同文件同类面排查无残留。随后主控为复现 CI Ops run237 红伪造「无库环境」(TRADE_SENTIMENT_DB=/nonexistent),组合跑出 9 条失败(test_futures_fallback/test_lhb_rzhb 的 e2e skip-deploy 用例)——全部是污染:测试沙箱 _sandbox_env 用 env=dict(os.environ) 继承注入变量,其优先级高于沙箱自设 REPO 的临时库,把子进程毒死;差点把「#467 引入 9 条回归」假结论报给用户,单跑这 9 条全绿才识破(环境维二分:去掉 TRADE_SENTIMENT_DB 立即全绿)。 → 防重犯:①「全量绿」结论必须注明验证环境(有库/无库/CI);凡被测代码读本地库,测试必须显式钉库(tmp_db/monkeypatch app.db.DB_PATH),禁依赖机器状态;②实施+审查至少一方在「与生产同形态」环境(主仓有库)跑一次全量,worktree 绿只算环境 A 绿;③伪造 CI 环境复现时,注入的环境变量必须逐个核对其对测试沙箱的影响面(沙箱 env 继承一切),单跑绿+组合红先怀疑环境污染再怀疑代码;④环境维二分定位(增删环境变量集合重跑)与 L56 顺序依赖判别(单独跑 vs 组合跑)同法,环境也是依赖维。 | (2026-12-31 新加;来源:#467 合并链 run4 被全量闸拦+修钉库 b85018e33+CI run237 红定位全程) | 机检=否(沙箱污染与环境封闭性语义不可全机检;部分可机检化:「被测代码读库则用例需 monkeypatch DB_PATH」可做源码形状守卫,未挂),复审期限:永久(方法论类)
+
 
 ### 经验锚点(31 条,非过错,适用场景;线性列表,锚点 id 可 `grep` 反查原文)
 
