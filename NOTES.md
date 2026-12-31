@@ -8705,3 +8705,10 @@ NAV12格/三指数3行恢复与Turing24receipt窄postcheck PASS不外推public�
 3. **昨晚告警排查**:3 条合并摘要均为良性(瞬时超时/已根治的 schedule_stats 脱节/瞬时磁盘 87%);用户收到的第二封邮件=GitHub push 通知(staticdata 备份 23:01/23:45 推送),非系统告警;台账 alert_ledger 不是外部发件方的完整邮件记录(四源交叉核对方法已落档 docs/ops/alert-triage-20261228.md,C.1 带划线更正)。
 4. **overfit_monitor 21:58 R2 连接失败补传**:第二回合 23:31 成功 2/2(主 5.95MB+ext 21.37MB,逐字节一致,curl 200);第一回合 rc=75 为与 fund_nav/upload-data-large 锁竞争(23:30:16 一条 exit=75 台账告警为操作副作用非新故障)。
 5. **新登记 #462**:R2 通道质量(12-28 连接错误 27 次+readback_empty 83 条未覆盖告警面+20:54「异源覆盖」告警未闭环)排 12-29 闲时派 researcher;观察点:12-29 09:50 buy 若 159059 来信号将首次触发 2 万上限拦截。
+
+## 2026-12-31 收尾(提前合并链,用户拍板「能早就不要晚」)
+
+1. **#469 SW 过期缓存冒充成功根治合入 main=aa4d2437**:用户 12-31 再报「持仓没了」,证据链定位=SW networkFirstJson 跨境请求失败时静默回退 12-17 旧缓存当 200 成功(数据层三源全新鲜,4 笔持仓无恙);修复=回退前新鲜度守卫三分支(超宽限≤24h 回退带 x-sw-stale;>24h/无法判定 Response.error 不冒充)+时戳图章+9 断言测试;审查 PASS(9/9 亲跑+旧版反证红+边界差集 5 条全处置)。同批:#462 R2 通道/#463 持仓瞬态清屏/#465 测试跨日红/#468 openat 竞态/#470 SRC_FILES 治理,五修复合一走 feat/integration-20261229,全量 7390 绿,CI #1269 四工作流全绿,云上三处同步核验一致。最终版本批次 a698。
+2. **当日三轮 main-merge 拦截史(两闸门立功)**:①首轮被 #468 索引双登记拦(主表+四十段双行致 check_task_state 编号重复 FAIL,3 failed/7387)——冲突并集解决时双保留的锅,去重恢复;②次轮全量绿+push 成功但 CI run #1268 红(quality-gate-static 版本一致性:index a696≠sw a697)——即 #469 审查预警项 #470,reviewer 判「无害自愈」没算 CI 硬闸;根因修=main-merge.sh SRC_FILES 九源+sw.js+统一 bump a698(e7332060b),本地复验 PASS;③末轮 aa4d2437 全绿。教训:审查预警「无害」也要过 CI 硬闸口径;sw.js-only 发版此前从不触发统一 bump 属机制缺口。
+3. **上线生效**:17:50 云上例行部署将带新版上线(SW 版本 a698 激活后自动清用户浏览器旧缓存,无需手工清);部署后验证点=curl https://ss.fx8.store/sw.js 含 v6-20261231-a698 与 _staleGuard。
+4. **遗留队列**:#466 worktree 批量清理(47 可删,mech-runner)、#467 thsc 概念采集静默失败(researcher)、#464 unverified 键提前消费、#470 已随本批 done;intraday/notifications 缓存键膨胀(P2,涉行为变更待拍板)、#469 ④ admin 陈旧提示(未排期)。
