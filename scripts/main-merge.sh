@@ -380,9 +380,11 @@ fi
 # index.html 也在内(§24② 对齐, 2026-09-06): feat 只改 index.html(如 #99 toast changelog)
 #   = 前端源码改动, 必须统一 bump → SW 才提示更新。build_min 对纯 index.html 改动无源变更
 #   自然产出不变只跑 bump_asset_version.py(重写 index.html ?v= + sw.js CACHE_VERSION)。
+# sw.js 也在内(#470, 2026-12-31): sw.js-only 改动(如 #469 SW 守卫)此前不触发统一 bump
+#   ⇒ index ?v= 与 CACHE_VERSION 分批, CI §24 版本一致性硬闸 FAIL 阻断(实测 run #1268)。
 SRC_FILES=("app.js" "lab.js" "common.js" "style.css" "lab.css" \
            "purpose-notes.js" "kelly-review-notes.js" "kelly-reports-content.js" \
-           "index.html")
+           "index.html" "sw.js")
 CHANGED_SRC=""
 for src in "${SRC_FILES[@]}"; do
   if $GIT diff --quiet "origin/main...$MERGE_REF" -- "static-site/$src" 2>/dev/null; then
