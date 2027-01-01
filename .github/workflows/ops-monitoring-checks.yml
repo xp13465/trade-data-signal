@@ -178,6 +178,15 @@ jobs:
           set -o pipefail
           python3 -m pytest -q -rf ops/monitoring/tests scripts/tests/test_ops_monitor.py scripts/tests/test_ops_monitor_registry.py 2>&1 \
             | tee "$RUNNER_TEMP/ops-local-only-pytest.log"
+      - name: 失败用例名注入注解(仅失败时; 纯诊断, 不改判定)
+        # 根治「无 token 看不到失败用例名」(2027-01-01): 本步是独立断言面, 2026-12-26
+        #   run 51921975653 红在这步, 注解只有「Process completed with exit code 1」。
+        #   把 -rf 短摘要 FAILED 用例逐条转 ::error 注解(每步 10 条上限, 超出截断+汇总),
+        #   匿名 annotations API 即可读。纯诊断: if: failure() + 恒 exit 0, 成功路径零改动。
+        #   (后续「完整脚本与运维组合回归」步已有 junit→注解的 report_ci_tests.py,
+        #    2026-12-31 run 52937331561 注解实测可见用例名, 本步补齐同类缺口。)
+        if: failure()
+        run: python3 scripts/ci_emit_failed_tests.py --log "$RUNNER_TEMP/ops-local-only-pytest.log" --artifact-name ops-local-only-pytest-log
       - name: 上载失败日志(仅失败时)
         if: failure()
         uses: actions/upload-artifact@v4
