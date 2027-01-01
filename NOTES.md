@@ -8724,3 +8724,9 @@ NAV12格/三指数3行恢复与Turing24receipt窄postcheck PASS不外推public�
 
 9. **#467 遗留 5 项收尾批实施+审查 PASS**:用户拍板「听你的建议」执行②——implementer 单批 5 项(feat/thsc467-followup-20270101 @ddc5e8e2c):T1 boards 段失败写 collect_log(+3 钉库用例,L69 纪律)/T2 checker26 文案补「含 15:35 快照反哺链」+排查指引拆双链/T3 报告计数订正 7397/18 留痕/T4 thsc<5 阈值盲区登记/T5 四文件 5 锁点照 #468 inbox_lock 模式加固(用户拍板)。全量 1 failed(wrangler 环境红,worktree 无 node_modules,#471 同款判非阻断)+7667 passed。reviewer 独立 PASS:0 P0/P1、2 P2 不阻断;含 L69 有库超集 550 passed 0 failed 双形态闭合;**补注:boards 三项当前生产配置 enabled:false,T1 机制在位但休眠(影响面比预期还小)**;举一反三发现 runner 其余 8 step 同模式 → 已登记 #472 待拍板。
 10. **cap-verify 5cf08400d(#458 首日核验报告)随批合入**:分支唯一 1 commit 纯文档;报告待观察项[5](buy_fill_rule 导出字段)已闭合——线上 simtrade.json(12-31 22:55)实测含 buy_fill_rule×5;worktree 释放并入 #466 清理批。
+
+### CI-only 红根治段(1-1 晚)
+
+11. **#473 注解化 + 462 flaky 根治打包合入,CI-only 红四连发闭环**:#473(pytest 失败用例名转 ::error 注解,匿名可读)reviewer PASS 后,首轮 main-merge 全量**在本机红**——红的正是 run237 同款 test_462::test_a_discriminating_power_normal_head,证明「CI-only 红」实为 **12.5% 撞率的真 flaky**(非环境);根因=`_upload_glob` 8 线程 as_completed 完成序非确定,生产唯一消费方键式记账零顺序依赖(「顺序不是契约」经 reviewer 穷举 8 调用方实证)⇒ 修测试断言加 sorted(feat/fix-462-flaky-20270101 @ebee2e5a,40 次循环 5 红复现→修后 60/60+reviewer 20/20+全量 7411)。两支经 feat/integration-20270101b(d879b1906)一次合入 main,CI 主闸 #1275/Ops run240/Pages 4611 三绿,**#1274 红顺带清障**;run237 注解实测含用例名=机制匿名可读实证。#473 登记 #474(⑫ L51 步注解缺口)待拍板。流程教训:①删 cron 后残留触发会连发数拍并挤掉一次性 cron 投递(20:03 启动任务被挤掉,20:53 手动补位)②flaky 定性优先循环复现拿撞率,不拿「本机绿」当「非 flaky」证据。
+12. **#466 worktree 批量清理执行完毕**:mech-runner 现状重核 63 条(12-29 审计后新增 13,不信旧清单)删 53+主控补验删脏副本 1(md5 逐位同 main 版)→ 剩 9 条;零 force、150 条分支全保留(可逆)。**B0 遗留待拍板**:①agent-a65 分支 163 行 #467 thsc RCA 报告(thsc-silent-fail-rca-20261231.md)从未进 main,仅 origin 同名分支保护——内容有价值,待用户拍板捞回或弃 ②4 个 /tmp wt-* 陈旧目录留观。报告 /tmp/wtclean-report.md。
+13. **流程账(本段三个首次)**:①residual cron firing 挤掉一次性 cron 投递=新形态(见 11①,建议收口核验「删巡检时查队列残留」)②20:53 手动补位 main-merge 与 22:00 定时任务零冲突(纯本地+push 落 22:1x)③L67 一次性 cron 钉点正确但被投递层面挤掉——机制没错,队列占线是平台行为,靠主控巡检发现兜住。
