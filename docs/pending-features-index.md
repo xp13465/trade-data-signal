@@ -764,6 +764,8 @@
 
 | 472 | **runner run() 其余 8 step 失败不落 collect_log(#467 收尾批举一反三发现)** | 2027-01-01 #467 收尾实施方核 run() 全 12 step:step5 stock_daily/step6 baostock/step7 mootdx/step8-10 三个宽度/step11 futures/step12 ad_line+turnover 同为「失败只 append details 不写 collect_log」(runner.py:546-700,grep log_collect=0);#467 拍板仅点名 boards 段(已修,ddc5e8e2c) | 现状兜底:baostock 另有封禁熔断告警、量塌另有 checker V2 族,但「前端 collect_health 黄点不可见」问题同在(boards 段当前生产配置 enabled:false 属休眠,这 8 段是真实在跑的采集链)。处置待拍板:①全补落账(照 ddc5e8e2c T1 同构,一次 mechanical) ②只补在跑且无既有告警兜底的段 ③不动(等真实故障)。属 §23.7 既有功能行为变更,默认不动,待用户拍板 | 待拍板 |
 
+| 473 | **CI pytest 红时失败用例名匿名不可见(第 4 次复发,根治)** | 四次复发:12-20/12-26(#449)/12-31(#471)/2027-01-01 #1274 都卡「无 token 看不到失败用例名」;本日实测:12-26 run 51921975653 真实红点=local-only「ops 断言面 pytest」步(注解只有 exit code 1);12-31 run237 注解实测已带用例名(report_ci_tests.py 2026-11-07 起覆盖组合回归步,#471「注解无细节」记录与实测不符,更正)——缺口=ci.yml ⑧ + ops local-only 两处 | 补:新脚本 `scripts/ci_emit_failed_tests.py` 解析 `-rf` 短摘要逐条转 `::error` 注解(每步 10 条上限截断+notice 汇总;恒 exit 0 纯诊断),两 workflow 各加 `if: failure()` step;组合回归步复用既有 report_ci_tests.py 不重复造 | feat/ci-fail-annotate-20270101 | **实施完成待审查**(2027-01-01:自测 8 用例+守卫 138 passed+全量见实施报告;报告 docs/ops/ci-fail-annotate-20270101.md;观察锚点=下次真实 CI 红时注解带出用例名即闭环) |
+
 ## 四十、2026-12-29 main-merge 阻断红修复登记(#468)
 
 > 状态行统一在主表 #468 行维护(编号唯一性由 scripts/check_task_state.py 机检,本段不设编号行);本段保留事发登记要点,全文见 docs/ops/codexhandoff-race-fix-20261229.md:

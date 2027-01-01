@@ -225,6 +225,18 @@ jobs:
           pip install pytest pyyaml certifi numpy==2.4.6 pandas==3.0.5 pyarrow==25.0.1
           python3 -m pytest -q -rf scripts/tests/ 2>&1 | tee "$RUNNER_TEMP/ci-quality-gate-pytest.log"
 
+      - name: ⑧ 失败用例名注入注解(仅失败时; 纯诊断, 不改判定)
+        # 根治「CI 红 but 无 token 看不到失败用例名」(2027-01-01, 四次复发: 12-20 / 12-26 /
+        #   12-31 run237 / 2027-01-01 #1274): 匿名可读通道只有 check-runs annotations API,
+        #   而 step 默认只产出「Process completed with exit code 1」泛化注解。
+        #   本步把 -rf 短摘要里的 FAILED 用例逐条转成 ::error 注解(GitHub 每步 10 条
+        #   error 注解上限, 超出截断+notice 汇总), 匿名 API 即可拉到用例名。
+        #   纯诊断增强: 挂 if: failure(), 恒 exit 0, 不改任何判定逻辑/门禁语义;
+        #   成功路径零改动。机制同 ops 组合回归步 report_ci_tests.py(2026-12-31
+        #   run 52937331561 注解实测可见用例名)。
+        if: failure()
+        run: python3 scripts/ci_emit_failed_tests.py --log "$RUNNER_TEMP/ci-quality-gate-pytest.log" --artifact-name ci-quality-gate-pytest-log
+
       - name: 上载 ⑧ 失败日志(仅失败时)
         if: failure()
         uses: actions/upload-artifact@v4
