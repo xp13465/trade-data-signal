@@ -8719,3 +8719,8 @@ NAV12格/三指数3行恢复与Turing24receipt窄postcheck PASS不外推public�
 6. **CI 次要 workflow Ops run237 红未定位(→#471)**:push b85018e339 命中 Ops 路径(runner.py/scripts/tests/**)→组合回归 step 红;本地真 CI 形态复现(scripts/tests+ops/monitoring/tests 组合 7667 passed)全绿,唯一红=wrangler 测试(本机环境红非 CI 证据);失败用例名不可得(本机无 gh/token,junit 产物要鉴权);部署门禁连带拦了 Pages/CF 两个部署 run(生产三站已由云上 17:50 部署 a699 到位无恙,Workers Builds 侧成功)。三个处置选项见 #471,待用户拍板。
 7. **教训入账 L69**:「无库 worktree 验的全量绿 ≠ 有库主仓的绿」(实施+审查双盲区,主控合并闸兜住)+「伪造 CI 环境注入 TRADE_SENTIMENT_DB 污染测试沙箱致 9 条假失败」(单跑全绿识破,未误报);台账机检 15 项全绿。
 8. **#471 当场销案(1-1 上午)**:用户拍板「听你的建议」执行 B 方案——注释级空操作提交 e749a8a5c 触发 Ops workflow 重跑 → run238 success(同 SHA 同路径组合回归全绿)+ CI 主闸 #1272 绿 + Pages 4608 绿 ⇒ run237 判=环境/网络抖动,非稳定故障,无需精准修;部署门禁连带拦截随 Ops 绿自然解除。feat/ops-rerun-471-20270101 经 main-merge 合入 main=e749a8a5c,云上同步核验 PASS(ssh branch=main, HEAD=e749a8a5c2)。
+
+### #467 收尾批+cap-verify 合入段(1-1 下午)
+
+9. **#467 遗留 5 项收尾批实施+审查 PASS**:用户拍板「听你的建议」执行②——implementer 单批 5 项(feat/thsc467-followup-20270101 @ddc5e8e2c):T1 boards 段失败写 collect_log(+3 钉库用例,L69 纪律)/T2 checker26 文案补「含 15:35 快照反哺链」+排查指引拆双链/T3 报告计数订正 7397/18 留痕/T4 thsc<5 阈值盲区登记/T5 四文件 5 锁点照 #468 inbox_lock 模式加固(用户拍板)。全量 1 failed(wrangler 环境红,worktree 无 node_modules,#471 同款判非阻断)+7667 passed。reviewer 独立 PASS:0 P0/P1、2 P2 不阻断;含 L69 有库超集 550 passed 0 failed 双形态闭合;**补注:boards 三项当前生产配置 enabled:false,T1 机制在位但休眠(影响面比预期还小)**;举一反三发现 runner 其余 8 step 同模式 → 已登记 #472 待拍板。
+10. **cap-verify 5cf08400d(#458 首日核验报告)随批合入**:分支唯一 1 commit 纯文档;报告待观察项[5](buy_fill_rule 导出字段)已闭合——线上 simtrade.json(12-31 22:55)实测含 buy_fill_rule×5;worktree 释放并入 #466 清理批。
