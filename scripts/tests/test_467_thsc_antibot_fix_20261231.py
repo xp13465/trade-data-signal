@@ -399,3 +399,6 @@ def test_only_ths_concept_passes_retries_zero():
     src = (ROOT / "app" / "collector" / "fetchers.py").read_text(encoding="utf-8")
     assert src.count(", retries=0") == 1
     assert "stock_board_concept_index_ths, timeout=60.0, retries=0" in src
+
+# 2027-01-01 注:#471——本注释行为空操作,仅触发 Ops workflow 重跑验证 run237 红是否抖动
+# (注释级改动,不改变任何测试语义)。
