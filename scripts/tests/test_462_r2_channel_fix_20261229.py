@@ -183,7 +183,11 @@ def test_a_discriminating_power_normal_head(tmp_path, monkeypatch, capsys):
         local, ["*.json"], PREFIX, verify_etag=True,
         unverified_out=unv, on_success=lambda f, rel: ok_success.append(str(rel)))
     assert (ok, total, failed) == (2, 2, [])
-    assert unv == [] and ok_success == ["uv_0.json", "uv_1.json"]
+    # flaky 根治(2027-01-01 #462 跟进): _upload_glob 是 8 线程池 + as_completed,
+    # on_success 在主线程按**完成顺序**回调(提交序不保证); 生产侧唯一消费方
+    # _incremental_upload._on_success(upload_r2.py:3329)按 done_map[rel] 键记账 +
+    # 计数触发 checkpoint, 零顺序依赖 ⇒ 顺序非契约, 测试排序后比较, 禁有序断言。
+    assert unv == [] and sorted(ok_success) == ["uv_0.json", "uv_1.json"]
     assert "记 unverified" not in capsys.readouterr().out
 
 
