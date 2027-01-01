@@ -205,10 +205,21 @@ def persist(root, event):
     """Dedup by call_id+attempt; retain latest bounded run files under one lock."""
     private_directory(root)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(root / ".lock", flags, 0o600)
+    # #467 收尾 T5(2027-01-01): 照 #468 inbox_lock 有界重试移植——macOS openat(O_CREAT)
+    # 在并发首创建同一仍不存在的 .lock 时可伪报 FileNotFoundError(#468 微基准 300 轮
+    # 撞 3 次); O_CREAT 幂等, 在与下方 flock 共享的 2s wait 预算内 10ms 短间隔重试,
+    # 超时放行原异常(目录真消失仍如实报 FileNotFoundError, 保真错误语义)。
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            fd = os.open(root / ".lock", flags, 0o600)
+            break
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
     try:
         os.fchmod(fd, 0o600)
-        deadline = time.monotonic() + 2
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

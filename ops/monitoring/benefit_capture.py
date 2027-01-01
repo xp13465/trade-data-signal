@@ -317,7 +317,20 @@ def capture_admission(export_root, sources, policy_raw):
     budget = _BUDGET.get()
     if budget is None:
         raise CaptureError("explicit_resource_budgets_required")
-    fd = os.open(export_root / ".capture.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    # #467 收尾 T5(2027-01-01): 照 #468 inbox_lock 有界重试移植——macOS openat(O_CREAT)
+    # 在并发首创建同一仍不存在的 .capture.lock 时可伪报 FileNotFoundError(#468 微基准
+    # 300 轮撞 3 次); O_CREAT 幂等, 在 3s wait 预算内 10ms 短间隔重试, 超时放行原异常
+    # (目录真消失仍如实报 FileNotFoundError, 保真错误语义; 下方 flock 仍非阻塞原样)。
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            fd = os.open(export_root / ".capture.lock",
+                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            break
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
     try:
         lock_stat = os.fstat(fd)
         if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_size != 0 or lock_stat.st_nlink != 1:
