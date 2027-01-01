@@ -75,8 +75,7 @@ def _index_lock_path(directory, object_id):
     return directory / ('.' + hashlib.sha256(object_id.encode()).hexdigest() + '.lock')
 
 
-def _acquire_index_lock(fd):
-    deadline = time.monotonic() + INDEX_LOCK_TIMEOUT_SECONDS
+def _acquire_index_lock(fd, deadline):
     while True:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -88,15 +87,31 @@ def _acquire_index_lock(fd):
             time.sleep(min(0.01, remaining))
 
 
+def _open_index_lock(path, deadline):
+    """#467 收尾 T5(2027-01-01): 照 #468 inbox_lock 有界重试移植——macOS openat
+    (O_CREAT) 在并发首创建同一仍不存在的 lock 文件时可伪报 FileNotFoundError
+    (#468 微基准 300 轮撞 3 次); O_CREAT 幂等, 在共享 wait 预算(与 flock 同一条
+    deadline, 总预算仍为 INDEX_LOCK_TIMEOUT_SECONDS 不变)内 10ms 短间隔重试,
+    超时放行原异常——目录真消失仍如实报 FileNotFoundError, 保真错误语义。"""
+    while True:
+        try:
+            return os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except FileNotFoundError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def write_index(root, record):
     """No older success can overwrite a newer running or failed invocation."""
     directory = receipt_root(root) / 'index'
     _private_dir(directory)
     target = directory / (record['object_id'] + '.json')
-    lock = os.open(_index_lock_path(directory, record['object_id']), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    deadline = time.monotonic() + INDEX_LOCK_TIMEOUT_SECONDS
+    lock = _open_index_lock(_index_lock_path(directory, record['object_id']), deadline)
     tmp = None
     try:
-        _acquire_index_lock(lock)
+        _acquire_index_lock(lock, deadline)
         try:
             prior = bounded_json(target)
         except FileNotFoundError:
@@ -121,10 +136,11 @@ def write_publication_index(root, record, validate_current=None):
     directory /= hashlib.sha256(record['attempt_id'].encode()).hexdigest()
     _private_dir(directory)
     target = directory / record['object_id']
-    lock = os.open(_index_lock_path(directory, record['object_id']), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    deadline = time.monotonic() + INDEX_LOCK_TIMEOUT_SECONDS
+    lock = _open_index_lock(_index_lock_path(directory, record['object_id']), deadline)
     tmp = None
     try:
-        _acquire_index_lock(lock)
+        _acquire_index_lock(lock, deadline)
         if validate_current is not None:
             validate_current()
         try:

@@ -1091,7 +1091,19 @@ def sync_command(args, log) -> int:
     today = now.strftime("%Y-%m-%d")
 
     # 单实例 flock(跨进程): 拿不到锁 ⇒ 立即退出, 不排队不重叠
-    lock_fd = os.open(layout.lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+    # #467 收尾 T5(2027-01-01): 照 #468 inbox_lock 有界重试移植——macOS openat(O_CREAT)
+    # 在并发首创建同一仍不存在的 standby_sync.lock 时可伪报 FileNotFoundError(#468
+    # 微基准 300 轮撞 3 次); O_CREAT 幂等, 在 3s wait 预算内 10ms 短间隔重试, 超时
+    # 放行原异常(state 目录真异常仍如实报 FileNotFoundError, 保真错误语义)。
+    _open_deadline = time.monotonic() + 3
+    while True:
+        try:
+            lock_fd = os.open(layout.lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+            break
+        except FileNotFoundError:
+            if time.monotonic() >= _open_deadline:
+                raise
+            time.sleep(0.01)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:

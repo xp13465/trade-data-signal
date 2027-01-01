@@ -419,6 +419,11 @@ def run(date=None, verbose=True, steps=None):
                 print(f"  [校验] 补采异常: {e}")
 
     # 3) 板块
+    # #467 收尾 T1(2027-01-01): 失败也写 collect_log warn —— 与 _collect_one_index 的
+    # P2-1 修法(runner.py:293/296)同病同修: 此前 boards 段失败只 append details 不进
+    # collect_log, 前端采集健康度(queries.collect_health)与看门狗均不可见。只加失败
+    # 落账, 成功路径行为不变(§23.7); metric 名用该段键 b["type"](boards 配置无 id 字段,
+    # 与 index 段用 idx["id"] 的差异点)。warn 而非 error: 对齐 293/296 既有口径。
     if _want(steps, "boards"):
         for b in cfg.get("boards", []):
             if not b.get("enabled", True):
@@ -432,9 +437,11 @@ def run(date=None, verbose=True, steps=None):
                 else:
                     fail += 1
                     details.append((b["type"], "fail", msg))
+                    log_collect(date, b["type"], "warn", f"板块采集失败: {msg or '(无消息)'}")
             except Exception as e:  # noqa: BLE001
                 fail += 1
                 details.append((b["type"], "fail", str(e)))
+                log_collect(date, b["type"], "warn", f"板块采集异常: {type(e).__name__}: {e}")
 
     # 4) 行业资金流 + 换手率（F2，东财 fflow/kline 端点，非 clist 不被封）
     if _want(steps, "industry_extras"):

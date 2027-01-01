@@ -3188,6 +3188,15 @@ def check_fund_score_dual(repo: Path, today: datetime, fetch=None) -> list[Findi
 #   tier=warning(warn 子项) / dedup window=86400(run_alerts 同 key 每自然日一次,
 #   L60:对象族 thsc 入键, 一日一条) / 聚合域=data-gap / 首报策略=首报必达(run_alerts
 #   新 key 直发)。恢复: 次日主链回绿(计数<5)→ run_alerts 发 [恢复] 并清 key。
+# 计数口径提醒(#467 收尾 T2, 2027-01-01): 下方 SQL 按 metric_id LIKE 'thsc\_%' 汇总,
+# 同键 warn 同时来自两链——17:50 主链(_collect_one_index 失败/熔断跳过)与 15:35
+# 盘中快照反哺链(index_backfill 概念快照 超时/异常, :253/:248 族), 快照链单独多点
+# 失败同样计入, 告警正文已注明两链来源与各自日志入口。
+# 配置盲区登记(#467 审查 D2 → 收尾 T4, 2027-01-01, 零运行时变更): 阈值
+# THSC_COLLECT_FAIL_THRESHOLD=5 与 config/indicators.yaml thsc 概念数(当前 27 个,
+# 全 enabled, 2027-01-01 实测 grep 计数)耦合——若未来概念配置缩到 <5 个, 「当日≥5 条」
+# 永不可达=看门狗盲区。届时需联动改本常量(或改为按概念总数比例); 当前 27 个 ⇒
+# 无需动作, 仅登记。
 THSC_COLLECT_FAIL_KEY = "data_gap:thsc_collect_fail"
 THSC_COLLECT_FAIL_THRESHOLD = 5   # 当日 thsc_ warn/error 概念数 ≥5 → 告警(P1 修复后正常 ≤2)
 THSC_COLLECT_FAIL_TOPN = 5        # 告警正文样例条数(防超长)
@@ -3230,9 +3239,13 @@ def check_thsc_collect_fail(repo: Path, today: datetime) -> list[Finding]:
         f"同花顺概念指数采集失败 {len(rows)} 个(≥{THSC_COLLECT_FAIL_THRESHOLD}, 疑似反爬拦截)",
         f"当日({day}) collect_log 中 thsc_ 概念最新状态为 warn/error 的共 {len(rows)} 个, "
         f"正常应为 0(P1 修复后预期 ≤2); ≥{THSC_COLLECT_FAIL_THRESHOLD} = 主链被反爬拦截熔断或多点失败。"
+        f"<br>计数口径: 含 15:35 快照反哺链失败(概念快照 超时/异常 也写同键 thsc_ warn, "
+        f"与 17:50 主链失败同被计入; 单链回绿不必然清零)。"
         f"<br>样例(前{THSC_COLLECT_FAIL_TOPN}): {_sample}"
         f"<br>数据兜底: 15:35 盘中快照反哺在位(行不缺, source 停留合成行, 官方值待主链恢复覆盖)。"
-        f"<br>排查: data/logs/update_all_{day}_1750.log 搜 [fail]/[skip] thsc_。"
+        f"<br>排查主链: data/logs/update_all_{day}_1750.log 搜 [fail]/[skip] thsc_。"
+        f"<br>排查快照反哺链: data/logs/intraday_snapshot_{day}_*.log(盘中 30 时点+15:35+20:35)"
+        f"搜 概念快照获取(超时/异常, 源头 index_backfill._ths_concept_info_fetch)。"
         f"<br>若连续 3 个交易日 ≥{THSC_COLLECT_FAIL_THRESHOLD}, P1 判失败, 按 RCA §4 升级路径处理。")]
 
 

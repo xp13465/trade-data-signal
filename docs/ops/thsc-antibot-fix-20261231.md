@@ -95,7 +95,7 @@
 
 **根因(真缺陷,非 flaky,按 L56 修)**:`_ths_min_start_date` 外层 `except Exception` 接不住 app.db #335 缺库守卫抛的 `SystemExit`(BaseException 子类,非 Exception);test_310 该 thsc 端到端用例不挂 tmp 库,`get_conn` 直接 SystemExit 穿透采集链 ⇒ 用例红。修复:捕获改为 `except (Exception, SystemExit)`(docstring 写明含 #335 缺库守卫;契约本就是「查询失败不阻断采集」),并在新测试补 SystemExit 分支用例防回归。
 
-修复后定向复验:`test_467_* + test_310_*` 32 passed;**全量第二轮(修复后)真末行:`7408 passed, 7 skipped, 176 subtests passed in 1103.33s (0:18:23)`——零 failed**(基线 7407 用例 + 本次新增 19 用例,首轮 failed 的 test_310 回绿)。
+修复后定向复验:`test_467_* + test_310_*` 32 passed;**全量第二轮(修复后)真末行:`7408 passed, 7 skipped, 176 subtests passed in 1103.33s (0:18:23)`——零 failed**(基线 7397 用例[base aa4d2437 --collect-only 实测] + 本次新增 18 用例,首轮 failed 的 test_310 回绿)。(2027-01-01 订正:原账面「基线 7407 用例 + 本次新增 19」有误——实测 base aa4d2437 --collect-only=7397、695f453bb=7415,新增=7415−7397=18;末行 7408 passed 真实无假,账目口径错, L56 家族计数纪律。见审查报告 /tmp/thscreview-467-report.md P2-②。)
 
 ## 八、真实数据实测(E31 机制真生效证据)
 
