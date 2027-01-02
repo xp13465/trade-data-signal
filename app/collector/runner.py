@@ -476,11 +476,25 @@ def run(date=None, verbose=True, steps=None):
                 details.append(("stock_daily", "ok", "skip (no progress yet, run `stock_daily full` manually)"))
         except stock_daily.CooldownError as e:
             # 封 IP：不阻塞主采集，记 fail 等下次 scheduler 重试
+            # #472(2027-01-02, 用户拍板①全补): 失败也写 collect_log warn —— 与 #467
+            # 收尾 T1(boards 段)/ _collect_one_index P2-1(runner.py:293/296)同病同修,
+            # 此前 8 段失败只 append details 不进 collect_log, 前端采集健康度
+            # (queries.collect_health)与看门狗均不可见。只加失败落账, 成功路径行为
+            # 不变(§23.7); 不改任何采集/判定/重试逻辑(纯观测补齐)。warn 而非 error:
+            # 对齐 293/296 既有口径。轰炸面实测(云上 76 个生产 update_all 日志, 2027-01-02):
+            # 11 个 metric 键整段 fail 仅 mootdx timeout 17 天(10-26~11-26, 11-30 组7
+            # 预算修复后 0 次), 其余全 0 ⇒ 落账不产生常态黄点。部分失败(res["fail"]>0,
+            # mootdx 45/76 天常发 15/5225 只)不落账 —— 属整段采到数据的降级非断供,
+            # 落账会常态黄点, 详见 docs/ops 报告。
             fail += 1
             details.append(("stock_daily", "fail", f"cooldown (剩余 {len(e.remaining_codes)})"))
+            log_collect(date, "stock_daily", "warn",
+                        f"全A日线采集失败(封IP冷却): cooldown (剩余 {len(e.remaining_codes)})")
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("stock_daily", "fail", str(e)[:150]))
+            log_collect(date, "stock_daily", "warn",
+                        f"全A日线采集异常: {type(e).__name__}: {e}")
 
     # 6) BaoStock 日线增量更新 -- 默认跳过：baostock_daily_raw 仅手动 cleanup_d3d2 读，
     # 日常看板/导出不依赖（全 A 股日线主力是 mootdx_daily）。5072 codes 串行 + 45% 失败
@@ -531,6 +545,8 @@ def run(date=None, verbose=True, steps=None):
             except Exception as e:  # noqa: BLE001
                 fail += 1
                 details.append(("baostock_daily", "fail", str(e)[:150]))
+                log_collect(date, "baostock_daily", "warn",
+                            f"baostock 日线采集异常: {type(e).__name__}: {e}")
         else:
             details.append(("baostock_daily", "ok",
                             "skip (日常不跑; 需时 RUN_BAOSTOCK=1 或手动 `baostock_daily recent`)"))
@@ -597,9 +613,13 @@ def run(date=None, verbose=True, steps=None):
                 fail += 1
                 details.append(("mootdx_daily", "fail",
                                 "timeout 30min, skip (后续 industry_width/width_history 用已有数据算)"))
+                log_collect(date, "mootdx_daily", "warn",
+                            "mootdx 日线采集超时: timeout 30min, skip (后续宽度用已有数据算)")
             except Exception as e:  # noqa: BLE001
                 fail += 1
                 details.append(("mootdx_daily", "fail", str(e)[:150]))
+                log_collect(date, "mootdx_daily", "warn",
+                            f"mootdx 日线采集异常: {type(e).__name__}: {e}")
         finally:
             signal.alarm(0)  # 取消未触发的 alarm
             signal.signal(signal.SIGALRM, _prev_sigalrm)  # 恢复原 handler
@@ -617,6 +637,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("industry_width", "fail", str(e)[:150]))
+            log_collect(date, "industry_width", "warn",
+                        f"行业内宽度重算异常: {type(e).__name__}: {e}")
 
     # 9) 全市场宽度近期重算（D2，mootdx 增量后算近 30 天宽度，覆盖漏跑工作日）
     #    run_recent 从 mootdx_daily_raw 算 zt/dt/zb/seal_rate/up/down/amount，不依赖
@@ -635,6 +657,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("width_history", "fail", str(e)[:150]))
+            log_collect(date, "width_history", "warn",
+                        f"全市场宽度重算异常: {type(e).__name__}: {e}")
 
     # 9b) 北交所宽度近期重算（#101 方案C，FAPI 采集后独立指标组 a_bj_*，不动主宽度）
     #    FAPI daily-k-10d dump 含北交所 920 段（341 只），30% 涨跌停档独立判定；
@@ -652,6 +676,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("bj_width", "fail", str(e)[:150]))
+            log_collect(date, "bj_width", "warn",
+                        f"北交所宽度重算异常: {type(e).__name__}: {e}")
 
     # 10) 期货机构净多空持仓采集 + 准确率计算
     if _want(steps, "futures"):
@@ -663,6 +689,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("futures_position", "fail", str(e)[:150]))
+            log_collect(date, "futures_position", "warn",
+                        f"期货持仓采集异常: {type(e).__name__}: {e}")
 
         try:
             from ..compute.futures_position import compute_accuracy
@@ -672,6 +700,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("futures_accuracy", "fail", str(e)[:150]))
+            log_collect(date, "futures_accuracy", "warn",
+                        f"期货持仓准确率计算异常: {type(e).__name__}: {e}")
 
     # 11) AD Line（腾落线）+ 涨跌家数比
     # 注：compute/runner.run() 也会算 ad_line，此处保留供全跑模式向后兼容；
@@ -686,6 +716,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("ad_line", "fail", str(e)[:150]))
+            log_collect(date, "ad_line", "warn",
+                        f"AD线计算异常: {type(e).__name__}: {e}")
 
     # 12) 换手率分布（BaoStock 增量 -> cleanup_d3d2 算 a_turnover_* 入 daily_metric）
     # a_turnover_mean/median/p90/p10/gt5_pct 是大盘信号 A股「换手率分布分位数」「换手率>5%
@@ -761,6 +793,8 @@ def run(date=None, verbose=True, steps=None):
             except Exception as e:  # noqa: BLE001
                 fail += 1
                 details.append(("baostock_turnover", "fail", str(e)[:150]))
+                log_collect(date, "baostock_turnover", "warn",
+                            f"baostock 换手率采集异常: {type(e).__name__}: {e}")
         else:
             details.append(("baostock_turnover", "ok",
                             "skip (需 RUN_BAOSTOCK=1; turnover pipeline 已设)"))
@@ -779,6 +813,8 @@ def run(date=None, verbose=True, steps=None):
         except Exception as e:  # noqa: BLE001
             fail += 1
             details.append(("turnover_dist", "fail", str(e)[:150]))
+            log_collect(date, "turnover_dist", "warn",
+                        f"换手率分布计算异常: {type(e).__name__}: {e}")
 
     if verbose:
         print(f"=== 采集 {date} 完成 (steps={steps or 'all'}): ok={ok} fail={fail} ===")
